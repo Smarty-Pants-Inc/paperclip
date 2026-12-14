@@ -769,8 +769,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     // A provider-named start time holds every lane's retry, an answered
     // question's continuation included: a start before it is refused again.
-    const providerUnavailableUntil = run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
-      ? environmentProviderUnavailableUntil(run, now) : null;
+    // As the wait honours it: never past the wait's total bound, whatever
+    // time a later refusal names.
+    const providerWaitUntil = run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && environmentProviderUnavailableUntil(run, now)
+      ? environmentProviderWaitFor(run, now)?.unavailableUntil ?? null : null;
+    const providerUnavailableUntil = providerWaitUntil && Date.parse(providerWaitUntil) > now.getTime() ? providerWaitUntil : null;
     const retryNotBefore = [transientRetryNotBefore, providerUnavailableUntil ? new Date(providerUnavailableUntil) : null]
       .reduce<Date | null>((latest, value) => value && (!latest || value.getTime() > latest.getTime()) ? value : latest, null);
     const schedule =

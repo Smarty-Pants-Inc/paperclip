@@ -25,7 +25,7 @@ import { repairLostNativeReviews } from "./recovery/pending-native-review-recove
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { processRunDispatch } from "./heartbeat/process-run-dispatch.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
-import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
+import { deferNativeRunForProviderStartWait, NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
@@ -2298,14 +2298,40 @@ export function heartbeatService(
     // count and horizon; otherwise the failure applies exactly as before.
     const handBackReattachForProviderWait = async (error: unknown) => {
       const claim = runOptions.nativeRestartRecovery;
-      if (claim?.kind !== "reattach_remote_runner" || legacyAdapterEntered || nativeDispatchStarted || dispatchGateEntered) return false;
+      if (legacyAdapterEntered || nativeDispatchStarted || dispatchGateEntered) return false;
       const unavailableUntil = reattachProviderWaitUntil(error);
       if (!unavailableUntil) return false;
+      // Never before the named time (every same-run claimer honours it); a
+      // little spread so runs refused together do not return together.
+      const nextAttemptAt = new Date(Math.max(Date.now(), Date.parse(unavailableUntil)) + 50 + Math.floor(Math.random() * 1_000));
+      // Other same-run recoveries (a session resume of the run's retained
+      // sandbox, a bootstrap restart to its own unsaved copy): the claim goes
+      // back to the run's own lane, due then; the same run resumes the same lease.
+      const sameRunLeaseOwner = claim?.kind === "bootstrap_incomplete" ? claim.leaseOwner
+        : !claim ? runOptions.nativeLeaseOwner : undefined;
+      if (sameRunLeaseOwner) {
+        const deferral = await deferNativeRunForProviderStartWait(db, { companyId: run.companyId, runId: run.id,
+          leaseOwner: sameRunLeaseOwner, retryAt: nextAttemptAt, unavailableUntil }).catch(deferError => {
+          logger.warn({ runId: run.id, err: deferError }, "a provider wait during same-run recovery could not be deferred");
+          return null;
+        });
+        if (!deferral?.deferred) {
+          logger.warn({ runId: run.id, unavailableUntil, deferralReason: deferral?.reason ?? "deferral_failed",
+            ...(deferral ? { waits: deferral.count } : {}) },
+            "a provider wait during same-run recovery was not deferred; the run fails as before");
+          return false;
+        }
+        nativeSessionResumeScheduled = true;
+        scheduleNativeSessionResumeDispatch(run.id, nextAttemptAt, claim ? "restart" : undefined);
+        await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
+          message: "The sandbox provider starts no sandbox before the time it named; this run resumes its sandbox then",
+          payload: { retryReasonCode: "same_run_provider_wait", wait: deferral.count, unavailableUntil,
+            nextAttemptAt: nextAttemptAt.toISOString() } }).catch(() => undefined);
+        return true;
+      }
+      if (claim?.kind !== "reattach_remote_runner") return false;
       const failure = describeReattachPreparationFailure(error,
         failedPreparation && failedPreparation.error === error ? failedPreparation.step : undefined);
-      // Never before the named time (restart recovery claims the run from that
-      // time on); a little spread so runs refused together do not return together.
-      const nextAttemptAt = new Date(Math.max(Date.now(), Date.parse(unavailableUntil)) + 50 + Math.floor(Math.random() * 1_000));
       const handBack = await handBackFailedReattachPreparation({ db, companyId: run.companyId, runId: run.id,
         leaseOwner: claim.leaseOwner, controllerGeneration: claim.controllerGeneration,
         providerAttempt: claim.providerAttempt, failure, nextAttemptAt, providerWait: { unavailableUntil } }).catch(handBackError => {

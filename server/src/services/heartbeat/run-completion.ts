@@ -2327,6 +2327,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
             && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
+          // A native provider refusal is recorded only with the proof that no
+          // provider work started. Its unclaimed coordinator counts as pending
+          // cleanup and would hold whichever successor is scheduled, the
+          // provider wait's or an answered interaction's continuation: close it
+          // first, on every lane.
+          const nativeProviderRefusal = livenessRun.runtimeMode === "native"
+            && livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
           const retry = await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)
@@ -2334,12 +2341,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
                 ? scheduleBoundedRetryForRun(livenessRun, failedAgent, STORAGE_UNAVAILABLE_RETRY)
                 : livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
                   ? scheduleBoundedRetryForRun(livenessRun, failedAgent, WORKSPACE_RUNTIME_UPDATING_RETRY)
-                  : livenessRun.runtimeMode === "native" && livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
-                    // Close the unclaimed native coordinator first: it would hold the successor.
+                  : nativeProviderRefusal
                     ? settleUnclaimedNativeCoordinator(livenessRun).then(() => scheduleBoundedRetryForRun(livenessRun, failedAgent))
                     : scheduleBoundedRetryForRun(livenessRun, failedAgent)
-            : scheduleNativePreDispatchRetry(livenessRun, failedAgent).then(nativeRetry => nativeRetry
-              ?? scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent))
+            : nativeProviderRefusal
+              ? settleUnclaimedNativeCoordinator(livenessRun)
+                .then(() => scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent))
+              : scheduleNativePreDispatchRetry(livenessRun, failedAgent).then(nativeRetry => nativeRetry
+                ?? scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent))
           ).catch((retryError) => {
             logger.warn(
               { err: retryError, runId: livenessRun.id },

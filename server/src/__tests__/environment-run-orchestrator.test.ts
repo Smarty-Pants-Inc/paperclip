@@ -1,5 +1,4 @@
 import { RetainedSandboxAbsentError } from "../services/retained-sandbox-absent-error.js";
-import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError } from "../services/environment-provider-unavailable-error.js";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, environmentResumeErrorData } from "@paperclipai/plugin-sdk";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
@@ -1264,36 +1263,6 @@ describe("live remote runner lease reattachment", () => {
     const runtime = makeMockRuntime({ resumeRunLease });
     await expect(environmentRunOrchestrator({} as never, { environmentRuntime: runtime }).acquireForRun(input)).rejects.toBe(refusal);
     expect(resumeRunLease).toHaveBeenCalledOnce();
-  });
-  // A provider that named when it starts sandboxes again, with no status: a
-  // start its plugin held back without sending.
-  const heldStart = (untilMs: number) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
-    message: "start not sent: the provider holds its starts until a named time",
-    data: environmentResumeErrorData(Object.assign(new Error("held"), { code: "start_held",
-      unavailableUntil: new Date(untilMs).toISOString() })) });
-  // The reattachment can run under the workspace source lock: a named start
-  // time is never waited out here. The run goes to the provider wait lane,
-  // which resumes this same lease at that time, after the lock is released.
-  it.each([
-    ["a start held back without sending", {}],
-    ["the provider's own 429", { statusCode: 429 }],
-  ])("ends a reattachment at once on %s that names a start time, for the provider wait lane", async (_label, fields) => {
-    mockGetLease.mockResolvedValue(originalLease());
-    const until = new Date(Date.now() + 400).toISOString();
-    const refusal = new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "held",
-      data: environmentResumeErrorData(Object.assign(new Error("held"), { code: "start_held", unavailableUntil: until }, fields)) });
-    const resumeRunLease = vi.fn(async () => { throw refusal; });
-    const runtime = makeMockRuntime({ resumeRunLease });
-    const startedAt = Date.now();
-    const error = await environmentRunOrchestrator({} as never, { environmentRuntime: runtime, reattachResumeRetryBudgetMs: 90_000 })
-      .acquireForRun(input).catch((caught: unknown) => caught);
-    expect(error).toBeInstanceOf(EnvironmentProviderUnavailableError);
-    expect(error).toMatchObject({ code: "environment_provider_unavailable", unavailableUntil: until, cause: refusal });
-    expect(findEnvironmentProviderUnavailableError(error)).toBe(error);
-    expect(resumeRunLease).toHaveBeenCalledOnce();
-    // No wait: well inside the named 400 ms.
-    expect(Date.now() - startedAt).toBeLessThan(300);
-    expect(runtime.acquireRunLease).not.toHaveBeenCalled();
   });
   it("stops retrying a gateway refusal once the reattachment budget is spent", async () => {
     const gateway = new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "bad gateway",

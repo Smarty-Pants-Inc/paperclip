@@ -13,13 +13,13 @@ import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBoo
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
-import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
+import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_PROVIDER_START_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { logger } from "../../middleware/logger.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
 import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
 
-export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT };
+export { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_PROVIDER_START_WAIT, NATIVE_RETAINED_OWNER_WAIT };
 
 export const NATIVE_CONTROLLER_RECOVERY_MAX_BYTES = 4 * 1024;
 
@@ -200,6 +200,69 @@ export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
       updatedAt: new Date(),
     }).where(eq(nativeRunFinalizations.runId, input.runId));
     return "deferred";
+  });
+}
+
+/** How often one run may wait, in place, for a start time its sandbox provider named. */
+export const NATIVE_PROVIDER_START_MAX_WAITS = 12;
+/** The run context key counting those waits. */
+export const NATIVE_PROVIDER_START_WAITS_KEY = "providerStartWaits";
+
+/**
+ * A same-run recovery (a session resume of a retained sandbox, or a restart
+ * claim) was refused by the sandbox provider until a time it named, before any
+ * provider work under this claim. Return the run to its own same-run lane
+ * instead of failing it: release exactly this claim and leave the coordinator a
+ * retryable failure due at `retryAt`, which every claimer honours. The same run
+ * then resumes the same lease. The wait is a durable due time, not a wait held
+ * by preparation or any lock. Counted on the run and bounded; a Stop, a moved
+ * claim or the bound refuses, and the caller fails the run as before.
+ */
+export async function deferNativeRunForProviderStartWait(db: Db, input: {
+  companyId: string; runId: string; leaseOwner: string; retryAt: Date; unavailableUntil: string;
+  maxWaits?: number;
+}): Promise<{ deferred: true; count: number } | { deferred: false; reason: "refused" | "bound_reached"; count: number }> {
+  return db.transaction(async tx => {
+    const [current] = await tx.select({ issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+    if (!current?.issueId) return { deferred: false as const, reason: "refused" as const, count: 0 };
+    const [task] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, current.issueId))).for("update");
+    const [owner] = await tx.select().from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, current.issueId),
+      eq(nativeRunFinalizations.runId, input.runId))).for("update");
+    const [run] = await tx.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.nativeIssueId, current.issueId))).for("update");
+    const cancellation = record(run?.resultJson?.nativeCancellation);
+    const context = record(run?.contextSnapshot);
+    const count = typeof context[NATIVE_PROVIDER_START_WAITS_KEY] === "number" ? context[NATIVE_PROVIDER_START_WAITS_KEY] as number : 0;
+    const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
+    if (!run || run.runtimeMode !== "native" || run.status !== "running" || task?.executionRunId !== input.runId
+      || !owner || owner.resultId || owner.phase !== "observed" || owner.leaseOwner !== input.leaseOwner
+      || !owner.leaseExpiresAt || owner.leaseExpiresAt <= new Date(clock.now)
+      || run.resultJson?.startupCancellation || run.resultJson?.cancellation || readRunCancellation(run.resultJson)
+      || Object.keys(cancellation).length > 0) return { deferred: false as const, reason: "refused" as const, count };
+    if (count >= (input.maxWaits ?? NATIVE_PROVIDER_START_MAX_WAITS))
+      return { deferred: false as const, reason: "bound_reached" as const, count };
+    await notifyNativeFinalizationWork(tx, { companyId: input.companyId, issueId: current.issueId, runId: input.runId });
+    await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, [NATIVE_PROVIDER_START_WAITS_KEY]: count + 1 }, updatedAt: new Date() })
+      .where(eq(heartbeatRuns.id, input.runId));
+    const detail = record(owner.failureDetail);
+    await tx.update(nativeRunFinalizations).set({
+      phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
+      nextAttemptAt: input.retryAt, recoveryState: "resuming_session", failureCode: NATIVE_PROVIDER_START_WAIT,
+      failureDetail: {
+        recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
+        providerSessionEstablished: false, providerEventsExist: false,
+        ...detail,
+        originalFailureCode: detail.originalFailureCode ?? NATIVE_PROVIDER_START_WAIT,
+        unavailableUntil: input.unavailableUntil,
+        message: "The sandbox provider starts no sandbox before the time it named; this run resumes its sandbox then.",
+      },
+      updatedAt: new Date(),
+    }).where(and(eq(nativeRunFinalizations.runId, input.runId), eq(nativeRunFinalizations.leaseOwner, input.leaseOwner)));
+    return { deferred: true as const, count: count + 1 };
   });
 }
 

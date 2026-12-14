@@ -1,50 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
-import { expect, it, vi } from "vitest";
-import { environmentResumeErrorData, JsonRpcCallError } from "@paperclipai/plugin-sdk";
-import { authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { authUsers, companyMemberships, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
-import { instanceSettingsService } from "../services/instance-settings.js";
-import { EnvironmentProviderUnavailableError, readProviderUnavailableWindow } from "../services/environment-provider-unavailable-error.js";
+import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
+import { deferNativeRunForProviderStartWait, NATIVE_PROVIDER_START_MAX_WAITS, NATIVE_PROVIDER_START_WAIT, NATIVE_PROVIDER_START_WAITS_KEY } from "../services/native-runtime/native-controller-recovery.js";
 import { claimNativeRestartRecoveries, REATTACH_PROVIDER_WAIT_UNTIL_KEY } from "../services/native-runtime/native-restart-recovery.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
-import { waitForCondition } from "./helpers/native-restart-fixture.js";
-
-// Each entry into workspace preparation (where the exact lease is resumed) of
-// the watched run is recorded; the first is refused as the environment
-// orchestrator refuses a resume that the sandbox provider answered with 429
-// and a Retry-After, and a later one ends the run's preparation.
-const workspaceEntries = vi.hoisted(() => ({
-  runId: null as string | null,
-  until: null as string | null,
-  entries: [] as Array<{ atMs: number; status: string | null; leaseOwner: string | null; generation: number | null }>,
-  snapshot: null as null | (() => Promise<{ status: string | null; leaseOwner: string | null; generation: number | null }>),
-}));
-vi.mock("../services/heartbeat/preparation-timing.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/heartbeat/preparation-timing.js")>();
-  return {
-    createHeartbeatPreparationTiming: (runId: string) => {
-      const timing = actual.createHeartbeatPreparationTiming(runId);
-      return (async (phase, work) => {
-        if (phase === "workspace" && runId === workspaceEntries.runId && workspaceEntries.snapshot) {
-          const atMs = Date.now();
-          workspaceEntries.entries.push({ atMs, ...await workspaceEntries.snapshot() });
-          if (workspaceEntries.entries.length === 1) {
-            // The add-on's resume refusal, as the worker RPC carries it to the host.
-            const refusal = new JsonRpcCallError({ code: -32000, message: "resume refused",
-              data: environmentResumeErrorData(Object.assign(new Error("rate limited"),
-                { status: 429, unavailableUntil: workspaceEntries.until })) });
-            const evidence = readProviderUnavailableWindow(refusal);
-            if (!evidence) throw new Error("fixture: the refusal must name a time");
-            throw new EnvironmentProviderUnavailableError({ environmentName: "Sandbox", driver: "plugin", evidence, cause: refusal });
-          }
-          throw new Error("fixture: the re-attach after the wait stops here");
-        }
-        return timing(phase, work);
-      }) as typeof timing;
-    },
-  };
-});
 
 describeEmbeddedPostgres("a sandbox provider's Retry-After during a restart re-attach", () => {
   const fixture = nativeRestartFixture();
@@ -87,71 +49,104 @@ describeEmbeddedPostgres("a sandbox provider's Retry-After during a restart re-a
       if (variant === "time passed") expect(dispositions[0]).toMatchObject({ kind: "reattach_remote_runner" });
     }, 60_000);
 
-  it("hands the same run back to restart recovery and re-attaches its exact lease only after the named time", async () => {
-    const f = await fixture.seedRun("REATTACH-PROVIDER-WAIT");
-    const { companyId } = fixture.current;
-    await instanceSettingsService(f.db).updateExperimental({ enableNativeRunner: true });
-    const userId = randomUUID();
-    await f.db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.invalid`,
-      createdAt: new Date(), updatedAt: new Date() });
-    await f.db.insert(companyMemberships).values({ companyId, principalType: "user",
-      principalId: userId, membershipRole: "owner" });
-    // A sandbox-hosted Runner with a checkpoint: restart recovery re-attaches the exact lease.
-    await f.db.update(heartbeatRuns).set({ responsibleUserId: userId, completionContractId: null, completionContractSha256: null })
-      .where(eq(heartbeatRuns.id, f.runId));
-    await seedSandboxRunner(f);
-    const coordinator = async () => (await f.db.select().from(nativeRunFinalizations)
-      .where(eq(nativeRunFinalizations.runId, f.runId)))[0]!;
-    const run = async () => (await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!;
-    workspaceEntries.snapshot = async () => {
-      const [current, owner] = await Promise.all([run(), coordinator()]);
-      return { status: current.status, leaseOwner: owner.leaseOwner, generation: owner.controllerGeneration };
-    };
-    workspaceEntries.runId = f.runId;
-    workspaceEntries.entries = [];
+  // A same-run recovery other than a live re-attach: a session resume of the
+  // run's retained sandbox (its inherited Runner was retired), or a restart
+  // claim. The sandbox provider refused the start until a named time, before
+  // any provider work. The claim goes back to the run's own lane, due then.
+  async function claimFor(f: Awaited<ReturnType<typeof fixture.seedRun>>, variant: "session resume" | "restart claim", now: Date) {
+    if (variant === "restart claim") {
+      const [claim] = await claimNativeRestartRecoveries({ db: f.db, controller: fixture.current.successor,
+        restartKind: "graceful", runIds: [f.runId], now });
+      expect(claim).toMatchObject({ runId: f.runId });
+      return (claim as { leaseOwner: string }).leaseOwner;
+    }
+    // The state a session-resume claim writes (native-finalization-reconciler.ts): observed, under its owner.
+    const leaseOwner = `provider-wait-test:resume:${randomUUID()}`;
+    await f.db.update(nativeRunFinalizations).set({ phase: "observed", leaseOwner,
+      leaseExpiresAt: new Date(now.getTime() + 20 * 60_000), failureCode: null, failureDetail: null, nextAttemptAt: null })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    return leaseOwner;
+  }
 
-    const heartbeat = heartbeatService(f.db, {
-      nativeSessionBackendFactory: vi.fn(() => { throw new Error("no provider session opens in this case"); }),
-    });
-    try {
-      // Retry-After: 2, as the provider answered the lease's metadata read.
-      const untilMs = Date.now() + 2_000;
-      workspaceEntries.until = new Date(untilMs).toISOString();
-      const { claims } = await heartbeat.recoverNativeRunsAfterRestart(new Date(), [f.runId]);
-      expect(claims).toEqual([expect.objectContaining({ kind: "reattach_remote_runner", runId: f.runId })]);
-      const firstClaim = claims[0]!;
+  it.each(["session resume", "restart claim"] as const)(
+    "a %s refused until a named time waits in the same run's lane and is claimed again only from that time", async variant => {
+      const f = await fixture.seedRun(`SAME-RUN-PROVIDER-WAIT-${variant.replace(/\W+/g, "-")}`);
+      await seedSandboxRunner(f);
+      const now = new Date();
+      const leaseOwner = await claimFor(f, variant, now);
+      const unavailableUntil = new Date(now.getTime() + 60_000).toISOString();
+      const retryAt = new Date(Date.parse(unavailableUntil) + 50);
+      expect(await deferNativeRunForProviderStartWait(f.db, { companyId: fixture.current.companyId, runId: f.runId,
+        leaseOwner, retryAt, unavailableUntil })).toEqual({ deferred: true, count: 1 });
 
-      await waitForCondition("the provider wait is handed back", async () => (await f.db.select().from(heartbeatRunEvents)
-        .where(and(eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, "lifecycle"))))
-        .some(event => event.payload?.retryReasonCode === "reattach_provider_wait")
-        || (await run()).status !== "running", 15_000);
-      expect(workspaceEntries.entries).toHaveLength(1);
-      // The refusal ends nothing: the run is running, its coordinator observed and unowned.
-      expect(await run()).toMatchObject({ status: "running", errorCode: null });
-      expect(await coordinator()).toMatchObject({ phase: "observed", leaseOwner: null, resultId: null });
-      const [handBack] = (await f.db.select().from(heartbeatRunEvents)
-        .where(and(eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, "lifecycle"))))
-        .filter(event => event.payload?.retryReasonCode === "reattach_provider_wait");
-      expect(handBack?.payload).toMatchObject({ handBack: 1, unavailableUntil: workspaceEntries.until });
-      expect(Date.parse(String(handBack?.payload?.nextAttemptAt))).toBeGreaterThanOrEqual(untilMs);
-      // No sweep re-attaches it before the named time.
-      if (Date.now() < untilMs - 250)
-        expect((await heartbeat.recoverNativeRunsAfterRestart(new Date(), [f.runId])).claims).toEqual([]);
+      const [owner] = await f.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(owner).toMatchObject({ phase: "retryable_failure", leaseOwner: null, resultId: null,
+        failureCode: NATIVE_PROVIDER_START_WAIT, nextAttemptAt: retryAt, failureDetail: expect.objectContaining({ unavailableUntil }) });
+      const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect(run).toMatchObject({ status: "running", errorCode: null });
+      expect(run!.contextSnapshot).toMatchObject({ [NATIVE_PROVIDER_START_WAITS_KEY]: 1 });
 
-      await waitForCondition("the same run re-attaches after the wait", () => workspaceEntries.entries.length >= 2, 15_000);
-      const second = workspaceEntries.entries[1]!;
-      expect(second.atMs).toBeGreaterThanOrEqual(untilMs);
-      // The same run, under a new restart claim of the same exact lease.
-      expect(second.status).toBe("running");
-      expect(second.leaseOwner).not.toBeNull();
-      expect(second.leaseOwner).not.toBe(firstClaim.leaseOwner);
-      expect(second.generation).toBeGreaterThan(firstClaim.controllerGeneration);
+      // Before the named time, neither same-run claimer takes it.
+      const early = new Date(Date.parse(unavailableUntil) - 1_000);
+      expect(await claimNativeSessionResumptions({ db: f.db, runnerInstanceId: "provider-wait-test", runIds: [f.runId], now: early }))
+        .toEqual([]);
+      expect(await claimNativeRestartRecoveries({ db: f.db, controller: fixture.current.successor,
+        restartKind: "graceful", runIds: [f.runId], now: early })).toEqual([]);
+      // From then on the same run is claimed again: no retry run, no replacement.
+      const later = new Date(retryAt.getTime() + 1_000);
+      expect(await claimNativeRestartRecoveries({ db: f.db, controller: fixture.current.successor,
+        restartKind: "graceful", runIds: [f.runId], now: later })).toEqual([expect.objectContaining({ runId: f.runId })]);
       expect(await f.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
         .where(eq(heartbeatRuns.retryOfRunId, f.runId))).toEqual([]);
-    } finally {
-      workspaceEntries.runId = null;
-      workspaceEntries.snapshot = null;
-      await heartbeat.drainActiveRunExecutions();
-    }
-  }, 90_000);
+    }, 60_000);
+
+  it.each(["stop requested", "bound reached", "claim moved"] as const)(
+    "a same-run provider wait is refused, and the run fails as before (%s)", async variant => {
+      const f = await fixture.seedRun(`SAME-RUN-PROVIDER-WAIT-REFUSED-${variant.replace(/\W+/g, "-")}`);
+      await seedSandboxRunner(f);
+      const now = new Date();
+      const leaseOwner = await claimFor(f, "session resume", now);
+      const [current] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      if (variant === "stop requested") await f.db.update(heartbeatRuns)
+        .set({ resultJson: { cancellation: { requestedAt: now.toISOString() } } }).where(eq(heartbeatRuns.id, f.runId));
+      if (variant === "bound reached") await f.db.update(heartbeatRuns)
+        .set({ contextSnapshot: { ...(current!.contextSnapshot ?? {}), [NATIVE_PROVIDER_START_WAITS_KEY]: NATIVE_PROVIDER_START_MAX_WAITS } })
+        .where(eq(heartbeatRuns.id, f.runId));
+      const unavailableUntil = new Date(now.getTime() + 60_000).toISOString();
+      const result = await deferNativeRunForProviderStartWait(f.db, { companyId: fixture.current.companyId, runId: f.runId,
+        leaseOwner: variant === "claim moved" ? `${leaseOwner}-other` : leaseOwner,
+        retryAt: new Date(Date.parse(unavailableUntil) + 50), unavailableUntil });
+      expect(result).toMatchObject({ deferred: false, reason: variant === "bound reached" ? "bound_reached" : "refused" });
+      const [owner] = await f.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(owner).toMatchObject({ phase: "observed", leaseOwner });
+    }, 60_000);
+  // A provider that names a new 20 h time at every refusal is waited for at most
+  // the provider wait's total bound (48 h) after the wait began, never later.
+  it("never schedules a provider wait's retry past the wait's total bound, whatever time a later refusal names", async () => {
+    const f = await fixture.seedRun("PROVIDER-WAIT-TOTAL-BOUND");
+    const { companyId, agentId } = fixture.current;
+    const now = new Date();
+    const waitingSince = new Date(now.getTime() - 40 * 60 * 60_000).toISOString();
+    const environmentId = randomUUID();
+    const unavailableUntil = new Date(now.getTime() + 20 * 60 * 60_000).toISOString();
+    const runId = randomUUID(), userId = randomUUID();
+    await f.db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.invalid`,
+      createdAt: now, updatedAt: now });
+    await f.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner" });
+    await f.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "failed", runtimeMode: "legacy",
+      responsibleUserId: userId,
+      invocationSource: "assignment", triggerDetail: "system", errorCode: "environment_provider_unavailable",
+      error: "The sandbox provider starts no sandbox yet.", finishedAt: now,
+      scheduledRetryReason: "environment_provider_wait", scheduledRetryAttempt: 3,
+      contextSnapshot: { issueId: f.issueId, environmentProviderWait: { environmentId, environmentName: "Sandbox", waitingSince,
+        unavailableUntil: new Date(now.getTime() - 60_000).toISOString() } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        environmentProvider: { environmentId, environmentName: "Sandbox", unavailableUntil } } });
+    const heartbeat = heartbeatService(f.db);
+    const retry = await heartbeat.scheduleBoundedRetry(runId, { now });
+    expect(retry).toMatchObject({ outcome: "scheduled" });
+    const [scheduled] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+    expect(scheduled).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "environment_provider_wait" });
+    expect(scheduled!.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.parse(waitingSince) + 48 * 60 * 60_000);
+  }, 60_000);
 });

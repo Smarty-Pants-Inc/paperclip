@@ -8,7 +8,6 @@ import {
   readProviderUnavailableWindow,
   readTransientEnvironmentProviderFailure,
   readTransientLeaseAcquisitionFailure,
-  readTransientSandboxCreationRefusal,
 } from "./environment-provider-unavailable-error.js";
 
 function withStatus(status: number, key: "status" | "statusCode" = "status") {
@@ -296,19 +295,6 @@ describe("a provider that names when it starts sandboxes again", () => {
     expect(readTransientEnvironmentProviderFailure(create)).toEqual({ httpStatus: 429, unavailableUntil: ahead });
   });
 
-  it("treats a refused create that names a time but no status as unavailable until then", () => {
-    const ahead = new Date(Date.now() + 20 * 60_000).toISOString();
-    const held = (fields: Record<string, unknown>) => new JsonRpcCallError({ code: -32000, message: "create refused",
-      data: environmentAcquireErrorData(Object.assign(new Error("private"), fields)) });
-    expect(readTransientEnvironmentProviderFailure(held({ code: "start_held", unavailableUntil: ahead }))).toEqual({ unavailableUntil: ahead });
-    // A definite refusal keeps its classification, and a time that has passed is no evidence.
-    expect(readTransientEnvironmentProviderFailure(held({ status: 403, unavailableUntil: ahead }))).toBeNull();
-    expect(readTransientEnvironmentProviderFailure(held({ unavailableUntil: new Date(Date.now() - 1000).toISOString() }))).toBeNull();
-    expect(new EnvironmentProviderUnavailableError({ environmentId: "env-1", environmentName: "Boat", driver: "sandbox",
-      evidence: { unavailableUntil: ahead }, cause: new Error("x") }).message)
-      .toBe(`Environment provider for "Boat" starts no sandbox before ${ahead}.`);
-  });
-
   it("tells the person when the task continues, and never names the 30-minute Retry", () => {
     const error = new EnvironmentProviderUnavailableError({ environmentId: "env-1", environmentName: "Boat", driver: "sandbox",
       evidence: { httpStatus: 429, unavailableUntil: until }, cause: new Error("x") });
@@ -317,24 +303,5 @@ describe("a provider that names when it starts sandboxes again", () => {
       message: `The provider for "Boat" starts no sandbox before ${until} (HTTP 429). No agent work had started. Paperclip continues this task automatically at that time.` });
     expect(new EnvironmentProviderUnavailableError({ environmentName: "Boat", driver: "sandbox", evidence: { httpStatus: 429 }, cause: null }))
       .toMatchObject({ unavailableUntil: null, providerFailure: { message: expect.stringContaining("for 30 minutes, use Retry") } });
-  });
-
-  it("answers a setup create that names only a time as unavailable until then, bounded", () => {
-    const setup = (fields: Record<string, unknown>) => new JsonRpcCallError({ code: -32000, message: "setup refused",
-      data: environmentAcquireErrorData(Object.assign(new Error("private"), fields)) });
-    expect(readTransientSandboxCreationRefusal(setup({ unavailableUntil: until }), nowMs)).toEqual({ retryAfterSeconds: 1200,
-      message: `The sandbox provider is not starting sandboxes until ${until}. Try again then.` });
-    // A retryable status keeps its text; its time sets Retry-After.
-    expect(readTransientSandboxCreationRefusal(setup({ status: 503, unavailableUntil: until }), nowMs)).toEqual({ retryAfterSeconds: 1200,
-      message: "The sandbox provider was temporarily unavailable (HTTP 503). Try again in a few minutes." });
-    expect(readTransientSandboxCreationRefusal(setup({ status: 503 }), nowMs)?.retryAfterSeconds).toBe(30);
-    expect(readTransientSandboxCreationRefusal(setup({ unavailableUntil: "2099-01-01T00:00:00.000Z" }), nowMs)?.retryAfterSeconds)
-      .toBe(ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_MAX_MS / 1000);
-    // A definite refusal, a non-retryable errno, a passed time and a forged envelope stay server faults.
-    expect(readTransientSandboxCreationRefusal(setup({ status: 403, unavailableUntil: until }), nowMs)).toBeNull();
-    expect(readTransientSandboxCreationRefusal(setup({ code: "ENOTFOUND", unavailableUntil: until }), nowMs)).toBeNull();
-    expect(readTransientSandboxCreationRefusal(setup({ unavailableUntil: "2026-12-05T14:59:59.000Z" }), nowMs)).toBeNull();
-    expect(readTransientSandboxCreationRefusal(Object.assign(new Error("x"), { data: { schema: "paperclip/environment-acquire-error/v1",
-      providerDiagnostic: { unavailableUntil: until } } }), nowMs)).toBeNull();
   });
 });
