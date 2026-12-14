@@ -260,20 +260,21 @@ export function activityService(db: Db) {
             'commentId', ${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}',
             'sourceEventId', ${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}'
           ) end,
-        -- Progress comments this run posted with report_progress, checked against
-        -- the comments the run wrote. A comment reused as the run's answer is
-        -- not listed.
+        -- Progress comments this run posted with report_progress: the ids in the
+        -- run's own receipts, looked up by primary key and kept only when that
+        -- run wrote them. A comment reused as the run's answer is not listed.
         'progressCommentIds', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'semanticToolReceipts') = 'object' then (
           select jsonb_agg(progress.id::text order by progress.id)
           from ${issueComments} progress
-          where progress.created_by_run_id = ${heartbeatRuns.id}
+          where progress.id = any(array(
+              select (receipt.value #>> '{result,commentId}')::uuid
+              from jsonb_each(${heartbeatRuns.resultJson} -> 'semanticToolReceipts') receipt
+              where receipt.value ->> 'operationId' = 'report_progress'
+                and receipt.value #>> '{result,commentId}' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            ))
+            and progress.created_by_run_id = ${heartbeatRuns.id}
             and progress.company_id = ${heartbeatRuns.companyId}
             and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}'
-            and exists (
-              select 1 from jsonb_each(${heartbeatRuns.resultJson} -> 'semanticToolReceipts') receipt
-              where receipt.value ->> 'operationId' = 'report_progress'
-                and receipt.value #>> '{result,commentId}' = progress.id::text
-            )
         ) end,
         'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,source}' = 'operator'
