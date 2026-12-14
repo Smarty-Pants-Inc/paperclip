@@ -356,9 +356,12 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     const owed = input.owedInput;
     const pending = correctable && retryWait?.sourceRunId === run.id && retryWait.executionWaitReason;
     if (pending) return { ...base, state: "working", retryWait: { reason: pending, message: taskRetryWaitMessage(pending) } };
+    // This run's own recovery that completed has saved its work; any other recovery still holds the turn.
+    // A restore hold that remains withdraws the offer in the restore-hold pass below.
+    const recoveryHolds = Boolean(system) && !(system!.state === "complete" && system!.sourceRunId === run.id);
     const canRetryWithModel = correctable && !input.paused && !project?.pausedAt && agent?.status !== "paused" &&
       company?.status !== "paused" && !input.ownerStopRequired && !input.cleanupSettling && !input.question &&
-      !input.freshContinuation && !run.nativeResumeAt && !system && !wait && !retryWait && owed && !owed.deliveryOwner &&
+      !input.freshContinuation && !run.nativeResumeAt && !recoveryHolds && !wait && !retryWait && owed && !owed.deliveryOwner &&
       run.createdAt && run.createdAt >= owed.createdAt;
     return { ...base, responsibility: "user", state: "waiting_for_user", userAction, rejectedModel: run.rejectedModel,
       ...(canRetryWithModel ? { canRetryWithModel: true } : {}) };
