@@ -452,21 +452,26 @@ export async function ensureFreshContinuation(db: Db, input: Input): Promise<Fre
  * already locked are locked again harmlessly.
  */
 /** R53: an authorized person's Retry of this run whose own save was refused by the workspace's Git
- * state: its recovery generation (or one that started after it was asked for) failed that way, with
- * at least one attempt. Only then does a Git-state rest continue from the last saved files. */
+ * state: its recovery generation (intentId), or a generation whose last attempt was active after the
+ * Retry was asked for (a Retry pressed before the generation existed), failed that way with at least
+ * one attempt. Only then does a Git-state rest continue from the last saved files. */
 async function gitStateRetryReceipt(tx: Db, input: { companyId: string; issueId: string; runId: string;
   holds: Array<typeof issueRecoveryActions.$inferSelect> }) {
-  const rests = input.holds.map(hold => readSystemRecovery(hold.evidence))
-    .filter(state => state !== null && gitStateSaveRest(state) && state.sourceRunId === input.runId && state.attempts >= 1);
+  const rests = input.holds.flatMap(hold => {
+    const state = readSystemRecovery(hold.evidence);
+    const activeAt = hold.evidence.systemRecoveryActiveAt;
+    return state && gitStateSaveRest(state) && state.sourceRunId === input.runId && state.attempts >= 1
+      ? [{ state, activeAt: typeof activeAt === "number" ? activeAt : null }] : [];
+  });
   if (!rests.length) return false;
-  const retries = await tx.select({ id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
-    payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+  const retries = await tx.select({ id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt })
+    .from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.reason, "task_retry"),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.requestedByActorType, "user"),
     isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
     sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${input.runId}`)).limit(5);
-  return retries.some(retry => rests.some(state => state!.intentId === retry.id
-    || (state!.intentId === null && state!.firstFailureAt !== null && state!.firstFailureAt > retry.requestedAt.getTime())));
+  return retries.some(retry => rests.some(({ state, activeAt }) => state.intentId === retry.id
+    || (state.intentId === null && activeAt !== null && activeAt > retry.requestedAt.getTime())));
 }
 
 export async function continueFreshInTransaction(tx: Db, input: Input): Promise<FreshContinuationResult> {
@@ -515,6 +520,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // again (R53): the person asked, and the extra save already happened. It
   // ends the bounded wait like an elapsed bound, at any age of the source.
   const gitStateRetry = await gitStateRetryReceipt(tx, { companyId, issueId: issue.id, runId: run.id, holds });
+  // A Git-state rest is never fenced without that receipt: the person's Retry
+  // must have saved once more and been refused, whatever bound has elapsed.
+  if (!gitStateRetry && holds.some(hold => hold.status === "active" && gitStateSaveRest(readSystemRecovery(hold.evidence))))
+    return { kind: "person_owned", reason: "retry_needed" };
   if (refused) {
     if (!holds.length) return { kind: "successor_exists" };
     const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`, sourceRunId: sql`${run.id}` });

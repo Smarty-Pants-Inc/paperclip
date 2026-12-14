@@ -559,6 +559,13 @@ function admitTaskRetry(input: TaskRetryRequest) {
           .where(eq(agentWakeupRequests.id, id));
       }
     }
+    if (!busy && records.length) {
+      // A new Retry is new person intent: an earlier fallback decision that the
+      // task waits for a Retry is due again at once (R53).
+      await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'freshContinuationCheck'` })
+        .where(and(eq(issueRecoveryActions.companyId, issue.companyId), inArray(issueRecoveryActions.id, records.map(action => action.id)),
+          sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'person_owned'`));
+    }
     if (!busy) {
       // One new generation per source run: sibling holds of the same run (the
       // export hold and its restore hold) would each repeat the same physical save.
