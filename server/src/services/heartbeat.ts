@@ -4723,6 +4723,16 @@ export function heartbeatService(
             }).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after a released pause"));
           }
         }
+        // A task Pause that stopped only the live turn: its pause may already have been
+        // released while the run finished through its result. Resume found no finished
+        // run then, so restart the interrupted work now; the resume claim keeps it to one.
+        const turnStopIssueId = latestRun?.nativeIssueId ?? latestRun?.issueId ?? latestRun?.contextSnapshot?.issueId;
+        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && latestRun.resultJson?.treeHoldTurnStop
+            && typeof turnStopIssueId === "string") {
+          await resumePauseInterruptedWork(db, { companyId: latestRun.companyId, issueIds: [turnStopIssueId],
+            actor: { actorType: "system", actorId: "system" }, wakeup: enqueueWakeup,
+          }).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after a released pause"));
+        }
         if (latestRun?.status === "cancelled" && !nativeDispatchStarted && !nativeOwnershipHeld &&
             (latestRun.runtimeMode === "native" ||
               parseObject(latestRun.resultJson?.startupCancellation).beforeNativeSelection === true)) {

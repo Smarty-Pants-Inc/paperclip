@@ -73,7 +73,12 @@ async function stopTurnAsPersonStop(db: Db, run: typeof heartbeatRuns.$inferSele
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop', ${mark}::jsonb)`,
   }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.resultJson}->'personStop' is null`))
     .returning({ id: heartbeatRuns.id });
-  if (!claimed) return false;
+  if (!claimed) {
+    // A Stop (or an overlapping Pause) is already ending this turn: let it, rather than cancel the run.
+    const [current] = await db.select({ stopping: sql<boolean>`${heartbeatRuns.resultJson}->'personStop' is not null` })
+      .from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "running")));
+    return current?.stopping === true;
+  }
   const outcome = await interruptNativeTurn({ runId: run.id, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS }).catch(() => null);
   if (outcome && outcome !== "no_turn") return true;
   await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'personStop'` })
