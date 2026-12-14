@@ -986,7 +986,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0522_shallow_luke_cage.sql",
   "0526_useful_justice.sql",
   "0527_repair_fork_run_indexes.sql",
-  "0535_oval_arclight.sql",
+  "0536_oval_arclight.sql",
 ]);
 
 async function applyPendingMigrationsManually(
