@@ -1297,6 +1297,95 @@ console.log(JSON.stringify(m.method === 'thread/start' ? {{id:m.id,error:{error}
 }
 
 #[test]
+fn pi_rpc_open_and_attach_skip_goal_probe_and_return_post_open_snapshot_fields() {
+    let directory = temporary_directory("pi-rpc-skip-goal-and-attach-snapshot");
+    let node = std::process::Command::new("which").arg("node").output().unwrap();
+    assert!(node.status.success());
+    let source = PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
+    let node = directory.join("node");
+    fs::copy(source, &node).unwrap();
+    let methods_log = directory.join("methods.log");
+    let proxy = directory.join("proxy.cjs");
+    fs::write(
+        &proxy,
+        format!(
+            r#"const fs = require('node:fs');
+const rl = require('node:readline').createInterface({{input:process.stdin}});
+rl.on('line', line => {{
+  const m = JSON.parse(line);
+  if (m.method) fs.appendFileSync({log:?}, m.method + '\n');
+  if (m.id === undefined) return;
+  if (m.method === 'initialize') console.log(JSON.stringify({{id:m.id,result:{{user:{{sessionId:'pi'}}}}}}));
+  else if (m.method === 'thread/start' || m.method === 'thread/resume') console.log(JSON.stringify({{id:m.id,result:{{thread:{{id:'pi-thread-1',sessionId:'pi-thread-1',cwd:{cwd:?}}},model:'openai/fixture'}}}}));
+  else if (m.method === 'thread/read') console.log(JSON.stringify({{id:m.id,result:{{thread:{{id:'pi-thread-1',cwd:{cwd:?},turns:[]}}}}}}));
+  else console.log(JSON.stringify({{id:m.id,error:{{code:-32601,message:'Unsupported Pi proxy method'}}}}));
+}});
+"#,
+            log = methods_log.to_string_lossy(),
+            cwd = directory.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let config: CodexProviderConfig = serde_json::from_value(json!({
+        "provider":"pi_rpc", "driver":"pi_rpc", "providerVersion":"pi-rpc-v1",
+        "command":node, "args":[proxy], "cwd":directory, "model":"openai/fixture",
+    }))
+    .unwrap();
+    let mut executor =
+        CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider":config}),
+        ))
+        .unwrap();
+    let opened = executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    assert_eq!(opened.result["status"], "started");
+    assert_eq!(opened.result["driverSessionId"], "pi-thread-1");
+    assert_eq!(opened.result["providerSessionId"], "pi-thread-1");
+    assert_eq!(opened.result["activeProviderTurnId"], Value::Null);
+    assert_eq!(opened.result["cwd"], directory.to_string_lossy().as_ref());
+    assert!(opened.events.iter().any(|(kind, _, payload)| {
+        kind == "session.capabilities.updated"
+            && payload["sessionGoals"]["reasonCode"] == "provider_goals_unavailable"
+    }));
+    executor
+        .execute(&command("stop", 3, "turn.stop", json!({})))
+        .unwrap();
+    drop(executor);
+
+    // Cold resume via run.attach on a fresh executor process.
+    let mut resumed_config = durable_config(&directory);
+    resumed_config.run_id = "run-2".to_owned();
+    let mut resumed = CodexCommandExecutor::with_runner_config(&directory, &resumed_config);
+    let attached = resumed
+        .execute(&command(
+            "attach",
+            1,
+            "run.attach",
+            json!({"provider": config}),
+        ))
+        .unwrap();
+    assert_eq!(attached.result["status"], "resumed");
+    assert_eq!(attached.result["driverSessionId"], "pi-thread-1");
+    assert_eq!(attached.result["providerSessionId"], "pi-thread-1");
+    assert_eq!(attached.result["activeProviderTurnId"], Value::Null);
+    assert_eq!(attached.result["cwd"], directory.to_string_lossy().as_ref());
+    drop(resumed);
+
+    let methods = fs::read_to_string(&methods_log).unwrap();
+    assert!(
+        !methods.lines().any(|m| m == "thread/goal/get"),
+        "pi_rpc must not send unsupported thread/goal/get probes; saw:\n{methods}"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn failed_provider_startup_is_persistently_fenced_before_another_process_can_resume() {
     let directory = temporary_directory("failed-startup-fence");
     let mut config = provider_config(

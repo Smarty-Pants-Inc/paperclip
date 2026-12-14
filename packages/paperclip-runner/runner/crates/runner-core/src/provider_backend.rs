@@ -4141,10 +4141,9 @@ impl CodexCommandExecutor {
             .as_ref()
             .and_then(|state| state.thread_id.as_ref())
             .is_some();
-        let cloud_proxy = self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.config.provider == "cursor_cloud");
+        let goals_unsupported = self.state.as_ref().is_some_and(|state| {
+            matches!(state.config.provider.as_str(), "cursor_cloud" | "pi_rpc")
+        });
         let (
             thread_id,
             provider_session_id,
@@ -4159,7 +4158,7 @@ impl CodexCommandExecutor {
                 provider.provider_session_id().map(str::to_owned),
                 provider.process_id(),
                 provider.active_provider_turn_id().map(str::to_owned),
-                if cloud_proxy {
+                if goals_unsupported {
                     None
                 } else {
                     Some(provider.get_goal())
@@ -4204,7 +4203,7 @@ impl CodexCommandExecutor {
                 }
             }
         };
-        let (provider_name, driver, provider_version, goal_revision) = {
+        let (provider_name, driver, provider_version, cwd, goal_revision) = {
             let state = self
                 .state
                 .as_mut()
@@ -4229,6 +4228,7 @@ impl CodexCommandExecutor {
                 state.config.provider.clone(),
                 state.config.driver.clone(),
                 state.config.provider_version.clone(),
+                state.config.cwd.clone(),
                 state.goal_revision,
             )
         };
@@ -4239,7 +4239,12 @@ impl CodexCommandExecutor {
                 "provider": provider_name,
                 "driver": driver,
                 "providerVersion": provider_version,
+                "driverSessionId": thread_id,
                 "providerSessionId": thread_id,
+                "sessionId": provider_session_id,
+                "providerAccountSessionId": provider_session_id,
+                "activeProviderTurnId": active_provider_turn_id,
+                "cwd": cwd,
                 "processId": process_id,
             }),
             events: vec![
