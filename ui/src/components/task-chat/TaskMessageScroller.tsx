@@ -62,8 +62,6 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   const pendingHashTarget = useRef(taskChatHashAnchor(navigation.hash ?? ""));
   const ref = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
-  // A control the reader pressed or activated, held while it is in sight.
-  const heldControl = useRef<Element | null>(null);
   const pinnedRef = useRef(true);
   const followedKey = useRef(followKey);
   const readerBottom = useRef(0);
@@ -117,7 +115,6 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     if (el?.clientHeight) {
       const rect = el.getBoundingClientRect();
       pinnedRef.current = false;
-      heldControl.current = null;
       anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, threadReadingLine(el));
       navigation.remember(el.scrollTop, anchorRef.current, false);
     }
@@ -177,21 +174,20 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   }, []);
 
   /**
-   * End a held control's hold (always, or only when it is out of sight) and
-   * hold the row at the reading line again.
+   * End a held control's hold and hold the row at the reading line again.
+   * Called after the current layout has been compensated.
    */
-  const releaseHeldControl = useCallback((always: boolean) => {
+  const releaseHeldControl = useCallback(() => {
     const el = ref.current;
-    const control = heldControl.current;
-    if (!el || !control || pinnedRef.current) return;
-    const band = threadReadingLine(el);
-    const box = control.getBoundingClientRect();
-    if (!always && control.isConnected && box.height > 0 && box.bottom > band.top && box.top < band.bottom) return;
-    heldControl.current = null;
+    if (!el || pinnedRef.current) return;
     const rect = el.getBoundingClientRect();
-    anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, band);
+    anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, threadReadingLine(el));
     if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, false);
   }, [navigation.key, navigation.hash, navigation.ready]);
+  // The viewport height changed (a phone keyboard, a growing composer). Its
+  // first correction uses the anchor held before the change; after it, the
+  // reading line of the new height is held.
+  const resizedSinceReconcile = useRef(false);
 
   const followViewportResize = useCallback(() => {
     const el = ref.current;
@@ -199,16 +195,17 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     const previousClientHeight = clientHeightRef.current;
     const previousClientWidth = clientWidthRef.current;
     const nextClientHeight = el.clientHeight;
-    // The viewport changed size (a phone keyboard, a growing composer): a
-    // held control it no longer shows stops being what the reader reads.
-    if (previousClientHeight !== nextClientHeight) releaseHeldControl(false);
     clientHeightRef.current = nextClientHeight;
     clientWidthRef.current = el.clientWidth;
+    if (previousClientHeight != null && previousClientHeight !== nextClientHeight) resizedSinceReconcile.current = true;
     if (previousClientWidth != null && previousClientWidth !== el.clientWidth && !pinnedRef.current) {
       const top = el.getBoundingClientRect().top;
       const delta = threadScrollAnchorDelta(el, anchorRef.current, top);
       if (delta) el.scrollTop += delta;
       refreshThreadScrollAnchor(el, anchorRef.current, top);
+      // A new width rewraps every row: keep the anchor through it, so a
+      // rotation there and back returns to the same text.
+      resizedSinceReconcile.current = false;
       return true;
     }
     if (
@@ -231,7 +228,6 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       anchorRef.current = null;
     } else if (capture) {
       const rect = el.getBoundingClientRect();
-      heldControl.current = null;
       anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, threadReadingLine(el));
     }
     if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, pinnedRef.current);
@@ -257,11 +253,16 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       refreshThreadScrollAnchor(el, anchorRef.current, top);
     }
     // Compensation preserves the existing reading anchor. Recapture only when
-    // the reader scrolls or navigation selects a different position.
+    // the reader scrolls or navigation selects a different position, or after
+    // the first correction since the viewport changed size.
+    if (resizedSinceReconcile.current) {
+      resizedSinceReconcile.current = false;
+      releaseHeldControl();
+    }
     rememberAnchor(false);
     previousScrollTop.current = el.scrollTop;
     previousScrollHeight.current = el.scrollHeight;
-  }, [rememberAnchor, scrollToBottom, hidePill, navigation.ready]);
+  }, [rememberAnchor, releaseHeldControl, scrollToBottom, hidePill, navigation.ready]);
 
   const handleScroll = useCallback(() => {
     if (!navigation.ready || !ref.current?.clientHeight) return;
@@ -394,7 +395,6 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       const band = threadReadingLine(el);
       const target = event.target.getBoundingClientRect();
       if (target.height <= 0 || target.bottom <= band.top || target.top >= band.bottom) return;
-      heldControl.current = event.target;
       anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, { ...band, line: Math.max(band.top, target.top) + 1 });
       if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, false);
     };
@@ -403,7 +403,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     // disclosure) does not: the reader is still reading there.
     const releaseOnFocusExit = (event: FocusEvent) => {
       if (!(event.relatedTarget instanceof Node) || el.contains(event.relatedTarget)) return;
-      releaseHeldControl(true);
+      releaseHeldControl();
     };
     el.addEventListener("pointerdown", holdTarget, true);
     el.addEventListener("focusin", holdTarget, true);
