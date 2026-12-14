@@ -186,7 +186,7 @@ export async function reviewCase(stack: Stack, o: {
   let tw: string | null = null;
   let busy: { runId: string; release(): Promise<void> } | null = null;
   if (o.register !== false) {
-    const w = await lib!.seedWriterTask(stack.shared, { companyId, writer: stack.writer, pr, identifier: `GRR-${pr}`, status: "in_progress" });
+    const w = await lib!.seedWriterTask(stack.shared, { companyId, writer: stack.writer, pr, identifier: `GRR-${pr}` });
     tw = w.tw;
     // The shared seed registers the PR through the real create route as the writer's own signed run.
     if (o.busyWriter) { busy = await lib!.holdWriterRun(stack.shared, { companyId, writer: stack.writer, tw }); stack.heldRuns.add(busy.runId); }
@@ -228,14 +228,23 @@ export async function returnRows(stack: Stack, reviewId: string) {
 export async function allReturnRows(stack: Stack) {
   return stack.db`select id, status, payload, result from chat_actions where endpoint_id=${stack.endpointId} and kind=${RETURN_KIND}`;
 }
-/** Wakes and runs the writer task received since the case's baseline (the RED reading: a registered writer receives nothing). */
+/**
+ * Wakes and runs the writer task received since the case's baseline (the RED reading: a registered writer receives nothing).
+ * Paperclip's own recovery wakes and runs (disposition repair, watchdogs) are returned apart in `independent`:
+ * they are not a return, and they are reported, not hidden.
+ */
 export async function writerActivity(stack: Stack, c: { tw: string | null; baseline: Date }) {
   const { db, companyId } = stack;
-  const wakes = await db`select id, reason, source, status from agent_wakeup_requests where company_id=${companyId}
+  const all = await db`select id, reason, source, status from agent_wakeup_requests where company_id=${companyId}
     and payload->>'issueId'=${c.tw} and created_at >= ${c.baseline}`;
-  const runs = await db`select r.id, r.status from heartbeat_runs r where r.company_id=${companyId} and r.created_at >= ${c.baseline}
+  const allRuns = await db`select r.id, r.status, r.context_snapshot->>'wakeReason' as reason, r.context_snapshot->>'source' as source
+    from heartbeat_runs r where r.company_id=${companyId} and r.created_at >= ${c.baseline}
     and coalesce(r.issue_id, r.native_issue_id, case when r.context_snapshot->>'issueId' ~ '^[0-9a-fA-F-]{36}$' then (r.context_snapshot->>'issueId')::uuid end) = ${c.tw}`;
-  return { wakes, runs };
+  const recovery = (x: { reason?: string | null; source?: string | null }) => /disposition_repair|recovery|watchdog|stranded/i.test(`${x.reason ?? ""} ${x.source ?? ""}`);
+  return {
+    wakes: all.filter((x) => !recovery(x)), runs: allRuns.filter((x) => !recovery(x)),
+    independent: { wakes: all.filter(recovery), runs: allRuns.filter(recovery) },
+  };
 }
 /** The Paperclip Review check as GitHub holds it for this head, and the bot's comments on this PR (the public bytes). */
 export async function publicBytes(c: { head: string; pr: number }) {

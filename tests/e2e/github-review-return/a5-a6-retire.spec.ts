@@ -44,6 +44,7 @@ test.describe("A5/A6: success, neutral, incomplete and score 0 retire", () => {
       const activity = await writerActivity(stack, on);
       expect(activity.wakes, "retirement is never a wake").toHaveLength(0);
       expect(activity.runs).toHaveLength(0);
+      test.info().annotations.push({ type: "independent writer activity", description: JSON.stringify(activity.independent) });
       expect(await publicFingerprint(on), "public check and comments unchanged by the opt-in").toBe(offBytes);
     });
   }
