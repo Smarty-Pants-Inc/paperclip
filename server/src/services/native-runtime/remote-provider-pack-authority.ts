@@ -34,9 +34,14 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
   matchesSavedProviderDigest?: (digest: string) => boolean;
   reattach: boolean;
   retainProviderPack?: boolean;
+  /**
+   * Smarty seam: a continuing turn (never a reattachment) whose saved pack the
+   * operator's current selection replaces. True drops the saved pack: the turn selects like a fresh launch.
+   */
+  supersedesSaved?: (saved: T) => boolean;
   current: () => T;
   runnerArtifact: () => RunnerArtifactIdentity;
-}): { manifest: T; runnerArtifact: RunnerArtifactIdentity; select: (manifest: T) => void; verified: () => void } {
+}): { manifest: T; runnerArtifact: RunnerArtifactIdentity; superseded: boolean; select: (manifest: T) => void; verified: () => void } {
   const root = lstatSync(input.stateDirectory);
   if (!root.isDirectory() || root.isSymbolicLink()) {
     throw new Error("runner_remote_provider_artifact_incompatible: provider pack authority directory is unsafe");
@@ -44,6 +49,7 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
   const path = join(input.stateDirectory, filename);
   let manifest: T | undefined;
   let runnerArtifact: RunnerArtifactIdentity | undefined;
+  let superseded = false;
   if (input.reattach || input.retainProviderPack) {
     let fd: number | undefined;
     try {
@@ -74,6 +80,7 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
       if (fd !== undefined) closeSync(fd);
     }
   }
+  if (manifest && !input.reattach && input.supersedesSaved?.(manifest)) { manifest = undefined; superseded = true; }
   manifest ??= input.current();
   assertManifest(manifest);
   runnerArtifact ??= input.runnerArtifact();
@@ -87,8 +94,9 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
   let receipt = serialize(selected);
   return {
     get manifest() { return selected; },
+    superseded,
     select: (manifest: T) => {
-      if (input.reattach || input.retainProviderPack) throw new Error("runner_remote_provider_artifact_incompatible: cannot replace an attached pack authority");
+      if (input.reattach || (input.retainProviderPack && !superseded)) throw new Error("runner_remote_provider_artifact_incompatible: cannot replace an attached pack authority");
       assertManifest(manifest);
       const next = structuredClone(manifest);
       receipt = serialize(next);

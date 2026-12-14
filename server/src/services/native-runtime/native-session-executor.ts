@@ -67,7 +67,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
 import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
-import { toPackProvider } from "./provider-pack-compatibility.js";
+import { supersedesSavedPiProviderPack, toPackProvider } from "./provider-pack-compatibility.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { NATIVE_SESSION_EXECUTION_LEASE_TTL_MS, lockNativeExecutionLeaseForReacquire, nativeExecutionLeaseHeldCondition, releaseUnstartedNativeExecutionClaim, startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "./native-execution-lease.js";
 export { renewNativeSessionExecutionLease } from "./native-execution-lease.js";
@@ -20015,6 +20015,10 @@ async function createRunnerdBackendWithinSessionClaim(
     ? remoteOpenCodeArtifacts?.runnerBinary || remoteClaudeRunnerBinary || input.runnerRemoteBinaryPath?.trim() || remotePiCompanion?.runnerBinary || (useBundledRemoteImageAssets ? await verifiedBundledRemoteRunnerBinary() : await resolvePaperclipRunnerBinaryAsync())
     : await resolvePaperclipRunnerBinaryAsync();
   let providerPackAuthorityFromFallback = false;
+  // A custom operator-selected pack is an explicit runtime selection. The
+  // standard app-image path is the default transport source, not an upgrade request.
+  const explicitProviderPackSelection = Boolean(input.runnerRemoteProviderPackPath?.trim()
+    && input.runnerRemoteProviderPackPath.trim() !== "/opt/paperclip-runner/provider-pack");
   // Only the already-bound predecessor can explain a changed model. Same-run
   // recovery and surviving-process reuse do not allow this model exception.
   const piPackPredecessor = retainProviderPack && !input.restartRecovery &&
@@ -20047,6 +20051,16 @@ async function createRunnerdBackendWithinSessionClaim(
         matchesNativeSessionProviderLevelVariant(input.execution.provider, provider => nativeSha256(provider) === digest),
       reattach,
       retainProviderPack: !providerArtifacts && (reattach || retainProviderPack),
+      // Smarty seam: a pack-map change (an operator-selected Pi pack) reaches a
+      // continuing Pi conversation at its next COLD turn when it keeps the saved pack's Pi interface
+      // (provider-pack-compatibility.ts supersedesSavedPiProviderPack). Only a new turn decides: a
+      // reattachment, a warm recovery or attachment, and a same-run restart recovery keep the pack
+      // their process was launched with.
+      supersedesSaved: saved => {
+        if (input.execution.provider.kind !== "pi_rpc" || providerArtifacts || !explicitProviderPackSelection
+          || input.restartRecovery || input.remoteWarmRecovery || input.retainedWarmAttachment) return false;
+        try { return supersedesSavedPiProviderPack(saved, resolveCurrentProviderPackManifest()); } catch { return false; }
+      },
       runnerArtifact: () => readRunnerdArtifactBinding(controllerRunnerBinary),
       current: () => {
         if (providerArtifacts?.manifest) return providerArtifacts.manifest as RemoteProviderPackManifest;
@@ -20056,6 +20070,10 @@ async function createRunnerdBackendWithinSessionClaim(
     }) : null;
   };
   let providerPackAuthority = adoptingPersistedRemoteRunner ? null : selectProviderPackAuthority(reattachProviderPack);
+  if (providerPackAuthority?.superseded) {
+    retainProviderPack = false;
+    try { await input.onLog?.("stderr", "[paperclip-runner] the environment's selected provider pack replaces this conversation's saved pack\n"); } catch {}
+  }
   let expectedProviderPackManifest: RemoteProviderPackManifest | null = providerPackAuthority?.manifest
     ?? providerArtifacts?.manifest as RemoteProviderPackManifest ?? null;
   let providerPackVerified = false;
@@ -20204,10 +20222,6 @@ async function createRunnerdBackendWithinSessionClaim(
   };
   const verifyRemoteCodex = async () => { await remoteNativeArtifacts?.verifyRemoteCodex(); };
 
-  // A custom operator-selected pack is an explicit runtime selection. The
-  // standard app-image path is the default transport source, not an upgrade request.
-  const explicitProviderPackSelection = Boolean(input.runnerRemoteProviderPackPath?.trim()
-    && input.runnerRemoteProviderPackPath.trim() !== "/opt/paperclip-runner/provider-pack");
   const loadAdmittedProviderPackReceipt = async (): Promise<AdmittedProviderPackReceipt | undefined> => {
     if (!retainProviderPack || !providerPackAuthorityFromFallback || explicitProviderPackSelection) return undefined;
     const candidateRunIds = [...new Set([
