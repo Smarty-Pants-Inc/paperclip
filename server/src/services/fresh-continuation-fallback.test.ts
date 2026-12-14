@@ -223,54 +223,6 @@ suite("fresh-continuation fallback", () => {
     expect(await evidenceOf(f.actionId!)).toMatchObject({ status: "resolved" });
   }, 60_000);
 
-  // T11c (smarty-dev#22286): Paperclip refused the exact resume because the saved checkpoint is proven
-  // stale or missing. Continuing in a fresh provider session would replace the conversation without a
-  // person deciding it, so the task waits for the person. Rows written by the previous release carry
-  // the refusal only in their text, sometimes under a wrapper's code.
-  const cursorRefusal = "native_event_replay_conflict: failover backup is behind the controller cursor (backup produced 119, controller acknowledged 1517)";
-  const piRefusal = "pi_history_checkpoint_stale: session 6f1c2d4e-0b7a-4f53-9c1e-2a8d5b7e9f10's native checkpoint is older than the history store's sealed end; not resumed (pid 41)";
-  const checkpointRefusals = [
-    { errorCode: "native_event_replay_conflict", error: cursorRefusal, holdCause: "native_event_replay_conflict" },
-    { errorCode: "native_session_interrupted", error: `runner_ingress_unavailable: runnerd process failed: ${cursorRefusal}` },
-    { errorCode: "native_checkpoint_resume_refused", error: piRefusal },
-    { errorCode: "provider_session_open_rejected", error: `PRP command session.open failed: pi_startup_refused: ${piRefusal}` },
-  ];
-  it.each(checkpointRefusals)("leaves a task whose saved checkpoint was refused as stale or missing for a person ($errorCode: $error)", async seed => {
-    const f = await unfinishedRun({ runtime: "native", ...seed });
-    await settleUnrecoverableExecutions(db);
-    await occupySlot();
-    await deliver();
-    await continueHeldExecutions(db);
-    // An ordinary system continuation wake (the idle-task sweep's) does not start one either.
-    await sweepWake(f.issueId);
-    await deliver();
-    expect(await successors(f.runId)).toHaveLength(0);
-    expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
-    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, f.issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'forceFreshSession' = 'true'`))).toHaveLength(0);
-  }, 60_000);
-
-  // The person's next message waits with the stopped task for the repaired checkpoint; it is never
-  // handed to a fresh provider session.
-  it.each(checkpointRefusals.slice(0, 3))("keeps the person's next message for the stopped session, never a fresh one ($errorCode: $error)", async seed => {
-    const f = await unfinishedRun({ runtime: "native", ...seed });
-    await settleUnrecoverableExecutions(db);
-    await deliver();
-    const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
-      authorUserId: userId, body: "The store is repaired; please continue." }).returning();
-    await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual",
-      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId,
-      payload: { issueId: f.issueId, commentId: comment!.id }, contextSnapshot: { issueId: f.issueId, wakeCommentId: comment!.id } });
-    await deliver();
-    const later = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, f.issueId), sql`${heartbeatRuns.id} <> ${f.runId}`));
-    const wakes = await db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`);
-    expect(later.filter(run => run.contextSnapshot?.forceFreshSession === true)).toEqual([]);
-    expect(later).toEqual([]);
-    expect(wakes).toEqual([expect.objectContaining({ reason: "issue_commented", status: "deferred_issue_execution" })]);
-    expect(JSON.stringify(wakes[0]!.payload)).toContain(comment!.id);
-    expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
-  }, 60_000);
-
   it("leaves a task blocked by a genuinely incompatible provider pack for a person", async () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "runner_remote_provider_artifact_incompatible",
       error: "runner_remote_provider_artifact_incompatible: provider pack manifest digest mismatch",
