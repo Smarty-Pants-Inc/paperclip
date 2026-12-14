@@ -330,8 +330,9 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
       background = rebuildLater(true);
       return finish(null, why, rec);
     }
-    const why = await accept(rec.accepted!, recovered.readback, "selected");
-    await distrust(why);
+    // Only a tree mismatch distrusts a generation, and a distrusted one is never offered again.
+    const why = rec.distrusted === rec.accepted!.gen ? `distrusted:${rec.accepted!.gen}` : await accept(rec.accepted!, recovered.readback, "selected");
+    await distrust(why && treeMismatch(recovered.readback, rec, rec.accepted!, "selected"));
     background = rebuildLater(Boolean(why));
     return finish(why ? null : rec.accepted, why, rec);
   }
