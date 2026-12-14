@@ -22,12 +22,14 @@ import {
   INSERT_PARAGRAPH_COMMAND,
   PASTE_COMMAND,
   mergeRegister,
+  type BaseSelection,
   type LexicalEditor,
   type LexicalNode,
   type RangeSelection,
 } from "lexical";
 import { copyTextToClipboard } from "./clipboard";
 import { parseMentionChipHref } from "./mention-chips";
+import { rememberRealmClass, richClipboardMarkdown } from "./rich-clipboard-markdown";
 
 /**
  * Plain-text mode for a field whose text is sent as typed (a chat message is
@@ -202,159 +204,32 @@ function copySelection(editor: LexicalEditor, event: ClipboardEvent | KeyboardEv
 }
 
 /**
- * Text of Lexical's own clipboard data (copied from another editor, for
- * example a New task description), read as it is drawn there: its Markdown.
- * Every node needs an explicit converter below (a table through its mdast
- * node); if any node has none, null is returned and the paste takes the
- * clipboard's plain-text flavour as it is, so a node is never dropped or
- * renumbered silently. Text is copied as it is, never escaped.
+ * The text a paste inserts. Lexical's own clipboard data copied from the rich
+ * editor (for example a New task description) is written as its Markdown by
+ * MDXEditor's own export (see `rich-clipboard-markdown.ts`); otherwise the
+ * plain-text flavour is taken as it is. Null when rich content cannot be
+ * written faithfully: the paste is refused, because its plain-text flavour
+ * leaves out tables and code blocks.
  */
-function $lexicalClipboardText(data: DataTransfer): string | null {
+function pastedText(data: DataTransfer): string | null {
   const json = data.getData("application/x-lexical-editor");
-  if (!json) return null;
+  if (!json) return data.getData("text/plain").replace(/\r\n?/g, "\n");
   try {
     const payload = JSON.parse(json) as { nodes?: unknown };
-    if (!Array.isArray(payload.nodes)) return null;
-    return serializedBlocksText(payload.nodes as SerializedNodeJson[]);
+    return Array.isArray(payload.nodes) ? richClipboardMarkdown(payload.nodes) : null;
   } catch {
     return null;
   }
 }
 
-interface SerializedNodeJson {
-  type?: string;
-  text?: string;
-  format?: number;
-  children?: SerializedNodeJson[];
-  code?: string;
-  language?: string;
-  meta?: string;
-  tag?: string;
-  listType?: string;
-  start?: number;
-  checked?: boolean;
-  url?: string;
-  src?: string;
-  altText?: string;
-  title?: string;
-  mdastNode?: MdastJson;
-}
-
-interface MdastJson {
-  type?: string;
-  value?: string;
-  url?: string;
-  alt?: string | null;
-  title?: string | null;
-  align?: Array<string | null>;
-  children?: MdastJson[];
-}
-
-/** A node with no converter: the whole paste takes the plain-text flavour. */
-class Unconvertible extends Error {}
-
-const INLINE_TYPES = new Set(["text", "tab", "linebreak", "link", "autolink", "mention-aware-link", "image"]);
-
-function serializedInlineText(node: SerializedNodeJson): string {
-  switch (node.type) {
-    case "linebreak": return "\n";
-    case "tab": return "\t";
-    case "text": {
-      const text = node.text ?? "";
-      const format = node.format ?? 0;
-      // Bold 1, italic 2, strikethrough 4, code 16: written as their Markdown markers.
-      if (format & 16) return `\`${text}\``;
-      const marker = `${format & 1 ? "**" : ""}${format & 2 ? "*" : ""}${format & 4 ? "~~" : ""}`;
-      return marker ? `${marker}${text}${[...marker].reverse().join("")}` : text;
-    }
-    case "link":
-    case "autolink":
-    case "mention-aware-link": return `[${(node.children ?? []).map(serializedInlineText).join("")}](${node.url ?? ""})`;
-    case "image": return imageSyntax(node.altText ?? "", node.src ?? "", node.title);
-    default: throw new Unconvertible(node.type);
-  }
-}
-
-/** Markdown of a table cell's mdast content. */
-function mdastInlineText(node: MdastJson): string {
-  const children = () => (node.children ?? []).map(mdastInlineText).join("");
-  switch (node.type) {
-    case "text": return (node.value ?? "").replaceAll("|", "\\|");
-    case "inlineCode": return `\`${(node.value ?? "").replaceAll("|", "\\|")}\``;
-    case "strong": return `**${children()}**`;
-    case "emphasis": return `*${children()}*`;
-    case "delete": return `~~${children()}~~`;
-    case "link": return `[${children()}](${node.url ?? ""})`;
-    case "image": return imageSyntax(node.alt ?? "", node.url ?? "", node.title ?? undefined);
-    case "break": return " ";
-    default: throw new Unconvertible(node.type);
-  }
-}
-
-function mdastTableText(table: MdastJson): string {
-  if (table.type !== "table") throw new Unconvertible(table.type);
-  const rows = (table.children ?? []).map((row) => {
-    if (row.type !== "tableRow") throw new Unconvertible(row.type);
-    return `| ${(row.children ?? []).map((cell) => (cell.children ?? []).map(mdastInlineText).join("")).join(" | ")} |`;
-  });
-  const columns = table.children?.[0]?.children?.length ?? 0;
-  const delimiter = `| ${Array.from({ length: columns }, (_, index) => {
-    const align = table.align?.[index];
-    return align === "left" ? ":---" : align === "right" ? "---:" : align === "center" ? ":---:" : "---";
-  }).join(" | ")} |`;
-  return [rows[0] ?? "", delimiter, ...rows.slice(1)].join("\n");
-}
-
-/** A list: only items with their own content get a marker and a number. */
-function serializedListText(list: SerializedNodeJson): string {
-  let number = list.start ?? 1;
-  return (list.children ?? []).map((item) => {
-    if (item.type !== "listitem") throw new Unconvertible(item.type);
-    // The item's own text, then its blocks (a nested list, a code block),
-    // each converted at its own depth and indented under the item.
-    const children = item.children ?? [];
-    const inline = children.filter((child) => INLINE_TYPES.has(child.type ?? "")).map(serializedInlineText).join("");
-    const blocks = children.filter((child) => !INLINE_TYPES.has(child.type ?? ""))
-      .map((child) => (child.type === "list" ? serializedListText(child) : serializedBlockText(child)).replace(/^/gm, "   "));
-    const lines: string[] = [];
-    // An item holding only a nested list is its wrapper: no marker, no number.
-    if (inline || children.some((child) => !INLINE_TYPES.has(child.type ?? "") && child.type !== "list")) {
-      const marker = list.listType === "number" ? `${number++}. ` : list.listType === "check" ? `- [${item.checked ? "x" : " "}] ` : "- ";
-      lines.push(marker + inline);
-    }
-    lines.push(...blocks);
-    return lines.join("\n");
-  }).join("\n");
-}
-
-function serializedBlockText(node: SerializedNodeJson): string {
-  const inline = () => (node.children ?? []).map(serializedInlineText).join("");
-  switch (node.type) {
-    case "paragraph": return inline();
-    case "codeblock": {
-      // A fence one backtick longer than the longest backtick run inside.
-      const code = node.code ?? "";
-      const fence = "`".repeat(Math.max(3, ...[...code.matchAll(/`+/g)].map((run) => run[0].length + 1)));
-      return `${fence}${node.language ?? ""}${node.meta ? ` ${node.meta}` : ""}\n${code}\n${fence}`;
-    }
-    case "heading": return `${"#".repeat(Number(node.tag?.slice(1)) || 1)} ${inline()}`;
-    case "quote": return inline().split("\n").map((line) => `> ${line}`).join("\n");
-    case "list": return serializedListText(node);
-    case "horizontalrule": return "---";
-    case "table": return mdastTableText(node.mdastNode ?? {});
-    default:
-      if (INLINE_TYPES.has(node.type ?? "")) return serializedInlineText(node);
-      throw new Unconvertible(node.type);
-  }
-}
-
-function serializedBlocksText(nodes: SerializedNodeJson[]): string {
-  let text = "";
-  nodes.forEach((node, index) => {
-    const block = !INLINE_TYPES.has(node.type ?? "");
-    text += (block && index > 0 ? "\n\n" : "") + serializedBlockText(node);
-  });
-  return text;
+/** Removes the selected nodes and returns a caret where they were. */
+function $selectionInPlaceOf(selection: BaseSelection): RangeSelection | null {
+  const nodes = selection.getNodes();
+  const first = nodes[0];
+  if (!first) return null;
+  const caret = first.selectPrevious();
+  for (const node of nodes) node.remove();
+  return $isRangeSelection(caret) ? caret : null;
 }
 
 /** Markdown markers that Ctrl+B and Ctrl+I type around the selection. */
@@ -378,10 +253,13 @@ export interface PlainTextEditorParams {
   onEditor: (editor: LexicalEditor | null) => void;
   /** Called after an edit by the person (not after a load) with the editor's text. */
   onText: (text: string) => void;
+  /** Called when a paste of rich content is refused because it cannot be kept exactly. */
+  onPasteRefused?: () => void;
 }
 
 export const plainTextEditorPlugin = realmPlugin<PlainTextEditorParams>({
   init(realm, params) {
+    rememberRealmClass(realm);
     realm.pub(createRootEditorSubscription$, [
       (editor) => {
         params?.onEditor(editor);
@@ -412,14 +290,19 @@ export const plainTextEditorPlugin = realmPlugin<PlainTextEditorParams>({
             return true;
           }, COMMAND_PRIORITY_CRITICAL),
           // Paste inserts the plain-text flavour as it is (line endings made
-          // `\n`); chip and image syntax become a chip or an image. Files go elsewhere.
+          // `\n`), or rich content as its Markdown; chip and image syntax
+          // become a chip or an image. Pasted over a selected image or chip,
+          // the text replaces it. Files go elsewhere.
           editor.registerCommand(PASTE_COMMAND, (event) => {
             const data = event instanceof ClipboardEvent ? event.clipboardData : null;
             if (!data || Array.from(data.types).includes("Files")) return false;
-            const selection = $visibleSelection(editor);
+            const current = $getSelection();
+            const selection = $isNodeSelection(current) ? $selectionInPlaceOf(current) : $visibleSelection(editor);
             if (!selection) return false;
-            $insertPlainText(selection, $lexicalClipboardText(data) || data.getData("text/plain").replace(/\r\n?/g, "\n"));
             event.preventDefault();
+            const text = pastedText(data);
+            if (text === null) params?.onPasteRefused?.();
+            else $insertPlainText(selection, text);
             return true;
           }, COMMAND_PRIORITY_CRITICAL),
           // Copy and cut carry the stored syntax of chips and images, so a moved one stays one.
