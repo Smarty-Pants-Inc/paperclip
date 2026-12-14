@@ -490,7 +490,6 @@ export async function prepareHindsightPagesTurnInput(input: {
   const skip = (skipped: string, detail: Record<string, unknown> = {}) => // Every return without Pages says why, in one controller line (no token, no page data).
     (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
   const target = input.target;
-  if (input.providerKind !== "pi_rpc") return skip("provider_kind", { providerKind: input.providerKind });
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner)
     return skip("target", { kind: target?.kind ?? null, transport: target?.transport ?? null, runner: Boolean(target?.runner) });
   // Deployment switch (Core holds no provider policy): the sandbox provider keys whose boxes carry the add-on.
@@ -514,6 +513,8 @@ export async function prepareHindsightPagesTurnInput(input: {
   pagesGuardsByBox.set(boxKey, guarded);
   void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
   if (tools && tools.toolSets.length === 0) return (await guarded, skip(binding ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike }));
+  // Another harness on this box (an agent moved off Pi) is guarded the same way, but gets no line and publishes nothing.
+  if (input.providerKind !== "pi_rpc") return (await guarded, skip("provider_kind", { providerKind: input.providerKind }));
   const refused = !tools ? (await guarded, "gateway_unavailable") : await guarded, guardMs = Date.now() - guardStarted;
   // Publication: one per box at a time, held until its staging settles, so a recover never prunes a stage in flight.
   const previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve();
