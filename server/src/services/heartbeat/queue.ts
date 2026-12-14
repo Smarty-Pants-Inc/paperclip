@@ -5674,6 +5674,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "deferred" as const };
           }
           const retryQuestionCommentIds = owedBySource ?? [];
+          // A message steered into a turn the system then cut gets its own run: this person's continuation
+          // answers only the owed message, and their new message waits as a saved wake for the next run.
+          const [cutSource] = retryQuestionCommentIds.length && personRetryQuestionSource?.unstopped && explicitContinuation
+            && isConversation(issue) && wakeCommentId && !retryQuestionCommentIds.includes(wakeCommentId) && opts.requestedByActorId
+            && !modelCorrection && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId
+            ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.id, personRetryQuestionSource.sourceRunId), eq(heartbeatRuns.status, "cancelled"))) : [];
+          const carriedQuestionsOnly = cutSource ? async (later: string[], runId: string) => {
+            const latestLater = later.at(-1)!;
+            await tx.insert(agentWakeupRequests).values({
+              companyId: issue.companyId, agentId, source: "automation", triggerDetail: "system",
+              reason: "issue_commented", status: "deferred_issue_execution",
+              requestedByActorType: "user", requestedByActorId: opts.requestedByActorId!,
+              payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, mutation: "comment", commentId: latestLater,
+                cutRunOwedHeldFor: { sourceRunId: cutSource.id, runId },
+                [DEFERRED_WAKE_CONTEXT_KEY]: { issueId: issue.id, taskId: issue.id, wakeReason: "issue_commented",
+                  source: "issue.comment", wakeCommentIds: later, wakeCommentId: latestLater } }, later),
+            });
+          } : undefined;
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -5695,6 +5714,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentRequestId: opts.queuedCommentRequestId,
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
+            carriedQuestionsOnly,
             failedChatRetryReceiptId: failedChatRetry ? opts.taskRetryRequestId : undefined,
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),
             conversationResetCommentId: recovery.conversationResetCommentId,
