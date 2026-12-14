@@ -1,6 +1,11 @@
-/** Require two fresh authenticated barriers before rotating a warm run authority. */
+/**
+ * Require two fresh authenticated barriers before rotating a warm run authority. A caller with
+ * independent evidence that the session was already settled (settledBefore) may attach after one
+ * ready first probe; after any blocked probe, two in a row are still required.
+ */
 export async function waitForWarmAttachmentReadiness(input: {
   graceMs: number;
+  settledBefore?: boolean;
   waitForConnection: (deadline: number) => Promise<void>;
   snapshot: (deadline: number) => Promise<Record<string, unknown>>;
   onBlocked?: (blockers: unknown) => void;
@@ -25,9 +30,7 @@ export async function waitForWarmAttachmentReadiness(input: {
     lastBlockers = snapshot.warmAttachBlockers;
     if (snapshot.warmAttachReady === true) {
       consecutiveReadyProbes += 1;
-      // A session that is settled at the first look (an idle warm return) attaches at once. After
-      // any blocked observation, readiness must hold for two probes in a row before attaching.
-      if (consecutiveReadyProbes >= (probes === 1 ? 1 : 2)) return;
+      if (consecutiveReadyProbes >= (probes === 1 && input.settledBefore === true ? 1 : 2)) return;
     } else {
       consecutiveReadyProbes = 0;
     }

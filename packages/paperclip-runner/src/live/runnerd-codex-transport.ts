@@ -5123,8 +5123,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // generic command timeout and replace an otherwise healthy warm runner.
     const reconnectGraceMs = Math.min(this.options.runnerReconnectGraceMs ?? 5_000,
       this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()));
+    // Independent evidence of an idle warm return: no pending command and no Runner event for 2 s.
+    const core = this.#core, quietSince = core?.committedEventProgressAt() ?? null;
+    const settledBefore = core !== null && quietSince !== null && Date.now() - quietSince >= 2_000
+      && !core.store.state.commands.some(command => command.status === "pending");
     await waitForWarmAttachmentReadiness({
       graceMs: reconnectGraceMs,
+      settledBefore,
       waitForConnection: (deadline) => this.#awaitWarmRunnerConnection(deadline),
       snapshot: (deadline) => this.#commandResult(
         "session.snapshot",
