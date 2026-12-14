@@ -1,11 +1,13 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { createCipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import os from "node:os";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
+import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail, receiveObject,
+  reference, unwrapNativeHarnessObjectKey, type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
@@ -28,20 +30,14 @@ import type { SettledControllerArchiveOwner } from "./native-controller-archive-
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 
-const SCHEMA = "paperclip.native-harness-object.v1";
-type Binding = { companyId: string; scopeDigest: string; id: string };
-type Reference = Binding & {
-  schema: typeof SCHEMA; objectKey: string; sha256: string; byteSize: number;
-  material: Record<string, unknown>; manifestSha256: string;
-  providerArtifacts?: NativeProviderArtifactReceipt;
-};
+const SCHEMA = NATIVE_HARNESS_OBJECT_SCHEMA;
+type Binding = NativeHarnessObjectBinding;
+type Reference = NativeHarnessObjectReference;
 type Row = typeof nativeHarnessBackups.$inferSelect;
 type OfflineOwner = { kind: "offline_migration"; companyId: string; issueId: string; runId: string;
   writersStopped: true; terminalFailureOnly?: true };
 type InactiveSource = { root: string; manifestSha256: string; scopeDigest: string;
   normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
-function fail(reason: string): never { throw new Error(`native_harness_storage_${reason}`); }
-const aad = (binding: Binding) => Buffer.from(JSON.stringify([SCHEMA, binding.companyId, binding.scopeDigest, binding.id]));
 const scope = (binding: Pick<Binding, "companyId" | "scopeDigest">) => and(
   eq(nativeHarnessBackups.companyId, binding.companyId), eq(nativeHarnessBackups.scopeDigest, binding.scopeDigest));
 
@@ -62,36 +58,9 @@ export async function verifyRecoverableNativeHarnessBackup(input: {
     scopeDigest: stamp.sessionScopeSha256, manifestSha256: stamp.manifestSha256, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS });
   return durable || process.env.PAPERCLIP_EPHEMERAL_SERVER !== "true" && verifyNativeHarnessBackupStamp(stamp, input.providerLeaseId);
 }
-function reference(row: Row): Reference {
-  const ref = row.reference as Reference;
-  if (ref.schema !== SCHEMA || ref.id !== row.id || ref.companyId !== row.companyId || ref.scopeDigest !== row.scopeDigest
-    || !/^[a-f0-9]{64}$/.test(ref.scopeDigest) || !/^[a-f0-9]{64}$/.test(ref.sha256)
-    || ref.manifestSha256 !== row.manifestSha256 || !/^sha256:[a-f0-9]{64}$/.test(ref.manifestSha256)
-    || ref.objectKey !== `${row.companyId}/native-harness-backups/${row.scopeDigest}/${row.id}.pchn`
-    || !Number.isSafeInteger(ref.byteSize) || ref.byteSize <= 0 || ref.byteSize > MAX_NATIVE_HARNESS_OBJECT_BYTES
-    || !ref.material || typeof ref.material !== "object") fail("reference_invalid");
-  return ref;
-}
-async function digest(file: string, signal?: AbortSignal) {
-  const hash = createHash("sha256"); let byteSize = 0;
-  for await (const bytes of createReadStream(file, { signal })) { hash.update(bytes); byteSize += bytes.length; }
-  return { sha256: hash.digest("hex"), byteSize };
-}
 async function receive(storage: StorageService, ref: Reference, target?: string, signal?: AbortSignal) {
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
-  const hash = createHash("sha256"); let byteSize = 0;
-  const observed = new Transform({ transform(bytes, _encoding, callback) {
-    hash.update(bytes); byteSize += bytes.length;
-    callback(byteSize > ref.byteSize ? new Error("native_harness_storage_size_mismatch") : null, bytes);
-  } });
-  try {
-    if (target) await pipeline(object.stream, observed, createWriteStream(target, { flags: "wx", mode: 0o600 }), { signal });
-    else for await (const bytes of object.stream) {
-      signal?.throwIfAborted(); hash.update(bytes); byteSize += bytes.length;
-      if (byteSize > ref.byteSize) fail("size_mismatch");
-    }
-    if (byteSize !== ref.byteSize || hash.digest("hex") !== ref.sha256) fail("hash_mismatch");
-  } finally { object.stream.destroy(); }
+  await receiveObject(object, ref, target, signal);
 }
 
 export async function nativeHarnessBackupOwner(db: Db, input: { companyId: string; issueId: string; runId: string; bootId: string }) {
@@ -422,9 +391,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
   if (!row) return false;
   const ref = reference(row);
-  const wrapped = JSON.parse(createLocalEncryptedCipher("read").decrypt(ref.material));
-  if (wrapped.schema !== SCHEMA || wrapped.id !== ref.id || wrapped.companyId !== ref.companyId
-    || wrapped.scopeDigest !== ref.scopeDigest) fail("binding_mismatch");
+  const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));
   const current = join(input.backupRoot, "current");
   const localManifest = await readFile(join(current, "manifest.json")).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null; throw error;
@@ -442,11 +409,9 @@ async function restoreCurrentNativeHarnessBackup(input: {
     if (key.length !== 32) fail("key_invalid");
     const encrypted = join(scratch, "encrypted"), archive = join(scratch, "archive");
     await receive(input.storage, ref, encrypted, input.signal);
-    const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(wrapped.iv, "base64"));
-    decipher.setAAD(aad(ref)); decipher.setAuthTag(Buffer.from(wrapped.tag, "base64"));
+    const decipher = createNativeHarnessObjectDecipher(ref, wrapped, key);
     await pipeline(createReadStream(encrypted), decipher, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal: input.signal });
-    const actual = await digest(archive, input.signal);
-    if (actual.sha256 !== wrapped.plaintext?.sha256 || actual.byteSize !== wrapped.plaintext?.byteSize) fail("plaintext_mismatch");
+    assertNativeHarnessPlaintext(await digest(archive, input.signal), wrapped);
     const restored = join(scratch, "restored");
     await restoreNativeHarnessArchive(archive, restored, input.signal);
     const manifest = await readFile(join(restored, "manifest.json"));
