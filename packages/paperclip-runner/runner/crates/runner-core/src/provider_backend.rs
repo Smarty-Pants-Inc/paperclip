@@ -6430,11 +6430,18 @@ impl CommandExecutor for CodexCommandExecutor {
         // A run.attach that asks for performance reports where its Runner time went, in whole
         // microseconds: the result is hashed on both sides, and an integer serializes identically.
         let mut attach_timing = (command.command_type == "run.attach"
-            && command.payload.pointer("/paperclipNextAuthority/performance").and_then(Value::as_bool) == Some(true))
+            && command
+                .payload
+                .pointer("/paperclipNextAuthority/performance")
+                .and_then(Value::as_bool)
+                == Some(true))
         .then(|| (std::time::Instant::now(), serde_json::Map::new()));
         let mut lap = |name: &str| {
             if let Some((at, timing)) = attach_timing.as_mut() {
-                timing.insert(name.to_owned(), json!(u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX)));
+                timing.insert(
+                    name.to_owned(),
+                    json!(u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX)),
+                );
                 *at = std::time::Instant::now();
             }
         };
@@ -6556,7 +6563,9 @@ impl CommandExecutor for CodexCommandExecutor {
             }
         })();
         let outcome = outcome.map(|mut execution| {
-            if let (Some((_, timing)), Some(result)) = (attach_timing.take(), execution.result.as_object_mut()) {
+            if let (Some((_, timing)), Some(result)) =
+                (attach_timing.take(), execution.result.as_object_mut())
+            {
                 result.insert("timing".to_owned(), Value::Object(timing));
             }
             execution
