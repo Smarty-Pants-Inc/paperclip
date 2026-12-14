@@ -600,7 +600,7 @@
     "packages/shared/src/validators/trust-policy.ts": "f16b002db940b06bd882d51df8b5712c576e1d7b",
     "packages/shared/src/validators/voice-sessions.ts": "018a71f9ac544645041ac3cc9919e59c95fbe998",
     "packages/shared/src/validators/work-product.test.ts": "82ccb7118296f5340805343103438d4b88d9eb12",
-    "packages/shared/src/validators/work-product.ts": "0934852449e44d779662def3c37be6cd0d0878ae",
+    "packages/shared/src/validators/work-product.ts": "5ce6547c8712c30643cc9261310df3cf5286fc35",
     "packages/shared/src/validators/workspace-file-resource.ts": "7c38ed898337e694daca1f76ff8fa4478f3b27fa",
     "packages/shared/src/validators/workspace-repository.ts": "e753942ce573ad0389a61b27a40a976a31949684",
     "packages/shared/src/work-product.test.ts": "0fdfb875549416b2fe9347e3ba625bdc44bd6034",
