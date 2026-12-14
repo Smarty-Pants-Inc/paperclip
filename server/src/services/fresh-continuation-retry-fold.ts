@@ -30,22 +30,24 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     eq(issues.assigneeAgentId, input.agentId), eq(issues.conversationUserId, input.userId))).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
-    // A run the system cut (an agent termination or another lifecycle stop) owes the input it took like a
-    // failed run does; a person's Stop or cancel and a turn-only pause settle their own input. Every cancel
+    // Failed runs keep their original test. A run the system cut (an agent termination or another lifecycle
+    // stop) also owes input; a person's Stop or cancel and a turn-only pause settle their own. Every cancel
     // records startupCancellation, so for a cancelled run only its own cancellation record decides.
-    input.unstopped ? sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false)
-      and (${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['cancellation', 'startupCancellation'], false)
-        or ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
-          and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system')` : undefined,
+    input.unstopped ? sql`(${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)
+      or ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
+        and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system'
+        and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false))` : undefined,
   )).limit(1);
   if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return null;
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");
   const sealed = readFirstTurnQueuedInputReceipt({ id: source.id, contextSnapshot: source.context });
   const steering = record(source.result?.queuedSteeringAcknowledgements), inherited = record(source.result?.continuedSessionInput);
   const acknowledged = Object.entries(steering).flatMap(([id, receipt]) => record(receipt).status === "acknowledged" ? [id] : []);
-  // A system-cut run owes only the messages steered into its turn. Its own request is the cut work,
-  // which stays in the task history; carrying it would make the next turn redo that work.
-  const ids = source.status === "cancelled" ? new Set(acknowledged) : new Set([...queuedCommentIdsFromRunContext(source.context),
+  // On the unstopped path a cancelled run is one the system cut: it owes only the messages steered into its turn.
+  // Its own request is the cut work, which stays in the task history; carrying it would make the next turn redo it.
+  // A person's Retry of a cancelled run still owes the run's own request.
+  const systemCut = Boolean(input.unstopped) && source.status === "cancelled";
+  const ids = systemCut ? new Set(acknowledged) : new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? []),
     ...acknowledged,
     ...(inherited.runId === source.id && inherited.sessionId === source.sessionId && Array.isArray(inherited.commentIds)
@@ -62,7 +64,7 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
   ))).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))) : new Set<string>();
   // A system-cut run's input still waiting on its own saved wake (a pause keeps it) is that wake's to send.
-  if (source.status === "cancelled" && owed.length) for (const wake of await tx.select({ payload: agentWakeupRequests.payload })
+  if (systemCut && owed.length) for (const wake of await tx.select({ payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), isNull(agentWakeupRequests.runId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`))) {
