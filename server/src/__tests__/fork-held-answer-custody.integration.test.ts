@@ -1,13 +1,13 @@
-import { randomUUID as id } from "node:crypto";
+import { randomBytes, randomUUID as id } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
-  agents, agentWakeupRequests as wakes, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs,
-  issueComments, issueQuestionResponseDeliveries as deliveries, issues, issueThreadInteractions, issueTreeHoldMembers,
-  issueTreeHolds, nativeRunFinalizations, type Db,
+  agents, agentWakeupRequests as wakes, authUsers, budgetReservations, companies, companyMemberships, createDb,
+  heartbeatRunEvents, heartbeatRuns as runs, issueComments, issueQuestionResponseDeliveries as deliveries, issues,
+  issueThreadInteractions, issueTreeHoldMembers, issueTreeHolds, nativeRunFinalizations, type Db,
 } from "@paperclipai/db";
 import { questionSetToAskUserQuestionsPayload, type AskUserQuestionsInteraction } from "@paperclipai/shared";
 import type { PaperclipQuestionResponse, PaperclipQuestionSet } from "../vendor/paperclip-runner/index.js";
@@ -1543,5 +1543,181 @@ describe("agent-facing reads of a held answer", () => {
     const personRead = await request(f.person).get(`/api/issues/${f.issueId}/${path}`);
     expect(personRead.status).toBe(200);
     expect(JSON.stringify(personRead.body)).toContain(word);
+  });
+});
+
+describe("registered secret redaction across held-answer sinks", () => {
+  it("redacts a registered company secret typed in an answer across stored context_snapshot, steered message, and legacy prompt", async () => {
+    const [
+      { secretService },
+      { createRunSecretRedactionRegistry },
+      { REDACTED_EVENT_VALUE },
+      { createRunDispatch },
+    ] = await Promise.all([
+      import("../services/secrets.js"),
+      import("../services/run-secret-redaction.js"),
+      import("../redaction.js"),
+      import("../modules/run-dispatch/index.js"),
+    ]);
+    const previousMasterKey = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY = randomBytes(32).toString("base64");
+    try {
+      const secretValue = `sk_live_answer_redaction_${id().replace(/-/g, "")}`;
+      const answerText = `Use token ${secretValue} for staging deploy`;
+
+      async function seedWithRegisteredSecret(prefix: string) {
+        const f = await stopped(prefix, { text: answerText });
+        // Register the secret through the real company secrets service, resolve it via runtime config resolution,
+        // and register the resolved value in the real issue redaction registry on the task's asking run.
+        const secretsSvc = secretService(db);
+        const created = await secretsSvc.create(f.companyId, {
+          name: "STAGING_DEPLOY_TOKEN",
+          provider: "local_encrypted",
+          value: secretValue,
+        }, { userId: f.userId });
+        await secretsSvc.createBinding({
+          companyId: f.companyId,
+          secretId: created.id,
+          targetType: "agent",
+          targetId: f.agentId,
+          configPath: "env.STAGING_DEPLOY_TOKEN",
+        });
+        const [sourceRun] = await db.select({ id: runs.id }).from(runs).where(and(
+          eq(runs.companyId, f.companyId), eq(runs.issueId, f.issueId), eq(runs.status, "succeeded"),
+        ));
+        await db.update(runs).set({ contextSnapshot: { issueId: f.issueId } }).where(eq(runs.id, sourceRun!.id));
+        const resolved = await secretsSvc.resolveAdapterConfigForRuntime(
+          f.companyId,
+          { env: { STAGING_DEPLOY_TOKEN: { type: "secret_ref", secretId: created.id, version: "latest" } } },
+          {
+            consumerType: "agent",
+            consumerId: f.agentId,
+            actorType: "agent",
+            actorId: f.agentId,
+            responsibleUserId: f.userId,
+            issueId: f.issueId,
+            heartbeatRunId: sourceRun!.id,
+          },
+        );
+        const resolvedSecret = String((resolved.config.env as Record<string, unknown>).STAGING_DEPLOY_TOKEN);
+        expect(resolvedSecret).toBe(secretValue);
+        await createRunSecretRedactionRegistry(db).register(f.companyId, sourceRun!.id, resolvedSecret);
+        return f;
+      }
+
+      // Sink 1: heartbeat_runs.context_snapshot.firstTurnQueuedInput.answers (native first-turn seal).
+      const nativeFixture = await seedWithRegisteredSecret("MIMOSA");
+      const nativeRun = await nativeFixture.send();
+      const nativeOpening = await nativeFixture.start(nativeRun.id);
+      expect(nativeOpening).toBeTruthy();
+      expect(nativeOpening!).not.toContain(secretValue);
+      expect(nativeOpening!).toContain(REDACTED_EVENT_VALUE);
+      expect(nativeOpening!).toContain("Use token ");
+      expect(nativeOpening!).toContain(" for staging deploy");
+      const [storedNativeRun] = await db.select({ contextSnapshot: runs.contextSnapshot })
+        .from(runs).where(eq(runs.id, nativeRun.id));
+      const storedReceiptJson = JSON.stringify(storedNativeRun?.contextSnapshot?.firstTurnQueuedInput);
+      expect(storedReceiptJson).not.toContain(secretValue);
+      expect(storedReceiptJson).toContain(REDACTED_EVENT_VALUE);
+      expect(storedReceiptJson).toContain("Use token ");
+
+      // Sink 2: steered provider message (question-response-delivery.ts steer).
+      const steerFixture = await seedWithRegisteredSecret("SPICEBUSH");
+      const liveRunId = id(), turnId = id(), sourceInstanceId = id();
+      const [liveRun] = await db.insert(runs).values({
+        companyId: steerFixture.companyId, agentId: steerFixture.agentId, issueId: steerFixture.issueId,
+        id: liveRunId, nativeIssueId: steerFixture.issueId, runtimeMode: "native", status: "running",
+        responsibleUserId: steerFixture.userId, contextSnapshot: { issueId: steerFixture.issueId },
+      }).returning();
+      const [liveTask] = await db.update(issues).set({ executionRunId: liveRunId })
+        .where(eq(issues.id, steerFixture.issueId)).returning();
+      const prpEvent = { turnId, payload: {} };
+      await appendHeartbeatRunEvent(db, {
+        companyId: steerFixture.companyId, agentId: steerFixture.agentId, runId: liveRunId, eventType: "turn.accepted",
+        payload: { prpEvent }, nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: 1, protocolSchemaVersion: 1, canonicalPayload: prpEvent },
+      });
+      const [steerComment] = await db.insert(issueComments).values({
+        companyId: steerFixture.companyId, issueId: steerFixture.issueId, authorType: "user",
+        authorUserId: steerFixture.userId, body: "Proceed with staging",
+      }).returning();
+      const [steerWake] = await db.insert(wakes).values({
+        companyId: steerFixture.companyId, agentId: steerFixture.agentId, status: "deferred_issue_execution",
+        source: "issue", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: steerFixture.userId,
+        payload: { issueId: steerFixture.issueId, commentId: steerComment.id,
+          _paperclipWakeContext: { issueId: steerFixture.issueId, wakeCommentId: steerComment.id, wakeCommentIds: [steerComment.id] } },
+      }).returning();
+      const actor = { actorType: "user" as const, actorId: steerFixture.userId, agentId: null, agentApiKeyId: null, runId: null };
+      const board = await readBoardQueuedComments({
+        executor: db, issue: liveTask, activeRun: liveRun, actor, queueState: { wake: steerWake, state: "deferred", queueRun: null },
+      });
+      const steerAdapter = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
+      const steeredMessage = await steerAdapter.withLockedTarget(
+        { issue: liveTask, actor, queueId: steerWake.id, revision: board.revision, targetRunId: liveRunId, commentId: steerComment.id },
+        async (locked, tx, current) => {
+          const queue = await locked.readPendingQueue();
+          const entry = queue.entries.find(item => item.comment.id === steerComment.id);
+          if (!current || !entry) throw new Error("missing steering target");
+          await locked.assertDeliveryAllowed();
+          return answerCustody.steer(
+            tx, { companyId: steerFixture.companyId, issueId: steerFixture.issueId, agentId: steerFixture.agentId, runId: liveRunId },
+            current, steerComment.id, turnId, entry.comment.body,
+          );
+        },
+      );
+      expect(steeredMessage).not.toContain(secretValue);
+      expect(steeredMessage).toContain(REDACTED_EVENT_VALUE);
+      expect(steeredMessage).toContain("Proceed with staging");
+      expect(steeredMessage).toContain("Use token ");
+
+      // Sink 3: legacy prompt (dispatchResolvedInteractionIfCurrent -> sealLegacyAnswers -> paperclipTaskMarkdownAssignment -> adapter.invoke).
+      const legacyFixture = await seedWithRegisteredSecret("HORNBEAM");
+      const legacyRun = await legacyFixture.send();
+      await db.update(issues).set({ executionRunId: legacyRun.id, executionLockedAt: new Date() })
+        .where(eq(issues.id, legacyFixture.issueId));
+      await db.update(runs).set({ status: "running", runtimeMode: "legacy", startedAt: new Date() })
+        .where(eq(runs.id, legacyRun.id));
+      const [reservation] = await db.insert(budgetReservations).values({
+        companyId: legacyFixture.companyId, runId: legacyRun.id, agentId: legacyFixture.agentId,
+        amountCents: "100", state: "held",
+      }).returning();
+      let legacyPrompt: string | null = null;
+      const dispatched = await createRunDispatch(db).dispatchResolvedInteractionIfCurrent({
+        companyId: legacyFixture.companyId,
+        runId: legacyRun.id,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        now: new Date(),
+        dispatch: async (_markStarted, answers) => {
+          // Matches runtime-execution.ts:964-977 (paperclipTaskMarkdownAssignment) and run-output.ts:465 (adapter.invoke).
+          legacyPrompt = `# Question\n\n${answers ?? ""}`;
+          await appendHeartbeatRunEvent(db, {
+            companyId: legacyFixture.companyId, agentId: legacyFixture.agentId, runId: legacyRun.id,
+            eventType: "adapter.invoke", stream: "system", level: "info", message: "adapter invocation",
+            payload: { adapterType: "process", prompt: legacyPrompt },
+          });
+          return { prompt: legacyPrompt };
+        },
+      });
+      expect(dispatched.dispatched).toBe(true);
+      if (dispatched.dispatched) await dispatched.resultPromise;
+      const [storedLegacyRun] = await db.select({ contextSnapshot: runs.contextSnapshot })
+        .from(runs).where(eq(runs.id, legacyRun.id));
+      const storedLegacyReceiptJson = JSON.stringify(storedLegacyRun?.contextSnapshot?.firstTurnQueuedInput);
+      expect(storedLegacyReceiptJson).not.toContain(secretValue);
+      expect(storedLegacyReceiptJson).toContain(REDACTED_EVENT_VALUE);
+      const [invokeEvent] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, legacyFixture.companyId),
+        eq(heartbeatRunEvents.runId, legacyRun.id),
+        eq(heartbeatRunEvents.eventType, "adapter.invoke"),
+      ));
+      const recordedLegacyPrompt = String(invokeEvent?.payload?.prompt ?? "");
+      expect(recordedLegacyPrompt).not.toContain(secretValue);
+      expect(recordedLegacyPrompt).toContain(REDACTED_EVENT_VALUE);
+      expect(recordedLegacyPrompt).toContain("Use token ");
+      expect(recordedLegacyPrompt).toContain(" for staging deploy");
+    } finally {
+      if (previousMasterKey === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+      else process.env.PAPERCLIP_SECRETS_MASTER_KEY = previousMasterKey;
+    }
   });
 });
