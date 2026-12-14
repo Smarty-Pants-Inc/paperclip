@@ -98,6 +98,9 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   // A routed Stop keeps the run's key lock weaker than event inserts need (it never changes the run's key).
   const [run] = await tx.select({ result: heartbeatRuns.resultJson, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
     .for(options.lockedWakeIds ? "no key update" : "update");
+  // A task Pause routes its Pi turn interrupt through Stop delivery in split mode, but Pause is not Stop:
+  // never convert unread answers into Stop holds or return queued messages to the composer.
+  if (typeof asRecord(run?.result?.treeHoldTurnStop)?.holdId === "string") return;
   await answerCustody.hold(tx, { ...stopped, runId }, pressedAt);
   const wakes = options.lockedWakeIds
     ? options.lockedWakeIds.length ? await tx.select().from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.id, options.lockedWakeIds),
@@ -238,6 +241,12 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       // The run row is locked above; Pi's order is kept, and a replay adds nothing.
       if (merged.length > saved.length) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
         jsonb_build_object('treeHoldReturned', ${JSON.stringify(merged)}::jsonb)` }).where(eq(heartbeatRuns.id, run.id));
+      // Pause is not Stop: return direct steered answers to fallback_queued and carried answers to their
+      // original hold timestamp so Resume delivers them without a new Send.
+      if (ids.length) {
+        await answerCustody.hold(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id },
+          stop.requestedAt, ids, { pause: true });
+      }
       return;
     }
     const eligible = new Set(comments.filter(comment => comment.beforePress && comment.authorUserId === stop?.userId).map(comment => comment.id));
@@ -344,7 +353,7 @@ export async function withdrawScheduledRetry(db: Db, stopped: Pick<Run, "id" | "
 /** lockedWakeIds: a routed Stop already holds the task's queued wakes; it takes no others (its run's own
  * bound wake still comes after the run, as here). */
 export async function returnWakeComments(target: Db, run: Run, { pressedAt, userId }: PersonStop, settleWakeInput = false, lockedWakeIds?: string[]) {
-  if (!userId) return;
+  if (!userId || typeof asRecord(run.resultJson?.treeHoldTurnStop)?.holdId === "string") return;
   const runId = run.id, context = asRecord(run.contextSnapshot), issueId = run.nativeIssueId ?? run.issueId ?? context?.issueId;
   // A Stop before the provider took the turn holds the answers this run would have carried, as a live Stop does.
   if (typeof issueId === "string") await answerCustody.hold(target, { companyId: run.companyId, agentId: run.agentId, issueId, runId }, pressedAt);

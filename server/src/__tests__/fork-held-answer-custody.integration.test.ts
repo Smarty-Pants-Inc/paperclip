@@ -6,7 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
   agents, agentWakeupRequests as wakes, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs,
-  issueComments, issueQuestionResponseDeliveries as deliveries, issues, issueThreadInteractions, nativeRunFinalizations, type Db,
+  issueComments, issueQuestionResponseDeliveries as deliveries, issues, issueThreadInteractions, issueTreeHoldMembers,
+  issueTreeHolds, nativeRunFinalizations, type Db,
 } from "@paperclipai/db";
 import { questionSetToAskUserQuestionsPayload, type AskUserQuestionsInteraction } from "@paperclipai/shared";
 import type { PaperclipQuestionResponse, PaperclipQuestionSet } from "../vendor/paperclip-runner/index.js";
@@ -821,6 +822,170 @@ describe("Stop-held question answers", () => {
     const resume = await resumed(companyId, `question-response:${card.id}`);
     expect(resume?.runId).toBeTruthy();
     expect(resume?.runId).not.toBe(runId);
+  });
+
+  it.each([
+    { word: "REDWOOD", kind: "unsteered" as const, resumeActor: "user" as const },
+    { word: "SEQUOIA", kind: "direct_steered" as const, resumeActor: "user" as const },
+    { word: "DOGWOOD", kind: "carried_steered" as const, resumeActor: "user" as const },
+    { word: "HAWTHORN", kind: "carried_steered" as const, resumeActor: "system" as const },
+  ])("a split-mode Task Pause preserves an unread answer for Resume without a new Send ($kind, resume by $resumeActor)", async ({ word, kind, resumeActor }) => {
+    const [
+      { admitPersonStop, deliverOwnedPersonStops },
+      { activeNativeExecutionRunIds },
+      { resumePauseInterruptedWork },
+      { pauseResumeWakeKey },
+      { issueTreeControlService },
+    ] = await Promise.all([
+      import("../services/native-runtime/native-person-stop-delivery.js"),
+      import("../services/native-runtime/native-active-runs.js"),
+      import("../services/issue-tree-resume.js"),
+      import("../services/issue-tree-resume.js"),
+      import("../services/issue-tree-control.js"),
+    ]);
+    let companyId: string, issueId: string, agentId: string, userId: string, cardId: string;
+    const runId = id(), turnId = id(), sourceInstanceId = id(), bootId = currentControllerBootId();
+    const earlier = new Date(Date.now() - 30_000);
+    if (kind === "carried_steered") {
+      const f = await stopped(word);
+      ({ companyId, issueId, agentId, userId, interactionId: cardId } = f);
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    } else {
+      companyId = id(); issueId = id(); agentId = id(); userId = id();
+      await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+      await db.insert(companies).values({ id: companyId, name: word, issuePrefix: word, defaultResponsibleUserId: userId });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+      await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "idle", adapterType: "process",
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
+      const [asking] = await db.insert(runs).values({ companyId, agentId, issueId, status: "succeeded", createdAt: earlier, finishedAt: earlier }).returning();
+      const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId,
+        kind: "ask_user_questions", status: "answered", sourceRunId: asking.id, resolvedByUserId: userId, resolvedAt: earlier,
+        payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
+        result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: word }], summaryMarkdown: `Which word? ${word}` } }).returning();
+      cardId = card.id;
+      await db.insert(deliveries).values({ ...questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction),
+        status: kind === "unsteered" ? "pending" : "fallback_queued",
+        deliveryMode: kind === "unsteered" ? null : "wake_fallback" });
+    }
+    // Live Pi run with an active turn owned by this controller.
+    const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", startedAt: new Date(Date.now() - 5_000), responsibleUserId: userId, contextSnapshot: { issueId },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } }).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "running", attempt: 1,
+      controllerBootId: bootId, controllerGeneration: 1, leaseExpiresAt: new Date(Date.now() + 60_000) });
+    let seq = 0;
+    const append = (eventType: string, payload: Record<string, unknown>, itemId?: string) => {
+      const prpEvent = { turnId, itemId, payload };
+      return appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType, payload: { prpEvent },
+        nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: ++seq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    };
+    await append("turn.accepted", {});
+    await append("item.started", { kind: "userMessage" }, `${turnId}:input`);
+    const returnedIds: string[] = [];
+    const actor = { actorType: "user" as const, actorId: userId, agentId: null, agentApiKeyId: null, runId: null };
+    if (kind === "unsteered") {
+      await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+        idempotencyKey: `question-response:${cardId}`, payload: { issueId, interactionId: cardId, mutation: "interaction",
+          interactionKind: "ask_user_questions", interactionStatus: "answered" } });
+    } else if (kind === "direct_steered") {
+      const [wake] = await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+        idempotencyKey: `question-response:${cardId}`, payload: { issueId, interactionId: cardId, mutation: "interaction",
+          interactionKind: "ask_user_questions", interactionStatus: "answered",
+          _paperclipWakeContext: { issueId, interactionId: cardId, source: "issue.interaction.respond", wakeReason: "issue_commented" } } }).returning();
+      const board = await readBoardQueuedComments({ executor: db, issue: task, activeRun: run, actor, queueState: { wake, state: "deferred", queueRun: null } });
+      const adapter = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
+      await append("item.completed", { kind: "steering_acknowledgement" }, `${turnId}:steer:${cardId}`);
+      expect(await adapter.withLockedTarget({ issue: task, actor, queueId: wake.id, revision: board.revision, targetRunId: runId, commentId: cardId },
+        locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: [] }))).not.toBeNull();
+      returnedIds.push(cardId);
+    } else {
+      const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Please proceed" }).returning();
+      const [wake] = await db.insert(wakes).values({ companyId, agentId, status: "deferred_issue_execution", source: "issue", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: message.id,
+          _paperclipWakeContext: { issueId, wakeCommentId: message.id, wakeCommentIds: [message.id] } } }).returning();
+      const board = await readBoardQueuedComments({ executor: db, issue: task, activeRun: run, actor, queueState: { wake, state: "deferred", queueRun: null } });
+      const adapter = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
+      const text = await adapter.withLockedTarget({ issue: task, actor, queueId: wake.id, revision: board.revision, targetRunId: runId, commentId: message.id },
+        async (locked, tx, current) => {
+          const queue = await locked.readPendingQueue();
+          const entry = queue.entries.find(item => item.comment.id === message.id);
+          if (!current || !entry) throw new Error("missing steering target");
+          await locked.assertDeliveryAllowed();
+          return answerCustody.steer(tx, { companyId, issueId, agentId, runId }, current, message.id, turnId, entry.comment.body);
+        });
+      expect(text.split(word)).toHaveLength(2);
+      await append("item.completed", { kind: "steering_acknowledgement" }, `${turnId}:steer:${message.id}`);
+      expect(await adapter.withLockedTarget({ issue: task, actor, queueId: wake.id, revision: board.revision, targetRunId: runId, commentId: message.id },
+        locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: [] }))).not.toBeNull();
+      returnedIds.push(message.id);
+    }
+    // Create the subtree pause hold (matching routes/issue-tree-control.ts), mark treeHoldTurnStop, and run the split-mode routed Stop path.
+    const pausedAt = new Date();
+    const [hold] = await db.insert(issueTreeHolds).values({ companyId, rootIssueId: issueId, mode: "pause", status: "active",
+      createdByActorType: "user", createdByActorId: userId, createdAt: pausedAt, updatedAt: pausedAt }).returning();
+    await db.insert(issueTreeHoldMembers).values({ holdId: hold.id, companyId, issueId, issueTitle: "Question", issueStatus: "in_progress", activeRunId: runId, skipped: false });
+    await issueTreeControlService(db).cancelUnclaimedWakeupsForTree(companyId, issueId, "Cancelled by subtree pause hold");
+    const [marked] = await db.update(runs).set({
+      resultJson: { ...(await db.select({ resultJson: runs.resultJson }).from(runs).where(eq(runs.id, runId)))[0].resultJson,
+        treeHoldTurnStop: { holdId: hold.id, stoppedAt: pausedAt.toISOString() } },
+    }).where(eq(runs.id, runId)).returning();
+    const admitted = await admitPersonStop(db, marked, { pressedAt: new Date().toISOString(), userId, requestId: null });
+    expect(admitted.kind).toBe("turn");
+    await append("turn.interrupted", {});
+    activeNativeExecutionRunIds.add(runId);
+    try {
+      await deliverOwnedPersonStops(db, [runId], bootId, new AbortController().signal);
+    } finally {
+      activeNativeExecutionRunIds.delete(runId);
+    }
+    if (returnedIds.length) {
+      await append("provider.notice.recorded", { category: "pi_stop_returned_input",
+        details: [{ name: "returnedCommentIds", value: returnedIds.join(",") }] });
+      const [currentRun] = await db.select().from(runs).where(eq(runs.id, runId));
+      await settleProviderReturnedStopInput(db, currentRun, returnedIds);
+    }
+    await append("turn.completed", {});
+    const [finished] = await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, runId)).returning();
+    await answerCustody.release(db, finished);
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    // Keep the agent's single concurrency slot busy on another task so Resume admits a queued run without spawning a process.
+    await db.insert(runs).values({ companyId, agentId, invocationSource: "automation", triggerDetail: "system",
+      status: "running", startedAt: new Date(), contextSnapshot: { wakeReason: "test_busy_slot" } });
+    // Release the pause hold and run the real Resume dispatcher (either user-initiated or system sweep).
+    await db.update(issueTreeHolds).set({ status: "released", releasedAt: new Date(), updatedAt: new Date(),
+      releasedByActorType: "user", releasedByUserId: userId }).where(eq(issueTreeHolds.id, hold.id));
+    await resumePauseInterruptedWork(db, {
+      companyId, issueIds: [issueId], rootIssueId: issueId,
+      actor: resumeActor === "system" ? { actorType: "system", actorId: "system" } : { actorType: "user", actorId: userId },
+      wakeup: heartbeatService(db).wakeup,
+    });
+    const [resumeWake] = await db.select().from(wakes).where(and(eq(wakes.companyId, companyId),
+      eq(wakes.idempotencyKey, pauseResumeWakeKey(runId))));
+    expect(resumeWake?.runId).toBeTruthy();
+    const [resumedRun] = await db.select().from(runs).where(eq(runs.id, resumeWake!.runId!));
+    expect(resumedRun).toBeTruthy();
+    const bootstrap = await buildExecutionContinuation({ db, companyId, issueId, agentId, runId: resumedRun.id,
+      context: resumedRun.contextSnapshot ?? { issueId }, summary: null, exposeLowTrustRaw: false });
+    await db.update(issues).set({ executionRunId: resumedRun.id }).where(eq(issues.id, issueId));
+    await db.update(runs).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId }).where(eq(runs.id, resumedRun.id));
+    const sealed = (await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: resumedRun.id, agentId })) ?? "";
+    const deliveryRow = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, cardId)))[0];
+    if (kind === "carried_steered") {
+      // Carried answer arrives once via the resumed run's first-turn seal, and is not duplicated in bootstrap.
+      expect(JSON.stringify(bootstrap.humanResponses)).not.toContain(word);
+      expect(sealed.match(new RegExp(word, "g"))).toHaveLength(1);
+      expect(await deliveryRow()).toMatchObject({ status: "reserved", targetRunId: resumedRun.id });
+    } else {
+      // Unsteered / direct-steered answer is NOT Stop-held: it arrives once in the resumed run's bootstrap (never masked).
+      expect(JSON.stringify(bootstrap.humanResponses)).toContain(word);
+      expect(JSON.stringify(bootstrap.interactionOutcomes)).not.toContain("Answered; arrives");
+      expect(sealed).not.toContain(word);
+      expect(await deliveryRow()).toMatchObject({ status: kind === "unsteered" ? "pending" : "fallback_queued", heldAt: null });
+    }
   });
 
   it("an answer deferred behind an unrelated queued run is not delivered to it, and a Stop holds it", async () => {

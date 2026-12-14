@@ -644,7 +644,10 @@ async function detachAgent(tx: Store, companyId: string, agentId: string) {
 
 async function projectRun(tx: Store, target: Target, rows: DeliveryRow[]) {
   if (!rows.length) return;
-  const ids = rows.map(row => row.interactionId);
+  const [current] = await tx.select({ existing: sql<unknown>`${heartbeatRuns.contextSnapshot}->'stopHeldAnswerIds'` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, target.companyId), eq(heartbeatRuns.id, target.runId)));
+  const prior = Array.isArray(current?.existing) ? current.existing.filter((id): id is string => typeof id === "string") : [];
+  const ids = [...new Set([...prior, ...rows.map(row => row.interactionId)])];
   await tx.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)
     || jsonb_build_object('stopHeldAnswerIds', ${JSON.stringify(ids)}::jsonb)` })
     .where(and(eq(heartbeatRuns.companyId, target.companyId), eq(heartbeatRuns.id, target.runId)));
@@ -670,11 +673,22 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
       if (accepted) await settle(tx, { companyId: run.companyId, runId: run.id }, `adapter:${accepted.id}`, answer.interactionId, answer.generation);
     }
   }
+  const treePause = typeof record(run.resultJson?.treeHoldTurnStop).holdId === "string";
+  if (treePause) {
+    // A task Pause is not a Stop: a direct steered answer (never Stop-held) returns to fallback_queued
+    // so Resume's bootstrap carries it without masking.
+    await tx.update(delivery).set({
+      status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: null, targetTurnId: null,
+      acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date(),
+    }).where(and(eq(delivery.companyId, run.companyId), eq(delivery.targetRunId, run.id),
+      eq(delivery.status, "reserved"), isNull(delivery.heldAt)));
+  }
   const dispatched = Boolean(run.resultJson?.firstTurnDispatchCommitted || receipt.runId === run.id);
   const canInherit = (run.status !== "cancelled" || preProviderDeferral(run.resultJson)) && !run.resultJson?.personStop && !dispatched;
   const rows = await tx.update(delivery).set({ status: "held", attemptCount: nextGeneration, updatedAt: new Date(),
     authorizingReceiptId: canInherit ? sql`case when ${delivery.deliveryMode} <> 'steered' then ${delivery.authorizingReceiptId} end` : null,
-    targetTurnId: null, heldAt: sql`case when ${dispatched} or ${delivery.deliveryMode} = 'steered'
+    targetTurnId: null, heldAt: sql`case when ${treePause} then coalesce(${delivery.heldAt}, now())
+      when ${dispatched} or ${delivery.deliveryMode} = 'steered'
       then now() else coalesce(${delivery.heldAt}, now()) end` })
     .where(and(eq(delivery.companyId, run.companyId), eq(delivery.targetRunId, run.id), eq(delivery.status, "reserved"),
       sql`${delivery.answeringUserId} is not null`)).returning();
@@ -685,11 +699,26 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
   }
 }
 
-async function reserve(tx: Store, target: Target, userId: string, receiptId: string, commentId?: string, steerTurnId?: string) {
-  const [receipt] = await tx.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.id, receiptId), eq(agentWakeupRequests.companyId, target.companyId),
-    eq(agentWakeupRequests.agentId, target.agentId), eq(agentWakeupRequests.requestedByActorType, "user"),
-    eq(agentWakeupRequests.requestedByActorId, userId)));
+async function reserve(tx: Store, target: Target, userId: string, receiptId: string, commentId?: string, steerTurnId?: string,
+  options: { treeResumeFromRunId?: string } = {}) {
+  const treeResumeFrom = options.treeResumeFromRunId;
+  const [receipt] = treeResumeFrom
+    ? (commentId && isUuidLike(treeResumeFrom)
+      ? await tx.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.id, receiptId), eq(agentWakeupRequests.companyId, target.companyId),
+          eq(agentWakeupRequests.agentId, target.agentId), eq(agentWakeupRequests.reason, "issue_tree_resumed"),
+          eq(agentWakeupRequests.idempotencyKey, `tree-hold-resume:${treeResumeFrom}`),
+          sql`exists (select 1 from ${heartbeatRuns} interrupted
+            where interrupted.id = ${treeResumeFrom}::uuid and interrupted.company_id = ${target.companyId}
+              and coalesce(interrupted.native_issue_id::text, interrupted.issue_id::text, interrupted.context_snapshot->>'issueId') = ${target.issueId}
+              and interrupted.result_json->'treeHoldTurnStop'->>'holdId' is not null
+              and jsonb_typeof(interrupted.result_json->'treeHoldReturned') = 'array'
+              and interrupted.result_json->'treeHoldReturned' ? ${commentId})`))
+      : [])
+    : await tx.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.id, receiptId), eq(agentWakeupRequests.companyId, target.companyId),
+        eq(agentWakeupRequests.agentId, target.agentId), eq(agentWakeupRequests.requestedByActorType, "user"),
+        eq(agentWakeupRequests.requestedByActorId, userId)));
   if (!receipt) return;
   const [comment] = commentId ? await tx.select({ at: issueComments.createdAt }).from(issueComments).where(and(
     eq(issueComments.companyId, target.companyId), eq(issueComments.issueId, target.issueId), eq(issueComments.id, commentId),

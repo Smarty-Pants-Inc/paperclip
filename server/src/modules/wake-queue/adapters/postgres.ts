@@ -298,6 +298,30 @@ async function insertIssueRun(tx: Db, seed: typeof heartbeatRuns.$inferInsert, c
       continuation.userId, continuation.retryId ?? run.wakeupRequestId, continuation.commentId);
     if (ids) run.contextSnapshot = { ...run.contextSnapshot, stopHeldAnswerIds: ids };
   }
+  if (issueId && run.wakeupRequestId && readNonEmptyString(contextSnapshot?.wakeReason) === "issue_tree_resumed") {
+    const interruptedRunId = readNonEmptyString(contextSnapshot?.interruptedRunId);
+    const carriedIds = queuedCommentIdsFromRunContext(contextSnapshot);
+    if (interruptedRunId && isUuidLike(interruptedRunId) && carriedIds.length) {
+      const delivered = await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId, commentIds: carriedIds });
+      const undelivered = carriedIds.filter(id => !delivered.has(id));
+      if (undelivered.length) {
+        const carriedComments = await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId })
+          .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+            inArray(issueComments.id, undelivered), isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId),
+            sql`${issueComments.authorUserId} is not null`))
+          .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+        const reservedIds = [...(Array.isArray(run.contextSnapshot?.stopHeldAnswerIds)
+          ? (run.contextSnapshot.stopHeldAnswerIds as string[]) : [])];
+        for (const comment of carriedComments) {
+          if (!comment.authorUserId) continue;
+          const ids = await answerCustody.reserve(tx, { companyId, issueId, agentId, runId: run.id },
+            comment.authorUserId, run.wakeupRequestId, comment.id, undefined, { treeResumeFromRunId: interruptedRunId });
+          if (ids?.length) for (const answerId of ids) if (!reservedIds.includes(answerId)) reservedIds.push(answerId);
+        }
+        if (reservedIds.length) run.contextSnapshot = { ...run.contextSnapshot, stopHeldAnswerIds: reservedIds };
+      }
+    }
+  }
   return run;
 }
 
