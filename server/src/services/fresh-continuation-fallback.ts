@@ -508,9 +508,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // A failed attempt run of an open review-writer return: the ledger owns its
   // successor. It re-admits the return and, inside that admission, settles this
   // run's holds itself (delivery "caller_owns"), so no other successor starts.
+  // Its holds wait for that admission: a settled hold would block the task, and
+  // the ledger admits no attempt to a blocked task. Once the return closes, the
+  // next check continues the task as usual.
   if (input.delivery !== "caller_owns" && await openReviewReturnAttempt(tx, { companyId, runId: run.id })) {
     await notifyReviewWriterReturns(tx, { companyId, issueId: issue.id });
-    return { kind: "not_applicable", reason: "review_return_owns_successor" };
+    return { kind: "exact_recovery_pending", reason: "review_return_owns_successor",
+      retryAt: new Date(now.getTime() + EXACT_RECOVERY_RECHECK_MS) };
   }
 
   const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
