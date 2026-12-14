@@ -129,12 +129,13 @@ const assessment={reviewedCommit:headSha,score:plan.score,complete:plan.complete
 const submitted=await call(pick('submit_review'),assessment,'submit-'+issueId+'-'+attempt);
 fs.writeFileSync(done,JSON.stringify({run,number,headSha,attempt,at:new Date(),submitted}).slice(0,4000));
 console.log('[harness-reviewer] submitted for PR',number,headSha);`;
-// The scripted writer, when woken, records the wake and ends with a terminal disposition (its task -> done,
-// using its run's own authorization) unless writerOnWake is 'none'. Without a disposition Paperclip
-// schedules its own disposition-repair wakes on the task.
+// The scripted writer, when woken, records the wake and ends with a recorded disposition using its run's own
+// authorization: writerOnWake 'in_review' (default: the PR awaits review; the task stays an eligible open owner
+// and Paperclip's legacy disposition repair skips it), 'done' (terminal), or 'none' (no change). A run that ends
+// with its task todo|in_progress makes Paperclip schedule disposition-repair wakes (recovery/legacy-continuation).
 const writerScript = onWake => `${prelude}
 console.log('[harness-writer] woke');
-if(${JSON.stringify(onWake)}==='done'&&issueId){await j('/api/issues/'+issueId,{method:'PATCH',body:JSON.stringify({status:'done'})});console.log('[harness-writer] task done');}`;
+if(${JSON.stringify(onWake)}!=='none'&&issueId){await j('/api/issues/'+issueId,{method:'PATCH',body:JSON.stringify({status:${JSON.stringify(onWake)}})});console.log('[harness-writer] task',${JSON.stringify(onWake)});}`;
 
 export const FAILING_PLAN = Object.freeze({
   score: 2, complete: true,
@@ -148,7 +149,7 @@ export function writeReviewPlan(planDir, { byPr = {}, default: dflt = FAILING_PL
   writeFileSync(planDir + '/review-plan.json', JSON.stringify({ byPr, default: dflt }, null, 2));
 }
 
-export async function seedCompanyAndAgents(stack, { reviewerMode = 'scripted', planDir = stack.home + '/plans', name = 'Review return fixture', writerOnWake = 'done' } = {}) {
+export async function seedCompanyAndAgents(stack, { reviewerMode = 'scripted', planDir = stack.home + '/plans', name = 'Review return fixture', writerOnWake = 'in_review' } = {}) {
   const { api, sql, trace } = stack;
   const { id: companyId } = await api('/companies', { name });
   writeReviewPlan(planDir);
@@ -180,7 +181,7 @@ export async function seedCompanyAndAgents(stack, { reviewerMode = 'scripted', p
       ${sql.json({ heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } })}) returning id`)[0].id;
     trace('runner-reviewer', { reviewer, adapterConfig });
   } else throw Error('reviewerMode must be scripted|runner');
-  if (!['done', 'none'].includes(writerOnWake)) throw Error('writerOnWake must be done|none');
+  if (!['in_review', 'done', 'none'].includes(writerOnWake)) throw Error('writerOnWake must be in_review|done|none');
   const writer = await addProcessAgent('Writer', writerScript(writerOnWake));
   trace('agents', { companyId, reviewer, writer, reviewerMode });
   return { companyId, reviewer, writer, planDir, reviewerMode };
@@ -222,7 +223,9 @@ export async function configureGitHubEndpoint(stack, { companyId, reviewer, name
 //     issue-scope run of W on T_w (createLocalAgentJwt with this instance's secret), createdByRunId =
 //     that run. The run is seeded `running` for the request, then set `succeeded`.
 //   'legacyUnsigned': a direct SQL insert (no route, no signed actor), for the unsigned/legacy case.
-export async function seedWriterTask(stack, { companyId, writer, pr = fx.PR, identifier = `WRT-${pr}`, status = 'in_progress',
+// status defaults to 'in_review' (the writer opened the PR and awaits review): an eligible owner status that
+// Paperclip's legacy disposition repair skips, so the finished registering run causes no repair wake on T_w.
+export async function seedWriterTask(stack, { companyId, writer, pr = fx.PR, identifier = `WRT-${pr}`, status = 'in_review',
   registration = 'signed' }) {
   const { api, sql, trace } = stack;
   if (!['signed', 'legacyUnsigned'].includes(registration)) throw Error('registration must be signed|legacyUnsigned');
