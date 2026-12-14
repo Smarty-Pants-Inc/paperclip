@@ -158,6 +158,9 @@ type ProjectionState = {
   recoveryHandedToPerson?: boolean;
   agentBlockerNeedsPerson?: boolean;
   owedInput?: { commentId: string; createdAt: Date; deliveryOwner: boolean };
+  /** A model-refused run's own handed messages (its receipts, as Retry admission reads them) are still unanswered and
+   * no saved wake carries them: a later message queued behind it does not change that. */
+  modelRetryOwed?: boolean;
   /** Latest failed attempt in this input's current session, even if a later
    * successful resource-only attempt still left the person unanswered. */
   failureRun?: Pick<ProjectionRun, "id" | "errorCode" | "failedStage" | "previousSessionUnconfirmed"> | null;
@@ -173,6 +176,30 @@ const TASK_INTERRUPTION_REPORT_WINDOW_MS = 60 * 60_000;
  * each saved recovery transition stamps it, while activity heartbeats do not.
  * The native resume due time and terminal finalization cover a same-run resume
  * that lapses or is exhausted on an old run. */
+/** The issues whose model-refused latest run still owes its own handed messages, read exactly as the model Retry's
+ * admission and dispatch read them (personRetryOwedQuestionIds), with no queued or saved wake carrying them. */
+async function modelRefusedRunsStillOwed(db: Db, companyId: string, candidates: { issueId: string; run: { id: string; agentId: string } }[]) {
+  const owed = new Set<string>();
+  if (!candidates.length) return owed;
+  const people = new Map((await db.select({ id: issues.id, userId: issues.conversationUserId }).from(issues).where(and(
+    eq(issues.companyId, companyId), inArray(issues.id, candidates.map(candidate => candidate.issueId))))).map(row => [row.id, row.userId]));
+  const { personRetryOwedQuestionIds } = await import("./fresh-continuation-retry-fold.js");
+  for (const { issueId, run } of candidates) {
+    const userId = people.get(issueId);
+    if (!userId) continue;
+    const ids = await personRetryOwedQuestionIds(db, { companyId, issueId, agentId: run.agentId, sourceRunId: run.id, userId, unstopped: true });
+    if (!ids?.length) continue;
+    const [carried] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+      sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+      sql`(${agentWakeupRequests.payload}->>'commentId' in (${sql.join(ids.map(id => sql`${id}`), sql`, `)})
+        or coalesce(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ?| array[${sql.join(ids.map(id => sql`${id}`), sql`, `)}]::text[], false))`)).limit(1);
+    if (!carried) owed.add(issueId);
+  }
+  return owed;
+}
+
 export function taskInterruptionChangedAt(input: Pick<ProjectionState, "run" | "action" | "wait" | "retryWait">): number | null {
   const { run, wait, action } = input;
   const retryWait = input.retryWait ?? wait;
@@ -353,16 +380,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (userAction === "choose_model" && run.rejectedModel) {
     const correctable = issue.conversationAgentId === run.agentId && run.agentId === issue.assigneeAgentId &&
       run.nativeIssueId === issue.id && run.piChatModelRetrySource && isPiChatStartupModelRejection(run, "pi_rpc", run.piChatTerminalAttempt);
-    const owed = input.owedInput;
     const pending = correctable && retryWait?.sourceRunId === run.id && retryWait.executionWaitReason;
+    // A person's message queued after the refusal waits its turn behind this Retry; it does not withdraw it.
+    const holdsTurn = (candidate: ProjectionWait | undefined) => Boolean(candidate && !(candidate.queuedComment && !candidate.sourceRunId));
     if (pending) return { ...base, state: "working", retryWait: { reason: pending, message: taskRetryWaitMessage(pending) } };
     // This run's own recovery that completed has saved its work; any other recovery still holds the turn.
     // A restore hold that remains withdraws the offer in the restore-hold pass below.
     const recoveryHolds = Boolean(system) && !(system!.state === "complete" && system!.sourceRunId === run.id);
     const canRetryWithModel = correctable && !input.paused && !project?.pausedAt && agent?.status !== "paused" &&
       company?.status !== "paused" && !input.ownerStopRequired && !input.cleanupSettling && !input.question &&
-      !input.freshContinuation && !run.nativeResumeAt && !recoveryHolds && !wait && !retryWait && owed && !owed.deliveryOwner &&
-      run.createdAt && run.createdAt >= owed.createdAt;
+      !input.freshContinuation && !run.nativeResumeAt && !recoveryHolds && !holdsTurn(wait) && !holdsTurn(retryWait)
+      && input.modelRetryOwed === true;
     return { ...base, responsibility: "user", state: "waiting_for_user", userAction, rejectedModel: run.rejectedModel,
       ...(canRetryWithModel ? { canRetryWithModel: true } : {}) };
   }
@@ -944,6 +972,9 @@ export async function taskInterruptionPresentations(
   // A null agent rules out a conversation. Sparse projections still need the lookup.
   const conversationCandidates = selected.filter(issue => issue.conversationAgentId !== null);
   const owedInputs = await conversationOwedInputs(db, companyId, conversationCandidates.map(issue => issue.id));
+  const modelRetryOwed = await modelRefusedRunsStillOwed(db, companyId,
+    conversationCandidates.flatMap(issue => { const run = runMap.get(issue.id);
+      return run?.errorCode === "native_provider_model_rejected" ? [{ issueId: issue.id, run }] : []; }));
   // Do not borrow a failure from another message/session/assignee. The latest
   // run can be a succeeded resource-only recovery rather than an answer.
   const owedFailures = owedInputs.size ? await db.selectDistinctOn([issues.id], { issueId: issues.id,
@@ -969,7 +1000,7 @@ export async function taskInterruptionPresentations(
     const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
       retryWait: retryWaitMap.get(issue.id) };
     const presentation = projectTaskInterruption(issue, { ...facts,
-      owedInput: owedInputs.get(issue.id), failureRun: owedInputs.has(issue.id) ? failureRunMap.get(issue.id) ?? null : undefined,
+      owedInput: owedInputs.get(issue.id), modelRetryOwed: modelRetryOwed.has(issue.id), failureRun: owedInputs.has(issue.id) ? failureRunMap.get(issue.id) ?? null : undefined,
       claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),
       freshContinuation: freshContinuationFor(issue.id, facts.run?.id),
       automaticDispositionAt: automaticDispositionAt.get(issue.id),
