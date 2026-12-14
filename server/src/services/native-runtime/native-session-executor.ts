@@ -3,6 +3,7 @@ import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
+import { currentWorkspaceSourceScope } from "../workspace-source-lock.js";
 import { isAntigravitySwarmExecution } from "../antigravity-swarm.js";
 import { settleStartupStop } from "../person-stop-before-turn.js";
 import { applyNativeAcceptedOutcome, nativeRetainsWarmSession, readNativeAcceptedOutcome, type NativeAcceptedOutcome } from "./native-accepted-outcome.js";
@@ -17953,6 +17954,79 @@ export function remoteRunnerProbeRateLimited(error: unknown): boolean {
   return /\(429\)|\bHTTP 429\b|rate[ _-]?limit/i.test(message);
 }
 
+// The pause before staging is sent again after a provider rate limit that
+// names no Retry-After. Each wait is spread up to twice this long.
+export const REMOTE_STARTUP_SYNC_RATE_LIMIT_PAUSE_MS = 5_000;
+
+/** A Retry-After the provider error carries, in milliseconds, or null. */
+export function remoteStartupSyncRetryAfterMs(error: unknown): number | null {
+  if (!error || typeof error !== "object") return null;
+  const data = (error as { data?: unknown }).data;
+  for (const source of [error, data, data && typeof data === "object" ? (data as { error?: unknown }).error : undefined]) {
+    if (!source || typeof source !== "object") continue;
+    const seconds = (source as { retryAfterSeconds?: unknown }).retryAfterSeconds;
+    if (typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0 && seconds <= 3_600) return seconds * 1000;
+  }
+  return null;
+}
+
+/**
+ * Run-start staging (the Runner binary, runtime bundles, the provider pack and
+ * the other launch assets) goes through the provider's native sync-in. Like a
+ * monitor probe, a sync-in the provider refuses with a rate limit (HTTP 429)
+ * was answered by a live provider. The same staging is sent again, for the same
+ * run and lease, after the provider's Retry-After (or a default pause), spread
+ * by jitter so runs refused by one shared pause do not all return together. It
+ * stops at REMOTE_RUNNER_RATE_LIMIT_GRACE_MS after the first refusal, and Stop
+ * (the startup signal) ends the wait at once.
+ *
+ * No database transaction or lock is held across the wait. Startup staging runs
+ * after workspace preparation has committed its source-lock transaction
+ * (heartbeat.ts: prepareWorkspace() returns before executeHeartbeatRuntime()),
+ * and createRunnerdBackend runs no transaction around it. As a fence, a call
+ * made inside a live workspace source-lock scope fails at once, as before.
+ */
+export function withRemoteStartupSyncRateLimitGrace(
+  runner: CommandManagedRuntimeRunner,
+  signal?: AbortSignal,
+): CommandManagedRuntimeRunner {
+  const syncIn = runner.syncIn;
+  if (!syncIn) return runner;
+  return {
+    ...runner,
+    syncIn: async (operations, options) => {
+      let firstRefusalAt: number | null = null;
+      while (true) {
+        signal?.throwIfAborted();
+        try {
+          return await syncIn(operations, options);
+        } catch (error) {
+          if (!remoteRunnerProbeRateLimited(error) || signal?.aborted || currentWorkspaceSourceScope()) throw error;
+          firstRefusalAt ??= Date.now();
+          const pauseMs = Math.max(1_000, remoteStartupSyncRetryAfterMs(error) ?? REMOTE_STARTUP_SYNC_RATE_LIMIT_PAUSE_MS);
+          const waitMs = pauseMs + Math.floor(pauseMs * Math.random());
+          if (Date.now() + waitMs - firstRefusalAt > REMOTE_RUNNER_RATE_LIMIT_GRACE_MS) throw error;
+          await new Promise<void>((resolve, reject) => {
+            const done = () => {
+              clearTimeout(timer);
+              signal?.removeEventListener("abort", stop);
+            };
+            const stop = () => {
+              done();
+              reject(signal?.reason ?? error);
+            };
+            const timer = setTimeout(() => {
+              done();
+              resolve();
+            }, waitMs);
+            signal?.addEventListener("abort", stop, { once: true });
+          });
+        }
+      }
+    },
+  };
+}
+
 // Linux boot identity plus start ticks identifies a process generation across
 // PID reuse. exec preserves both the launch shell's PID and its start ticks.
 const REMOTE_RUNNER_PROCESS_FINGERPRINT_SCRIPT =
@@ -19317,7 +19391,8 @@ async function createRunnerdBackendWithinSessionClaim(
           spec: remoteTarget.spec,
           defaultCwd: remoteTarget.remoteCwd,
         })
-      : remoteTarget.runner
+      // Run-start staging keeps the run through a provider rate limit.
+      : remoteTarget.runner && withRemoteStartupSyncRateLimitGrace(remoteTarget.runner, input.executionContext?.signal)
     : null;
   if (remoteTarget && !remoteCommandRunner && !pluginTask) {
     throw new Error(
