@@ -39,10 +39,11 @@ export function assertAdapterHireModelPolicy(
   adapterType: string,
   adapterConfig: Record<string, unknown>,
   agentId?: string | null,
+  packageKey?: string,
 ): void {
   const config = adapterType === "paperclip_runner" ? normalizeLegacyRunnerProvider(adapterConfig) : adapterConfig;
   if (adapterType === "paperclip_runner" && config.provider === "pi_rpc") {
-    return assertPiHireModelPolicy(role, config, agentId);
+    return assertPiHireModelPolicy(role, config, agentId, packageKey);
   }
   const claudeAcp = adapterType === "claude_local" && resolveClaudeExecutionEngine(config).engine === "acp";
   const keys = effortKeys(adapterType, config, claudeAcp);
@@ -53,5 +54,5 @@ export function assertAdapterHireModelPolicy(
   if (!policy) return;
   const thinkingField = keys.find(key => config[key] != null) ?? keys[0];
   const thinking = claudeAcp ? resolveAcpxThinkingEffort(config) : thinkingField === undefined ? undefined : config[thinkingField];
-  assertModelPolicy(policy, { point: "hire", role, agentId, model: config.model, adapterModelId: true, thinkingField, thinking });
+  assertModelPolicy(policy, { point: "hire", role, agentId, packageKey, model: config.model, adapterModelId: true, thinkingField, thinking });
 }
