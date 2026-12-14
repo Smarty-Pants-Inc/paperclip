@@ -49,43 +49,50 @@ type Phase = typeof PHASES[number];
 /**
  * Statement shapes per phase: verb and table. A statement after a tag must
  * match one entry of its phase. The gates' continuing-authority reads (tool
- * policy, principal and link, membership) appear under every gate; admission
- * and claim also hold the queue's own statements after the tag (wake, run,
- * issue, runner assignments); enqueue's tail is the publication commit.
+ * policy, principal and link, membership, and the reviewer run's identity
+ * context via chatRunSourceMessageId) appear under every gate; the task-state
+ * guard's own-attempt check (ownAttemptOwnsBlock: the attempt's wake and run,
+ * then the task's recovery holds) under source, owner and the read's recheck;
+ * admission and claim also hold the queue's own statements after the tag
+ * (wake, run, issue, runner assignments); readiness may read the return row
+ * (openReviewReturnAttempt); enqueue's tail is the publication commit.
  */
 const SHAPES: Record<Phase, string[]> = {
   enqueue: ["insert activity_log", "insert chat_actions", "savepoint", "select chat_actions",
     "select chat_endpoint_resources", "select chat_endpoints", "select chat_github_configurations",
     "select chat_github_reviews", "select company_secrets", "select heartbeat_runs", "select instance_settings",
     "select issues"],
-  source: ["savepoint", "select agents", "select chat_actions", "select chat_conversations",
-    "select chat_endpoint_resources", "select chat_endpoints", "select chat_external_principals",
-    "select chat_github_configurations", "select chat_github_reviews", "select chat_identity_links",
-    "select chat_message_links", "select companies", "select company_memberships", "select company_secrets",
-    "select current_setting", "select heartbeat_runs", "select issues", "select pg_advisory_xact_lock_shared",
-    "select principal_permission_grants", "select set_config", "select tool_applications", "select tool_catalog_entries",
+  source: ["savepoint", "select agent_wakeup_requests", "select agents", "select chat_actions",
+    "select chat_conversations", "select chat_endpoint_resources", "select chat_endpoints",
+    "select chat_external_principals", "select chat_github_configurations", "select chat_github_reviews",
+    "select chat_identity_links", "select chat_message_links", "select companies", "select company_memberships",
+    "select company_secrets", "select current_setting", "select heartbeat_runs", "select issue_recovery_actions",
+    "select issue_work_products", "select issues", "select pg_advisory_xact_lock_shared",
+    "select principal_permission_grants", "select run_identity_contexts", "select set_config", "select tool_applications",
+    "select tool_catalog_entries", "select tool_connection_installs", "select tool_connections", "select tool_policies",
+    "select tool_profile_bindings", "select tool_profile_entries", "select tool_profiles"],
+  owner: ["select agent_wakeup_requests", "select issue_recovery_actions", "select issue_work_products", "select issues",
+    "select pg_try_advisory_xact_lock"],
+  recipient: ["select agents", "select issues", "select set_config", "update chat_actions"],
+  readiness: ["select chat_actions", "select environment_leases", "select heartbeat_runs", "select issue_recovery_actions",
+    "select issue_relations", "select issue_tree_holds", "select issues"],
+  mint: ["insert secret_access_events", "savepoint", "select agent_wakeup_requests", "select agents",
+    "select chat_actions", "select chat_conversations", "select chat_endpoint_resources", "select chat_endpoints",
+    "select chat_external_principals", "select chat_github_configurations", "select chat_github_reviews",
+    "select chat_identity_links", "select chat_message_links", "select companies", "select company_memberships",
+    "select company_secret_bindings", "select company_secret_versions", "select company_secrets", "select current_setting",
+    "select heartbeat_runs", "select issue_recovery_actions", "select issue_work_products", "select issues",
+    "select pg_advisory_xact_lock_shared", "select pg_try_advisory_xact_lock", "select principal_permission_grants",
+    "select run_identity_contexts", "select set_config", "select tool_applications", "select tool_catalog_entries",
     "select tool_connection_installs", "select tool_connections", "select tool_policies", "select tool_profile_bindings",
     "select tool_profile_entries", "select tool_profiles"],
-  owner: ["select issue_work_products", "select issues", "select pg_try_advisory_xact_lock"],
-  recipient: ["select agents", "select issues", "select set_config", "update chat_actions"],
-  readiness: ["select environment_leases", "select heartbeat_runs", "select issue_recovery_actions",
-    "select issue_relations", "select issue_tree_holds", "select issues"],
-  mint: ["insert secret_access_events", "savepoint", "select agents", "select chat_actions", "select chat_conversations",
-    "select chat_endpoint_resources", "select chat_endpoints", "select chat_external_principals",
-    "select chat_github_configurations", "select chat_github_reviews", "select chat_identity_links",
-    "select chat_message_links", "select companies", "select company_memberships", "select company_secret_bindings",
-    "select company_secret_versions", "select company_secrets", "select current_setting", "select heartbeat_runs",
+  freshness: ["savepoint", "select agent_wakeup_requests", "select agents", "select chat_actions",
+    "select chat_conversations", "select chat_endpoint_resources", "select chat_endpoints",
+    "select chat_external_principals", "select chat_github_configurations", "select chat_github_reviews",
+    "select chat_identity_links", "select chat_message_links", "select companies", "select company_memberships",
+    "select company_secrets", "select current_setting", "select heartbeat_runs", "select issue_recovery_actions",
     "select issue_work_products", "select issues", "select pg_advisory_xact_lock_shared",
-    "select pg_try_advisory_xact_lock", "select principal_permission_grants", "select set_config",
-    "select tool_applications", "select tool_catalog_entries", "select tool_connection_installs",
-    "select tool_connections", "select tool_policies", "select tool_profile_bindings", "select tool_profile_entries",
-    "select tool_profiles"],
-  freshness: ["savepoint", "select agents", "select chat_actions", "select chat_conversations",
-    "select chat_endpoint_resources", "select chat_endpoints", "select chat_external_principals",
-    "select chat_github_configurations", "select chat_github_reviews", "select chat_identity_links",
-    "select chat_message_links", "select companies", "select company_memberships", "select company_secrets",
-    "select current_setting", "select heartbeat_runs", "select issue_work_products", "select issues",
-    "select pg_advisory_xact_lock_shared", "select pg_try_advisory_xact_lock", "select principal_permission_grants",
+    "select pg_try_advisory_xact_lock", "select principal_permission_grants", "select run_identity_contexts",
     "select set_config", "select tool_applications", "select tool_catalog_entries", "select tool_connection_installs",
     "select tool_connections", "select tool_policies", "select tool_profile_bindings", "select tool_profile_entries",
     "select tool_profiles"],
@@ -97,8 +104,8 @@ const SHAPES: Record<Phase, string[]> = {
     "select company_secrets", "select current_setting", "select environment_leases", "select heartbeat_runs",
     "select issue_comments", "select issue_recovery_actions", "select issue_relations", "select issue_work_products",
     "select issues", "select pg_advisory_xact_lock_shared", "select pg_current_xact_id",
-    "select pg_try_advisory_xact_lock", "select principal_permission_grants", "select set_config",
-    "select tool_applications", "select tool_catalog_entries", "select tool_connection_installs",
+    "select pg_try_advisory_xact_lock", "select principal_permission_grants", "select run_identity_contexts",
+    "select set_config", "select tool_applications", "select tool_catalog_entries", "select tool_connection_installs",
     "select tool_connections", "select tool_policies", "select tool_profile_bindings", "select tool_profile_entries",
     "select tool_profiles", "update agent_wakeup_requests", "update chat_actions", "update issues"],
   claim: ["savepoint", "select affected", "select agents", "select chat_actions", "select chat_conversations",
@@ -108,23 +115,30 @@ const SHAPES: Record<Phase, string[]> = {
     "select dot_runner_assignments", "select external_agent_holds", "select heartbeat_runs", "select issue_work_products",
     "select issues", "select muse_runner_assignments", "select pg_advisory_xact_lock",
     "select pg_advisory_xact_lock_shared", "select pg_current_xact_id", "select pg_try_advisory_xact_lock",
-    "select principal_permission_grants", "select set_config", "select tool_applications", "select tool_catalog_entries",
-    "select tool_connection_installs", "select tool_connections", "select tool_policies", "select tool_profile_bindings",
-    "select tool_profile_entries", "select tool_profiles", "update heartbeat_runs", "update issues"],
+    "select principal_permission_grants", "select run_identity_contexts", "select set_config", "select tool_applications",
+    "select tool_catalog_entries", "select tool_connection_installs", "select tool_connections", "select tool_policies",
+    "select tool_profile_bindings", "select tool_profile_entries", "select tool_profiles", "update heartbeat_runs",
+    "update issues"],
   seal: ["savepoint", "select agents", "select chat_actions", "select chat_conversations",
     "select chat_endpoint_resources", "select chat_endpoints", "select chat_external_principals",
     "select chat_github_configurations", "select chat_github_reviews", "select chat_identity_links",
     "select chat_message_links", "select companies", "select company_memberships", "select company_secrets",
     "select heartbeat_runs", "select issue_work_products", "select issues", "select pg_advisory_xact_lock_shared",
     "select pg_current_xact_id", "select pg_try_advisory_xact_lock", "select principal_permission_grants",
-    "select set_config", "select tool_applications", "select tool_catalog_entries", "select tool_connection_installs",
-    "select tool_connections", "select tool_policies", "select tool_profile_bindings", "select tool_profile_entries",
-    "select tool_profiles", "update chat_actions", "update heartbeat_runs"],
+    "select run_identity_contexts", "select set_config", "select tool_applications", "select tool_catalog_entries",
+    "select tool_connection_installs", "select tool_connections", "select tool_policies", "select tool_profile_bindings",
+    "select tool_profile_entries", "select tool_profiles", "update chat_actions", "update heartbeat_runs"],
   settle: ["select chat_actions", "update chat_actions"],
   recovery: ["select heartbeat_run_events", "select heartbeat_runs", "update chat_actions"],
 };
-/** Statements outside a transaction that may carry the return's id: the queue's named claim reads (none). */
-const CLAIM_READS: string[] = [];
+/**
+ * Statements outside a ledger-tagged transaction that may carry the return's id. One: Paperclip's own
+ * recovery (the fresh-continuation fallback, via openReviewReturnAttempt) reads the return row with
+ * readReviewReturn and is left untagged, so that transaction's other statements stay its own. The shape
+ * is named here; the case also requires readReviewReturn's exact statement (CLAIM_READ_SQL).
+ */
+const CLAIM_READS: string[] = ["select chat_actions"];
+const CLAIM_READ_SQL = /^select [\s\S]* from "chat_actions" where \("chat_actions"\."id" = \$1 and "chat_actions"\."kind" = \$2\) limit \$3$/;
 /**
  * The heartbeat's own run-execution writes of the run context (outside a transaction, e.g. execution_start)
  * may carry the return only as the context's reference, contextSnapshot.reviewReturn.returnId: the wake
@@ -356,7 +370,9 @@ describeEmbeddedPostgres("chat channels: github review-return trace", () => {
       expect.soft(badTags, "tags naming another return or an unknown phase").toEqual([]);
 
       const carries = (s: Statement, needle: string) => s.query.includes(needle) || s.params.some((p) => flat(p).includes(needle));
-      const untagged = attributed.filter((s) => s.inTransaction && s.phase === null && carries(s, returnId)).map(show);
+      const namedRead = (s: Statement) => CLAIM_READS.includes(shape(s.query)) && CLAIM_READ_SQL.test(s.query.trim());
+      const untagged = attributed.filter((s) => s.inTransaction && s.phase === null && carries(s, returnId) && !namedRead(s))
+        .map(show);
       expect.soft(untagged, "statements carrying the return before any tag in their transaction").toEqual([]);
       const referenceOnly = (s: Statement) => shape(s.query) === RUN_CONTEXT_WRITE && /"context_snapshot" = \$/.test(s.query)
         && s.params.every((p) => {
@@ -369,8 +385,7 @@ describeEmbeddedPostgres("chat channels: github review-return trace", () => {
           const { returnId: _ref, ...reference } = reviewReturn as Record<string, unknown>;
           return !JSON.stringify(rest).includes(returnId) && !JSON.stringify(reference).includes(returnId);
         });
-      const loose = attributed.filter((s) => !s.inTransaction && carries(s, returnId) && !CLAIM_READS.includes(shape(s.query))
-        && !referenceOnly(s)).map(show);
+      const loose = attributed.filter((s) => !s.inTransaction && carries(s, returnId) && !namedRead(s) && !referenceOnly(s)).map(show);
       expect.soft(loose, "statements outside a transaction carrying the return").toEqual([]);
 
       const offShape = attributed.filter((s) => s.phase && !SHAPES[s.phase].includes(shape(s.query)))
