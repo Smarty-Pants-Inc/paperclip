@@ -21,16 +21,28 @@ import { parseMentionChipHref } from "./mention-chips";
 interface PositionedNode {
   type: string;
   url?: string;
+  value?: string;
   position?: { start: { offset?: number }; end: { offset?: number } };
   children?: PositionedNode[];
 }
 
 const TEXT_ESCAPE_RE = /\\([!-/:-@[-`{-~])|&#x([0-9A-Fa-f]{1,6});/g;
 
-function textRanges(node: PositionedNode, ranges: Array<[number, number]>): Array<[number, number]> {
+// A text range, or a link that is the person's own URL text (with that text).
+type TextRange = [start: number, end: number, url: string | null];
+
+function textRanges(node: PositionedNode, ranges: TextRange[]): TextRange[] {
+  const start = node.position?.start.offset, end = node.position?.end.offset;
   if (node.type === "text") {
-    const start = node.position?.start.offset, end = node.position?.end.offset;
-    if (typeof start === "number" && typeof end === "number") ranges.push([start, end]);
+    if (typeof start === "number" && typeof end === "number") ranges.push([start, end, null]);
+    return ranges;
+  }
+  // The editor links a typed or pasted URL and writes it as `<url>` or
+  // `[url](url)`. It is the person's text, so it goes back as the URL alone.
+  const label = node.children?.length === 1 && node.children[0]!.type === "text" ? node.children[0]!.value : undefined;
+  if (node.type === "link" && typeof start === "number" && typeof end === "number" && label !== undefined
+    && node.url !== undefined && (node.url === label || node.url === `mailto:${label}`)) {
+    ranges.push([start, end, label]);
     return ranges;
   }
   for (const child of node.children ?? []) textRanges(child, ranges);
@@ -48,8 +60,8 @@ function literal(text: string): string {
 }
 
 export function unescapeLiteralText(markdown: string): string {
-  if (!markdown.includes("\\") && !markdown.includes("&#x")) return markdown;
-  let ranges: Array<[number, number]>;
+  if (!markdown.includes("\\") && !markdown.includes("&#x") && !markdown.includes("<") && !markdown.includes("](")) return markdown;
+  let ranges: TextRange[];
   try {
     ranges = textRanges(fromMarkdown(markdown) as PositionedNode, []);
   } catch {
@@ -58,9 +70,9 @@ export function unescapeLiteralText(markdown: string): string {
   }
   let result = "";
   let cursor = 0;
-  for (const [start, end] of ranges) {
+  for (const [start, end, url] of ranges) {
     if (start < cursor) continue;
-    result += markdown.slice(cursor, start) + literal(markdown.slice(start, end));
+    result += markdown.slice(cursor, start) + (url ?? literal(markdown.slice(start, end)));
     cursor = end;
   }
   return result + markdown.slice(cursor);
@@ -77,17 +89,31 @@ function chipRanges(node: PositionedNode, ranges: Array<[number, number]>): Arra
   return ranges;
 }
 
-const ALWAYS_ESCAPED = new Set(["\\", "`", "*", "[", "]", "<", ">", "~", "=", "|", "!"]);
+// `|` is not here: an escaped pipe keeps its backslash on the way out (in a
+// table cell it must). A table needs a delimiter row, which is broken instead.
+const ALWAYS_ESCAPED = new Set(["\\", "`", "*", "[", "]", "<", ">", "~", "=", "!"]);
+const DELIMITER_ROW_RE = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
 
 /** Markdown that the editor reads back as exactly these characters. */
 function escapeLiteral(text: string, lineStart: boolean): string {
   let result = "";
   let atLineStart = lineStart;
+  // Escape the first `-` of a line that could be a table delimiter row.
+  const lineAt = (start: number) => { const end = text.indexOf("\n", start); return text.slice(start, end < 0 ? undefined : end); };
+  const delimiterLike = (line: string) => line.includes("|") && DELIMITER_ROW_RE.test(line);
+  let breakDelimiter = lineStart && delimiterLike(lineAt(0));
   for (let i = 0; i < text.length; i += 1) {
     const char = text[i]!;
     if (char === "\n") {
       result += char;
       atLineStart = true;
+      breakDelimiter = delimiterLike(lineAt(i + 1));
+      continue;
+    }
+    if (breakDelimiter && char === "-") {
+      result += "\\-";
+      breakDelimiter = false;
+      atLineStart = false;
       continue;
     }
     if (atLineStart && (char === " " || char === "\t")) {

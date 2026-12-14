@@ -90,7 +90,11 @@ export interface MentionOption {
 
 interface MarkdownEditorProps {
   value: string;
-  onChange: (value: string) => void;
+  /**
+   * `raw` is set when the value comes from the plain-text fallback, where the
+   * person edits the source directly: it is not the rich editor's export.
+   */
+  onChange: (value: string, source?: { raw: boolean }) => void;
   ariaLabel?: string;
   placeholder?: string;
   className?: string;
@@ -917,13 +921,13 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     }
     const textarea = fallbackTextareaRef.current;
     if (!textarea) {
-      onChange(`${value}${markdown}`);
+      onChange(`${value}${markdown}`, { raw: true });
       return;
     }
     const start = textarea.selectionStart ?? value.length;
     const end = textarea.selectionEnd ?? value.length;
     const next = `${value.slice(0, start)}${markdown}${value.slice(end)}`;
-    onChange(next);
+    onChange(next, { raw: true });
     requestAnimationFrame(() => {
       textarea.focus();
       const cursor = start + markdown.length;
@@ -1444,7 +1448,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
           readOnly={readOnly}
           onChange={(event) => {
             if (readOnly) return;
-            onChange(event.target.value);
+            onChange(event.target.value, { raw: true });
             autoSizeFallbackTextarea(event.target);
           }}
           onBlur={() => onBlur?.()}
@@ -1476,7 +1480,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             );
             if (!next) return;
             event.preventDefault();
-            onChange(next.value);
+            onChange(next.value, { raw: true });
             requestAnimationFrame(() => {
               if (fallbackTextareaRef.current) {
                 fallbackTextareaRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);

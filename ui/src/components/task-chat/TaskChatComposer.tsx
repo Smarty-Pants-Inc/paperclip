@@ -527,6 +527,18 @@ export function TaskChatComposer({
   const editorRef = useRef<MarkdownEditorRef>(null);
   const bodyRef = useRef(body);
   bodyRef.current = body;
+  // A message is the agent's prompt and is sent as the characters the person
+  // entered. The composer holds one form at a time: the rich editor's Markdown
+  // ("editor", which shows typed characters with escapes such as `2\*\*8`) or
+  // text entered directly in the plain-text fallback ("literal"). A saved
+  // message comes back into the composer only through `literalToEditorForm`,
+  // and leaves it only through `toSentText`, so nothing is decoded twice.
+  // A new task's description keeps the description fields' stored form.
+  const bodyFormRef = useRef<"editor" | "literal">("editor");
+  // A queued message opened for editing: the form it was loaded as, and its bytes.
+  const queuedOriginalRef = useRef<{ editorForm: string; literal: string } | null>(null);
+  const literalToEditorForm = (text: string) => creation ? text : escapeLiteralTextForEditor(text);
+  const toSentText = (text: string) => creation || bodyFormRef.current === "literal" ? text : unescapeLiteralText(text);
   // Only the account that made a request may replay it.
   const draftOwner = useDraftOwner();
   const isCurrentAccount = useCurrentAccountGuard();
@@ -578,15 +590,19 @@ export function TaskChatComposer({
     focus: () => editorRef.current?.focus(),
     restoreStoppedMessages: (comments, orderedIds) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
-      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
+      // A stopped message comes back from the server as sent; the draft holds editor form.
+      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current,
+        comments.map(comment => ({ ...comment, body: literalToEditorForm(comment.body) })), orderedIds);
       if (!restored) return [];
       bodyRef.current = restored.body;
       setBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;
     },
-    restoreDraft: (submittedBody: string) => {
-      if (!submittedBody) return;
+    restoreDraft: (sentBody: string) => {
+      if (!sentBody) return;
+      // A queued message comes back from the server as sent; the draft holds editor form.
+      const submittedBody = literalToEditorForm(sentBody);
       const next = bodyRef.current.includes(submittedBody) ? bodyRef.current : bodyRef.current ? `${bodyRef.current}\n\n${submittedBody}` : submittedBody;
       changeBody(next);
       // Written at once (not after the debounce), and kept past the tab, before the caller deletes the message.
@@ -635,9 +651,9 @@ export function TaskChatComposer({
         clearTimeout(draftTimer.current);
         draftTimer.current = null;
       }
-      // The saved message holds the characters the person entered; load them as
-      // text, so saving it again gives back the same bytes.
-      const editable = creation ? nextEdit.body : escapeLiteralTextForEditor(nextEdit.body);
+      const editable = literalToEditorForm(nextEdit.body);
+      queuedOriginalRef.current = { editorForm: editable, literal: nextEdit.body };
+      bodyFormRef.current = "editor";
       bodyRef.current = editable;
       setBody(editable);
       setAttachments([]);
@@ -1189,10 +1205,11 @@ export function TaskChatComposer({
     const editorBody = queuedEdit
       ? submittedBody
       : [trimmed, refLines].filter(Boolean).join("\n\n");
-    // The editor's text is Markdown that shows typed characters literally
-    // (`2\*\*8`). A message is the agent's prompt, so it is sent as the
-    // characters the person entered (`2**8`). The draft keeps the editor form.
-    const fullBody = creation ? editorBody : unescapeLiteralText(editorBody);
+    // A queued message saved without a change keeps its original bytes.
+    const queuedOriginal = queuedEdit ? queuedOriginalRef.current : null;
+    const fullBody = queuedOriginal && submittedBody === queuedOriginal.editorForm
+      ? queuedOriginal.literal
+      : toSentText(editorBody);
     const hasReassignment =
       showAssignee && assigneeValue !== currentAssigneeValue;
     const reassignment = hasReassignment
@@ -1545,9 +1562,10 @@ export function TaskChatComposer({
         // A message is the agent's prompt: a pasted command keeps its newlines.
         // A new task's description keeps the description fields' stored form.
         plainTextPasteLineBreaks={!creation}
-        onChange={(value) => {
+        onChange={(value, source) => {
           if (!value && bodyRef.current && draftKey && !queuedEdit && !submittingRef.current && !uncertainSubmission)
             discardStoppedCommentDrafts(draftKey);
+          bodyFormRef.current = source?.raw ? "literal" : "editor";
           changeBody(value);
         }}
         placeholder={

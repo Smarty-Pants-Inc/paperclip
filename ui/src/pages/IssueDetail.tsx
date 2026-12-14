@@ -6136,6 +6136,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       assertCurrentAccount();
       return issuesApi.update(issueId!, {
         comment: body,
+        // The composer's exact text: the route keeps a literal `\n` in it (the flag is not stored).
+        literalComment: true,
         commentClientRequestId: clientRequestId,
         ...(attachmentIds?.length ? { attachmentIds } : {}),
         ...(reassignment ? {

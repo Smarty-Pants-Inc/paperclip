@@ -15626,7 +15626,7 @@ export function issueRoutes(
       }
       next();
     },
-    validateIssueMutationBody(updateIssueRouteSchema),
+    (req, res, next) => validateIssueMutationBody(req.body?.literalComment === true ? updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() }) : updateIssueRouteSchema)(req, res, next),
     async (req, res) => {
       // Snapshot-guarded writes are policy-only. Do not admit task-control
       // actions that can stop execution before the service takes its row lock.
