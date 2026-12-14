@@ -310,8 +310,9 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                 async () => {
                   await timing.measure(
                     "runner.ingress.wait_for_process",
-                    () => input.processStarted!.then(() => { if (released) throw new Error("runner_ingress_unavailable"); }),
+                    () => input.processStarted!,
                   );
+                  if (released) throw new Error("runner_ingress_unavailable"); // released while waiting: never dial
                   outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: transport.ingress,
