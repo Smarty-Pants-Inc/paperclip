@@ -5,8 +5,8 @@
     "github-actions:45592683902@57638686dc"
   ],
   "coverage": {
-    "measured": 26,
-    "inventory": 26
+    "measured": 25,
+    "inventory": 25
   },
   "durations": {
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 62795,
