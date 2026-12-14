@@ -607,6 +607,42 @@ describe("Stop-held question answers", () => {
     expect(resume?.runId).not.toBe(runId);
   });
 
+  it("an answer deferred behind an unrelated queued run is not delivered to it, and a Stop holds it", async () => {
+    const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
+    const companyId = id(), issueId = id(), agentId = id(), userId = id(), queuedRunId = id();
+    const earlier = new Date(Date.now() - 30_000);
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+    await db.insert(companies).values({ id: companyId, name: "Queued behind", issuePrefix: "QBEHIND", defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "idle", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
+    const [asking] = await db.insert(runs).values({ companyId, agentId, issueId, status: "succeeded", createdAt: earlier, finishedAt: earlier,
+      contextSnapshot: { issueId } }).returning();
+    const cards = issueThreadInteractionService(db);
+    const card = await cards.create({ id: issueId, companyId }, { kind: "ask_user_questions", continuationPolicy: "wake_assignee",
+      sourceRunId: asking.id, payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", required: true,
+        options: [{ id: "custom", label: "Write an answer", freeText: true }] }] } } as never, { agentId, runId: asking.id });
+    // Another run of the task is already queued, holding the task, when the person answers.
+    const [other] = await db.insert(wakes).values({ companyId, agentId, source: "issue", reason: "issue_commented", status: "queued",
+      requestedByActorType: "user", requestedByActorId: userId, payload: { issueId } }).returning();
+    const [queued] = await db.insert(runs).values({ companyId, agentId, issueId, id: queuedRunId, status: "queued", wakeupRequestId: other.id,
+      responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
+    await db.update(wakes).set({ runId: queuedRunId }).where(eq(wakes.id, other.id));
+    await db.update(issues).set({ executionRunId: queuedRunId, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+    await cards.answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id,
+      { answers: [{ questionId: "q", optionIds: [], otherText: "OCOTILLO" }] } as never, { userId });
+    await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(card.id);
+    const delivery = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id)))[0];
+    const [answerWake] = await db.select().from(wakes).where(eq(wakes.idempotencyKey, `question-response:${card.id}`));
+    // Its wake waits behind the queued run, bound to none: nothing has delivered it.
+    if (!answerWake.runId) expect(await delivery()).toMatchObject({ status: "fallback_queued" });
+    expect((await delivery()).status).not.toBe("delivered");
+    // The person stops that queued run before it starts: the answer is held for their next message.
+    await returnWakeComments(db, queued, { pressedAt: new Date().toISOString(), userId });
+    await heartbeatService(db).cancelRun(queuedRunId, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
+    expect((await delivery()).status).toBe("held");
+  });
+
   it("13: a fresh handoff does not disclose an unadopted answer", async () => {
     const f = await stopped("MAPLE");
     const packet = await buildNativeSessionHandoff({ db, ...f, before: new Date(Date.now() + 1_000) });

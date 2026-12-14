@@ -1668,8 +1668,9 @@ export function questionResponseDeliveryService(
       const eligibleQueuedSuccessor = externalChatBoundary
         ? null
         : queuedSuccessor;
-      const targetRun =
-        wakeRun ?? durableWake?.run ?? eligibleQueuedSuccessor ?? null;
+      // Only the run the answer's wake is actually bound to receives it. A wake deferred behind another
+      // queued run is owed by its own wake, not delivered to that run.
+      const targetRun = wakeRun ?? durableWake?.run ?? null;
       const coalesced = Boolean(
         eligibleQueuedSuccessor && targetRun?.id === eligibleQueuedSuccessor.id,
       );
@@ -1700,7 +1701,7 @@ export function questionResponseDeliveryService(
           const eligibleQueuedSuccessor = externalChatBoundary
             ? null
             : queuedSuccessor;
-          const targetRun = durableWake.run ?? eligibleQueuedSuccessor ?? null;
+          const targetRun = durableWake.run ?? null;
           const coalesced = Boolean(
             eligibleQueuedSuccessor &&
             targetRun?.id === eligibleQueuedSuccessor.id,
