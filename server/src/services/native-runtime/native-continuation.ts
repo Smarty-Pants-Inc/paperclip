@@ -91,6 +91,8 @@ export function buildNativeContinuationPrompt(input: {
     ...(wake.childIssueSummaries.length ? { childResults: wake.childIssueSummaries } : {}),
     ...(wake.childIssueSummaryTruncated ? { childResultsTruncated: true } : {}),
     ...(wake.unresolvedBlockerIssueIds.length ? { unresolvedBlockerIssueIds: wake.unresolvedBlockerIssueIds } : {}),
+    // The same reply-only scope the full wake prompt gives a dependency-blocked wake.
+    ...(wake.dependencyBlockedInteraction ? { executionScope: "dependency-blocked interaction: respond or triage the human comment; do not treat blocker-dependent deliverable work as unblocked" } : {}),
     // Server-rendered "App context (untrusted)" from the task's MCP Apps widgets:
     // a resumed turn sees the current selection as well as the new comment.
     ...(typeof rawWake.mcpAppContext === "string" && rawWake.mcpAppContext.trim() ? { appContext: rawWake.mcpAppContext.trim() } : {}),
