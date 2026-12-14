@@ -15649,9 +15649,16 @@ export function issueRoutes(
       next();
     },
     (req, res, next) => {
-      // Validation drops this flag: the comment is a person's text from the plain chat composer.
-      res.locals.plainComment = req.body?.commentBodyFormat === "plain";
-      return (req.body?.literalComment === true ? validateIssueMutationBody(updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() })) : validateIssueMutationBody(updateIssueRouteSchema))(req, res, next);
+      // commentBodyFormat "plain": the comment is a person's text from the plain
+      // chat composer. Any other value is refused here, before any change; the
+      // flag leaves the body after validation and is kept for the comment write.
+      const schema = (req.body?.literalComment === true ? updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() }) : updateIssueRouteSchema)
+        .extend({ commentBodyFormat: z.literal("plain").optional() });
+      return validateIssueMutationBody(schema)(req, res, () => {
+        res.locals.plainComment = req.body.commentBodyFormat === "plain";
+        delete req.body.commentBodyFormat;
+        next();
+      });
     },
     async (req, res) => {
       // Snapshot-guarded writes are policy-only. Do not admit task-control
@@ -21684,7 +21691,7 @@ export function issueRoutes(
             req.body.authorType ??
             (actor.actorType === "agent" ? "agent" : "user"),
           // A person's text from the plain chat composer is shown exactly, as sent.
-          bodyFormat: actor.actorType === "user" && req.body.bodyFormat === "plain" ? "plain" as const : null,
+          ...(actor.actorType === "user" && req.body.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
           attachmentIds: req.body.attachmentIds,
@@ -21812,7 +21819,7 @@ export function issueRoutes(
             req.body.authorType ??
             (actor.actorType === "agent" ? "agent" : "user"),
           // A person's text from the plain chat composer is shown exactly, as sent.
-          bodyFormat: actor.actorType === "user" && req.body.bodyFormat === "plain" ? "plain" as const : null,
+          ...(actor.actorType === "user" && req.body.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
           attachmentIds: req.body.attachmentIds,

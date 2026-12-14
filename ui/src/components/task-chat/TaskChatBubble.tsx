@@ -44,6 +44,7 @@ import {
   formatFileSize,
   hydrateAttachmentRefs,
   isImageAttachment,
+  splitPlainMessage,
   stripStandaloneImageEmbeds,
   type AttachmentRef,
 } from "./task-chat-attachments";
@@ -312,12 +313,14 @@ function TaskChatBubbleContent({
   );
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
-  // A plain message shows its text as typed: a link line stays in the body.
-  const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } = item.bodyFormat === "plain"
-    ? { refs: [], text: item.text }
+  // A plain message is drawn from its stored text untouched; only the file
+  // lines the composer wrote after it show as files instead.
+  const plainParts = item.bodyFormat === "plain" ? splitPlainMessage(item.text) : null;
+  const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } = plainParts
+    ? { refs: plainParts.files, text: plainParts.text }
     : extractAttachmentRefs(item.text);
-  const embeddedImageRefs = extractImageRefs(bodyWithoutAttachmentLinks);
-  const bodyText = stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
+  const embeddedImageRefs = plainParts ? plainParts.images : extractImageRefs(bodyWithoutAttachmentLinks);
+  const bodyText = plainParts ? plainParts.text : stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(
     embeddedImageRefs,

@@ -11,9 +11,11 @@ import { MentionChipLink } from "./MarkdownBody";
  * drawn as the plain-text composer draws them (both read the text with
  * `plainTextLines`).
  */
-export function PlainMessageBody({ children: text, className, onImageClick }: {
+export function PlainMessageBody({ children: text, className, imageClassName, onImageClick }: {
   children: string;
   className?: string;
+  /** Size of a drawn image (a compact preview draws thumbnails). */
+  imageClassName?: string;
   onImageClick?: (src: string, image: HTMLImageElement) => void;
 }) {
   return (
@@ -40,7 +42,7 @@ export function PlainMessageBody({ children: text, className, onImageClick }: {
                   src={src}
                   alt={segment.alt}
                   title={segment.title}
-                  className={cn("inline-block max-w-full align-bottom", onImageClick && "cursor-pointer")}
+                  className={cn("inline-block max-w-full align-bottom", imageClassName, onImageClick && "cursor-pointer")}
                   role={onImageClick ? "button" : undefined}
                   tabIndex={onImageClick ? 0 : undefined}
                   aria-label={onImageClick ? `Open image: ${segment.alt || "Untitled image"}` : undefined}
