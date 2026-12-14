@@ -275,7 +275,8 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     // An answer that rode a returned message comes back with it: held for the message's next admission.
     const handedBackAt = paused ? asRecord(current.resultJson?.pauseTurnStop)?.requestedAt : stop?.requestedAt;
     if (typeof handedBackAt === "string" && ids.length) {
-      await answerCustody.hold(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id }, handedBackAt, ids);
+      await answerCustody.hold(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id }, handedBackAt, ids,
+        paused ? { pause: true } : {});
     }
     const pausedWait = deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
       { status: "paused", reason: "paused" });

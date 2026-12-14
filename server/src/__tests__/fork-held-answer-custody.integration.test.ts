@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   agents, agentWakeupRequests as wakes, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs,
   issueComments, issueQuestionResponseDeliveries as deliveries, issues, issueThreadInteractions, nativeRunFinalizations, type Db,
@@ -35,6 +35,8 @@ beforeAll(async () => {
   db = createDb(database.connectionString);
 }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 afterAll(async () => {
+  // A Resume starts the runs it admits; let them settle before the database closes.
+  await heartbeatService(db).drainActiveRunExecutions().catch(() => undefined);
   await db?.$client.end({ timeout: 5 });
   await database?.cleanup();
 });
@@ -103,6 +105,16 @@ async function stopped(word: string, options: { chat?: boolean; unsteered?: bool
   const delivery = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, interactionId)))[0];
   const reassign = (to: string | null) => issueService(db).update(issueId, { assigneeAgentId: to, assigneeUserId: to ? null : userId, actorUserId: userId });
   return { ...scope, agentId, userId, interactionId, send, start, queue, delivery, worker, reassign, removeAgent };
+}
+
+/** The lifted Pause's Resume of the messages the Pause saved: no new message, the real resume pass. Returns the run
+ * the Resume admitted for the saved wake, and the answers that run's admission took. */
+async function resumed(companyId: string, wakeKey: string) {
+  await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId });
+  const [saved] = await db.select().from(wakes).where(and(eq(wakes.companyId, companyId), eq(wakes.idempotencyKey, wakeKey)));
+  const [run] = saved?.runId ? await db.select().from(runs).where(eq(runs.id, saved.runId)) : [];
+  const [admission] = run ? await db.select().from(wakes).where(eq(wakes.id, run.wakeupRequestId!)) : [];
+  return run ? { runId: run.id, wake: admission, answers: (run.contextSnapshot?.stopHeldAnswerIds ?? []) as string[] } : null;
 }
 
 describe("Stop-held question answers", () => {
@@ -533,8 +545,12 @@ describe("Stop-held question answers", () => {
     if (completedFirst) await handBack();
     // The answer was not read: it waits with the message for the Resume, and is never counted as delivered.
     expect((await f.delivery()).status).toBe("held");
+    // The interrupted turn ends; the Resume (no new message) sends the message the Pause saved, with its answer.
     await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, runId));
-    expect((await f.start((await f.send()).id))?.split(word)).toHaveLength(2);
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    const resume = await resumed(companyId, `pause-returned:${runId}:${message.id}`);
+    expect(resume?.answers).toEqual([f.interactionId]);
+    expect(resume?.wake).toMatchObject({ requestedByActorType: "user", requestedByActorId: userId });
   });
 
   it("13: a fresh handoff does not disclose an unadopted answer", async () => {

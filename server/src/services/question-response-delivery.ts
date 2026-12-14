@@ -493,11 +493,12 @@ const notAcceptedBy = (target: Target) => sql`not exists (select 1 from ${heartb
 
 /** A late clear_queue may name a cancelled wake, or no wake (request.resolve).
  * A replay of that notice cannot revoke a newer authorization. */
-async function hold(tx: Store, target: Target, pressedAt: string, returned?: string[]) {
+async function hold(tx: Store, target: Target, pressedAt: string, returned?: string[], options: { pause?: true } = {}) {
   const at = new Date(pressedAt);
   const [task] = await tx.select({ agentId: issues.assigneeAgentId }).from(issues)
     .where(and(eq(issues.companyId, target.companyId), eq(issues.id, target.issueId)));
   if (!task) return;
+  if (options.pause && returned?.length) return pauseHandBack(tx, target, returned, task.agentId);
   // clear_queue names the carrier comment, not the answers appended to it.
   // The hand-back is explicit evidence the message went unread, even after the turn's end counted it read.
   if (returned?.length) for (const row of await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null,
@@ -529,6 +530,16 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
       attemptCount: nextGeneration, updatedAt: new Date() }).where(eq(delivery.id, row.id)).returning();
     await project(tx, held, task.agentId);
   }
+}
+
+/** A Pause is not a Stop: what it hands back keeps the authority it had. An answer that rode the person's message
+ * stays held under its original hold, so the Resume of that same message carries it. */
+async function pauseHandBack(tx: Store, target: Target, returned: string[], agentId: string | null) {
+  for (const row of await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null,
+    authorizingReceiptId: null, acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date() })
+    .where(and(scoped(target), sql`${delivery.heldAt} is not null`, inArray(delivery.status, ["reserved", "delivered"]),
+      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)))
+    .returning()) await project(tx, row, agentId);
 }
 
 async function reproject(tx: Store, scope: Scope, agentId: string | null) {
