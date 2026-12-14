@@ -85,12 +85,10 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
         eq(chatActions.kind, "github_response_comment"), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
       expect(open).toHaveLength(statusCase === "paused" ? 0 : 1);
     });
-    // tracker #25128: a person stops a check-only review, then resumes it. The
-    // later run's verdict must replace the request's "stopped" notice in the
-    // same comment, whether the request's own comment or the person's task
-    // message woke it.
-    it.each((["request_comment", "task_message"] as const).flatMap(wake => (["maintenance", "worker"] as const).map(sweep => ({ wake, sweep }))))(
-      "replaces a stopped notice once a resumed check-only review publishes its check: $wake ($sweep)", async ({ wake, sweep }) => {
+    const handled = "This request has been handled. See the Paperclip Review check for the result.";
+    /** A check-only review of request 41801 whose first run has an identity,
+     * and a later run of the task that a message woke, with that identity's lineage. */
+    async function checkOnlyReview() {
       const f = await publicationRetryFixture();
       const config = await f.management.configuration(f.endpoint.id, "owner-user");
       await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: config.revision, configuration: {
@@ -103,30 +101,41 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       await initializeRunIdentity(db, { companyId: f.companyId, runId: f.run.id, responsibleUserId: "owner-user",
         issueId, messageIds: [request.commentId!], cause: "dispatch" });
       const [commentId] = [...f.responseComments.keys()];
+      const laterRun = async (wakeCommentId: string) => {
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+          status: "running", runtimeMode: "native", contextSnapshot: { issueId, wakeReason: "issue_commented",
+            wakeCommentId, wakeCommentIds: [wakeCommentId] } }).returning();
+        await initializeRunIdentity(db, { companyId: f.companyId, runId: run.id, responsibleUserId: "owner-user",
+          issueId, messageIds: [wakeCommentId], parentContextId: issue.continuationIdentityContextId, cause: "issue_commented" });
+        return run;
+      };
+      const finish = (runId: string, status: "succeeded" | "failed") => db.update(heartbeatRuns).set({ status,
+        nativePhase: "committed", resultJson: { presentationDecision: { schema: "paperclip.run_presentation_decision.v1",
+          chosenSource: "none", commentAction: "none" } } }).where(eq(heartbeatRuns.id, runId));
+      const taskMessage = async (body: string) => (await issueService(db).addComment(issueId, body, { userId: "owner-user" })).id;
+      return { f, issueId, request: request.commentId!, commentId, laterRun, finish, taskMessage,
+        responses: githubResponseCommentService(db, f.providerFetch) };
+    }
+    // A person stops a check-only review, then resumes it. The later run's
+    // verdict must replace the request's "stopped" notice in the same comment,
+    // whether the request's own comment or the person's task message woke it.
+    it.each((["request_comment", "task_message"] as const).flatMap(wake => (["maintenance", "worker"] as const).map(sweep => ({ wake, sweep }))))(
+      "replaces a stopped notice once a resumed check-only review publishes its check: $wake ($sweep)", async ({ wake, sweep }) => {
+      const { f, request, commentId, laterRun, finish, taskMessage, responses } = await checkOnlyReview();
       // The person's Stop cancels the first run and withdraws the request's
       // task message, and the request settles as stopped.
       await db.update(heartbeatRuns).set({ status: "cancelled", updatedAt: new Date(Date.now() - 60_000) })
         .where(eq(heartbeatRuns.id, f.run.id));
-      await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, request.commentId!));
-      const responses = githubResponseCommentService(db, f.providerFetch);
+      await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, request));
       await responses.processPending();
       expect(f.responseComments.get(commentId)?.body).toContain("This turn stopped before completing");
-      const wakeCommentId = wake === "request_comment" ? request.commentId!
-        : (await issueService(db).addComment(issueId, "Please continue the review.", { userId: "owner-user" })).id;
-      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      const [resumed] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
-        status: "running", runtimeMode: "native", contextSnapshot: { issueId, wakeReason: "issue_commented",
-          wakeCommentId, wakeCommentIds: [wakeCommentId] } }).returning();
-      await initializeRunIdentity(db, { companyId: f.companyId, runId: resumed.id, responsibleUserId: "owner-user",
-        issueId, messageIds: [wakeCommentId], parentContextId: issue.continuationIdentityContextId, cause: "issue_commented" });
+      const resumed = await laterRun(wake === "request_comment" ? request : await taskMessage("Please continue the review."));
       const session = { ...f.session, runId: resumed.id };
       await f.service.execute(session, "begin_review", { reviewedCommit: f.head });
       await f.service.execute(session, "submit_review", { ...f.assessment, score: 5 }, "resumed-review");
       expect(f.checks).toHaveLength(1);
-      await db.update(heartbeatRuns).set({ status: "succeeded", nativePhase: "committed", resultJson: {
-        presentationDecision: { schema: "paperclip.run_presentation_decision.v1", chosenSource: "none", commentAction: "none" } } })
-        .where(eq(heartbeatRuns.id, resumed.id));
-      const handled = "This request has been handled. See the Paperclip Review check for the result.";
+      await finish(resumed.id, "succeeded");
       if (sweep === "maintenance") {
         for (let pass = 0; pass < 3; pass++) await responses.processPending();
       } else {
@@ -144,6 +153,22 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       expect(f.responseComments.get(commentId)?.body).toContain(handled);
       expect(f.responseComments.size).toBe(1);
       await responses.processPending();
+      expect(f.responseWrites).toHaveLength(writes);
+    });
+    it("keeps a check-only review's handled notice when a later task question fails before publishing", async () => {
+      const { f, commentId, laterRun, finish, taskMessage, responses } = await checkOnlyReview();
+      await f.service.execute(f.session, "submit_review", f.assessment, "first-review");
+      await finish(f.run.id, "succeeded");
+      await db.update(heartbeatRuns).set({ updatedAt: new Date(Date.now() - 60_000) }).where(eq(heartbeatRuns.id, f.run.id));
+      await responses.processPending();
+      expect(f.responseComments.get(commentId)?.body).toContain(handled);
+      const writes = f.responseWrites.length;
+      // The same person asks the task an unrelated question. That run inherits
+      // the review's identity, publishes nothing for the request, and fails.
+      const question = await laterRun(await taskMessage("What else is in this repository?"));
+      await finish(question.id, "failed");
+      for (let pass = 0; pass < 3; pass++) await responses.processPending();
+      expect(f.responseComments.get(commentId)?.body).toContain(handled);
       expect(f.responseWrites).toHaveLength(writes);
     });
     it("settles an older request's status without replacing a newer main GitHub PR placeholder", async () => {
