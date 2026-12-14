@@ -3,6 +3,7 @@ import { access, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { redactSensitiveText } from "../../redaction.js";
 import type { AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
+import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { nativeRunFailureCheck, type NativeRunTrace } from "./native-run-trace.js";
 import { ANTIGRAVITY_DISTRIBUTION_PINS, COPILOT_CLOSURE_SHA256, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 
@@ -35,6 +36,21 @@ export async function installedNativePiDriverAvailable(): Promise<boolean> {
   }
   await access(join(root, "dist/cli/pi-rpc-command.sh"), constants.R_OK | constants.X_OK);
   return true;
+}
+
+export async function readPinnedPiChatModels(provider: "openai" | "anthropic", environmentId: string) {
+  if (!environmentId) return null;
+  try {
+    const root = providerPackPathForEnvironment(environmentId);
+    if (!root || !isAbsolute(root) || root === "/opt/paperclip-runner/provider-pack") return null;
+    const { resolveRemoteProviderPackSource } = await import("./native-session-executor.js");
+    const models = resolveRemoteProviderPackSource(root, "pi_rpc").manifest.payload.pi_rpc?.chatModels?.[provider];
+    if (!models || typeof models !== "object" || Array.isArray(models)) return null;
+    const rows = Object.entries(models);
+    if (!rows.length || rows.some(([id, levels]) => !id || !Array.isArray(levels) || !levels.length
+      || levels.some(level => typeof level !== "string" || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level)))) return null;
+    return new Map(rows);
+  } catch { return null; }
 }
 
 /** Qualified ACPX releases carry their Linux image manifest and daemon. */
@@ -184,8 +200,7 @@ type VerificationCommandResult = {
 export const BOAT_COMMAND_UNCONFIRMED = /^Boat command result_unconfirmed, evidence=(ran|not_recorded|unknown) \(possibly ran\)\.(?: Boat box archived\.)?$/;
 
 /** The Boat add-on's evidence when it could not confirm a command's result
- * (paperclip-integration packages/boat/src/command-outcome.ts
- * commandPossiblyRanError), or null for any other failure. The plug-in RPC
+ * (its closed "possibly ran" message), or null for any other failure. The plug-in RPC
  * carries only the message of an environmentExecute error (worker-rpc-host.ts
  * sends no error data for it), so the add-on's closed message is read here.
  * not_recorded: Boat's own command history after the timeout does not hold

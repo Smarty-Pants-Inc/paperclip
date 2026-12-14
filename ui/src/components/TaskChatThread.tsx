@@ -3717,6 +3717,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
       let combinedBoardFinalId: string | undefined;
       let combinedBoardCommentAnchor: string | undefined;
+      const keepsCommentAnchor = (id: string) => {
+        const comment = commentsById.get(id);
+        return Boolean(comment && messageItemsById.has(id) && (comment.clientId ?? comment.id) === comment.id);
+      };
       const settledSegmentFinalResponse = (
         segmentIndex: number,
         parsed: readonly TaskChatItem[],
@@ -3900,7 +3904,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           savedFinalIsStopMarker,
           nativeStopMarkerId,
           savedStopMarkerId: continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
-          finalCommentAnchorId: combinedBoardCommentAnchor,
+          // A saved reply drawn here leaves the standalone thread (responseIds
+          // below), and with it its comment permalink; the turn keeps the
+          // anchor unless a row under a different client key still has it.
+          finalCommentAnchorId: combinedBoardCommentAnchor ??
+            (savedFinal && keepsCommentAnchor(finalResponse.id) ? finalResponse.id : undefined),
+          savedResponseAnchorIds: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? [])
+            .filter(keepsCommentAnchor),
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
@@ -4698,8 +4708,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     state={taskChatLineState({
       status: statusLineFreshTurn ? "queued" : statusLineRun.status,
       execution: liveExecution,
+      // A steered message is already in this reply; the agent reads it after its current step.
       activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
-        statusLineInputAt > toMs(statusLineRun.createdAt) ? "Message on its way" : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
+        statusLineInputAt > toMs(statusLineRun.createdAt)
+        ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply"
+          : statusLineFollowup?.deliveryPreview === "steer" ? "Sending into this reply…" : "Message on its way"
+        : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
         ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
       items: statusLineItems,
       stopping: stoppingReply,
@@ -6028,6 +6042,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       {!composerPause ? (
                         <TaskChatQueuedMessages
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
+                          joinsLiveReply={conversationMode && !queuedMessageAutoSteerDelayMs && liveRun?.status === "running" &&
+                            queuedMessageQueue?.targetRunId === liveRun.id}
                           stopPending={stopPending || stoppingReply}
                           conversationMode={conversationMode}
                           heldRequest={heldRequestVisible}
@@ -6100,7 +6116,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onAdd={handleThreadAdd}
                           modelRetryControl={props.modelRetryControl}
                           deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
-                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog } : undefined}
+                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog,
+                              // With no queue yet the server has nothing to probe and says temporarily_unavailable,
+                              // but it steers a plain Send into this live reply by default (no countdown).
+                              steersByDefault: !queuedMessageAutoSteerDelayMs && (props.chatSteeringDisposition === "available" ||
+                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)) } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
