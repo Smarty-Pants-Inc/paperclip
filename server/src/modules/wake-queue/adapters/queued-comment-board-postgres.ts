@@ -372,11 +372,13 @@ export async function findAutomaticSteeringHead(
     // A message saved at a Pause, or in a chat any message already saved when this run was created, is not
     // steered into it: after a Resume that run answers the message the Pause stopped, and one reply would
     // count for both. The creation times hold where a later write or recovery drops the Pause's marks.
-    // The message runs on its own after this run; while a person's wake will (the release drain takes
-    // every deferred wake but parked input), nothing behind it is steered either.
-    if (pauseSaved(wake) || (issue.conversationAgentId && ordered.some(comment =>
+    // The message runs on its own after this run (the release drain takes it), and while a person's wake
+    // will, nothing behind it is steered either. Unmarked parked input left out of this run's opening has
+    // no such route (the drain skips it), so it keeps its steer; parked input never holds the queue.
+    const parked = wake.payload?.preDispatchInputOnly === true;
+    if (pauseSaved(wake) || (!parked && issue.conversationAgentId && ordered.some(comment =>
       isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? "") && comment.createdAt < activeRun.createdAt))) {
-      if (wake.requestedByActorType === "user" && wake.payload?.preDispatchInputOnly !== true) return null;
+      if (wake.requestedByActorType === "user" && !parked) return null;
       continue;
     }
     if (!isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) continue;
