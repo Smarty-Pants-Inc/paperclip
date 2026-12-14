@@ -467,6 +467,11 @@ const scoped = (scope: Scope) => and(eq(delivery.companyId, scope.companyId), eq
 const cardScope = and(eq(delivery.companyId, issueThreadInteractions.companyId), eq(delivery.issueId, issueThreadInteractions.issueId),
   eq(delivery.interactionId, issueThreadInteractions.id));
 export const heldAndNotSettled = sql<boolean>`exists (select 1 from ${delivery} where ${cardScope} and ${owed})`;
+/** The same test for an answer's wake (its key is the delivery's correlation id): while the answer is held and not
+ * settled, that wake is the answer's saved hold. Only this custody closes it, never a run that once started from it. */
+export const wakeHoldsUnsettledAnswer = sql<boolean>`exists (select 1 from ${delivery}
+  where ${delivery.correlationId} = ${agentWakeupRequests.idempotencyKey} and ${delivery.companyId} = ${agentWakeupRequests.companyId}
+  and ${delivery.issueId}::text = ${agentWakeupRequests.payload}->>'issueId' and ${owed})`;
 const nextGeneration = sql`${delivery.attemptCount} + 1`;
 const projection = (row: DeliveryRow) => and(eq(agentWakeupRequests.companyId, row.companyId),
   eq(agentWakeupRequests.idempotencyKey, `question-response:${row.interactionId}`),
