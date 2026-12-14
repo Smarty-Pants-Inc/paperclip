@@ -18142,56 +18142,6 @@ export async function readRemoteRunnerProviderState(input: {
   }
 }
 
-/**
- * A sandbox provider without native file sync exposes no syncOut; its runner
- * moves files through command output (see environment-execution-target.ts).
- * Its provider state is read the same way, whole or refused: the sandbox
- * refuses a missing, symlinked or oversized file, the host refuses output past
- * the same 16 MiB bound or that is not strict base64, and a cut-off read
- * cannot parse as one JSON object. A runner that has syncOut never comes here.
- */
-const REMOTE_RUNNER_PROVIDER_STATE_COMMAND_SCRIPT =
-  'set -eu; path=$1; test -f "$path" && test ! -L "$path" || exit 3; ' +
-  `size=$(wc -c < "$path"); test "$size" -le ${REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES} || exit 4; base64 < "$path"`;
-
-async function readRemoteRunnerProviderStateByCommand(input: {
-  runner: CommandManagedRuntimeRunner;
-  stateDirectory: string;
-  execution: NativeExecutionInput;
-}): Promise<Record<string, unknown>> {
-  if (input.runner.syncOut) {
-    throw new Error("runner_remote_provider_state_unavailable: native_sync_out_available");
-  }
-  const result = await input.runner.execute({
-    command: "sh",
-    args: [
-      "-c",
-      REMOTE_RUNNER_PROVIDER_STATE_COMMAND_SCRIPT,
-      "paperclip-provider-state-read",
-      posix.join(input.stateDirectory, runnerProviderStateFilename(input.execution)),
-    ],
-    bypassSession: true,
-    timeoutMs: REMOTE_RUNNER_PROVIDER_STATE_READ_TIMEOUT_MS,
-  });
-  if (result.timedOut) throw new Error("runner_remote_provider_state_unavailable: command_read_timeout");
-  if (result.exitCode === 4) throw new Error("runner_remote_provider_state_unavailable: file_exceeds_16_mib");
-  if (result.exitCode !== 0) {
-    throw new Error(`runner_remote_provider_state_unavailable: ${result.exitCode === 3 ? "absent" : "command_read_failed"}`);
-  }
-  const encoded = result.stdout.replace(/\s+/g, "");
-  if (encoded.length > Math.ceil(REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES / 3) * 4) {
-    throw new Error("runner_remote_provider_state_unavailable: file_exceeds_16_mib");
-  }
-  if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
-    throw new Error("runner_remote_provider_state_unavailable: command_read_incomplete");
-  }
-  const bytes = Buffer.from(encoded, "base64");
-  if (bytes.length > REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES) {
-    throw new Error("runner_remote_provider_state_unavailable: file_exceeds_16_mib");
-  }
-  return record(JSON.parse(bytes.toString("utf8")));
-}
-
 const REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS = 20_000;
 export const REMOTE_RUNNER_PROCESS_POLL_MS = (() => {
   const value = Number(process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_POLL_MS);
@@ -20767,10 +20717,7 @@ async function createRunnerdBackendWithinSessionClaim(
     let providerState: Record<string, unknown>;
     let transientReadRefused = false;
     const providerBytes = warmBytes ? Buffer.from(warmBytes[1] ?? "", "base64").toString("utf8") : undefined;
-    // A runner with syncOut reads only by syncOut (no stdout fallback); a
-    // runner without it reads by command, as its provider moves every file.
-    const readProviderState = async () => providerBytes !== undefined ? record(JSON.parse(providerBytes)) : (
-      remoteCommandRunner.syncOut ? readRemoteRunnerProviderState : readRemoteRunnerProviderStateByCommand)({
+    const readProviderState = async () => providerBytes !== undefined ? record(JSON.parse(providerBytes)) : readRemoteRunnerProviderState({
       runner: remoteCommandRunner,
       stateDirectory: remoteStateDirectory,
       execution: input.execution,

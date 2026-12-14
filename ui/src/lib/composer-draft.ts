@@ -8,7 +8,7 @@
  * versioned task-keyed record; legacy text drafts remain plain strings.
  */
 
-import { BROWSER_DATA_OWNER_KEY, heldRecoveryOwner } from "./account-browser-data";
+import { BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER, heldRecoveryOwner } from "./account-browser-data";
 
 /** Debounce before a keystroke lands in browser storage. */
 export const DRAFT_DEBOUNCE_MS = 800;
@@ -23,16 +23,44 @@ function draftStorage(draftKey: string): Storage {
  * Another account's record that storage refused to park stays at its shared
  * key (`account-browser-data.ts`). Only its owner may read it; nobody else may
  * write over it (`mayWriteDraft` still sees the raw send fence).
+ *
+ * Every storage access here is guarded: when storage is denied (even reading
+ * `localStorage` throws), nothing is held and the callers' own guarded reads
+ * fall back as they did before this check.
  */
-function heldElsewhere(storage: Storage, key: string, owner = heldRecoveryOwner(storage, key)): boolean {
+function heldElsewhere(storage: Storage, key: string, owner?: string): boolean {
   try {
+    const holder = owner ?? heldRecoveryOwner(storage, key);
     const current = storage.getItem(BROWSER_DATA_OWNER_KEY);
-    return owner !== null && current !== null && owner !== current;
+    return holder !== null && current !== null && holder !== current;
   } catch { return false; }
 }
 
+/**
+ * The browser-data owner (`BROWSER_DATA_OWNER_KEY` of the draft's storage
+ * area) each draft was last read for in this tab: the editor's verified owner.
+ * A delayed save or clear (debounce, unmount, page hide) writes only while
+ * that account still owns the data. Once another tab or this one hands the
+ * browser to another account, parking has removed the first account's send
+ * fence, and its editor text must not land in the next account's shared draft.
+ * The next read binds the draft to the new owner.
+ */
+const draftReadOwners = new Map<string, string | null>();
+
+function storedDataOwner(draftKey: string): string | null {
+  try { return draftStorage(draftKey).getItem(BROWSER_DATA_OWNER_KEY); } catch { return null; }
+}
+
+/** True when this tab last read `draftKey` for an account that no longer owns this browser's data. */
+export function draftOwnerChangedSinceRead(draftKey: string): boolean {
+  const owner = draftReadOwners.get(draftKey);
+  if (owner === undefined || owner === null || owner === SIGNED_OUT_OWNER) return false;
+  return storedDataOwner(draftKey) !== owner;
+}
+
 function draftHeldElsewhere(draftKey: string): boolean {
-  const storage = draftStorage(draftKey);
+  let storage: Storage;
+  try { storage = draftStorage(draftKey); } catch { return false; }
   if (heldElsewhere(storage, draftKey) || heldElsewhere(storage, `${draftKey}:submission:v1`)) return true;
   const owner = readDraftSubmission(draftKey)?.requestOwner;
   return owner !== undefined && owner !== "detached" && heldElsewhere(storage, draftKey, owner);
@@ -159,6 +187,7 @@ export function loadDraft(draftKey: string): string {
 
 /** Distinguish an empty stored draft from unavailable browser storage. */
 export function loadDraftIfAvailable(draftKey: string): string | null {
+  draftReadOwners.set(draftKey, storedDataOwner(draftKey));
   if (draftHeldElsewhere(draftKey)) return "";
   let body: string | null = null;
   try { body = draftStorage(draftKey).getItem(draftKey); } catch { /* Try durable recovery independently. */ }
@@ -246,7 +275,7 @@ function mayWriteDraft(draftKey: string, attemptId?: string) {
 
 export function saveDraft(draftKey: string, value: string, attemptId?: string) {
   try {
-    if (!mayWriteDraft(draftKey, attemptId)) return;
+    if (draftOwnerChangedSinceRead(draftKey) || !mayWriteDraft(draftKey, attemptId)) return;
     if (value.trim()) {
       draftStorage(draftKey).setItem(draftKey, value);
       saveIncludedComments(draftKey, value);
@@ -264,7 +293,7 @@ export function saveDraft(draftKey: string, value: string, attemptId?: string) {
 
 export function clearDraft(draftKey: string, attemptId?: string) {
   try {
-    if (!mayWriteDraft(draftKey, attemptId)) return;
+    if (draftOwnerChangedSinceRead(draftKey) || !mayWriteDraft(draftKey, attemptId)) return;
     draftStorage(draftKey).removeItem(draftKey);
     draftStorage(draftKey).removeItem(`${draftKey}:attachments:v1`);
     draftStorage(draftKey).removeItem(`${draftKey}:submission:v1`);

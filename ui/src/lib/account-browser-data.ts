@@ -72,7 +72,13 @@ export const isAccountStorageKey = (key: string) =>
  * not at all, because the draft alone names no owner. A group storage refuses
  * to park stays at its own keys, marked with its owner
  * (`HELD_RECOVERY_PREFIX`), and the readers (`composer-draft.ts`) do not show
- * it to any other account.
+ * it to any other account. A parked copy is never overwritten by a different
+ * value: it may be the only whole copy, and the record at its key may be a
+ * part or an empty draft. That group is held instead.
+ *
+ * A parked group also comes back whole or not at all: only when none of its
+ * keys is in use or held for another account, and only if storage takes every
+ * member. Otherwise it stays parked, whole, until its owner's next arrival.
  */
 const PARKED_RECOVERY_PREFIX = "paperclip:browser-data-recovery:v1:";
 /** `<prefix><record key>` = the owner of a recovery record storage refused to park. */
@@ -101,6 +107,21 @@ const chatDraftOwner = (draftKey: string) => CHAT_DRAFT_OWNER.exec(draftKey)?.[1
 const UNCLAIMED = "";
 
 const parkedKey = (owner: string, key: string) => `${PARKED_RECOVERY_PREFIX}${JSON.stringify([owner, key])}`;
+
+/**
+ * The keys a parked record returns to as one: its unconfirmed send's whole
+ * group when that send is parked with it for the same owner, else its own key.
+ */
+function parkedGroupKeys(present: ReadonlySet<string>, owner: string, key: string): { id: string; keys: string[] } {
+  for (const suffix of SUBMITTED_DRAFT_SUFFIXES) {
+    if (!key.endsWith(suffix)) continue;
+    const draftKey = key.slice(0, key.length - suffix.length);
+    if (present.has(parkedKey(owner, draftKey + SUBMISSION_SUFFIX))) {
+      return { id: JSON.stringify([owner, "group", draftKey]), keys: SUBMITTED_DRAFT_SUFFIXES.map(s => draftKey + s) };
+    }
+  }
+  return { id: JSON.stringify([owner, "key", key]), keys: [key] };
+}
 
 function parkedEntry(key: string): [owner: string, key: string] | null {
   if (!key.startsWith(PARKED_RECOVERY_PREFIX)) return null;
@@ -191,12 +212,17 @@ function clearAccountKeys(name: StorageName, leaving: string | null = null, arri
     const to = accountOwner(arriving);
     const unbound = leaving === null ? UNCLAIMED : accountOwner(leaving);
     const claims = (owner: string) => to !== null && (owner === to || owner === UNCLAIMED);
-    const returning: Array<[parked: string, key: string]> = [];
+    const present = new Set(keys);
+    const returning = new Map<string, { owner: string; keys: string[]; members: Array<[parked: string, key: string]> }>();
     const parking = new Map<string, { owner: string; keys: string[]; ownOwner: boolean }>();
     for (const key of keys) {
       const parked = parkedEntry(key);
       if (parked) {
-        if (claims(parked[0])) returning.push([key, parked[1]]);
+        if (!claims(parked[0])) continue;
+        const group = parkedGroupKeys(present, parked[0], parked[1]);
+        const entry = returning.get(group.id) ?? { owner: parked[0], keys: group.keys, members: [] };
+        entry.members.push([key, parked[1]]);
+        returning.set(group.id, entry);
         continue;
       }
       const found = owners.get(key);
@@ -217,14 +243,18 @@ function clearAccountKeys(name: StorageName, leaving: string | null = null, arri
     // owner of their own go first, while there is most room.
     const ordered = [...parking.values()].sort((a, b) => Number(a.ownOwner) - Number(b.ownOwner));
     for (const { owner, keys: members } of ordered) {
-      const written: Array<[copy: string, previous: string | null]> = [];
+      const written: string[] = [];
       let parkedAll = true;
       for (const key of members) {
         const copy = parkedKey(owner, key);
         try {
           const value = storage.getItem(key);
           if (value === null) continue;
-          written.push([copy, storage.getItem(copy)]);
+          const previous = storage.getItem(copy);
+          if (previous === value) continue;
+          // A parked copy that differs is kept whole: hold this group instead.
+          if (previous !== null) throw new Error("Parked copy exists");
+          written.push(copy);
           storage.setItem(copy, value);
           if (storage.getItem(copy) !== value) throw new Error("Parked copy differs");
         } catch {
@@ -241,8 +271,8 @@ function clearAccountKeys(name: StorageName, leaving: string | null = null, arri
       }
       // Refused: undo this group's copies and mark its records with their
       // owner, so no later arrival clears, adopts or shows them.
-      for (const [copy, previous] of written.reverse()) {
-        try { if (previous === null) storage.removeItem(copy); else storage.setItem(copy, previous); } catch { /* Kept as a parked copy. */ }
+      for (const copy of written) {
+        try { storage.removeItem(copy); } catch { /* Kept as a parked copy. */ }
       }
       for (const key of members) {
         try { storage.setItem(HELD_RECOVERY_PREFIX + key, owner); } catch { /* Storage full. */ }
@@ -252,14 +282,32 @@ function clearAccountKeys(name: StorageName, leaving: string | null = null, arri
     for (const [key, owner] of held) {
       if (storage.getItem(key) === null || claims(owner)) storage.removeItem(HELD_RECOVERY_PREFIX + key);
     }
-    // After the sweep, so a record that returns cannot collide with one just cleared.
-    for (const [parked, key] of returning) {
+    // After the sweep, so a record that returns cannot collide with one just
+    // cleared. A group returns whole or stays parked whole: if any of its keys
+    // is in use or held for another account, or storage refuses any member,
+    // nothing of it is restored, so no part can join another owner's group
+    // and no reader can rebuild it from a part. It returns on this account's
+    // next arrival.
+    for (const { owner, keys: destination, members } of returning.values()) {
+      const restored: string[] = [];
       try {
-        const value = storage.getItem(parked);
-        if (value === null || storage.getItem(key) !== null) continue;
-        storage.setItem(key, value);
-        storage.removeItem(parked);
-      } catch { /* Left parked: it returns on this account's next arrival. */ }
+        if (destination.some(key => storage.getItem(key) !== null || (storage.getItem(HELD_RECOVERY_PREFIX + key) ?? owner) !== owner)) continue;
+        for (const [parked, key] of members) {
+          const value = storage.getItem(parked);
+          if (value === null) continue;
+          restored.push(key);
+          storage.setItem(key, value);
+          if (storage.getItem(key) !== value) throw new Error("Restored copy differs");
+        }
+      } catch {
+        for (const key of restored) {
+          try { storage.removeItem(key); } catch { /* The parked copy is still whole. */ }
+        }
+        continue;
+      }
+      for (const [parked] of members) {
+        try { storage.removeItem(parked); } catch { /* Storage unavailable. */ }
+      }
     }
   } catch {
     // Storage can be unavailable (private windows). Nothing was saved then.
