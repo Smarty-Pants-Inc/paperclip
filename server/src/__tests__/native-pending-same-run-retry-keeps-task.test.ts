@@ -49,8 +49,8 @@ describe("native same-run retry keeps its task (#25238)", () => {
 
   // One task whose run fails once after its result was accepted, driven
   // through the real heartbeat and the server's own recovery sweeps
-  // (index.ts execution-control work, then the heartbeat scheduler), with
-  // only the provider scripted.
+  // (issue-state recovery, index.ts execution-control work, then the
+  // heartbeat scheduler), with only the provider scripted.
   async function failAfterResultThenRetry() {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Same-run retry", issuePrefix: `S${companyId.slice(0, 6)}`,
@@ -125,6 +125,10 @@ describe("native same-run retry keeps its task (#25238)", () => {
     });
     const sweep = async () => {
       await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+      // Issue-state recovery work (heartbeat.ts registerIssueStateRecoveryWork).
+      await heartbeat.sweepStaleIssueLocks({ companyId });
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId });
+      await heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
       await reconcileAbandonedExecutionControl(db, new Date(), {});
       await settleUnrecoverableExecutions(db);
       await reconcileSafeNativeReplacements(db, new Date(), {

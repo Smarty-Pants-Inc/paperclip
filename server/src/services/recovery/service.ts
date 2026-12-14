@@ -1385,19 +1385,20 @@ export function recoveryService(
           and(
             eq(nativeRunFinalizations.companyId, companyId),
             eq(nativeRunFinalizations.issueId, issueId),
-            isNull(nativeRunFinalizations.resultId),
             agentId ? eq(heartbeatRuns.agentId, agentId) : sql`true`,
             // A person's Retry or message already replaced this stopped run;
             // the run it admitted owns the task, not this leftover state.
             sql`not (coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = 'explicit_user_continuation'
               and ${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'succeeded'))`,
+            // A restart recovery of a result-less run, or a same-run retry
+            // with or without a saved result (resume or finalization re-run).
             or(
-              inArray(nativeRunFinalizations.recoveryState, [
+              and(isNull(nativeRunFinalizations.resultId), inArray(nativeRunFinalizations.recoveryState, [
                 "awaiting_evidence",
                 "awaiting_runner_reattach",
                 "resuming_session",
                 "bootstrap_incomplete",
-              ]),
+              ])),
               eq(nativeRunFinalizations.phase, "retryable_failure"),
             ),
           ),
@@ -7409,15 +7410,15 @@ export function recoveryService(
       if (!status) return true; // missing run row → no real claim
       return TERMINAL_HEARTBEAT_RUN_STATUSES.has(status);
     };
-    // A native failure that schedules a same-run resume marks its run failed
-    // but keeps both task locks for that resume. Clearing them lets another
-    // run take the task first, and then the resume can never run. Only a
-    // closed task releases them here.
+    // A native failure that schedules a same-run retry (a resume, or the
+    // re-run of a saved result's finalization) marks its run failed but keeps
+    // both task locks for that retry. Clearing them lets another run take the
+    // task first, and then the retry can never run. Only a closed task
+    // releases them here.
     const pendingResumeLock = sql<boolean>`exists (select 1 from ${nativeRunFinalizations} pending_resume
       where pending_resume.company_id = ${issues.companyId}
         and pending_resume.run_id in (${issues.checkoutRunId}, ${issues.executionRunId})
-        and pending_resume.phase = 'retryable_failure'
-        and pending_resume.result_id is null)`;
+        and pending_resume.phase = 'retryable_failure')`;
     const lockRunLive = sql<boolean>`exists (select 1 from ${heartbeatRuns} lock_run
       where lock_run.id in (${issues.checkoutRunId}, ${issues.executionRunId})
         and lock_run.status not in (${sql.join([...TERMINAL_HEARTBEAT_RUN_STATUSES].map(status => sql`${status}`), sql`, `)}))`;
@@ -7427,7 +7428,6 @@ export function recoveryService(
       .where(and(
         inArray(nativeRunFinalizations.runId, referencedRunIds),
         eq(nativeRunFinalizations.phase, "retryable_failure"),
-        isNull(nativeRunFinalizations.resultId),
       ))).map(row => row.runId));
 
     for (const issue of candidates) {

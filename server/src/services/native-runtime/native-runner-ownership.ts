@@ -100,13 +100,14 @@ export async function nativeManualAdmissionHoldsExecution(db: Db, scope: {
   return (await nativeManualAdmissionHeldRunIds(db, scope.companyId, [scope.runId], scope.issueId)).has(scope.runId);
 }
 
-/** A failed native run that waits for its own same-run resume still owns its
+/** A failed native run that waits for its own same-run retry still owns its
  * task. This is the test the stale-lock sweep applies before it clears a lock
- * (recovery/service.ts): a finalization in retryable_failure with no result. */
+ * (recovery/service.ts): a finalization in retryable_failure, with no result
+ * (the run resumes) or with a saved one (its finalization is re-run). */
 export async function nativePendingResumeHoldsExecution(db: Db, scope: { companyId: string; runId: string }): Promise<boolean> {
   const [pending] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId),
-      eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.resultId))).limit(1);
+      eq(nativeRunFinalizations.phase, "retryable_failure"))).limit(1);
   return Boolean(pending);
 }
 
