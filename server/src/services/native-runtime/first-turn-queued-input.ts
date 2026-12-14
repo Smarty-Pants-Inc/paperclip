@@ -281,7 +281,15 @@ export async function claimFirstTurnQueuedInput(
   db: Db,
   binding: { companyId: string; runId: string; issueId: string; agentId: string },
 ): Promise<string | null> {
-  return db.transaction(async (tx) => {
+  return db.transaction(tx => claimFirstTurnQueuedInputInTransaction(tx as unknown as Db, binding));
+}
+
+/** The same seal inside the caller's transaction (the dispatch commit that reserves the turn). */
+export async function claimFirstTurnQueuedInputInTransaction(
+  tx: Db,
+  binding: { companyId: string; runId: string; issueId: string; agentId: string },
+): Promise<string | null> {
+  return (async () => {
     // Redact on this transaction's own connection: a second pool connection
     // while the seal holds its locks can wait forever on a one-connection pool.
     const redact = async (messages: QueuedMessage[]) => messages.length === 0 ? [] :
@@ -365,7 +373,7 @@ export async function claimFirstTurnQueuedInput(
       updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, run.id));
     return text;
-  });
+  })();
 }
 
 

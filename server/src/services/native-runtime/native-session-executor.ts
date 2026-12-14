@@ -338,7 +338,7 @@ import {
   NATIVE_CURRENT_WAKE_COMMENTS_UNREAD,
   resolveCurrentWakeCommentsBinding,
 } from "./current-wake-comments.js";
-import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { claimFirstTurnQueuedInputInTransaction } from "./first-turn-queued-input.js";
 import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import {
@@ -14577,7 +14577,7 @@ async function executePaperclipNativeSessionAttempt(
                 if (!reserved) return null;
                 if (isAntigravitySwarmExecution(input.execution)) return { text: null };
                 try {
-                  return { text: await claimFirstTurnQueuedInput(tx as unknown as Db, binding) };
+                  return { text: await claimFirstTurnQueuedInputInTransaction(tx as unknown as Db, binding) };
                 } catch (error) {
                   if (run && parkedInputOpeningIds(run).length) throw new ParkedOpeningNotSealedError(binding.runId, error);
                   throw error;
