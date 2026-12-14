@@ -119,6 +119,7 @@ export async function withGitHubPublicationLease<T>(
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubPublications);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubTerminalResponses, JSON.stringify(scope));
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubAcknowledgements, JSON.stringify(scope));
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubReviewWriterReturns, JSON.stringify(scope));
       await tx.delete(chatEndpointLeases).where(and(eq(chatEndpointLeases.id, claimed.id), eq(chatEndpointLeases.token, token)));
     });
   }
