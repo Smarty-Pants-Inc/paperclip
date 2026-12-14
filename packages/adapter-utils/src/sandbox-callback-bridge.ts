@@ -90,6 +90,15 @@ const BACKSTOP_WRITE_RETRY_MS = 50;
 // exponential ramp below it keeps a hard-down channel from burning an exec
 // call every poll interval.
 const MAX_TRANSIENT_ITERATION_BACKOFF_MS = 5_000;
+// Least backoff ramp step after a poll the provider answered with a rate limit
+// (HTTP 429), so the jittered wait is 1-2 s. Every bridge on the host shares the
+// provider's limit; re-polling at the ordinary ramp re-fills it at once.
+const MIN_RATE_LIMITED_ITERATION_BACKOFF_MS = 2_000;
+
+function isRateLimitFailure(error: unknown): boolean {
+  return /\(429\)|\b429\b.*rate|rate[ _-]?limit/i.test(error instanceof Error ? error.message : String(error));
+}
+
 const REMOTE_WRITE_BASE64_CHUNK_SIZE = 32 * 1024;
 export const SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT = "paperclip-bridge-server.mjs";
 const SANDBOX_EXEC_CHANNEL_ENV = "PAPERCLIP_SANDBOX_EXEC_CHANNEL";
@@ -300,7 +309,9 @@ export interface SandboxCallbackBridgeQueueClient {
   // omits it; the worker falls back to sequential `makeDir` calls, so an
   // external implementation stays compatible without a change.
   makeDirs?(remotePaths: string[]): Promise<void>;
-  listJsonFiles(remotePath: string): Promise<string[]>;
+  // `timeoutMs` bounds the provider call to the caller's own deadline, so a
+  // list the poll loop abandoned cannot still run after the loop retries.
+  listJsonFiles(remotePath: string, options?: { timeoutMs?: number }): Promise<string[]>;
   fileSize?(remotePath: string): Promise<number>;
   readTextFile(remotePath: string, maxBytes?: number): Promise<string>;
   writeTextFile(remotePath: string, body: string): Promise<void>;
@@ -679,7 +690,7 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
       const quoted = remotePaths.map((remotePath) => shellQuote(remotePath));
       await runChecked(`mkdir ${remotePaths.join(" ")}`, `mkdir -p ${quoted.join(" ")}`);
     },
-    listJsonFiles: async (remotePath) => {
+    listJsonFiles: async (remotePath, options) => {
       const result = await runShell(
         input.runner,
         input.remoteCwd,
@@ -691,7 +702,7 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
           "  done",
           "fi",
         ].join("\n"),
-        timeoutMs,
+        Math.min(timeoutMs, normalizeTimeoutMs(options?.timeoutMs, timeoutMs)),
         shellCommand,
       );
       requireSuccessfulResult(`list ${remotePath}`, result);
@@ -1572,7 +1583,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
         let fileNames: string[];
         try {
           fileNames = await withTimeout(
-            input.client.listJsonFiles(directories.requestsDir),
+            // The provider call ends at the same deadline as this wait, so a
+            // timed-out list does not dispatch after the loop has moved on.
+            input.client.listJsonFiles(directories.requestsDir, { timeoutMs: iterationTimeoutMs }),
             iterationTimeoutMs,
             "Sandbox callback bridge list requests",
           );
@@ -1590,9 +1603,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
           } else {
             console.warn(`[paperclip] ${message}`);
           }
-          const backoffMs = Math.min(
-            pollIntervalMs * 2 ** consecutivePollFailures,
-            MAX_TRANSIENT_ITERATION_BACKOFF_MS,
+          // Jittered to half or more of the ramp step, so bridges failed by one
+          // shared provider pause do not all retry together.
+          const backoffMs = Math.floor(
+            Math.max(
+              isRateLimitFailure(error) ? MIN_RATE_LIMITED_ITERATION_BACKOFF_MS : 0,
+              Math.min(pollIntervalMs * 2 ** consecutivePollFailures, MAX_TRANSIENT_ITERATION_BACKOFF_MS),
+            ) * (0.5 + 0.5 * Math.random()),
           );
           await new Promise((resolve) => setTimeout(resolve, backoffMs));
           continue;

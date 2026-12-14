@@ -17942,6 +17942,16 @@ export const REMOTE_RUNNER_PROCESS_POLL_MS = (() => {
   const value = Number(process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_POLL_MS);
   return Number.isInteger(value) && value >= 250 && value <= 60_000 ? value : 1_000;
 })();
+// How long the process monitor keeps probing a Runner that is not connected
+// while the sandbox provider answers its probes with a rate limit (HTTP 429).
+// A rate-limited probe is an answer from a live provider, not evidence that
+// runnerd stopped. A connected Runner keeps the longer reconnect grace.
+export const REMOTE_RUNNER_RATE_LIMIT_GRACE_MS = 120_000;
+
+export function remoteRunnerProbeRateLimited(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /\(429\)|\bHTTP 429\b|rate[ _-]?limit/i.test(message);
+}
 
 // Linux boot identity plus start ticks identifies a process generation across
 // PID reuse. exec preserves both the launch shell's PID and its start ticks.
@@ -18869,12 +18879,19 @@ export function createRemoteRunnerProcessLauncher(input: {
           });
         } catch (error) {
           supervisionUnknownSince ??= Date.now();
-          if (
-            spec.isRunnerConnected?.() !== true ||
-            Date.now() - supervisionUnknownSince >= REMOTE_RUNNER_RECONNECT_GRACE_MS
-          ) throw error;
+          // A Runner that is not connected stays supervised only while the
+          // provider rate-limits the probe, for a bounded grace.
+          const rateLimited = remoteRunnerProbeRateLimited(error);
+          const graceMs = spec.isRunnerConnected?.() === true
+            ? REMOTE_RUNNER_RECONNECT_GRACE_MS
+            : rateLimited ? REMOTE_RUNNER_RATE_LIMIT_GRACE_MS : 0;
+          if (Date.now() - supervisionUnknownSince >= graceMs) throw error;
+          // Jittered after a rate limit, so monitors failed by one shared
+          // provider pause do not all probe again in the same millisecond.
           await new Promise<void>((resolve) =>
-            setTimeout(resolve, REMOTE_RUNNER_PROCESS_POLL_MS),
+            setTimeout(resolve, rateLimited
+              ? Math.floor(REMOTE_RUNNER_PROCESS_POLL_MS * (1 + Math.random()))
+              : REMOTE_RUNNER_PROCESS_POLL_MS),
           );
           continue;
         }
