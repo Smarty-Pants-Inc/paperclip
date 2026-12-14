@@ -12527,7 +12527,8 @@ async function executePaperclipNativeSessionAttempt(
     : null;
   // A retired incarnation is never adopted, not even by a Stop cleanup. Under
   // the restart claim's lease the exact process is stopped and its exit
-  // recorded first; the dead-Runner path below then resumes as after a reboot.
+  // recorded first; the dead-Runner path below then resumes as after a reboot,
+  // except for a Runner that exited before session.open, which stays a reattachment.
   // Staging rebuilds the input from the claim, so this is applied again after it.
   let retiredRunnerExitProven = false;
   const leaveRetiredRunner = async () => {
