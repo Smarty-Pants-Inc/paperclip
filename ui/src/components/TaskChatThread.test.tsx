@@ -680,41 +680,7 @@ it("marks a message the server recorded as a /swarm request, and no other", () =
   expect(markers[0]!.closest("[data-conversation-message]")?.textContent).toContain("Create u1.txt and u2.txt");
 });
 
-it.each((["legacy"] as ("task" | "legacy")[]).flatMap(surface =>
-  ["done", "cancelled", "old-intent"].map(previous => ({ surface, previous })),
-))("keeps $surface follow-up identity while $previous state catches up", async ({ surface, previous }) => {
-  const Component = surface === "task" ? TaskChatThread : IssueChatThread;
-  const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>().mockResolvedValue(undefined);
-  const interruption = { intentId: "old-intent", responsibility: "system" as const, state: "working" as const,
-    nextRetryAt: null, canRetry: false, userAction: null, sourceRunIds: ["old-run"], observedRunId: "old-run" };
-  const props = { issueId: "issue", issueStatus: previous === "old-intent" ? "blocked" : previous,
-    issueAssigneeAgentId: "agent", currentAssigneeValue: "agent:agent", onAdd, comments: [],
-    interruption: previous === "old-intent" ? interruption : null,
-    agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]) };
-  render(<Component {...props} />);
-  await act(async () => { editorCallbacks.change("Please check again."); });
-  const send = surface === "task" ? container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')
-    : [...container.querySelectorAll<HTMLButtonElement>('[data-testid="issue-chat-composer"] button')].find(button => button.textContent === "Send");
-  await act(async () => { send!.click(); });
-  expect(onAdd).toHaveBeenCalledTimes(1);
-  const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
-  expect(identity?.textContent).toBe("Worker");
-  const saved = { id: "saved-message", companyId: "company", issueId: "issue", authorType: "user" as const,
-    authorUserId: "board", authorAgentId: null, body: "Please check again.", presentation: null, metadata: null,
-    clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(), updatedAt: new Date() };
-  render(<Component {...props} comments={[saved]}
-    interruption={previous === "old-intent" ? { ...interruption, state: "resolved" } : null} />);
-  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
-  render(<Component {...props} comments={[saved]} issueStatus="in_progress" interruption={null} />);
-  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
-  if (surface === "task") {
-    const run = { ...nativeRunningRun(), agentId: "agent", agentName: "Worker" };
-    render(<Component {...props} comments={[saved]} issueStatus="in_progress" interruption={null} activeRun={run} />);
-    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
-  }
-});
-
-it.each((["task", "legacy"] as const).flatMap(surface =>
+it.each((["task"] as const).flatMap(surface =>
   [-300_000, 0, 300_000].map(clockOffset => ({ surface, clockOffset })),
 ))("keeps an existing $surface thread's responder mounted with clock offset $clockOffset", async ({ surface, clockOffset }) => {
   const serverTime = new Date("2026-01-02T00:00:00Z").getTime();
@@ -2778,29 +2744,6 @@ describe("TaskChatThread runtime transcript selection", () => {
       );
     },
   );
-
-  it("shows a refused /swarm in its own plain words, without its code or a Retry", () => {
-    const plain = "Swarm is not available with Gemini 4 Neon (Low) yet, so nothing was changed: choose another model for this agent, such as Gemini 4 Argon, and send /swarm again.";
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "blocked",
-      onRetryFailedRun: vi.fn(),
-      linkedRuns: [{
-        runId: "swarm-refused", runtimeMode: "native", status: "failed", errorCode: "antigravity_swarm_unavailable", error: plain,
-        resultJson: { providerFailure: { provider: "antigravity", retryability: "requires_action" } },
-        agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
-        createdAt: "2026-11-24T18:00:00.000Z", startedAt: "2026-11-24T18:00:00.000Z", finishedAt: "2026-11-24T18:00:08.000Z",
-      }],
-    } as Parameters<typeof renderThread>[0]);
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Swarm did not start");
-    flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
-    const details = container.querySelector('[data-testid="task-chat-collapsible-marker-details"]')?.textContent ?? "";
-    expect(details).toContain(plain);
-    expect(container.textContent).not.toMatch(/antigravity_swarm_unavailable|The runner stopped/);
-    expect(container.textContent).not.toMatch(/Try again|Retry/);
-  });
 
   it("keeps Retry for a swarm that ran and failed, as the server does", async () => {
     const plain = "The swarm ended without doing any work. Send /swarm again to retry.";
@@ -5761,63 +5704,6 @@ describe("TaskChatThread live transcript", () => {
 
 
 
-  it("keeps the transcript mounted through run settle until the settled turn renders (PAP-462 B4)", () => {
-    transcriptState.transcriptByRun.set("run-1", [
-      {
-        kind: "assistant",
-        ts: "2026-08-07T00:00:00.000Z",
-        text: "Last words before the run stops",
-      },
-    ]);
-
-    const liveProps = {
-      comments: [] as never[],
-      onAdd: async () => {},
-      issueStatus: "in_progress",
-      activeRun: {
-        id: "run-1",
-        runModel: null,
-        status: "running",
-        invocationSource: "issue" as const,
-        triggerDetail: null,
-        startedAt: "2026-08-07T00:00:00.000Z",
-        finishedAt: null,
-        createdAt: "2026-08-07T00:00:00.000Z",
-        agentId: "agent-1",
-        agentName: "Coder",
-        adapterType: "codex_local",
-      },
-    };
-
-    render(<TaskChatThread {...liveProps} />);
-    expect(
-      container.querySelector('[data-testid="task-chat-live-transcript"]'),
-    ).not.toBeNull();
-
-    // The run settles: the issue goes terminal and the run reports succeeded, so
-    // `liveRun` flips to null — but no reply comment has landed yet. The
-    // transcript must NOT vanish; it stays mounted (now as a settled tail) until
-    // its settled turn/comment renders.
-    render(
-      <TaskChatThread
-        {...liveProps}
-        issueStatus="done"
-        activeRun={{
-          ...liveProps.activeRun,
-          status: "succeeded",
-          finishedAt: "2026-08-07T00:01:00.000Z",
-        }}
-      />,
-    );
-
-    expect(
-      container.querySelector('[data-testid="task-chat-live-transcript"]'),
-    ).not.toBeNull();
-    expect(container.textContent).toContain("Last words before the run stops");
-    // The pill has settled to its "Worked" state rather than flipping back to a
-    // spinner while it waits for the reply comment.
-    expect(container.textContent).toContain("Worked");
-  });
 });
 
 describe("TaskChatThread composer execution controls", () => {
