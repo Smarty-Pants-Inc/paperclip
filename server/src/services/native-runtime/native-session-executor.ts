@@ -148,7 +148,7 @@ import { bindAntigravityTransportRetirement, prepareAntigravityRunnerCredentials
 
 import { inferOpenAiCompatibleBiller, type AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { sandboxSyncMinimumTimeoutMs } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
-import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { createAgentIdentityRedactor, protectedCheckpointExemptions } from "../agent-identity-redaction.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
@@ -14823,7 +14823,7 @@ async function executePaperclipNativeSessionAttempt(
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 if (startup) startup.governedWait = true;
               }
-              snapshot = identityRedactor.redact(snapshot);
+              snapshot = identityRedactor.redact(snapshot, undefined, protectedCheckpointExemptions(snapshot));
               if (input.runnerExecutionTarget?.kind === "remote") snapshot = redactRunnerApiPayloads(snapshot);
               if (warmSessionId !== null && warmConfigDigest !== null) {
                 await persistWarmNativeCheckpoint(
