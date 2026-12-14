@@ -10,7 +10,7 @@
 // Names: ledger kind `github_review_writer_return`, one row per processed assessment,
 // `payload.disposition` deliver|retire, mutable state in `result.state`, a final end state with
 // `result.final = true`.
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -33,12 +33,12 @@ export const OPEN_STATES = ["received", "parked", "admitted", "sealed"];
 type Sql = ((strings: TemplateStringsArray, ...values: unknown[]) => Promise<any[]>) & { json(value: unknown): unknown };
 type Shared = {
   sql: Sql; home: string; origin: string; instance: { databaseUrl: string }; stop(): Promise<void>;
-  api(route: string, body?: unknown, method?: string): Promise<any>;
+  api(route: string, body?: unknown, method?: string, headers?: Record<string, string>): Promise<any>;
   until<T>(label: string, read: () => Promise<T>, ms?: number, every?: number): Promise<NonNullable<T>>;
 };
 type Lib = {
   fx: {
-    APP_ID: number; SLUG: string; REPO: { id: number; full_name: string };
+    APP_ID: number; INSTALL: number; SLUG: string; REPO: { id: number; full_name: string };
     checks: Map<number, any>; comments: Map<number, any>;
     setPull(o: { number?: number; headSha?: string; state?: string; title?: string }): unknown;
     head(n: number): string | undefined; prUrl(n: number): string; requestLog(): any[];
@@ -100,8 +100,8 @@ export const test = base.extend<object, { stackLifecycle: void }>({
   stackLifecycle: [async ({}, use) => { await use(); if (shared) await (await shared).stop(); }, { scope: "worker", auto: true }],
 });
 
-export async function api<T = any>(route: string, body?: unknown, method?: string): Promise<T> {
-  return (await ensureShared()).api(route, body, method);
+export async function api<T = any>(route: string, body?: unknown, method?: string, headers?: Record<string, string>): Promise<T> {
+  return (await ensureShared()).api(route, body, method, headers);
 }
 export async function until<T>(label: string, read: () => Promise<T | null | undefined | false>, ms = 120_000, every = 400): Promise<T> {
   const end = Date.now() + ms;
@@ -220,6 +220,8 @@ export async function reviewCase(stack: Stack, o: {
   reviewMonitor?: boolean;
   /** A real git repository for the PR, and the writer task in a project whose primary workspace is it (see `seedWriterRepo`). */
   writerRepo?: boolean;
+  /** Grant the writer the company's GitHub tool connection (see `seedWriterGitHub`). */
+  writerGitHub?: boolean;
 }) {
   const { db, companyId } = stack;
   const pr = nextPr++;
@@ -242,6 +244,7 @@ export async function reviewCase(stack: Stack, o: {
     if (o.busyWriter) { busy = await lib!.holdWriterRun(stack.shared, { companyId, writer: stack.writer, tw }); stack.heldRuns.add(busy.runId); }
     if (o.reviewMonitor) await holdReviewPath(tw, url);
   }
+  if (o.writerGitHub) await seedWriterGitHub(stack);
   if (o.nativeWriter) await nativeWriterWithoutModel(stack);
   if (o.runnerWriter) await useRunnerWriter(stack);
   const baseline = new Date();
@@ -283,6 +286,55 @@ export async function seedWriterRepo(stack: Pick<Stack, "shared" | "companyId">,
   const repo = await lib!.seedGitRepo(stack.shared, { pr });
   const project = await lib!.seedProject(stack.shared, { companyId: stack.companyId, cwd: repo.dir, name: `Fixture project ${pr}` });
   return { ...repo, ...project };
+}
+
+/** A writer task on a fresh PR with a real repository (seedWriterRepo) and a running writer run on it, with no review. */
+let nextWorkPr = 800;
+export async function seedWriterAtWork(stack: Stack) {
+  await ensureShared();
+  const pr = nextWorkPr++;
+  const repo = await seedWriterRepo(stack, pr);
+  const { tw } = await lib!.seedWriterTask(stack.shared, { companyId: stack.companyId, writer: stack.writer, pr, identifier: `GRW-${pr}`,
+    projectId: repo.projectId });
+  const run = await lib!.holdWriterRun(stack.shared, { companyId: stack.companyId, writer: stack.writer, tw });
+  stack.heldRuns.add(run.runId);
+  return { pr, repo, tw, run };
+}
+
+/**
+ * The company's GitHub tool connection, granted to the writer the way a company grants an agent its GitHub access:
+ * the GitHub app's "Custom GitHub App" method (the fixture App and installation, the fixture repository), connected
+ * through the product's connect route as an organization connection, its read-only GitHub tools enabled for the
+ * writer, and installed on the writer. The tools are GitHub's hosted MCP server, called by the tool gateway; the
+ * fixture answers that endpoint in-process. Once per company; `o.pr` is accepted for callers that pass the case's PR.
+ * Returns ids only, never the credential.
+ */
+const writerGitHubConnections = new Map<string, Promise<{ connectionId: string; grantId: string }>>();
+export function seedWriterGitHub(stack: Pick<Stack, "companyId" | "writer" | "db">, _o: { pr?: number } = {}) {
+  let seeded = writerGitHubConnections.get(stack.companyId);
+  if (!seeded) {
+    seeded = (async () => {
+      await ensureShared();
+      const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+      const connected = await api<{ connectionId: string; actions: { readOnly: { catalogEntryId: string }[]; canMakeChanges: { catalogEntryId: string }[] } }>(
+        `/companies/${stack.companyId}/tools/apps/connect`, {
+          galleryKey: "github", connectionMethodKey: "app-installation", name: "GitHub",
+          configValues: { version: "1", appId: String(fx().APP_ID), installationId: String(fx().INSTALL),
+            repositories: fx().REPO.full_name, permissionProfile: "author" },
+          credentialValues: { "credentials.privateKey": privateKey }, grantKind: "organization",
+        });
+      const readOnly = connected.actions.readOnly.map((row) => row.catalogEntryId);
+      await api(`/companies/${stack.companyId}/tools/apps/${connected.connectionId}/finish`, {
+        enabledCatalogEntryIds: readOnly, askFirstCatalogEntryIds: [], access: { agentIds: [stack.writer] } });
+      await api(`/tool-connections/${connected.connectionId}/installs`, { installs: [{ targetType: "agent", targetId: stack.writer }] }, "PUT");
+      const [grant] = await stack.db`select id from connection_grants where connection_id=${connected.connectionId}
+        and company_id=${stack.companyId} and status='active' order by created_at limit 1`;
+      if (!grant) throw new Error("seedWriterGitHub: the GitHub connection has no active grant");
+      return { connectionId: connected.connectionId, grantId: grant.id as string };
+    })();
+    writerGitHubConnections.set(stack.companyId, seeded);
+  }
+  return seeded;
 }
 
 /**

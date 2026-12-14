@@ -222,11 +222,20 @@ const FIXTURE_GIT_ENV = { GIT_AUTHOR_NAME: 'Fixture Writer', GIT_AUTHOR_EMAIL: '
   GIT_COMMITTER_NAME: 'Fixture Writer', GIT_COMMITTER_EMAIL: 'writer@fixture.invalid', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z' };
 /** A real local git repo for one PR: main = base commit (src/app.js without the change), branch fix-<pr> =
  *  one commit adding line 2, exactly the fixture's PATCH. The fix-<pr> branch is checked out. The fixture's PR
- *  head/base become these real shas. Identity and dates are fixed per command (no git config is written);
- *  shas are reproducible unless a commit hook on the host rewrites the message. */
+ *  head/base become these real shas. Identity and dates are fixed per command for the two seed commits; shas are
+ *  reproducible unless a host commit hook rewrites the message. Afterwards the repo gets a repo-local fixture
+ *  identity (its own .git/config only) so the simulated writer can commit from its runner, and an `origin`: a
+ *  local bare repo at <dir>/.git/fixture-origin.git with main, fix-<pr> and refs/pull/<pr>/head, so the writer
+ *  can verify the live PR head (`git ls-remote origin refs/pull/<pr>/head`, `git fetch origin`) from inside the
+ *  runner sandbox. No network remote. */
+const gitIn = cwd => (...args) => execFileSync('git', ['-c', 'commit.gpgsign=false', ...args],
+  { cwd, env: { ...process.env, ...FIXTURE_GIT_ENV }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+// The PR's "GitHub side" lives INSIDE the workspace repo's git dir: Paperclip's native runner sandbox grants the
+// writer its repo's git metadata roots (--git-dir/--git-common-dir) but nothing else outside the workspace.
+const remoteDir = dir => `${dir}/.git/fixture-origin.git`;
+
 export async function seedGitRepo(stack, { pr = fx.PR, dir = `${stack.home}/repos/pr-${pr}` } = {}) {
-  const git = (...args) => execFileSync('git', ['-c', 'commit.gpgsign=false', ...args],
-    { cwd: dir, env: { ...process.env, ...FIXTURE_GIT_ENV }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const git = gitIn(dir);
   if (existsSync(dir)) throw Error(`seedGitRepo: ${dir} already exists`);
   mkdirSync(`${dir}/src`, { recursive: true });
   git('init', '-q', '-b', 'main');
@@ -241,9 +250,39 @@ export async function seedGitRepo(stack, { pr = fx.PR, dir = `${stack.home}/repo
   const headSha = git('rev-parse', 'HEAD');
   const diff = git('diff', '--unified=3', baseSha, headSha, '--', 'src/app.js');
   if (!diff.includes(fx.PATCH.split('\n')[0])) throw Error('seedGitRepo: diff does not match the fixture PATCH hunk');
+  // The simulated writer commits here from inside its runner (own HOME, none of this env). Give THIS throwaway
+  // fixture repo a repo-local fixture identity in its own .git/config; no host, global or real repository config.
+  git('config', '--local', 'user.name', FIXTURE_GIT_ENV.GIT_AUTHOR_NAME);
+  git('config', '--local', 'user.email', FIXTURE_GIT_ENV.GIT_AUTHOR_EMAIL);
+  git('config', '--local', 'commit.gpgsign', 'false');
+  // The PR's "GitHub side", readable by the writer: a local bare repo as `origin` (inside .git, so it is neither in
+  // the working tree nor outside the sandbox's git roots), carrying main, fix-<pr> and GitHub's pull ref
+  // refs/pull/<pr>/head. It tracks the fixture's PR head (advancePrHead moves both).
+  const remote = remoteDir(dir);
+  mkdirSync(remote, { recursive: true });
+  gitIn(remote)('init', '-q', '--bare', '-b', 'main');
+  git('remote', 'add', 'origin', remote);
+  git('push', '-q', 'origin', 'main:refs/heads/main', `fix-${pr}:refs/heads/fix-${pr}`, `fix-${pr}:refs/pull/${pr}/head`);
+  git('branch', '-q', `--set-upstream-to=origin/fix-${pr}`, `fix-${pr}`);
   fx.setPull({ number: pr, headSha, baseSha });
-  stack.trace('seeded', { what: 'git repo', pr, dir, baseSha, headSha, branch: `fix-${pr}` });
-  return { dir, baseSha, headSha, branch: `fix-${pr}` };
+  stack.trace('seeded', { what: 'git repo', pr, dir, remote, baseSha, headSha, branch: `fix-${pr}` });
+  return { dir, remote, baseSha, headSha, branch: `fix-${pr}` };
+}
+
+/** Move the PR head on the "GitHub side" only (e.g. a push the writer has not seen): a new commit on top of the
+ *  current head in origin (same tree), refs/heads/fix-<pr> and refs/pull/<pr>/head updated, fixture head moved.
+ *  The writer's working tree is untouched, so its local head becomes stale. */
+export async function advancePrHead(stack, { pr = fx.PR, dir = `${stack.home}/repos/pr-${pr}`, message = `Fixture head advance for PR ${pr}` } = {}) {
+  const bare = gitIn(remoteDir(dir));
+  const old = bare('rev-parse', `refs/pull/${pr}/head`);
+  if (old !== fx.head(pr)) throw Error('advancePrHead: origin and fixture heads differ');
+  const tree = bare('rev-parse', `${old}^{tree}`);
+  const next = bare('commit-tree', tree, '-p', old, '-m', message);
+  bare('update-ref', `refs/heads/fix-${pr}`, next, old);
+  bare('update-ref', `refs/pull/${pr}/head`, next, old);
+  fx.setPull({ number: pr, headSha: next });
+  stack.trace('seeded', { what: 'PR head advanced on origin', pr, from: old, to: next });
+  return { headSha: next, previous: old };
 }
 
 /** A project whose primary workspace is a local path (e.g. seedGitRepo's dir), via the real create route. */
@@ -272,6 +311,8 @@ export async function seedWriterTask(stack, { companyId, writer, pr = fx.PR, ide
   if (!['signed', 'legacyUnsigned'].includes(registration)) throw Error('registration must be signed|legacyUnsigned');
   if (!fx.head(pr)) fx.setPull({ number: pr, headSha: sha1(`head-${pr}-1`) });
   const url = fx.prUrl(pr);
+  // What a real registration carries: the PR's repo/number and its head, base and branch at registration time.
+  const metadata = { repo: fx.REPO.full_name, number: pr, headSha: fx.head(pr), baseSha: fx.pull(pr).base.sha, branch: `fix-${pr}` };
   const [tw] = await sql`insert into issues (company_id,project_id,title,identifier,status,assignee_agent_id)
     values (${companyId},${projectId},${'Writer task for PR ' + pr},${identifier},${status},${writer}) returning id`;
   let run, productId;
@@ -284,7 +325,7 @@ export async function seedWriterTask(stack, { companyId, writer, pr = fx.PR, ide
     if (!token) throw Error('agent JWT unavailable (PAPERCLIP_AGENT_JWT_SECRET not configured)');
     try {
       const product = await api(`/issues/${tw.id}/work-products`, { type: 'pull_request', provider: 'github', title: `Fixture PR ${pr}`,
-        url, status: 'active', createdByRunId: run.id }, 'POST', { authorization: `Bearer ${token}`, 'x-paperclip-run-id': run.id });
+        url, status: 'active', createdByRunId: run.id, metadata }, 'POST', { authorization: `Bearer ${token}`, 'x-paperclip-run-id': run.id });
       productId = product.id;
     } finally {
       await sql`update heartbeat_runs set status='succeeded', finished_at=now() where id=${run.id} and status='running'`;
@@ -292,13 +333,13 @@ export async function seedWriterTask(stack, { companyId, writer, pr = fx.PR, ide
   } else {
     [run] = await sql`insert into heartbeat_runs (company_id,agent_id,issue_id,scope_kind,status,started_at,finished_at)
       values (${companyId},${writer},${tw.id},'issue','succeeded',now(),now()) returning id`;
-    [{ id: productId }] = await sql`insert into issue_work_products (company_id,issue_id,type,provider,title,url,status,created_by_run_id)
-      values (${companyId},${tw.id},'pull_request','github',${'Fixture PR ' + pr},${url},'active',${run.id}) returning id`;
+    [{ id: productId }] = await sql`insert into issue_work_products (company_id,issue_id,type,provider,title,url,status,created_by_run_id,metadata)
+      values (${companyId},${tw.id},'pull_request','github',${'Fixture PR ' + pr},${url},'active',${run.id},${sql.json(metadata)}) returning id`;
   }
   const products = await api(`/issues/${tw.id}/work-products`);
   if (products.filter(p => p.url === url && p.createdByRunId === run.id).length !== 1) throw Error('registered work product not readable');
-  trace('writer-registered', { pr, tw: tw.id, registeringRun: run.id, workProductId: productId, url, registration });
-  return { tw: tw.id, registeringRun: run.id, workProductId: productId, prUrl: url, pr, registration };
+  trace('writer-registered', { pr, tw: tw.id, registeringRun: run.id, workProductId: productId, url, registration, metadata });
+  return { tw: tw.id, registeringRun: run.id, workProductId: productId, prUrl: url, pr, registration, metadata };
 }
 
 /** Seeded busy writer: a `running` run of W on T_w (no process) until release(). Paperclip sees T_w as busy. */

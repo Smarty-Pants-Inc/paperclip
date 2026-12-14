@@ -4,8 +4,8 @@
 //
 // It replaces globalThis.fetch for https://api.github.com in THIS process before the server imports
 // anything (the server captures fetch at construction: chat-channels.ts `options.fetch ?? globalThis.fetch`).
-// Nothing reaches real GitHub: unknown routes answer locally and are logged; https.request to *.github.com
-// and GitHub OAuth (github.com/login/*) throw.
+// Nothing reaches real GitHub: api.github.com and api.githubcopilot.com (GitHub's hosted MCP) are answered here;
+// every other GitHub-family host is blocked at fetch, DNS, net/tls and http(s).request (see "install").
 //
 // Env:
 //   GH_FIXTURE_CONTROL_PORT  localhost control port (default 3499; 0 = no control server)
@@ -45,7 +45,13 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
+import dns from 'node:dns';
+import dnsPromises from 'node:dns/promises';
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
+import net from 'node:net';
+import { Duplex, Readable } from 'node:stream';
+import tls from 'node:tls';
 import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
 
@@ -254,7 +260,7 @@ export async function handle(method, url, rawBody, authorization) {
   const tokenGrant = tokenHash ? tokens.get(tokenHash) : undefined;
   const rule = takeRule(method, p, tokenGrant, body);
   const ctx = { grant: rule?.grant };
-  const entry = { at: now(), method, path: url.pathname, query: url.search || undefined, tokenHash,
+  const entry = { at: now(), host: 'api.github.com', method, path: url.pathname, query: url.search || undefined, tokenHash,
     ...(tokenGrant ? { tokenGrant: tokenGrant.permissions, permissions: tokenGrant.permissions, readOnly: isReadOnly(tokenGrant) } : {}),
     ...(method !== 'GET' ? { requestBody: redact(body) } : {}), ...(rule ? { ruleId: rule.id } : {}) };
   if (rule?.hold) {
@@ -276,31 +282,203 @@ export async function handle(method, url, rawBody, authorization) {
     { status: res.status, headers: { 'content-type': 'application/json' } });
 }
 
+// ---------------------------------------------------------------- GitHub's hosted MCP (api.githubcopilot.com)
+// Paperclip's GitHub tool connection is an mcp_remote connection to https://api.githubcopilot.com/mcp/. The server
+// reaches it through its guarded pinned path (DNS lookup, net.connect to the approved address, tls.connect with SNI,
+// node:https over that socket), not through fetch. This fixture answers that path in-process (see "install" below)
+// with a minimal Streamable-HTTP MCP endpoint: initialize, ping, tools/list, tools/call for pull_request_read and
+// get_pull_request, answering from the fixture PRs. Log shape, in the same request log as REST entries:
+//   every JSON-RPC message: { host:'api.githubcopilot.com', method:'POST', path:'/mcp/', rpc, tokenHash, tokenGrant?, ... }
+//   tools/call adds: { rpc:'tools/call', mcpTool, tool (same), args, pullNumber, headSha (the head returned, or null), isError }
+//   a PR read is ALSO logged as { method:'GET', path:'/repos/<repo>/pulls/<n>', via:'mcp:<tool>', host } so REST-shaped
+//   readers see it too (written just before its tools/call entry).
+export const MCP_HOST = 'api.githubcopilot.com';
+const MCP_TOOLS = [
+  { name: 'pull_request_read', description: 'Get information on a specific pull request in a GitHub repository.',
+    inputSchema: { type: 'object', required: ['method', 'owner', 'repo', 'pullNumber'], properties: {
+      method: { type: 'string', enum: ['get', 'get_diff', 'get_status', 'get_files', 'get_review_comments', 'get_reviews', 'get_comments'] },
+      owner: { type: 'string' }, repo: { type: 'string' }, pullNumber: { type: 'number' } } } },
+  { name: 'get_pull_request', description: 'Get details of a specific pull request in a GitHub repository.',
+    inputSchema: { type: 'object', required: ['owner', 'repo', 'pullNumber'], properties: {
+      owner: { type: 'string' }, repo: { type: 'string' }, pullNumber: { type: 'number' } } } },
+];
+function mcpToolCall(name, args, authorization, base) {
+  const owner = String(args?.owner ?? ''), repo = String(args?.repo ?? ''), n = Number(args?.pullNumber);
+  const text = v => ({ content: [{ type: 'text', text: typeof v === 'string' ? v : JSON.stringify(v) }] });
+  if (!['pull_request_read', 'get_pull_request'].includes(name)) return { content: [{ type: 'text', text: `unknown tool ${name}` }], isError: true };
+  if (`${owner}/${repo}`.toLowerCase() !== REPO.full_name || !prs.has(n)) return { content: [{ type: 'text', text: 'Not Found' }], isError: true };
+  const method = name === 'get_pull_request' ? 'get' : String(args?.method ?? 'get');
+  record({ ...base, method: 'GET', path: `/repos/${REPO.full_name}/pulls/${n}${method === 'get' ? '' : `#${method}`}`, via: `mcp:${name}`, status: 200 });
+  if (method === 'get') return text(pull(n));
+  if (method === 'get_files') return text(files(n));
+  if (method === 'get_diff') return text(`diff --git a/${FILE} b/${FILE}\n--- a/${FILE}\n+++ b/${FILE}\n${PATCH}\n`);
+  if (method === 'get_status') return text({ state: 'pending', sha: head(n), statuses: [] });
+  return text([]);
+}
+/** One MCP HTTP exchange: returns { status, headers, body }. */
+export function handleMcp(method, path, headers, rawBody) {
+  const authorization = headers.authorization ?? headers.Authorization ?? null;
+  const tokenHash = authorization ? createHash('sha256').update(authorization).digest('hex').slice(0, 16) : null;
+  const tokenGrant = tokenHash ? tokens.get(tokenHash) : undefined;
+  const base = { at: now(), host: MCP_HOST, tokenHash,
+    ...(tokenGrant ? { tokenGrant: tokenGrant.permissions, permissions: tokenGrant.permissions, readOnly: isReadOnly(tokenGrant) } : {}) };
+  if (method !== 'POST') { record({ ...base, method, path, status: method === 'DELETE' ? 200 : 405 }); return { status: method === 'DELETE' ? 200 : 405, headers: { allow: 'POST' }, body: '' }; }
+  let msg; try { msg = JSON.parse(rawBody || 'null'); } catch { msg = null; }
+  const list = Array.isArray(msg) ? msg : [msg];
+  const out = []; const extra = {};
+  for (const m of list) {
+    if (!m || m.jsonrpc !== '2.0' || typeof m.method !== 'string') { out.push({ jsonrpc: '2.0', id: m?.id ?? null, error: { code: -32600, message: 'Invalid Request' } }); continue; }
+    if (m.method !== 'tools/call') record({ ...base, method: 'POST', path, rpc: m.method, status: 200 });
+    if (m.id === undefined) continue; // notification
+    let result;
+    if (m.method === 'initialize') { result = { protocolVersion: m.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: { listChanged: false } },
+      serverInfo: { name: 'github-mcp-server', version: 'fixture' } }; extra['mcp-session-id'] = randomUUID(); }
+    else if (m.method === 'ping') result = {};
+    else if (m.method === 'tools/list') result = { tools: MCP_TOOLS };
+    else if (m.method === 'tools/call') {
+      result = mcpToolCall(m.params?.name, m.params?.arguments, authorization, base);
+      const n = Number(m.params?.arguments?.pullNumber);
+      const ok = !result.isError && prs.has(n);
+      record({ ...base, method: 'POST', path, rpc: 'tools/call', mcpTool: m.params?.name, tool: m.params?.name, args: m.params?.arguments ?? null,
+        pullNumber: Number.isFinite(n) ? n : null, headSha: ok ? head(n) : null, isError: !!result.isError, status: 200 });
+    }
+    else { out.push({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } }); continue; }
+    out.push({ jsonrpc: '2.0', id: m.id, result });
+  }
+  if (!out.length) return { status: 202, headers: extra, body: '' };
+  return { status: 200, headers: { 'content-type': 'application/json', ...extra }, body: JSON.stringify(Array.isArray(msg) ? out : out[0]) };
+}
+
 // ---------------------------------------------------------------- install into this process
+// Hermetic for the whole GitHub family: no request with a fixture token can reach real GitHub. api.github.com and
+// api.githubcopilot.com are answered here; every other GitHub-family host is blocked at fetch, DNS, net/tls and
+// http(s).request. DNS for GitHub-family hosts resolves to FAKE_GITHUB_ADDRESS (public-looking, not GitHub's), and
+// connects to it get an in-process socket that never touches the network.
+export const GITHUB_FAMILY = /(^|\.)(github\.com|githubusercontent\.com|githubcopilot\.com|githubapp\.com|githubassets\.com|github\.io|github\.dev|ghcr\.io)$/i;
+export const FAKE_GITHUB_ADDRESS = '192.0.1.250';
+const isGitHubHost = h => GITHUB_FAMILY.test(String(h ?? '').replace(/^\[|\]$/g, '').replace(/\.$/, ''));
+const blocked = (layer, host) => { record({ at: now(), method: 'BLOCKED', host: String(host), path: layer, status: 0 }); return Error(`GitHub fixture: ${layer} to ${host} is blocked`); };
+
 export const realFetch = globalThis.fetch;
 globalThis.fetch = async function githubFixtureFetch(input, init = {}) {
   const request = input instanceof Request ? input : null;
   const url = new URL(request ? request.url : String(input));
-  if (url.hostname === 'github.com' && url.pathname.startsWith('/login/')) {
-    record({ at: now(), method: 'BLOCKED', path: url.pathname, status: 0 });
-    throw Error('GitHub fixture: GitHub OAuth is not available');
-  }
-  if (url.hostname !== 'api.github.com') return realFetch(input, init);
+  const host = url.hostname.toLowerCase();
+  if (!isGitHubHost(host)) return realFetch(input, init);
   const method = String(init.method ?? request?.method ?? 'GET').toUpperCase();
   let raw = init.body ?? (request ? await request.clone().text() : undefined);
   if (raw && typeof raw !== 'string') raw = Buffer.from(raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw).toString('utf8');
-  const authorization = new Headers(init.headers ?? request?.headers).get('authorization');
-  return handle(method, url, raw, authorization);
-};
-const realRequest = https.request;
-https.request = function githubFixtureHttpsRequest(o, ...rest) {
-  const host = typeof o === 'string' || o instanceof URL ? new URL(String(o)).hostname : (o?.hostname ?? o?.host ?? o?.servername);
-  if (String(host).endsWith('github.com')) {
-    record({ at: now(), method: 'BLOCKED', path: `https.request ${host}`, status: 0 });
-    throw Error('GitHub fixture: https.request to GitHub is blocked');
+  const hdrs = new Headers(init.headers ?? request?.headers);
+  if (host === 'api.github.com') return handle(method, url, raw, hdrs.get('authorization'));
+  if (host === MCP_HOST) {
+    const r = handleMcp(method, url.pathname, Object.fromEntries(hdrs.entries()), raw);
+    return new Response(r.body === '' ? null : r.body, { status: r.status, headers: r.headers });
   }
-  return realRequest.call(this, o, ...rest);
+  throw blocked('fetch', host);
 };
+
+// DNS: GitHub-family names resolve to the fake address; everything else is unchanged.
+const realDnsLookup = dns.lookup;
+dns.lookup = function githubFixtureLookup(hostname, options, callback) {
+  if (typeof options === 'function') { callback = options; options = {}; }
+  if (!isGitHubHost(hostname)) return realDnsLookup.call(this, hostname, options, callback);
+  const all = typeof options === 'object' && options?.all;
+  process.nextTick(() => all ? callback(null, [{ address: FAKE_GITHUB_ADDRESS, family: 4 }]) : callback(null, FAKE_GITHUB_ADDRESS, 4));
+  return {};
+};
+const realDnsPromisesLookup = dnsPromises.lookup;
+dnsPromises.lookup = async function githubFixturePromisesLookup(hostname, options) {
+  if (!isGitHubHost(hostname)) return realDnsPromisesLookup.call(this, hostname, options);
+  const all = typeof options === 'object' && options?.all;
+  return all ? [{ address: FAKE_GITHUB_ADDRESS, family: 4 }] : { address: FAKE_GITHUB_ADDRESS, family: 4 };
+};
+
+// net/tls: a connect to the fake address gets an in-process socket; TLS on it is accepted only for MCP_HOST.
+class FixtureSocket extends Duplex {
+  constructor(port) { super(); this.remoteAddress = FAKE_GITHUB_ADDRESS; this.remotePort = port ?? 443; this.remoteFamily = 'IPv4';
+    this.connecting = true; process.nextTick(() => { this.connecting = false; this.emit('connect'); this.emit('ready'); }); }
+  _read() {} _write(_c, _e, cb) { cb(); }
+  setTimeout() { return this; } setNoDelay() { return this; } setKeepAlive() { return this; } ref() { return this; } unref() { return this; }
+  address() { return { address: '127.0.0.1', family: 'IPv4', port: 0 }; }
+}
+const netTarget = (args) => { const a = args[0]; return typeof a === 'object' && a !== null ? { host: a.host, port: a.port } : { host: args[1], port: a }; };
+for (const name of ['connect', 'createConnection']) {
+  const real = net[name];
+  net[name] = function githubFixtureNetConnect(...args) {
+    const { host, port } = netTarget(args);
+    if (host === FAKE_GITHUB_ADDRESS) return new FixtureSocket(Number(port));
+    if (isGitHubHost(host)) throw blocked('net.connect', host);
+    return real.apply(this, args);
+  };
+}
+const realTlsConnect = tls.connect;
+tls.connect = function githubFixtureTlsConnect(...args) {
+  const o = typeof args[0] === 'object' && args[0] !== null ? args[0] : (typeof args[2] === 'object' ? { ...args[2], host: args[1], port: args[0] } : {});
+  const name = o.servername ?? o.host;
+  if (o.socket instanceof FixtureSocket) {
+    if (String(name).toLowerCase() !== MCP_HOST) { o.socket.destroy(); throw blocked('tls.connect', name); }
+    const s = o.socket; s.encrypted = true; s.authorized = true; s.servername = MCP_HOST; s.fixtureHost = MCP_HOST;
+    s.getPeerCertificate = () => ({ subject: { CN: MCP_HOST } }); s.getProtocol = () => 'TLSv1.3'; s.alpnProtocol = false;
+    process.nextTick(() => s.emit('secureConnect'));
+    return s;
+  }
+  if (isGitHubHost(name) || o.host === FAKE_GITHUB_ADDRESS) throw blocked('tls.connect', name);
+  return realTlsConnect.apply(this, args);
+};
+
+// http(s).request: MCP_HOST is answered in-process (over a FixtureSocket or not); other GitHub hosts are blocked.
+class FixtureClientRequest extends EventEmitter {
+  constructor(o, cb) {
+    super(); this.o = o; this.chunks = []; this.finished = false; this.destroyed = false;
+    this.headers = Object.fromEntries(Object.entries(o.headers ?? {}).map(([k, v]) => [k.toLowerCase(), Array.isArray(v) ? v.join(', ') : String(v)]));
+    if (cb) this.once('response', cb);
+  }
+  setHeader(k, v) { this.headers[k.toLowerCase()] = String(v); } getHeader(k) { return this.headers[k.toLowerCase()]; } removeHeader(k) { delete this.headers[k.toLowerCase()]; }
+  setTimeout() { return this; } setNoDelay() {} setSocketKeepAlive() {} flushHeaders() {}
+  write(chunk, enc, cb) { if (chunk) this.chunks.push(Buffer.from(chunk, typeof enc === 'string' ? enc : undefined)); if (typeof enc === 'function') enc(); else cb?.(); return true; }
+  end(chunk, enc, cb) {
+    if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+    if (chunk) this.write(chunk, enc);
+    if (this.finished) return this; this.finished = true;
+    queueMicrotask(() => {
+      if (this.destroyed) return;
+      try {
+        const r = handleMcp(String(this.o.method ?? 'GET').toUpperCase(), String(this.o.path ?? '/'), this.headers, Buffer.concat(this.chunks).toString('utf8'));
+        const res = Readable.from(r.body === '' ? [] : [Buffer.from(r.body)]);
+        Object.assign(res, { statusCode: r.status, statusMessage: http.STATUS_CODES[r.status] ?? '', headers: Object.fromEntries(Object.entries(r.headers).map(([k, v]) => [k.toLowerCase(), v])),
+          rawHeaders: Object.entries(r.headers).flat(), httpVersion: '1.1', setTimeout() { return this; } });
+        this.emit('response', res);
+        this.o.createConnection?.()?.destroy?.();
+      } catch (e) { this.emit('error', e); }
+      cb?.();
+    });
+    return this;
+  }
+  destroy(err) { this.destroyed = true; if (err) queueMicrotask(() => this.emit('error', err)); return this; }
+  abort() { this.destroy(); }
+}
+const requestTarget = (args) => {
+  const [a, b] = args;
+  if (typeof a === 'string' || a instanceof URL) { const u = new URL(String(a)); return { ...(typeof b === 'object' && b !== null ? b : {}), host: u.hostname, path: u.pathname + u.search }; }
+  return a ?? {};
+};
+for (const mod of [https, http]) {
+  for (const name of ['request', 'get']) {
+    const real = mod[name];
+    mod[name] = function githubFixtureRequest(...args) {
+      const o = requestTarget(args);
+      const host = String(o.hostname ?? o.host ?? o.servername ?? '').replace(/:\d+$/, '').toLowerCase();
+      if (host === MCP_HOST) {
+        const cb = args.find(x => typeof x === 'function');
+        const req = new FixtureClientRequest({ ...o, method: name === 'get' ? 'GET' : o.method }, cb);
+        if (name === 'get') req.end();
+        return req;
+      }
+      if (isGitHubHost(host) || host === FAKE_GITHUB_ADDRESS) throw blocked(`${mod === https ? 'https' : 'http'}.${name}`, host);
+      return real.apply(this, args);
+    };
+  }
+}
 syncBuiltinESMExports();
 
 // ---------------------------------------------------------------- control endpoint
