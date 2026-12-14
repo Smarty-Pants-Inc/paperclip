@@ -739,6 +739,10 @@ const PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   "node-compile-cache",
   // npm's cache only: .npm/_logs holds npm's own command logs, which stay in the save.
   ".npm/_cacache",
+  // smarty-dev#25570: paperclip-pi-driver links box folders (Hindsight Pages at /home/user/hindsight-pages) into
+  // the session HOME at every launch. Box state, not conversation: an absolute link is refused by the checkpoint
+  // archive check (assertSafeRemoteCheckpointArchive) and by Boat's sync-out (a second, confined archive pass).
+  "hindsight-pages",
 ] as const;
 const RUNNERD_STATE_SCHEMA = "paperclip.runner.durable.state.v1";
 const CODEX_PROVIDER_STATE_SCHEMA = "paperclip.runner.codex-provider-state.v1";
