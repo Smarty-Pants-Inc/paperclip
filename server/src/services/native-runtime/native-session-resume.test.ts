@@ -1800,7 +1800,8 @@ describe("rebindNativeSessionCheckpoint", () => {
     };
     const source = previousRun({ nativeExecutionInput: pi(previousRunId, skill("version-1", "1")) });
     source.runnerProfileJson.sessionCheckpoint.driverKind = "pi_rpc";
-    const resume = (edited: ReturnType<typeof skill>) => buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId,
+    const resume = (edited: ReturnType<typeof skill>, allowPiSkillVersionChange = true) => buildNativeExecutionWithCheckpoint({
+      previousRun: source, normalizedSessionId, allowPiSkillVersionChange,
       buildExecution: ({ normalizedSessionId: sessionId }) => {
         const current = pi(currentRunId, edited);
         current.session.normalizedSessionId = sessionId;
@@ -1811,6 +1812,10 @@ describe("rebindNativeSessionCheckpoint", () => {
     expect(kept.checkpoint).toMatchObject({ sessionId: "provider-thread-123", identity: { runId: currentRunId } });
     // A renamed skill is a different skill listing: it still starts a new thread.
     expect(resume(skill("version-2", "2", "hiring-models-renamed")).checkpoint).toBeNull();
+    // Changed bytes under the same immutable version are never accepted.
+    expect(resume(skill("version-1", "2")).checkpoint).toBeNull();
+    // Without the fingerprint's authorization for this saved session, nothing changes.
+    expect(resume(skill("version-2", "2"), false).checkpoint).toBeNull();
   });
 
   it("rotates a carried session id when no checkpoint source exists", () => {

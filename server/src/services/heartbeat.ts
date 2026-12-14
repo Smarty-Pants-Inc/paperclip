@@ -3951,10 +3951,6 @@ export function heartbeatService(
           },
         });
         if (!runtimeSelection.selected) return;
-        if (runtimeSelection.skillVersionsKept?.length) {
-          const logEntry = formatRuntimeWorkspaceWarningLog(`Kept the saved session; updated skills load their new files this turn: ${runtimeSelection.skillVersionsKept.map(change => change.key).join(", ")}.`);
-          await onLog(logEntry.stream, logEntry.chunk);
-        }
         const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
         const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {

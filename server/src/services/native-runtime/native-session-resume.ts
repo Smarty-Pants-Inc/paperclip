@@ -745,6 +745,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
   assignedRemoteRoot?: string | null;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
+  /** smarty-dev#25608: the fingerprint replayed these skills for this exact saved task session. */
+  allowPiSkillVersionChange?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -773,6 +775,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
+        allowPiSkillVersionChange: input.allowPiSkillVersionChange,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -785,6 +788,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
+        allowPiSkillVersionChange: input.allowPiSkillVersionChange,
       })
     : null;
   if (checkpoint)
@@ -841,7 +845,13 @@ export function piSkillVersionsOnlyChanged(
     const next = currentByKey.get(skill.key);
     if (!next || next.runtimeName !== skill.runtimeName || (skill.versionId === null) !== (next.versionId === null)) return false;
     if (skill.versionId === null) { skills.push(skill); continue; }
-    if (next.versionId !== skill.versionId || next.bundle.digest !== skill.bundle.digest) changed = true;
+    // An unchanged immutable version must keep its exact bytes.
+    if (next.versionId === skill.versionId) {
+      if (next.bundle.digest !== skill.bundle.digest) return false;
+      skills.push(skill);
+      continue;
+    }
+    changed = true;
     skills.push(next);
   }
   return changed && canonicalNativeRuntimeContextDigest({
@@ -849,10 +859,11 @@ export function piSkillVersionsOnlyChanged(
   }) === current.aggregateDigest;
 }
 
-function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean): boolean {
+function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
+  allowPiSkillVersionChange?: boolean): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   return nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
-    (previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc" &&
+    (allowPiSkillVersionChange === true && previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc" &&
       piSkillVersionsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume));
 }
 
@@ -876,6 +887,8 @@ export function rebindNativeSessionCheckpoint(input: {
   assignedRemoteRoot?: string | null;
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
+  /** smarty-dev#25608: the fingerprint replayed these skills for this exact saved task session. */
+  allowPiSkillVersionChange?: boolean;
 }): PersistedNativeSession | null {
   // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
   const warnRefusal = (check: string, expected: unknown, found: unknown): void => {
@@ -989,7 +1002,7 @@ export function rebindNativeSessionCheckpoint(input: {
     !providerMatches ||
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
-    !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume)
+    !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange)
   ) {
     // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
     try {
@@ -1012,7 +1025,7 @@ export function rebindNativeSessionCheckpoint(input: {
         warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
       }
       else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
-          !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume)) {
+          !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange)) {
         warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
       }
     } catch { /* measuring only */ }

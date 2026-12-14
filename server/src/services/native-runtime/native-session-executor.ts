@@ -8410,6 +8410,7 @@ function matchesNativeSessionContinuation(
   // launch resumes the checkpoint and reads the new skill lease.
   if ("runtimeContext" in saved && "runtimeContext" in current && saved.provider.kind === "pi_rpc" &&
     current.provider.kind === "pi_rpc" && previous.binding.runId !== current.binding.runId &&
+    previous.binding.issueId === current.binding.issueId &&
     piSkillVersionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, targetKind) === currentDigest) return true;
   return toolRefreshOnResume === true && "runtimeContext" in saved && "runtimeContext" in current &&

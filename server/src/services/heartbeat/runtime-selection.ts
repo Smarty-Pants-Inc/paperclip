@@ -95,6 +95,7 @@ import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown } from "@pap
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
+import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -178,8 +179,6 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   toolRefreshOnResume?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
-  /** Updated skills, only when the native checkpoint actually resumed the saved session. */
-  skillVersionsKept?: ReadonlyArray<{ key: string; from: string; to: string }>;
 };
 
 export interface NativeSandboxLifecycle {
@@ -335,7 +334,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   const { runtimeConfig, runtimeSkillEntries, runScopedMentionedSkillKeys, instructionCopy, agentIdentity, issueAssigneeOverrides, resolvedConfig, managedAiRuntime } = input.config;
   const runOptions = input.recovery;
   const { providerTraceRequested, providerTraceCapture } = input.trace;
-  let skillVersionsKept: ReadonlyArray<{ key: string; from: string; to: string }> = [];
   const sshAuthority = readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata);
   if (!isDotRun) assertEphemeralNativeRuntime(nativeRuntimeResolution.kind === "native", {
     adapterType: agent.adapterType,
@@ -964,7 +962,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         normalizedSessionId: nativeSessionId, resumedSession: previousNativeRun !== null,
       })));
       toolRefreshOnResume = backendDescriptor.capabilities.toolRefreshOnResume === true;
+      // The native skill-version exception needs the fingerprint's own authorization:
+      // replayed skills for exactly the saved task session. A legacy retry source or a
+      // preassigned native id never receives it.
+      const replayed = input.session.skillVersionsReplayed ?? [];
+      const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId;
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+        allowPiSkillVersionChange,
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
@@ -975,16 +980,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       });
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
-      // Never report a kept session on a new provider thread: the record needs the
-      // resumed checkpoint of the saved task session itself.
-      const replayed = input.session.skillVersionsReplayed ?? [];
-      if (replayed.length > 0 && nativeResumeCheckpoint && resumableTaskSessionId
-        && nativeExecutionWithCheckpoint.normalizedSessionId === resumableTaskSessionId) {
-        skillVersionsKept = replayed;
-        const freshnessSession = input.session.configFreshness?.session;
-        if (freshnessSession && typeof freshnessSession === "object" && !Array.isArray(freshnessSession)) {
-          (freshnessSession as Record<string, unknown>).skillVersionsUpdated = replayed;
-        }
+      // Only a nomination: the saved session's own checkpoint was selected. Completion
+      // records it once the run really ended on this provider session.
+      if (allowPiSkillVersionChange && nativeResumeCheckpoint
+        && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
+        nominateKeptSkillVersions(input.session.configFreshness, replayed, nativeResumeCheckpoint.providerSessionId);
       }
       if (
         nativeSessionId !==
@@ -1302,6 +1302,5 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync,
-    ...(skillVersionsKept.length > 0 ? { skillVersionsKept } : {}) };
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
