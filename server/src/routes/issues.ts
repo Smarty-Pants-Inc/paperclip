@@ -11718,6 +11718,51 @@ export function issueRoutes(
           );
         }
       }
+      // A review stage blocked for want of a reviewer boundary, sent back to
+      // review once the boundary is set, asks its reviewer once at that stage.
+      // Without this wake the stage waits on the sweep, which may find the old
+      // refused run owned elsewhere and leave the stage with no reviewer run.
+      const restoredStage = parseObject(result.issue.executionState);
+      const restoredParticipant = parseObject(restoredStage.currentParticipant);
+      const restoredReviewerId = restoredParticipant.type === "agent" && typeof restoredParticipant.agentId === "string"
+        ? restoredParticipant.agentId : null;
+      if (!result.chatRetry && !executionReconciliation && outcome === "restored" && sourceIssueStatus === "in_review"
+        && existing.status !== "in_review" && result.issue.status === "in_review"
+        && result.recoveryAction?.cause === "execution_review_participant_recovery"
+        && (result.recoveryAction.fingerprint ?? "").endsWith(":missing_low_trust_boundary")
+        && restoredStage.status === "pending" && restoredReviewerId) {
+        const stageContext = {
+          currentStageId: restoredStage.currentStageId ?? null,
+          currentStageType: restoredStage.currentStageType ?? null,
+        };
+        try {
+          await enqueueRecoveryActionWakeup(restoredReviewerId, {
+            source: "automation",
+            triggerDetail: "system",
+            reason: "execution_review_participant_recovery",
+            payload: { issueId: result.issue.id, recoveryActionId: result.recoveryAction.id,
+              mutation: "recovery_action_resolution", ...stageContext },
+            requestedByActorType: actor.actorType,
+            requestedByActorId: actor.actorId,
+            issueStateGuard: { statuses: ["in_review"], assigneeAgentId: restoredReviewerId },
+            idempotencyKey: `review-stage-restored:${result.recoveryAction.id}`,
+            contextSnapshot: {
+              issueId: result.issue.id,
+              taskId: result.issue.id,
+              wakeReason: "execution_review_participant_recovery",
+              retryReason: "execution_review_participant_recovery",
+              source: "issue.recovery_action_resolution",
+              recoveryActionId: result.recoveryAction.id,
+              ...stageContext,
+              reviewRecoveryInstruction:
+                "A person sent this review stage back to you. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
+            },
+          });
+        } catch (err) {
+          logger.warn({ err, issueId: result.issue.id, agentId: restoredReviewerId },
+            "failed to wake the reviewer after a review stage was restored");
+        }
+      }
 
       res.json({
         issue: {
