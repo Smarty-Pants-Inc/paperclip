@@ -435,7 +435,7 @@ import {
 
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
 import { recordNativeRunnerRetirementStopped, rememberNativeRunnerIncarnation, stopRetiredRemoteRunner,
-  supersedeNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
+  stopRetiredRemoteRunnerInstance, supersedeNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
 
 type ActiveNativeSession = {
   session: NativeSession;
@@ -12486,6 +12486,9 @@ async function completeRetiredRemoteRunnerStop(input: Parameters<typeof executeP
   if (!evidence && !retired.incarnation && runner && sandbox) {
     const incarnation = await retiredRunnerIncarnationFromMarker(runner, sandbox.remoteCwd, input.execution, retired);
     if (incarnation) evidence = await stopRetiredRemoteRunner({ ...stopInput, retired: { ...retired, incarnation } });
+    // No marker names this Runner (its launch may never have reached the sandbox):
+    // stop every process launched as this Runner instance, or read that none exists.
+    if (!evidence) evidence = await stopRetiredRemoteRunnerInstance({ runner, retired });
   }
   if (!evidence) {
     await input.onLog?.("stderr", "[paperclip-runner] retired runner stop is not proven; recovery waits\n").catch(() => undefined);

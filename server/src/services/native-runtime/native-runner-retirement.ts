@@ -163,8 +163,49 @@ for (;;) {
 }
 `;
 
+/**
+ * Runs in the sandbox with node: argv is the Runner id. For a retirement that names
+ * no incarnation (its launch never reported the Runner's identity), it finds every
+ * process whose command line carries `--runner-id <that id>`, as each Runner is
+ * launched. Prints `not_running` when there is none, or `stopped` once every one
+ * it found is gone after SIGKILL, and exits 0; exits 5 when one survived,
+ * 46 when the process table cannot be read.
+ */
+const RETIRED_REMOTE_RUNNER_INSTANCE_STOP_SCRIPT = String.raw`
+const fs = require("node:fs");
+const runnerId = process.argv[1] || "";
+if (!runnerId) process.exit(46);
+const pause = new Int32Array(new SharedArrayBuffer(4));
+function named() {
+  let entries;
+  try { entries = fs.readdirSync("/proc"); } catch { return null; }
+  const pids = [];
+  for (const entry of entries) {
+    if (!/^[1-9][0-9]*$/.test(entry) || Number(entry) === process.pid) continue;
+    let args;
+    try { args = fs.readFileSync("/proc/" + entry + "/cmdline", "utf8").split("\0"); } catch { continue; }
+    const at = args.indexOf("--runner-id");
+    if (at >= 0 && args[at + 1] === runnerId) pids.push(Number(entry));
+  }
+  return pids;
+}
+let pids = named();
+if (pids === null) process.exit(46);
+if (pids.length === 0) { process.stdout.write("not_running"); process.exit(0); }
+for (const pid of pids) { try { process.kill(pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") process.exit(46); } }
+const until = Date.now() + 10000;
+for (;;) {
+  pids = named();
+  if (pids === null) process.exit(46);
+  if (pids.length === 0) { process.stdout.write("stopped"); process.exit(0); }
+  if (Date.now() >= until) process.exit(5);
+  Atomics.wait(pause, 0, 0, 100);
+}
+`;
+
 export type NativeRetiredRunnerStopEvidence =
   | { kind: "process_exit"; observed: "not_running" | "stopped"; nonce: string; pid: number }
+  | { kind: "instance_exit"; observed: "not_running" | "stopped"; runnerInstanceId: string }
   | { kind: "sandbox_restarted"; restartKey: string }
   | { kind: "sandbox_replaced"; previousProviderLeaseId: string | null; reason: string }
   | { kind: "sandbox_terminated"; providerLeaseId: string; state: "stopped" | "destroyed" };
@@ -199,6 +240,30 @@ export async function stopRetiredRemoteRunner(input: {
   const observed = result?.stdout.trim();
   if (result?.exitCode !== 0 || result.timedOut || (observed !== "not_running" && observed !== "stopped")) return null;
   return { kind: "process_exit", observed, nonce: incarnation.nonce, pid: incarnation.pid };
+}
+
+/**
+ * Evidence for a retirement that names no incarnation: its launch failed before the
+ * controller read the Runner's identity (for example a launch refused before it
+ * reached the sandbox), so no exact process can be named. Every process launched as
+ * that Runner instance is stopped, or none exists. Only for that case: a retirement
+ * with an incarnation is stopped by its exact process.
+ */
+export async function stopRetiredRemoteRunnerInstance(input: {
+  runner: CommandManagedRuntimeRunner;
+  retired: NativeRetiredRunner;
+}): Promise<NativeRetiredRunnerStopEvidence | null> {
+  if (input.retired.incarnation) return null;
+  const result = await input.runner.execute({
+    command: "sh",
+    args: ["-c", 'exec node -e "$1" "$2"', "paperclip-runner-retired-instance-stop",
+      RETIRED_REMOTE_RUNNER_INSTANCE_STOP_SCRIPT, input.retired.runnerInstanceId],
+    bypassSession: true,
+    timeoutMs: 20_000,
+  }).catch(() => null);
+  const observed = result?.stdout.trim();
+  if (result?.exitCode !== 0 || result.timedOut || (observed !== "not_running" && observed !== "stopped")) return null;
+  return { kind: "instance_exit", observed, runnerInstanceId: input.retired.runnerInstanceId };
 }
 
 /** A new incarnation is bound to the run: the retirement of the old one has served its purpose.
