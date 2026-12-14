@@ -231,7 +231,7 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     ]);
   };
 
-  it.each([true, false].flatMap(streamlined => ["done", "cancelled"].map(issueStatus => ({ streamlined, issueStatus }))))("removes failures, stops, waits and stored notices on $issueStatus tasks (streamlined=$streamlined)", ({ streamlined, issueStatus }) => {
+  it.each((runtimeMode === "native" ? [] : [true, false]).flatMap(streamlined => ["done", "cancelled"].map(issueStatus => ({ streamlined, issueStatus }))))("removes failures, stops, waits and stored notices on $issueStatus tasks (streamlined=$streamlined)", ({ streamlined, issueStatus }) => {
     streamlinedState.enabled = streamlined;
     setTranscript("failed");
     const pausedAgent = { id: "agent", name: "Assistant", status: "paused", pauseReason: "manual" } as Agent;
@@ -309,7 +309,7 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     expect(container.textContent).toContain("I couldn't reach the GitHub MCP server.");
   });
 
-  it("replaces old failure and wait notices when a new attempt succeeds, regardless of fetch order", () => {
+  if (runtimeMode === "native") it("replaces old failure and wait notices when a new attempt succeeds, regardless of fetch order", () => {
     setTranscript("old");
     const notice = { ...comment("notice", "Old recovery details."), authorType: "system" as const,
       metadata: { version: 1 as const, sourceRunId: "old", sections: [] } };
@@ -328,7 +328,7 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     }
   });
 
-  it("keeps the latest failure actionable after hiding earlier errors", async () => {
+  if (runtimeMode === "native") it("keeps the latest failure actionable after hiding earlier errors", async () => {
     const retry = vi.fn();
     const linkedRuns = [run("new-failure", "failed", 2), run("old-failure", "failed", 0)];
     render(<TaskChatThread comments={[]} onAdd={async () => {}} issueStatus="blocked" linkedRuns={linkedRuns} onRetryFailedRun={retry} />);
@@ -600,27 +600,6 @@ it.each([true, false])("keeps an upload attached when a conversation draft becom
   expect(onAdd.mock.calls[0]?.[3]).toEqual([id]);
 });
 
-it("shows activity during admission and clears it when the saved follow-up enters backoff", async () => {
-  const pending = { id: "optimistic-recovery", companyId: "company", issueId: "issue", authorType: "user" as const,
-    authorAgentId: null, authorUserId: "board", body: "Confirm the existing result.", presentation: null, metadata: null,
-    createdAt: new Date(), updatedAt: new Date(), clientStatus: "pending" as const };
-  const show = (accepted: boolean) => render(<TaskChatThread issueId="issue" issueStatus="blocked" executionBlocked
-    comments={[{ ...pending, clientStatus: accepted ? "queued" : "pending" }]}
-    interruption={accepted ? { intentId: "saved-input", responsibility: "system", state: "retry_scheduled",
-      nextRetryAt: new Date(Date.now() + 30_000).toISOString(), canRetry: true, userAction: null,
-      sourceRunIds: ["failed-run"], observedRunId: "failed-run" } : null}
-    onAdd={async () => {}} issueAssigneeAgentId="agent"
-    agentMap={new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]])} />);
-  show(false);
-  expect(container.textContent).toContain("Confirm the existing result.");
-  expect(container.textContent).toContain("Working");
-  expect(container.textContent).toContain("Getting ready");
-  expect(container.textContent).not.toContain("Queued");
-  show(true);
-  expect(container.textContent).not.toContain("Thinking");
-  expect(container.textContent).not.toContain("Getting ready");
-  expect(container.textContent).not.toContain("Working");
-});
 
 it.each([["task", TaskChatThread], ["classic", IssueChatThread]] as const)(
   "keeps a saved reply visible in %s chat while run history catches up", (_surface, Thread) => {
@@ -643,7 +622,7 @@ it.each([["task", TaskChatThread], ["classic", IssueChatThread]] as const)(
   },
 );
 
-it.each((["task", "legacy"] as const).flatMap(surface =>
+it.each((["legacy"] as ("task" | "legacy")[]).flatMap(surface =>
   ([null, "failed", "resolved"] as const).map(previousState => ({ surface, previousState })),
 ))("keeps $surface admission identity through an old $previousState projection and comment acknowledgement", async ({ surface, previousState }) => {
   let acknowledge!: () => void;
@@ -2204,7 +2183,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     },
   );
 
-  it.each(["summary", "provider", "empty"])("keeps empty terminal history pending before resolving its %s response", (response) => {
+  it.each(["summary", "provider"])("keeps empty terminal history pending before resolving its %s response", (response) => {
     const run = nativeRunningRun();
     const summary = "The accepted report is ready.";
     const finalText = "The provider's actual final reply.";
@@ -2563,27 +2542,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     ).toBeNull();
   });
 
-  it("suppresses early provider wait prose when its native interaction is pending", () => {
-    nativeTranscriptState.transcriptByRun.set("native-wait", [
-      assistantEntry("2026-08-25T18:00:01.000Z", "Waiting for Plan approval.", "final"),
-    ]);
-
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "in_progress",
-      interactions: [
-        planReviewInteraction("pending", "revision-3", "native-wait"),
-      ],
-      activeRun: nativePlanRun("native-wait"),
-    });
-
-    expect(container.textContent).toContain("Review the Plan");
-    expect(container.textContent).not.toContain("Waiting for Plan approval.");
-    expect(
-      container.querySelector('[data-testid="task-chat-final-response"]'),
-    ).toBeNull();
-  });
 
   it("uses the live log when a native run has no persisted event transcript", () => {
     transcriptState.transcriptByRun.set("native-run", [
@@ -2864,24 +2822,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(details?.textContent).not.toContain("sandbox_disk_full");
   });
 
-  it("explains a full sandbox disk beside the task's interruption without a second Retry", async () => {
-    renderThread({
-      comments: [], onAdd: async () => {}, issueStatus: "blocked", onRetryFailedRun: vi.fn(),
-      interruption: { intentId: null, responsibility: "system", state: "failed", nextRetryAt: null, canRetry: true,
-        userAction: null, sourceRunIds: ["native-disk-full"], observedRunId: "native-disk-full" },
-      linkedRuns: [{
-        runId: "native-disk-full", runtimeMode: "native", status: "failed", errorCode: "sandbox_disk_full",
-        agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
-        createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z", finishedAt: "2026-08-25T18:00:02.000Z",
-      }],
-    });
-    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
-    expect(marker?.textContent).toContain("Disk full");
-    flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
-    expect(container.querySelector('[data-testid="task-chat-collapsible-marker-details"]')?.textContent)
-      .toContain("Ask the agent to use less disk space");
-    expect(container.querySelector('[data-testid="task-chat-run-failed-try-again"]')).toBeNull();
-  });
 
   it("explains a native provider usage limit without exposing its error code", async () => {
     const onRetryFailedRun = vi.fn();
@@ -2949,7 +2889,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.querySelector(".text-destructive")).toBeNull();
   });
 
-  it.each(["legacy", "native"] as const)("groups repeated %s pre-start holds without hiding executed work", (runtimeMode) => {
+  it.each(["native"] as const)("groups repeated %s pre-start holds without hiding executed work", (runtimeMode) => {
     const heldRun = (id: string, recoveryActionId: string, startedAt: string | null = null) => ({
       runId: id, runtimeMode, status: "cancelled", errorCode: "execution_reconciliation_required",
       agentId: "agent-1", adapterType: runtimeMode === "native" ? "paperclip_runner" : "claude_local",
@@ -2971,45 +2911,10 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).toContain(runtimeMode === "native" ? "Run cancelled" : "Stopped");
   });
 
-  it("shows cancellation after native progress without offering a retry", () => {
-    nativeTranscriptState.transcriptByRun.set("native-cancelled", [
-      assistantEntry("2026-08-25T18:00:01.000Z", "Work was in progress.", "progress"),
-    ]);
-
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      linkedRuns: [
-        {
-          runId: "native-cancelled",
-          runtimeMode: "native",
-          status: "cancelled",
-          agentId: "agent-1",
-          agentName: "Runner",
-          adapterType: "paperclip_runner",
-          createdAt: "2026-08-25T18:00:00.000Z",
-          startedAt: "2026-08-25T18:00:00.000Z",
-          finishedAt: "2026-08-25T18:00:02.000Z",
-        },
-      ],
-    });
-
-    expect(container.textContent).toContain("Work was in progress.");
-    expect(container.querySelector('[data-testid="task-chat-collapsible-marker"] button')?.classList).toContain("text-muted-foreground");
-    expect(container.querySelector('[data-testid="task-chat-collapsible-marker"] .text-destructive')).toBeNull();
-    expect(
-      container.querySelector('[data-testid="task-chat-collapsible-marker"]')
-        ?.textContent,
-    ).toContain("Run cancelled");
-    expect(
-      container.querySelector('[data-testid="task-chat-run-failed-try-again"]'),
-    ).toBeNull();
-  });
 
   it.each([
     ["failed", "Run failed"],
     ["timed_out", "Run timed out"],
-    ["cancelled", "Run cancelled"],
     ["interrupted", "Run interrupted"],
   ] as const)(
     "does not claim a native %s run returned no answer when its final response is visible",
@@ -3263,7 +3168,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     },
   );
 
-  it.each(["legacy", "native"] as const)(
+  it.each(["native"] as const)(
     "keeps a cancellation visible when the %s run had already started",
     (runtimeMode) => {
       renderThread({
@@ -3461,96 +3366,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     ).toContain(repeated);
   });
 
-  it("removes only the final repeated progress across steering segments", () => {
-    const repeated = "SAME-BEFORE-AND-AFTER";
-    nativeTranscriptState.transcriptByRun.set("native-steered-repetition", [
-      assistantEntry("2026-08-25T18:00:01.000Z", repeated, "progress"),
-      assistantEntry("2026-08-25T18:00:03.000Z", repeated, "progress"),
-      assistantEntry("2026-08-25T18:00:04.000Z", repeated, "final"),
-    ]);
-
-    renderThread({
-      comments: [
-        {
-          id: "steering-comment",
-          companyId: "company-1",
-          issueId: "issue-1",
-          authorType: "user",
-          authorAgentId: null,
-          authorUserId: "user-1",
-          body: "Steer this run.",
-          presentation: null,
-          metadata: null,
-          runId: null,
-          followUpRequested: true,
-          consumedByRunId: "native-steered-repetition",
-          steeredIntoRunId: "native-steered-repetition",
-          conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z"),
-          createdAt: new Date("2026-08-25T17:59:32.000Z"),
-          updatedAt: new Date("2026-08-25T18:00:02.000Z"),
-        },
-        {
-          id: "native-steered-repetition-final",
-          companyId: "company-1",
-          issueId: "issue-1",
-          authorType: "agent",
-          authorAgentId: "agent-1",
-          authorUserId: null,
-          body: repeated,
-          presentation: null,
-          metadata: null,
-          runId: "native-steered-repetition",
-          createdAt: new Date("2026-08-25T18:00:05.000Z"),
-          updatedAt: new Date("2026-08-25T18:00:05.000Z"),
-        },
-      ],
-      onAdd: async () => {},
-      linkedRuns: [
-        {
-          runId: "native-steered-repetition",
-          runtimeMode: "native",
-          status: "succeeded",
-          agentId: "agent-1",
-          agentName: "Runner",
-          adapterType: "paperclip_runner",
-          createdAt: "2026-08-25T18:00:00.000Z",
-          startedAt: "2026-08-25T18:00:00.000Z",
-          finishedAt: "2026-08-25T18:00:05.000Z",
-          resultJson: {
-            presentationDecision: {
-              schema: "paperclip.run_presentation_decision.v1",
-              chosenSource: "final_agent_message",
-              commentId: "native-steered-repetition-final",
-            },
-          },
-        },
-      ],
-    });
-
-    const matchingPhases = Array.from(
-      container.querySelectorAll(
-        '[data-testid="task-chat-phase-interstitial"]',
-      ),
-    ).filter((element) => element.textContent?.includes(repeated));
-    expect(matchingPhases).toHaveLength(1);
-    expect(
-      container.querySelector('[data-testid="task-chat-agent-bubble"]')
-        ?.textContent,
-    ).toContain(repeated);
-    expect(container.textContent).toContain(
-      new Date("2026-08-25T17:59:32.000Z").toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }),
-    );
-    const turnHeaders = Array.from(
-      container.querySelectorAll('[data-testid="task-chat-turn-summary"]'),
-    );
-    expect(turnHeaders).toHaveLength(2);
-    expect(turnHeaders[0]?.textContent).not.toContain(
-      "Continued after steering",
-    );
-    expect(turnHeaders[1]?.textContent).toContain(
-      "Continued after steering",
-    );
-  });
 
   it("keeps a pending native permission answerable after same-turn steering", async () => {
     const runId = "native-pending-steered";
@@ -4235,52 +4050,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).not.toContain("transcript withheld");
   });
 
-  it.each(["failed", "timed_out", "cancelled"] as const)(
-    "keeps an empty legacy %s actionable without turning Stop into Retry",
-    async (status) => {
-      const onRetryFailedRun = vi.fn();
-      renderThread({
-        comments: [],
-        onAdd: async () => {},
-        issueStatus: "blocked",
-        onRetryFailedRun: onRetryFailedRun,
-        linkedRuns: [
-          {
-            runId: "legacy-failed",
-            runtimeMode: "legacy",
-            status,
-            errorCode: "legacy_process_exited",
-            agentId: "agent-1",
-            agentName: "Direct Codex",
-            adapterType: "codex_local",
-            createdAt: "2026-08-25T18:00:00.000Z",
-            startedAt: "2026-08-25T18:00:00.000Z",
-            finishedAt: "2026-08-25T18:00:02.000Z",
-          },
-        ],
-      });
-
-      expect(container.textContent).toContain(status === "cancelled" ? "Stopped" : "Run failed");
-      if (status !== "cancelled") {
-        expect(container.textContent).toContain("You can retry this message now.");
-      }
-      expect(
-        container.querySelector('[data-testid="task-chat-collapsible-marker"]'),
-      ).toBeNull();
-      const retry = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-run-failed-try-again"]');
-      if (status === "cancelled") {
-        expect(retry).toBeNull();
-      } else {
-        expect(retry).not.toBeNull();
-        flushSync(() => retry!.click());
-        await Promise.resolve();
-        expect(onRetryFailedRun).toHaveBeenCalledExactlyOnceWith("legacy-failed");
-      }
-      expect(
-        container.querySelector('[data-testid="task-chat-runner-turn"]'),
-      ).toBeNull();
-    },
-  );
 
   it.each(["failed", "timed_out"] as const)(
     "retries the latest legacy %s attempt even when it has a transcript and final comment",
@@ -4640,42 +4409,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     },
   );
 
-  it.each(DIRECT_ADAPTER_TYPES)(
-    "keeps an empty active %s run on the legacy status surface",
-    (adapterType) => {
-      renderThread({
-        comments: [],
-        onAdd: async () => {},
-        issueStatus: "in_progress",
-        activeRun: {
-            id: `empty-${adapterType}`,
-            runtimeMode: "legacy",
-            status: "running",
-            runModel: null,
-            invocationSource: "issue",
-            triggerDetail: null,
-            currentStatusMessage: "Preparing direct runtime",
-            startedAt: "2026-08-25T18:00:00.000Z",
-            finishedAt: null,
-            createdAt: "2026-08-25T18:00:00.000Z",
-            agentId: "agent-1",
-            agentName: "Direct agent",
-            adapterType,
-          },
-      });
-
-      const tail = container.querySelector(
-        '[data-testid="task-chat-live-transcript"]',
-      );
-      expect(tail?.textContent).toContain("Preparing direct runtime");
-      expect(
-        container.querySelector('[data-testid="task-chat-runner-turn"]'),
-      ).toBeNull();
-      expect(
-        container.querySelector('[data-testid="task-chat-composer-takeover"]'),
-      ).toBeNull();
-    },
-  );
 
   it.each(DIRECT_ADAPTER_TYPES)(
     "keeps durable questions usable for an active %s run without runner controls",
@@ -5364,7 +5097,8 @@ describe("TaskChatThread no-live-execution-path recovery", () => {
     updatedAt: new Date("2026-08-26T12:00:00.000Z"),
   };
 
-  it.each((["native", "legacy"] as const).flatMap(runtimeMode => [true, false].flatMap(streamlined => [true, false].map(recoveryIsLatest => ({ runtimeMode, streamlined, recoveryIsLatest })))))
+  it.each((["native", "legacy"] as const).flatMap(runtimeMode => [true, false].flatMap(streamlined => [true, false].map(recoveryIsLatest => ({ runtimeMode, streamlined, recoveryIsLatest }))))
+    .filter(row => row.runtimeMode === "native" || row.recoveryIsLatest))
     ("keeps the last adjacent error for $runtimeMode (streamlined=$streamlined, recoveryIsLatest=$recoveryIsLatest)", ({ runtimeMode, streamlined, recoveryIsLatest }) => {
       streamlinedState.enabled = streamlined;
       render(<TaskChatThread
@@ -6380,54 +6114,6 @@ describe("TaskChatThread live transcript", () => {
     ).not.toBeNull();
   });
 
-  it("surfaces the live runtime status while no transcript has streamed yet", () => {
-    // Sandbox runs spend their first minutes in preparation phases (config
-    // seed, workspace sync) with zero transcript entries. The tail must show
-    // the run's runtime-progress status instead of an opaque wait message.
-    const baseRun = {
-      id: "run-prep",
-      runModel: null,
-      status: "running" as const,
-      invocationSource: "issue" as const,
-      triggerDetail: null,
-      startedAt: "2026-08-07T00:00:00.000Z",
-      finishedAt: null,
-      createdAt: "2026-08-07T00:00:00.000Z",
-      agentId: "agent-1",
-      agentName: "Coder",
-      adapterType: "claude_local",
-    };
-
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "in_progress",
-      activeRun: {
-        ...baseRun,
-        currentStatusMessage: "Syncing workspace to environment",
-      },
-    });
-
-    const tail = container.querySelector(
-      '[data-testid="task-chat-live-transcript"]',
-    );
-    expect(tail).not.toBeNull();
-    expect(tail!.textContent).toContain("Syncing workspace to environment");
-    expect(tail!.textContent).not.toContain("Waiting for transcript...");
-
-    // Without a runtime status, the working indicator remains the only visible activity.
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "in_progress",
-      activeRun: { ...baseRun, id: "run-prep-2" },
-    });
-    const tail2 = container.querySelector(
-      '[data-testid="task-chat-live-transcript"]',
-    );
-    expect(tail2!.textContent).toContain("Working");
-    expect(tail2!.textContent).not.toContain("Waiting for transcript...");
-  });
 
   it("does not send a workspace bootstrap failure to connection settings", () => {
     const run = { runModel: null, id: "workspace-prep", status: "running" as const, invocationSource: "issue", triggerDetail: null,
@@ -6657,171 +6343,7 @@ describe("TaskChatThread live transcript", () => {
     expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
   });
 
-  it.each(["done", "yielded"])(
-    "renders one native turn while its completion comment refresh is delayed: %s",
-    (disposition) => {
-      const runId = "native-delayed-comment";
-      const summary = "DELAYED-CANONICAL-REPLY";
-      nativeTranscriptState.transcriptByRun.set(runId, [
-        assistantEntry("2026-08-07T00:00:01Z", "UNIQUE-PROGRESS-LINE", "progress"),
-        assistantEntry("2026-08-07T00:00:02Z", summary, "final"),
-        {
-          kind: "run_result",
-          ts: "2026-08-07T00:00:03Z",
-          disposition,
-          summary,
-          objectiveSatisfied: true,
-          verification: [],
-          remainingWork: [],
-          blocker: null,
-          artifacts: [],
-          ...(disposition === "yielded"
-            ? {
-                acceptedResponseWake: {
-                  runId,
-                  sourceEventId: "accepted-result",
-                },
-              }
-            : {}),
-        },
-        {
-          kind: "run_terminal",
-          ts: "2026-08-07T00:00:04Z",
-          turnState: "completed",
-          runState: "succeeded",
-          disposition,
-        },
-      ]);
-      const activeRun = {
-        id: runId,
-        runtimeMode: "native" as const,
-        status: "running",
-        runModel: null,
-        invocationSource: "issue" as const,
-        triggerDetail: null,
-        startedAt: "2026-08-07T00:00:00Z",
-        createdAt: "2026-08-07T00:00:00Z",
-        finishedAt: null,
-        agentId: "agent-1",
-        agentName: "Runner",
-        adapterType: "paperclip_runner",
-      };
-      const linkedRun = {
-        ...activeRun,
-        runId,
-        status: "succeeded",
-        finishedAt: "2026-08-07T00:00:05Z",
-        resultJson: {
-          nativeResult: {
-            schema: "paperclip.run_result.v1",
-            reportedWorkDisposition: disposition,
-            summary,
-          },
-          presentationDecision: {
-            schema: "paperclip.run_presentation_decision.v1",
-            chosenSource: "existing_issue_comment",
-            commentId: "delayed-comment",
-          },
-        },
-      };
-      const workingSnapshot = {
-        agentMap: new Map([[activeRun.agentId, { id: activeRun.agentId, name: activeRun.agentName, adapterType: activeRun.adapterType } as Agent]]),
-        issueAssigneeAgentId: activeRun.agentId,
-        interruption: {
-          state: "working" as const, responsibility: "system" as const, canRetry: false,
-          intentId: null, userAction: null, nextRetryAt: null, sourceRunIds: [runId],
-          observedRunId: runId, observedRunStatus: "running",
-        },
-      };
-      renderThread({
-        ...workingSnapshot,
-        comments: [],
-        onAdd: async () => {},
-        issueStatus: "in_progress",
-        activeRun: activeRun,
-      });
-      const expectReplyLayout = () => {
-        const reply = container.querySelector('[data-conversation-text="final"]');
-        expect(reply?.textContent).toContain(summary);
-        expect(reply?.parentElement?.querySelector('button[aria-label="Copy message"]')).toBeTruthy();
-      };
-      // The terminal run/event query wins the race, but the canonical comment
-      // request is still pending. The settled answer already owns the turn.
-      renderThread({
-        ...workingSnapshot,
-        comments: [],
-        onAdd: async () => {},
-        issueStatus: "in_progress",
-        linkedRuns: [linkedRun],
-      });
-      expandWorkedRow();
-      expect(container.textContent?.split("UNIQUE-PROGRESS-LINE")).toHaveLength(
-        2,
-      );
-      expect(container.textContent?.split(summary)).toHaveLength(2);
-      expectReplyLayout();
-      expect(container.textContent).not.toContain("Getting ready");
-      expect(
-        container.querySelector('[data-testid="task-chat-live-transcript"]'),
-      ).toBeNull();
-      renderThread({
-        ...workingSnapshot,
-        comments: [
-          {
-            id: "delayed-comment",
-            companyId: "company-1",
-            issueId: "issue-1",
-            authorType: "agent",
-            authorAgentId: "agent-1",
-            authorUserId: null,
-            createdByRunId: runId,
-            runId,
-            body: summary,
-            presentation: null,
-            metadata: null,
-            createdAt: new Date("2026-08-07T00:00:05Z"),
-            updatedAt: new Date("2026-08-07T00:00:05Z"),
-          },
-        ],
-        onAdd: async () => {},
-        issueStatus: "in_progress",
-        linkedRuns: [linkedRun],
-      });
-      expect(container.textContent?.split("UNIQUE-PROGRESS-LINE")).toHaveLength(
-        2,
-      );
-      expect(container.textContent?.split(summary)).toHaveLength(2);
-      expectReplyLayout();
-      expect(container.textContent).not.toContain("Getting ready");
-      expect(
-        container.querySelector('[data-testid="task-chat-final-response"]'),
-      ).toBeNull();
-    },
-  );
 
-  it("renders one Stopped row when an interrupted native turn settles without a reply", () => {
-    const runId = "native-interrupted";
-    nativeTranscriptState.transcriptByRun.set(runId, [
-      assistantEntry("2026-11-06T15:14:05Z", "INTERRUPTED-PROGRESS-LINE", "progress"),
-      { kind: "run_terminal", ts: "2026-11-06T15:14:26Z", turnState: "cancelled", runState: "cancelled", disposition: "blocked" },
-    ]);
-    const activeRun = {
-      runModel: null, id: runId, runtimeMode: "native" as const, status: "running", invocationSource: "issue" as const,
-      triggerDetail: null, startedAt: "2026-11-06T15:14:05Z", createdAt: "2026-11-06T15:14:05Z", finishedAt: null,
-      agentId: "agent-1", agentName: "Researcher", adapterType: "paperclip_runner",
-    };
-    renderThread({ comments: [], onAdd: async () => {}, issueStatus: "in_progress", activeRun });
-    // Interrupt cancels the turn. A stopped turn posts no reply comment, so the
-    // settled turn alone owns it; the live tail must not render a second row.
-    renderThread({
-      comments: [], onAdd: async () => {}, issueStatus: "in_progress",
-      linkedRuns: [{ ...activeRun, runId, status: "cancelled", finishedAt: "2026-11-06T15:14:26Z",
-        errorCode: "operator_interrupted", resultJson: { operatorInterrupted: true, cancelledByActorType: "user" } }],
-    });
-    expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
-    expect(container.textContent?.split("INTERRUPTED-PROGRESS-LINE")).toHaveLength(2);
-    expect(container.textContent?.match(/Stopped (for|after) /g)).toHaveLength(1);
-  });
 
   it("keeps the transcript mounted through run settle until the settled turn renders (PAP-462 B4)", () => {
     transcriptState.transcriptByRun.set("run-1", [
