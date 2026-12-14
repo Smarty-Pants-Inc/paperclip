@@ -190,10 +190,15 @@ test("A13: a return run that fails after its seal, before turn.start, is re-admi
   const receipts = await stack.db`select idempotency_key, run_id from agent_wakeup_requests where company_id=${stack.companyId}
     and idempotency_key like ${`github-review-return:${row.id}:%`} and run_id is not null order by created_at`;
   expect(receipts).toHaveLength(2);
-  // No generic retry of a return run: the ledger owns successor work.
-  const retries = await stack.db`select id from heartbeat_runs where company_id=${stack.companyId}
-    and retry_of_run_id = any(${receipts.map((r: any) => r.run_id)}::uuid[])`;
-  expect(retries).toHaveLength(0);
+  // The ledger owns delivery to successors: the block is sealed only into the ledger's own attempt runs. Paperclip
+  // may still continue the task in a fresh run from saved work after the failed attempt (its own recovery, with
+  // retry_of_run_id set and the context copied); such a run must carry no seal of its own.
+  const sealedRuns = await stack.db`select id from heartbeat_runs where company_id=${stack.companyId}
+    and context_snapshot->'reviewReturnReceipt'->>'returnId' = ${row.id}
+    and context_snapshot->'reviewReturnReceipt'->>'runId' = id::text`;
+  const ledgerRuns = new Set(receipts.map((r: any) => r.run_id));
+  expect(sealedRuns.length).toBeGreaterThan(0);
+  for (const sealed of sealedRuns) expect(ledgerRuns.has(sealed.id)).toBe(true);
   // Only the delivering run's receipt counts; the failed attempt's turn never started.
   const [failed] = await stack.db`select id from heartbeat_run_events where run_id=${receipts[0].run_id}
     and event_type in ('turn.accepted','turn.started') limit 1`;
