@@ -945,12 +945,14 @@ export function createAutomaticQueuedCommentSteering(db: Db, options: { automati
         if (run?.status !== "running" || result.personStop) {
           throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run. Your message is still queued.");
         }
-        // One reservation for both senders: a routed Steer of this entry is the owner's worker's to send.
+        const pending = pendingAutomaticSteeringSend(result, input.queueId, input.commentId);
+        const reserved = parseObject(parseObject(parseObject(wake?.payload).queuedSteeringReservations)[input.commentId]);
+        // One reservation for both senders: a routed Steer of this entry is the owner's worker's to send. A wake
+        // reservation is another sender's, unless it is this entry's own pending automatic send.
         if (pendingRoutedSteering(result, input.queueId, input.commentId)
-          || parseObject(parseObject(parseObject(wake?.payload).queuedSteeringReservations)[input.commentId]).queueId) {
+          || (reserved.queueId && !(pending && reserved.attemptId === pending.attemptId))) {
           throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
         }
-        const pending = pendingAutomaticSteeringSend(result, input.queueId, input.commentId);
         if (pending) {
           // An earlier send of this entry has an unknown outcome: never send it again. The receiver's own
           // record of it, for the turn it targeted, settles that attempt in the receipt below.
@@ -969,6 +971,18 @@ export function createAutomaticQueuedCommentSteering(db: Db, options: { automati
           automaticSteeringSends: [...automaticSteeringSends(result), recorded] } })
           .where(and(runScope, automaticOwnerScope(input, owner))).returning({ id: heartbeatRuns.id });
         if (!written) throw new Error("native_steering_owner_changed");
+        if (automaticAnswer && wake) {
+          // The answer's wake carries the same exact-turn reservation a same-process send records: if Pi takes the
+          // answer in and the acknowledgement is lost, release reads it with the runner's input item as proof of
+          // delivery, so the fallback run does not act on the answer again.
+          const response = await readQueuedInteractionResponse(tx as unknown as Db, companyId, input.issue.id, wake.payload);
+          if (!response) throw new QueuedCommentMutationError("queued_comment_not_pending", "The queued message is no longer pending");
+          await tx.update(agentWakeupRequests).set({ payload: { ...parseObject(wake.payload), queuedSteeringReservations: {
+            ...parseObject(parseObject(wake.payload).queuedSteeringReservations), [input.commentId]: {
+              queueId: wake.id, messageDigest: steeringMessageDigest(message), commentUpdatedAt: response.comment.updatedAt.toISOString(),
+              expectedTurnId: turnId, targetRunId: input.targetRunId, attemptId: recorded.attemptId } } }, updatedAt: new Date() })
+            .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, companyId)));
+        }
         return { message, send: recorded, identity };
       });
       if ("queue" in selected) return selected;
@@ -991,7 +1005,7 @@ export function createAutomaticQueuedCommentSteering(db: Db, options: { automati
     } catch (error) {
       const refused = claimed;
       const release = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
-      if (refused && !adapter.isDeliveryUncertain(error, true)) await release.withLockedTarget(input, async (_locked, tx) => {
+      if (refused && !adapter.isDeliveryUncertain(error, true)) await release.withLockedTarget(input, async (_locked, tx, wake) => {
         const run = await lockRun(tx);
         const result = parseObject(run?.result);
         const [written] = await tx.update(heartbeatRuns).set({ resultJson: { ...result,
@@ -999,6 +1013,13 @@ export function createAutomaticQueuedCommentSteering(db: Db, options: { automati
             saved.attemptId === refused.send.attemptId ? { ...saved, state: "rejected" as const } : saved) } })
           .where(and(runScope, automaticSendPending(refused.send))).returning({ id: heartbeatRuns.id });
         if (written && refused.identity) await rejectSteeredIdentity(tx, refused.identity);
+        // A refused send was not delivered: its wake reservation goes with it, so the answer stays steerable.
+        const reservations = { ...parseObject(parseObject(wake?.payload).queuedSteeringReservations) };
+        if (written && wake && parseObject(reservations[input.commentId]).attemptId === refused.send.attemptId) {
+          delete reservations[input.commentId];
+          await tx.update(agentWakeupRequests).set({ payload: { ...parseObject(wake.payload), queuedSteeringReservations: reservations },
+            updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, companyId)));
+        }
       }).catch(() => undefined);
       throw error;
     }

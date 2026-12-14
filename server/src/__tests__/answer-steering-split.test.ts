@@ -3,23 +3,26 @@
 // (saves the person's answer, owns no run); this process is the controller that executes and owns the live
 // run (its boot holds the run's coordinator row; its native steering workers listen on the database).
 // The only stand-in is the Pi session boundary: the attached session reports its open turn, and
-// steerNativeSession records the input it would hand to Pi.
+// steerNativeSession records the input it would hand to Pi (and, when a test says so, what the runner records
+// once Pi takes it in).
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { agentWakeupRequests, createDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, createDb, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { ANSWERS, LIVE_TURN_ID, seedLiveRunWithPendingQuestion } from "./helpers/live-run-answer-fixture.js";
 
 type PiInput = { runId: string; correlationId: string; message: string; expectedTurnId?: string };
 const piInput = vi.hoisted(() => [] as PiInput[]);
+const pi = vi.hoisted(() => ({ afterSend: undefined as undefined | ((input: PiInput) => Promise<void>) }));
 vi.mock("../services/native-runtime/native-session-executor.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/native-runtime/native-session-executor.js")>();
   return { ...actual, getNativeSessionSteeringState: async () => ({ disposition: "available", activeTurnId: LIVE_TURN_ID }),
     steerNativeSession: async (input: { runId: string; correlationId: string; message: string; expectedTurnId?: string }) => {
       const sent = { runId: input.runId, correlationId: input.correlationId, message: input.message, expectedTurnId: input.expectedTurnId };
       piInput.push(sent);
+      await pi.afterSend?.(sent);
       return { turnId: LIVE_TURN_ID };
     } };
 });
@@ -158,6 +161,40 @@ it.each([
     await reconsiderQueuedCommentSteering(db, { companyId: seeded.companyId, issueId: seeded.issueId, agentId: seeded.agentId });
     expect(sentTo(seeded.interactionId)).toHaveLength(1);
   });
+}, 180_000);
+
+it("never acts on a person's answer twice when Pi took it in but its acknowledgement was lost", async () => {
+  // Pi takes the answer in (the runner records the user message in the live turn), then the connection drops
+  // before the acknowledgement: the send's outcome stays unknown.
+  pi.afterSend = async sent => {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, sent.runId));
+    const seq = run.nextEventSeq;
+    await db.update(heartbeatRuns).set({ nextEventSeq: seq + 1 }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(heartbeatRunEvents).values({ companyId: run.companyId, runId: run.id, agentId: run.agentId, seq,
+      eventType: "item.started", sourceInstanceId: run.runnerInstanceId, sourceEventId: `steered-${sent.correlationId}`, sourceSeq: seq,
+      payload: { prpEvent: { sourceKind: "runner", runId: run.id, normalizedSessionId: run.nativeSessionId, turnId: sent.expectedTurnId,
+        itemId: `${sent.expectedTurnId}:input:${sent.correlationId}`, eventType: "item.started",
+        payload: { kind: "userMessage", text: sent.message } } } });
+    throw new Error("runner connection closed before the steering acknowledgement");
+  };
+  try {
+    await answerWhileLive({ sourceComment: false, apiDelivers: true }, async seeded => {
+      await vi.waitFor(() => expect(sentTo(seeded.interactionId)).toHaveLength(1), { timeout: 20_000, interval: 100 });
+      // Another owner pass never resends an answer whose send outcome is unknown.
+      const { reconsiderQueuedCommentSteering } = await import("../modules/wake-queue/index.js");
+      await reconsiderQueuedCommentSteering(db, { companyId: seeded.companyId, issueId: seeded.issueId, agentId: seeded.agentId });
+      expect(sentTo(seeded.interactionId)).toHaveLength(1);
+      // The live run then succeeds. Its release must see that Pi already took the answer in, so the fallback
+      // wake starts no second run on it.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, seeded.liveRunId));
+      const wake = await answerWake(seeded.companyId, seeded.interactionId);
+      const { hasConsumedInteractionResponse } = await import("../services/queued-interaction-response.js");
+      expect(await hasConsumedInteractionResponse(db, { companyId: seeded.companyId, issueId: seeded.issueId,
+        runId: seeded.liveRunId, agentId: seeded.agentId, payload: wake.payload ?? {} })).toBe(true);
+    });
+  } finally {
+    pi.afterSend = undefined;
+  }
 }, 180_000);
 
 function parseAck(result: Record<string, unknown> | null | undefined, id: string) {
