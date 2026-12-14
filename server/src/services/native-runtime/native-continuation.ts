@@ -26,6 +26,10 @@ export function buildNativeContinuationPrompt(input: {
   if (input.caseContext && !input.workflowCase) return null;
   const rawWake = input.wakePayload && typeof input.wakePayload === "object"
     ? input.wakePayload as Record<string, unknown> : {};
+  // A kept session whose agent instructions changed takes the full turn framing:
+  // only it carries the one-time instructions notice, and the compact delta would
+  // leave the conversation on its earlier copy for good.
+  if (typeof rawWake.agentInstructionsUpdate === "string" && rawWake.agentInstructionsUpdate.trim()) return null;
   // Attachment descriptors are intentionally omitted by the generic normalizer.
   // Retain the complete bootstrap framing whenever current input needs them or
   // an omission notice. The compact path never guesses an unavailable file.

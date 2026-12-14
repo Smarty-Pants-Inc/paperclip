@@ -989,7 +989,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
         : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
-      const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+      const checkpointSelection = {
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         previousRun: previousNativeRun,
@@ -999,7 +999,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
         buildExecution,
-      });
+      };
+      let nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint(checkpointSelection);
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
       // Only a nomination: the saved session's own checkpoint was selected. Completion
@@ -1013,7 +1014,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       if (instructionsUpdateNotice !== null && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
         context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: instructionsUpdateNotice };
-        nativeExecution = buildExecution({ normalizedSessionId: nativeExecutionWithCheckpoint.normalizedSessionId, resumedSession: true });
+        // Select again with the notice in the wake: the same checkpoint and input
+        // format (a retained older format included), now carrying the notice.
+        nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint(checkpointSelection);
+        nativeExecution = nativeExecutionWithCheckpoint.execution;
+        nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
       }
       if (
         nativeSessionId !==
