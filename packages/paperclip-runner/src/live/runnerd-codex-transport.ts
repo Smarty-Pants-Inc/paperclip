@@ -92,6 +92,7 @@ import {
   inspectStagedRunAttachment,
   SemanticToolHandedOffError,
   SemanticToolNotDispatchedError,
+  attachRoundTripSpans,
   durableRecoveryInternals,
   inspectWarmRunTransition,
   isRunnerRecoveryMaintenanceCommand,
@@ -5594,7 +5595,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         throw new Error("native_runner_prp_run_rotation_failed");
       }
       const roundTrip = this.options.recordAttachTiming ? core.commandTiming(commandId) : null;
-      if (roundTrip) try { this.options.recordAttachTiming!({ ...roundTrip, runId: desired.runId, completedAt: Date.now() }); } catch { /* Diagnostics only. */ }
+      if (roundTrip) try { this.options.recordAttachTiming!(desired.runId, attachRoundTripSpans(roundTrip, Date.now())); } catch { /* Diagnostics only. */ }
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);

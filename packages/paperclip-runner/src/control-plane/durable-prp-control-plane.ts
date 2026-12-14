@@ -189,10 +189,26 @@ interface ConnectionLeaseRecord {
   revokedAt: string | null;
 }
 
-/** Controller-side round trip of one command (epoch ms); checkpoint flushes counted while it is open. */
+/** Controller-side round trip of one command (epoch ms). sentAt is when the frame reached the wire. */
 export interface CommandRoundTripTiming {
   commandId: string; queuedAt: number; sentAt?: number; firstFrameAt?: number; resultAt?: number;
-  flushes: number; flushMs: number; firstFlushAt?: number; lastFlushEndAt?: number;
+  /** Checkpoint writes from queueing to the result (at most 16). */
+  flushes: Array<{ startedAt: number; endedAt: number }>;
+}
+
+/** Rows for a completed attachment's run.attach round trip, under runner.transport.attach. */
+export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt: number) {
+  const spans: Array<{ name: string; parentName: string; startedAtMs: number; endedAtMs: number }> = [];
+  const add = (name: string, startedAtMs?: number, endedAtMs?: number) => {
+    if (startedAtMs !== undefined && endedAtMs !== undefined && endedAtMs >= startedAtMs)
+      spans.push({ name: `runner.attach.${name}`, parentName: "runner.transport.attach", startedAtMs, endedAtMs });
+  };
+  add("send", timing.queuedAt, timing.sentAt);
+  add("runner_reply", timing.sentAt, timing.firstFrameAt);
+  for (const flush of timing.flushes) add("checkpoint_flush", flush.startedAt, flush.endedAt);
+  add("result", timing.firstFrameAt, timing.resultAt);
+  add("observe", timing.resultAt, completedAt);
+  return spans;
 }
 
 export interface StagedRunAttachment {
@@ -2589,9 +2605,10 @@ export class DurablePrpControlPlane {
 
   /** Diagnostic timestamps for one command's round trip. They never change delivery. */
   #commandTiming: CommandRoundTripTiming | null = null;
-  timeCommand(commandId: string): void { this.#commandTiming = { commandId, queuedAt: Date.now(), flushes: 0, flushMs: 0 }; }
+  timeCommand(commandId: string): void { this.#commandTiming = { commandId, queuedAt: Date.now(), flushes: [] }; }
   commandTiming(commandId: string): CommandRoundTripTiming | null {
-    return this.#commandTiming?.commandId === commandId ? { ...this.#commandTiming } : null;
+    const timing = this.#commandTiming;
+    return timing?.commandId === commandId ? { ...timing, flushes: [...timing.flushes] } : null;
   }
 
   flushCheckpoint(): Promise<void> {
@@ -2623,12 +2640,9 @@ export class DurablePrpControlPlane {
         this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpoint) };
       try {
         const timing = this.#commandTiming, startedAt = Date.now();
-        const timed = timing?.sentAt !== undefined && timing.resultAt === undefined;
+        const timed = timing !== null && timing.resultAt === undefined && timing.flushes.length < 16;
         await persist(checkpoint);
-        if (timed) {
-          timing.flushes += 1; timing.flushMs += Date.now() - startedAt;
-          timing.firstFlushAt ??= startedAt; timing.lastFlushEndAt = Date.now();
-        }
+        if (timed) timing.flushes.push({ startedAt, endedAt: Date.now() });
         this.#lastCheckpoint = checkpoint;
         this.#publishedState = published;
         this.#persistedRevision = revision;
@@ -2652,6 +2666,7 @@ export class DurablePrpControlPlane {
   #sendJson(connection: AuthorityConnection, value: unknown): void {
     if (!this.#persistCheckpoint) {
       connection.sendJson(value);
+      this.#noteCommandSent(value);
       return;
     }
     const checkpoint = this.flushCheckpoint();
@@ -2659,7 +2674,7 @@ export class DurablePrpControlPlane {
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
-      .then(() => connection.sendJson(frame))
+      .then(() => { connection.sendJson(frame); this.#noteCommandSent(frame); })
       .catch(() => {
         if (checkpointFailure !== null && this.#protocolIntegrityError === null) {
           this.#eventCommitFailed(connection, `checkpoint_flush_failed:${safeErrorCauseCode(checkpointFailure)}`);
@@ -4583,7 +4598,11 @@ export class DurablePrpControlPlane {
         this.#wireCommand(command),
       ),
     );
-    if (this.#commandTiming?.commandId === command.commandId) this.#commandTiming.sentAt ??= Date.now();
+  }
+
+  #noteCommandSent(frame: unknown): void {
+    const timing = this.#commandTiming, sent = frame as { kind?: unknown; payload?: { commandId?: unknown } } | null;
+    if (timing && sent?.kind === "command" && sent.payload?.commandId === timing.commandId) timing.sentAt ??= Date.now();
   }
 
   #noteCommandFrame(frame: { kind?: unknown; payload?: unknown }): void {
