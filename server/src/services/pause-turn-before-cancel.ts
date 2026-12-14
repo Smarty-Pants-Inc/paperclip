@@ -8,6 +8,8 @@ import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
+import { admitPersonStop, answerPersonStop } from "./native-runtime/native-person-stop-delivery.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { processMayOwnRuns } from "./server-process-role.js";
 
 // The lifecycle worker revisits a nonterminal run. End this grace period before
@@ -20,15 +22,40 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
   const [row] = await db.select({ run: heartbeatRuns, agent: agents }).from(heartbeatRuns)
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
     .where(eq(heartbeatRuns.id, runId));
-  if (!row || row.run.status !== "running" || row.run.runtimeMode !== "native" ||
-      parseObject(parseObject(row.run.runnerProfileJson?.nativeExecutionInput).provider).kind !== "pi_rpc" ||
-      row.agent.lifecycleState !== "pausing") return false;
+  if (!row || !isLivePiRun(row.run) || row.agent.lifecycleState !== "pausing") return false;
   // pauseCause survives Resume removing the holds while the pause is stopping.
   // Current holds also fence a budget/company hold added after that snapshot.
   const cause = row.agent.lifecycleOperation?.pauseCause;
   if (cause?.holds.length !== 1 || cause.holds[0] !== "manual" || cause.companyPauseReason !== null ||
       row.agent.lifecycleHolds.some(hold => hold !== "manual")) return false;
-  const scope = and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, row.run.companyId));
+  return stopPauseTurn(db, row.run);
+}
+
+function isLivePiRun(run: typeof heartbeatRuns.$inferSelect) {
+  return run.status === "running" && run.runtimeMode === "native" &&
+    parseObject(parseObject(run.runnerProfileJson?.nativeExecutionInput).provider).kind === "pi_rpc";
+}
+
+/**
+ * A person's task Pause of a live Pi turn ends that turn the way their Stop does: the run finishes
+ * through its result and keeps its session, and the pause hold stops more work. The board route calls
+ * this once, and no worker revisits the run, so on a process that cannot own runs the owning
+ * controller takes the interrupt through the person-Stop delivery (and cancels the run itself if it
+ * cannot confirm it). True means the turn stop was taken: the caller must not cancel the run.
+ */
+export async function stopTaskPauseTurn(db: Db, runId: string, userId: string | null): Promise<boolean> {
+  const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  if (!run || !isLivePiRun(run) || !await readActiveNativeTurn(db, run.companyId, run.id)) return false;
+  if (!crossProcessWorkEnabled()) return stopPauseTurn(db, run);
+  const admitted = await admitPersonStop(db, run, { pressedAt: new Date().toISOString(), userId, requestId: null });
+  if (admitted.kind !== "turn") return false;
+  const answer = await answerPersonStop(db, run.companyId, run.id, admitted);
+  return answer === "pending" || (typeof answer === "object" && answer !== null);
+}
+
+async function stopPauseTurn(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const runId = run.id;
+  const scope = and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run.companyId));
   // Let a result accepted under 30 s ago finish, using its recorded acceptance time.
   const accepted = sql`coalesce(${nativeRunResults.createdAt}, (select min(${heartbeatRunEvents.createdAt})
     from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
@@ -51,9 +78,9 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
     ? sql`now() - (${mark}->>'requestedAt')::timestamptz >= ${`${PAUSE_TURN_INTERRUPT_MS} milliseconds`}::interval` : undefined))
     .returning({ id: heartbeatRuns.id });
   if (await finishing()) return true;
-  const saved = row.run.resultJson?.pauseTurnStop;
+  const saved = run.resultJson?.pauseTurnStop;
   if (saved) return (await clearMark(saved, true)).length === 0;
-  if (!processMayOwnRuns()) return Boolean(await readActiveNativeTurn(db, row.run.companyId, runId));
+  if (!processMayOwnRuns()) return Boolean(await readActiveNativeTurn(db, run.companyId, runId));
   const [claimed] = await db.update(heartbeatRuns).set({
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       jsonb_build_object('pauseTurnStop', jsonb_build_object('requestedAt', now()))`,
