@@ -5092,7 +5092,12 @@ export function heartbeatService(
       }),
     registerNativeResultCommitWork: (
       coordinator: Parameters<ReturnType<typeof nativeResultCommitWork>["register"]>[0], canRun: () => boolean,
-    ) => nativeResultCommitWork(db).register(coordinator,
+    ) => nativeResultCommitWork(db, undefined, async run => {
+      await finalizeAgentStatus(run.agentId, run.status as "succeeded" | "failed" | "cancelled" | "timed_out" | "interrupted")
+        .catch(err => logger.warn({ err, runId: run.id }, "agent status settlement after a result commit deferred"));
+      await releaseIssueExecutionAndPromote(run)
+        .catch(err => logger.warn({ err, runId: run.id }, "queued messages after a result commit deferred to the stranded sweep"));
+    }).register(coordinator,
       () => canRun() && readTaskDrain(new Date()) === null,
       async () => {
         const state = await getSchedulingSuppression(true);
