@@ -1,14 +1,17 @@
 import { $createImageNode, $isImageNode, createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
+import { $generateNodesFromSerializedNodes } from "@lexical/clipboard";
 import { $createLinkNode, $isLinkNode } from "@lexical/link";
 import {
   $createRangeSelectionFromDom,
   $createLineBreakNode,
   $createParagraphNode,
   $createTextNode,
+  $getNodeByKey,
   $getRoot,
   $getSelection,
   $isElementNode,
   $isLineBreakNode,
+  $isNodeSelection,
   $isRangeSelection,
   $isTextNode,
   $setSelection,
@@ -121,6 +124,8 @@ function $selectedPlainText(selection: RangeSelection): string {
  * the browser's selection is read again first.
  */
 function $visibleSelection(editor: LexicalEditor): RangeSelection | null {
+  // A clicked image or chip is a node selection; the browser has no range for it.
+  if ($isNodeSelection($getSelection())) return null;
   const fromDom = $createRangeSelectionFromDom(getDOMSelection(window), editor);
   if (fromDom) $setSelection(fromDom);
   const selection = $getSelection();
@@ -128,6 +133,30 @@ function $visibleSelection(editor: LexicalEditor): RangeSelection | null {
 }
 
 function copySelection(editor: LexicalEditor, event: ClipboardEvent | KeyboardEvent | null, cut: boolean): boolean {
+  const current = $getSelection();
+  if ($isNodeSelection(current)) {
+    // A clicked image or chip: its stored syntax goes on the clipboard, and a
+    // cut removes it only once the clipboard holds that syntax.
+    const nodes = current.getNodes();
+    if (nodes.length === 0) return false;
+    const text = nodes.map((node) => {
+      const parent = node.getParent();
+      return inlineText($isLinkNode(parent) ? parent : node);
+    }).join("");
+    if (event instanceof ClipboardEvent && event.clipboardData) {
+      event.clipboardData.setData("text/plain", text);
+      event.preventDefault();
+      if (cut) for (const node of nodes) node.remove();
+      return true;
+    }
+    // Ctrl+C or Ctrl+X on a node selection arrives as the key event itself.
+    event?.preventDefault();
+    const keys = nodes.map((node) => node.getKey());
+    void navigator.clipboard?.writeText(text).then(() => {
+      if (cut) editor.update(() => { for (const key of keys) $getNodeByKey(key)?.remove(); });
+    }, () => undefined);
+    return true;
+  }
   if (!(event instanceof ClipboardEvent) || !event.clipboardData) return false;
   const selection = $visibleSelection(editor);
   if (!selection || selection.isCollapsed()) return false;
@@ -135,6 +164,26 @@ function copySelection(editor: LexicalEditor, event: ClipboardEvent | KeyboardEv
   event.preventDefault();
   if (cut) selection.removeText();
   return true;
+}
+
+/**
+ * Text of Lexical's own clipboard data (copied from another editor), with
+ * the stored syntax of its chips and images; null when there is none.
+ */
+function $lexicalClipboardText(data: DataTransfer): string | null {
+  const json = data.getData("application/x-lexical-editor");
+  if (!json) return null;
+  try {
+    const payload = JSON.parse(json) as { nodes?: unknown };
+    if (!Array.isArray(payload.nodes)) return null;
+    const nodes = $generateNodesFromSerializedNodes(payload.nodes);
+    return nodes.map((node, index) => {
+      const block = $isElementNode(node) && !node.isInline();
+      return (block && index > 0 ? "\n" : "") + inlineText(node);
+    }).join("");
+  } catch {
+    return null;
+  }
 }
 
 /** Markdown markers that Ctrl+B and Ctrl+I type around the selection. */
@@ -177,7 +226,9 @@ export const plainTextEditorPlugin = realmPlugin<PlainTextEditorParams>({
             if (selection.isCollapsed()) {
               // Pressed again just before the closing marker: step past it.
               const at = selection.anchor;
-              if (at.type === "text" && at.getNode().getTextContent().startsWith(marker, at.offset)) {
+              const after = at.type === "text" ? at.getNode().getTextContent().slice(at.offset) : "";
+              // Italic's `*` is not the first star of a bold `**`.
+              if (after.startsWith(marker) && !(marker === "*" && after.startsWith("**"))) {
                 at.getNode().select(at.offset + marker.length, at.offset + marker.length);
                 return true;
               }
@@ -196,7 +247,7 @@ export const plainTextEditorPlugin = realmPlugin<PlainTextEditorParams>({
             if (!data || Array.from(data.types).includes("Files")) return false;
             const selection = $visibleSelection(editor);
             if (!selection) return false;
-            $insertPlainText(selection, data.getData("text/plain").replace(/\r\n?/g, "\n"));
+            $insertPlainText(selection, $lexicalClipboardText(data) || data.getData("text/plain").replace(/\r\n?/g, "\n"));
             event.preventDefault();
             return true;
           }, COMMAND_PRIORITY_CRITICAL),

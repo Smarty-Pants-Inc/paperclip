@@ -6,6 +6,7 @@ import { completionContracts } from "@paperclipai/db";
 import type { NativeCompletionSource, StrictCompletionContractInput } from "../../vendor/paperclip-runner/index.js";
 
 import { nativeSha256 } from "./canonical.js";
+import { trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
 import { isConversation, type ConversationIdentity } from "../agent-conversations.js";
 
 export const NATIVE_COMPLETION_CONTRACT_SCHEMA = "paperclip.completion-contract.v1";
@@ -50,19 +51,9 @@ export function nativeImmediateObjectiveSource(input: {
 }
 
 /** The same source operation produces both the requirement and its provenance. */
-/**
- * An agent chat message is the agent's request as sent. A one-line message is
- * trimmed; a message of several lines keeps its first line's indentation (a
- * pasted indented block), and only blank edge lines and trailing whitespace go.
- */
-export function trimChatRequest(request: string): string {
-  const lines = request.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
-  return lines.includes("\n") ? lines : lines.trim();
-}
-
 export function nativeCompletionRequestsWithSources(
   comments: readonly CompletionComment[],
-  options: { requiredFullWakeCommentCount?: number; chat?: boolean } = {},
+  options: { requiredFullWakeCommentCount?: number } = {},
 ): { requests: string[]; sources: Array<NativeCompletionSource | null> } {
   if (Number.isSafeInteger(options.requiredFullWakeCommentCount) && (options.requiredFullWakeCommentCount ?? 0) > 0) {
     return { requests: [
@@ -70,7 +61,8 @@ export function nativeCompletionRequestsWithSources(
     ], sources: [null] };
   }
   const entries = comments.flatMap((comment, index) => {
-    const body = options.chat ? trimChatRequest(comment.body) : comment.body.trim();
+    // A request of several lines keeps its bytes; a one-line request is trimmed.
+    const body = trimMessageBody(comment.body);
     if (body) return [{ request: body, source: comment.id ? nativeCompletionSource("comment", comment.id, body) : null }];
     // A file-only message has an independent inspection requirement.
     return comment.attachments?.length
@@ -107,15 +99,15 @@ export function buildNativeCompletionContract(
     readonly humanResponseId?: string | null;
   } = {},
 ): StrictCompletionContractInput {
-  const conversation = isConversation(issue);
   const immediateRequests = (
     options.immediateRequests ??
     (options.immediateRequest == null ? [] : [options.immediateRequest])
   )
-    .map((request) => conversation ? trimChatRequest(request) : request.trim())
+    .map(trimMessageBody)
     .filter((request) => request.length > 0);
   const humanResponseId = options.humanResponseId?.trim();
   const hasFollowUp = immediateRequests.length > 0 || Boolean(humanResponseId);
+  const conversation = isConversation(issue);
   const requirement = (request: string) => conversation
     ? `Address this request in the current authorized conversation response: ${request}`
     : request;

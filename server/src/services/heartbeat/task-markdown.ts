@@ -1,4 +1,5 @@
 import type { AskUserQuestionsResult } from "@paperclipai/shared";
+import { trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
 import { REQUIRED_QUALITY_REVIEW_GUIDANCE, requiredQualityReview } from "../required-quality-review.js";
 import { AGENT_CHAT_DIRECTIVE, CASES_CHAT_DIRECTIVE, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
@@ -10,18 +11,6 @@ import { GOALS_INTERVIEW_DIRECTIVE, ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDIN
 
 export const NATIVE_PLAN_REVIEW_DIRECTIVE =
   "Paperclip asks the user to approve the plan once it is saved as this task's Plan document (key \"plan\"), so do not open your own approval or confirmation card for it.";
-
-/**
- * An agent chat message is the agent's prompt, shown as sent. A one-line
- * message is trimmed; a message of several lines keeps its first line's own
- * indentation (a pasted indented block), and only blank leading lines and
- * trailing whitespace go. Other comments keep `trim()`.
- */
-function trimWakeCommentBody(body: string, chat: boolean): string {
-  if (!chat) return body.trim();
-  const lines = body.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
-  return lines.includes("\n") ? lines : lines.trim();
-}
 
 export function buildPaperclipTaskMarkdown(input: {
   companyPrefix?: string | null;
@@ -146,11 +135,11 @@ export function buildPaperclipTaskMarkdown(input: {
       (comment) =>
         comment.body.trim().length > 0 || Boolean(comment.attachments?.length),
     )
-    .map((comment) => ({ ...comment, body: trimWakeCommentBody(comment.body, Boolean(input.issue?.conversationAgentId)) }));
+    .map((comment) => ({ ...comment, body: trimMessageBody(comment.body) }));
   const wakeComment =
     wakeComments.at(-1) ??
     (input.wakeComment?.body.trim()
-      ? { ...input.wakeComment, body: trimWakeCommentBody(input.wakeComment.body, Boolean(input.issue?.conversationAgentId)) }
+      ? { ...input.wakeComment, body: trimMessageBody(input.wakeComment.body) }
       : null);
   const effectiveWakeComments =
     wakeComments.length > 0 ? wakeComments : wakeComment ? [wakeComment] : [];
