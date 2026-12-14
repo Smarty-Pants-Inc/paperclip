@@ -5,6 +5,8 @@
 # case (size, boat-image, boat-real-run on its head). The review and the full run happen after, on the
 # merged line, with a revert on a red. A listed path or the full-check label requires a passing review.
 # The ordinary rule excludes that same group; a pending review is allowed, a failed one is not.
+# A PR labelled v2-review is read from the Paperclip Review check instead of `review`, and every rule,
+# the ordinary one too, requires that check to pass on the PR's head before it lands.
 queue_rules:
   # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
   # lands on its own build and case, ahead of everything else.
@@ -42,7 +44,14 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      - check-success = review
+      # A PR labelled v2-review is decided by the Paperclip Review check instead of `review`.
+      - or:
+          - and:
+              - -label = v2-review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
   - name: fix-line-full
     max_checks_retries: 1
@@ -64,7 +73,14 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      - check-success = review
+      # A PR labelled v2-review is decided by the Paperclip Review check instead of `review`.
+      - or:
+          - and:
+              - -label = v2-review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     # Its head's Boat statuses were taken on the head merged with fix-line, so the queue does not
     # build it again; the after-landing line-check covers the merged line.
     merge_conditions: []
@@ -85,8 +101,15 @@ queue_rules:
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
       # Every landing needs the review gate's final verdict on its exact head, not just no failure:
-      # one PR merged 6 minutes before its verdict.
-      - check-success = review
+      # one PR merged 6 minutes before its verdict. A PR labelled v2-review is decided by the
+      # Paperclip Review check instead, which must pass on the PR's head as well.
+      - or:
+          - and:
+              - -label = v2-review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
 priority_rules:
   - name: revert
