@@ -5577,7 +5577,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       const payload = {
         ...runAttachTemplate,
-        paperclipNextAuthority: { identity: desired, connection,
+        paperclipNextAuthority: { identity: desired, connection, ...(registration?.retainConnection ? { retainConnection: true } : {}),
           ...(this.options.acpxCandidateAdmission?.agent === "kimi"
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },

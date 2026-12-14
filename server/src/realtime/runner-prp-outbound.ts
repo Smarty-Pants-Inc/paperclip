@@ -311,6 +311,8 @@ export interface RunnerPrpOutboundHandle {
   readonly failure: Promise<never>;
   /** Stop liveness and reconnect work, preserving an established receive/ACK path. */
   quiesce(): void;
+  /** A held Runner moved to a later run's path: later redials use that endpoint; the previous one is closed. */
+  retarget(next: RunnerIngressEndpoint): void;
   close(): Promise<void>;
 }
 
@@ -497,6 +499,7 @@ export function connectRunnerPrpIngress(input: {
       // Established wires removed their handshake abort listener. Keep their ACK path.
       abort.abort();
     },
+    retarget(next) { const previous = endpoint; endpoint = next; void previous.close().catch(() => undefined); },
     async close() {
       abort.abort();
       await Promise.all([...ownedWires].map(closeOwnedWire));

@@ -3814,6 +3814,16 @@ export class DurablePrpControlPlane {
       return;
     }
     if (kind === "warm_transition_activated") {
+      const prepared = this.#store.state.warmTransition;
+      // A retained connection: the Runner rotated without reconnecting, so this
+      // frame is the new authority's first. Activate exactly as a reconnect would.
+      if (prepared?.phase === "prepared" && connection.replayOnly && !connection.activationReceipt
+        && connection.lease.credentialId === prepared.credentialId
+        && Object.entries(prepared.receipt.newIdentity).every(([key, value]) => envelope[key] === value)) {
+        connection.lease = this.#activatePreparedTransition(prepared, connection.lease);
+        connection.identity = structuredClone(prepared.receipt.newIdentity);
+        connection.activationReceipt = structuredClone(prepared.receipt);
+      }
       const transition = this.#store.state.warmTransition;
       const receipt = connection.activationReceipt;
       const completed = this.#store.state.completedWarmTransition;
@@ -4371,24 +4381,7 @@ export class DurablePrpControlPlane {
         connection.close();
         return;
       }
-      if (transition.phase === "prepared") {
-        const candidate = initialCoreState(transition.receipt.newIdentity);
-        candidate.bootstrapHistory = this.#store.state.bootstrapHistory
-          ? { ...structuredClone(this.#store.state.bootstrapHistory), adopted: true } : undefined;
-        candidate.stagedRunAttachment = structuredClone(this.#store.state.stagedRunAttachment);
-        candidate.preparedLaunchConfigurations = structuredClone(this.#store.state.preparedLaunchConfigurations);
-        candidate.schema = candidate.stagedRunAttachment ? stagedCoreStateSchema : transitionCoreStateSchema;
-        candidate.warmTransition = {
-          ...structuredClone(transition),
-          phase: "activated",
-        };
-        candidate.leases = { [lease.credentialId]: structuredClone(lease) };
-        const { paperclipNextAuthority: _authority, ...runAttachTemplate } = transition.command.payload;
-        candidate.runAttachTemplate = structuredClone(runAttachTemplate);
-        this.#store.commit(candidate);
-        this.#identity = structuredClone(candidate.identity);
-        lease = this.#store.state.leases[lease.credentialId]!;
-      }
+      if (transition.phase === "prepared") lease = this.#activatePreparedTransition(transition, lease);
     }
     // The authenticated peer's durable ACK covers only events this authority
     // previously released. Every control event was checkpointed before that ACK;
@@ -4774,6 +4767,29 @@ export class DurablePrpControlPlane {
     ) {
       connection.terminalLifecycleCommandId = null;
     }
+  }
+
+  /** Commits the new authority of a prepared warm transition; returns its lease. */
+  #activatePreparedTransition(
+    transition: NonNullable<StoredCoreState["warmTransition"]>,
+    lease: ConnectionLeaseRecord,
+  ): ConnectionLeaseRecord {
+    const candidate = initialCoreState(transition.receipt.newIdentity);
+    candidate.bootstrapHistory = this.#store.state.bootstrapHistory
+      ? { ...structuredClone(this.#store.state.bootstrapHistory), adopted: true } : undefined;
+    candidate.stagedRunAttachment = structuredClone(this.#store.state.stagedRunAttachment);
+    candidate.preparedLaunchConfigurations = structuredClone(this.#store.state.preparedLaunchConfigurations);
+    candidate.schema = candidate.stagedRunAttachment ? stagedCoreStateSchema : transitionCoreStateSchema;
+    candidate.warmTransition = {
+      ...structuredClone(transition),
+      phase: "activated",
+    };
+    candidate.leases = { [lease.credentialId]: structuredClone(lease) };
+    const { paperclipNextAuthority: _authority, ...runAttachTemplate } = transition.command.payload;
+    candidate.runAttachTemplate = structuredClone(runAttachTemplate);
+    this.#store.commit(candidate);
+    this.#identity = structuredClone(candidate.identity);
+    return this.#store.state.leases[lease.credentialId]!;
   }
 
   #ackWarmTransition(

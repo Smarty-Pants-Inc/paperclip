@@ -50,6 +50,9 @@ export interface RunnerExecutionDriver {
   ) => Promise<{
     connectUrl?: string;
     connection?: RunnerProcessConnection;
+    /** The authenticated route to this Runner stays open across the warm attach:
+     * the Runner activates the new authority on it instead of reconnecting. */
+    retainConnection?: boolean;
     activate?: () => Promise<void> | void;
     ready?: () => Promise<void>;
     failure?: Promise<never>;
