@@ -296,7 +296,7 @@ export async function stageReviewWriterReturn(
  * attempt key) for a return that is still open. Optionally for one return only.
  */
 export async function openReviewReturnAttempt(
-  tx: Pick<Db, "select" | "execute">,
+  tx: Pick<Db, "select">,
   input: { companyId: string; runId: string; returnId?: string },
 ): Promise<{ returnId: string; attempt: number } | null> {
   const [attemptRun] = await tx.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot,
@@ -306,8 +306,9 @@ export async function openReviewReturnAttempt(
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
   const ref = attemptRun ? reviewReturnOwnsRun(attemptRun, attemptRun.idempotencyKey) : null;
   if (!ref || (input.returnId && ref.returnId !== input.returnId)) return null;
-  // Reading the return's own row is part of its recovery.
-  await tagReviewReturn(tx, ref.returnId, "recovery");
+  // Untagged: inside the ledger's transactions the caller's tag covers this read,
+  // and in Paperclip's own recovery it is the one named exception (the read of
+  // the return row), so that transaction's other statements stay its own.
   const row = await readReviewReturn(tx, ref.returnId);
   return row && row.companyId === input.companyId && isReviewReturnOpen(row.result?.state) && row.result?.final !== true ? ref : null;
 }
