@@ -13422,9 +13422,10 @@ export function issueService(db: Db) {
       const resolvedLatest = await resolveOwnership(latest);
       if (resolvedLatest.ownership) return resolvedLatest.ownership;
       const refused = resolvedLatest.latest ?? latest;
-      // The owning run may still take this same action, so a refused caller
-      // must not report the action as not done.
-      const ownerRunId = [refused.executionRunId, refused.checkoutRunId]
+      // Name the run the ownership check compared (the checkout lock), else the
+      // execution lock. The caller's change was not applied; that run may or
+      // may not take a similar step, so the caller re-reads.
+      const ownerRunId = [refused.checkoutRunId, refused.executionRunId]
         .find((runId) => runId && runId !== actorRunId) ?? null;
       throw conflict("Issue run ownership conflict", {
         issueId: refused.id,
@@ -13435,8 +13436,8 @@ export function issueService(db: Db) {
         actorAgentId,
         actorRunId,
         ...(ownerRunId ? {
-          remediation: `Run ${ownerRunId} owns this task and may complete this action itself. `
-            + "Do not report the action as not done: say that run is handling it, or read the task again before you reply.",
+          remediation: `This change was not applied: run ${ownerRunId} holds this task. `
+            + "That run may take the same step on its own, so read the task again before you report the outcome.",
         } : {}),
       });
     },
