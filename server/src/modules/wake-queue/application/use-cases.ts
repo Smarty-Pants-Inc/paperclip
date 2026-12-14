@@ -156,6 +156,7 @@ async function runReleaseDrain(
   // fail loudly, instead of holding this transaction open forever.
   const processedWakeIds = new Set<string>();
   const preservedWakeIds: string[] = [];
+  const heldAnswers: DeferredWakeCandidate[] = [];
 
   while (true) {
     const candidate = await ports.transaction.findNextDeferredWake({
@@ -179,6 +180,7 @@ async function runReleaseDrain(
     // An answer a Stop handed back unread waits for the person's next Send or Continue, never for a release.
     if (isPersonStopHeldAnswer(candidate.payload)) {
       preservedWakeIds.push(candidate.id);
+      heldAnswers.push(candidate);
       continue;
     }
 
@@ -399,7 +401,7 @@ async function runReleaseDrain(
     if (!deferredAgent) throw new Error("wake-queue: promoted a deferred wake with no invokable agent");
 
     const promoted = await promoteDeferredWake(ports, run, issue, workingCandidate, deferredAgent, pauseHold, postCommitEffects, input,
-      bindingOnlyCommentIds);
+      bindingOnlyCommentIds, heldAnswers);
     if (!promoted) continue;
     return promoted;
   }
@@ -425,6 +427,7 @@ async function promoteDeferredWake(
   postCommitEffects: PostCommitEffect[],
   input: ReleaseIssueExecutionInput,
   bindingOnlyCommentIds: ReadonlySet<string> = new Set(),
+  stopHeld: DeferredWakeCandidate[] = [],
 ): Promise<ReleaseTransactionResult | null> {
   let currentIssue = issue;
   let shouldReopen = false;
@@ -562,6 +565,10 @@ async function promoteDeferredWake(
     };
   }
 
+  // As in fresh admission: the person's own message or Continue adopts the answers their Stop held.
+  const heldAnswers = await stopHeldAnswersLiftedBy(ports.transaction, run, currentIssue, workingCandidate, stopHeld);
+  if (heldAnswers.length) promotedContextSeed.stopHeldAnswerIds = heldAnswers.map(wake => wake.payload.interactionId);
+
   const { contextSnapshot: promotedContextSnapshot, taskKey: promotedTaskKey } = enrichPromotedWakeContext({
     contextSnapshot: promotedContextSeed,
     reason: promotedReason,
@@ -619,8 +626,23 @@ async function promoteDeferredWake(
     now: input.now,
   });
 
+  for (const held of heldAnswers) await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: held.id,
+    agentId: held.agentId, reason: "Answer adopted by the person's next run", now: input.now });
+
   postCommitEffects.push({ kind: "run_queued", run: promotedRun });
   return { outcome: { kind: "promoted", run: promotedRun }, postCommitEffects };
+}
+
+/** The Stop-held answers release kept before this person's own wake, which lifts them when it is their comment on the
+ * task, a manual wake or a Task Retry. */
+async function stopHeldAnswersLiftedBy(transaction: WakeQueueTransaction, run: RunSnapshot, issue: IssueSnapshot,
+  candidate: DeferredWakeCandidate, stopHeld: DeferredWakeCandidate[]): Promise<DeferredWakeCandidate[]> {
+  const held = stopHeld.filter(wake => wake.agentId === candidate.agentId);
+  if (!held.length || candidate.requestedByActorType !== "user" || candidate.payload.mutation === "interaction") return [];
+  const lifts = candidate.payload.manualUserWake === true || Boolean(readNonEmptyString(candidate.deferredContextSeed.taskRetryRequestId)) ||
+    (candidate.queuedCommentIds.length > 0 && (await transaction.getCommentSelfAuthorship({ companyId: run.companyId,
+      issueId: issue.id, finishingRunId: run.id, commentIds: candidate.queuedCommentIds })).includesPersonComment);
+  return lifts ? held : [];
 }
 
 async function runReleaseRecoveryTail(
