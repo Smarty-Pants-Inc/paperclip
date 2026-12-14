@@ -1,4 +1,5 @@
 import { runWorkPreview } from "./heartbeat/run-work-preview.js";
+import { progressNotesCarryingFinals } from "./run-answer-matches.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueStatusProjectionFields } from "./issue-display-status.js";
@@ -288,7 +289,10 @@ export function activityService(db: Db) {
             )
           then jsonb_build_object(
             'commentId', ${heartbeatRuns.resultJson} #> '{boardResponseReply,commentId}',
-            'sourceEventId', ${heartbeatRuns.resultJson} #> '{boardResponseReply,sourceEventId}'
+            'sourceEventId', ${heartbeatRuns.resultJson} #> '{boardResponseReply,sourceEventId}',
+            -- Every final the reply carries (its answer and a final repeated as its summary).
+            'sourceEventIds', case when jsonb_typeof(${heartbeatRuns.resultJson} #> '{boardResponseReply,sourceEventIds}') = 'array'
+              then ${heartbeatRuns.resultJson} #> '{boardResponseReply,sourceEventIds}' end
           ) end,
         -- Progress comments this run posted with report_progress: the ids in the
         -- run's own receipts, looked up by primary key and kept only when that
@@ -309,17 +313,6 @@ export function activityService(db: Db) {
             -- A comment recorded as an answer (the presentation or the Board reply) is never progress.
             and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}'
             and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}'
-            -- A note whose text is exactly one of the run's final agent messages is
-            -- that final: it is the answer, never progress.
-            and not exists (
-              select 1 from ${heartbeatRunEvents} final
-              where final.company_id = ${heartbeatRuns.companyId}
-                and final.run_id = ${heartbeatRuns.id}
-                and final.event_type = 'item.completed'
-                and final.payload #>> '{prpEvent,payload,kind}' in ('agentMessage', 'assistant_message')
-                and final.payload #>> '{prpEvent,payload,channel}' in ('final', 'unknown')
-                and btrim(final.payload #>> '{prpEvent,payload,text}') = btrim(progress.body)
-            )
             -- A note is progress only when the run has a recorded answer, written
             -- later on this issue: the presentation reply chosen from a final,
             -- the Board reply, or a steered chat reply. Without one, the note
@@ -938,8 +931,12 @@ export function activityService(db: Db) {
         }
       }
 
+      // A progress note that carries one of its run's finals is that final, not
+      // progress (matchRunAnswers, the pairing the thread uses).
+      const carriedNotes = await progressNotesCarryingFinals(db, { companyId, issueId, runs });
       return runs.map((run) => {
         const leaseRow = leaseByRunId.get(run.runId);
+        const carried = carriedNotes.get(run.runId);
         const leaseMetadata = leaseRow?.lease.metadata ?? null;
         const workspacePath =
           typeof leaseMetadata?.remoteCwd === "string" && leaseMetadata.remoteCwd.trim().length > 0
@@ -952,6 +949,9 @@ export function activityService(db: Db) {
           failureCause: normalizeRunFailureCause(run.failureCause),
           resultJson: run.resultJson ? {
             ...run.resultJson,
+            ...(carried?.size ? {
+              progressCommentIds: (run.resultJson.progressCommentIds as unknown[]).filter(id => typeof id !== "string" || !carried.has(id)),
+            } : {}),
             ...(Object.hasOwn(run.resultJson, "workspaceRestorePath") ? {
               workspaceRestorePath: safeWorkspaceRestorePath(run.resultJson.workspaceRestorePath),
             } : {}),

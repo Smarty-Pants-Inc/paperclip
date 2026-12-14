@@ -2508,7 +2508,8 @@ export async function commitNativeStatusDecision(input: {
       // A reply made only from the summary records no native message.
       await tx.update(heartbeatRuns).set({
         resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-          boardResponseReply: { commentId: reply.id, sourceEventId: boardResponseWait.replySourceEventId ?? null },
+          boardResponseReply: { commentId: reply.id, sourceEventId: boardResponseWait.replySourceEventId ?? null,
+            sourceEventIds: boardResponseWait.replySourceEventIds },
         })}::jsonb`,
       }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     }

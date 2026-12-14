@@ -1,5 +1,5 @@
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
-import { selectRunFinalAgentMessage } from "../heartbeat/run-final-answer.js";
+import { runSemanticResultRecoveryBoundary, selectRunFinalAgentMessage } from "../heartbeat/run-final-answer.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
@@ -1314,16 +1314,20 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.runId, run.id),
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
-        // A task run's answer is chosen exactly as live completion chooses it,
+        // The accepted turn's own final is the answer. After a proven
+        // disposition-only recovery, a task run's answer is chosen exactly as
+        // live completion chooses it (the answer written before the recovery),
         // so whichever saves it first saves the same answer.
-        const finalAgentMessage = conversation
-          ? selectHeartbeatRunFinalAgentMessage({
+        const recoveredTask = !conversation &&
+          await runSemanticResultRecoveryBoundary(tx, { companyId: input.companyId, runId: run.id }) !== null;
+        const finalAgentMessage = recoveredTask
+          ? await selectRunFinalAgentMessage(tx, { companyId: input.companyId, runId: run.id })
+          : selectHeartbeatRunFinalAgentMessage({
             candidates: rows.flatMap((row) => {
               const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
               return candidate ? [candidate] : [];
             }),
-          })
-          : await selectRunFinalAgentMessage(tx, { companyId: input.companyId, runId: run.id });
+          });
         if (!finalAgentMessage && !blockedTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
           clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })

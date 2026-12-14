@@ -180,7 +180,7 @@ export async function readNativeBoardResponseWaitSource(
   db: Db,
   binding: Binding,
   locked = false,
-): Promise<{ source: NativeBoardResponseWaitSource; summary: string; replyText: string; replySourceEventId: string | null } | null> {
+): Promise<{ source: NativeBoardResponseWaitSource; summary: string; replyText: string; replySourceEventId: string | null; replySourceEventIds: string[] } | null> {
   const runQuery = db
     .select()
     .from(heartbeatRuns)
@@ -378,13 +378,18 @@ export async function readNativeBoardResponseWaitSource(
       eq(heartbeatRunEvents.runId, binding.runId),
       eq(heartbeatRunEvents.eventType, "plan.proposed"),
     )).limit(200));
-  const finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
-    candidates: rows.flatMap(row => {
-      const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
-      // The stored row's own event id names the native message, not its payload alone.
-      return candidate && !candidate.bounded ? [{ ...candidate, sourceEventId: candidate.sourceEventId === row.sourceEventId ? candidate.sourceEventId : null }] : [];
-    }),
+  const candidates = rows.flatMap(row => {
+    const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
+    // The stored row's own event id names the native message, not its payload alone.
+    return candidate && !candidate.bounded ? [{ ...candidate, sourceEventId: candidate.sourceEventId === row.sourceEventId ? candidate.sourceEventId : null }] : [];
   });
+  const finalAgentMessage = selectHeartbeatRunFinalAgentMessage({ candidates });
+  const summary = result.summary.trim();
+  const appendsSummary = !finalAgentMessage || !flat(finalAgentMessage.text).includes(flat(summary));
+  // Every final this reply carries: the chosen final, and a final whose text is the summary it appends.
+  const replySourceEventIds = [...new Set(candidates.flatMap(candidate =>
+    candidate.sourceEventId && (candidate === finalAgentMessage || (appendsSummary && flat(candidate.text) === flat(summary)))
+      ? [candidate.sourceEventId] : []))];
   return {
     source: {
       schema: "paperclip.native_board_response_wait.v1",
@@ -405,9 +410,10 @@ export async function readNativeBoardResponseWaitSource(
       contractId: accepted.contract.id,
       contractSha256: accepted.contract.canonicalSha256,
     },
-    summary: result.summary.trim(),
+    summary,
     // The native message the saved reply starts with, so the page can tell it from earlier ones.
     replySourceEventId: finalAgentMessage?.sourceEventId ?? null,
+    replySourceEventIds,
     // The final carries the answer; a question asked only in the summary must not be lost.
     replyText: !finalAgentMessage ? result.summary.trim() : flat(finalAgentMessage.text).includes(flat(result.summary))
       ? finalAgentMessage.text : `${finalAgentMessage.text}\n\n${result.summary.trim()}`,

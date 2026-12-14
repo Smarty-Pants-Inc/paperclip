@@ -13,8 +13,8 @@ type Reader = Pick<Db, "select">;
 /**
  * The run's answer: its latest completed final agent message, or, after a
  * disposition-only recovery, the answer written before that recovery. Live
- * completion and the native finalizer both choose the run's answer here, so
- * whichever saves it first saves the same one.
+ * completion chooses here; the native finalizer chooses here only when the run
+ * had such a recovery, so whichever saves it first saves the same answer.
  */
 export async function selectRunFinalAgentMessage(
   db: Reader,
@@ -55,17 +55,25 @@ export async function selectRunFinalAgentMessage(
     });
     if (candidate) candidates.push(candidate);
   }
-  const recoveryBoundary = await db
+  const recoveryBoundary = await runSemanticResultRecoveryBoundary(db, input);
+  return selectHeartbeatRunFinalAgentMessage({ candidates, semanticResultRecoveryAfterSeq: recoveryBoundary });
+}
+
+/** The event sequence of the run's disposition-only recovery, or null when it had none. */
+export async function runSemanticResultRecoveryBoundary(
+  db: Reader,
+  input: { companyId: string; runId: string },
+): Promise<number | null> {
+  return db
     .select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })
     .from(heartbeatRunEvents)
     .where(and(
-      eq(heartbeatRunEvents.companyId, companyId),
-      eq(heartbeatRunEvents.runId, runId),
+      eq(heartbeatRunEvents.companyId, input.companyId),
+      eq(heartbeatRunEvents.runId, input.runId),
       eq(heartbeatRunEvents.eventType, "lifecycle"),
     ))
     .orderBy(heartbeatRunEvents.seq)
     .limit(200)
     .then((lifecycleRows) => lifecycleRows.find((row) =>
       parseObject(row.payload).retryReasonCode === "semantic_result_missing")?.seq ?? null);
-  return selectHeartbeatRunFinalAgentMessage({ candidates, semanticResultRecoveryAfterSeq: recoveryBoundary });
 }
