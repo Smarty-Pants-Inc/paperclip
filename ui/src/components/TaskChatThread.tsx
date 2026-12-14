@@ -26,7 +26,7 @@ import {
   scheduleIssueDetailPaintMeasure,
   recordIssueDetailReadiness,
 } from "@/lib/issue-detail-performance";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { hasWorkspaceRestoreFailure, isVisibleRunReplyComment } from "@paperclipai/shared";
 import { relativizeInventedHostLinks } from "@paperclipai/shared/agent-invented-host-links";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
@@ -528,7 +528,9 @@ function unsavedNativeFinalIds(
       ? stoppedFinalReceipt.sourceEventId
       : boardResponseReply?.commentId === comment.id && typeof boardResponseReply.sourceEventId === "string"
       ? boardResponseReply.sourceEventId : undefined;
-    return sourceEventId || itemIds.length > 0 ? { sourceEventId, itemIds } : null;
+    // A Board reply made only from the summary carries no native message.
+    const summaryOnly = boardResponseReply?.commentId === comment.id && boardResponseReply.sourceEventId === null;
+    return sourceEventId || itemIds.length > 0 || summaryOnly ? { sourceEventId, itemIds } : null;
   });
   if (!sources.every(Boolean)) return [];
   // The recorded presentation source names its native message even before its comment loads.
@@ -1463,7 +1465,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const byRun = new Map<string, typeof projectedComments>();
     for (const comment of projectedComments) {
       const runId = replyRunId(comment);
-      if (!runId || comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") continue;
+      if (!runId || !isVisibleRunReplyComment(comment)) continue;
       const owned = byRun.get(runId) ?? [];
       owned.push(comment);
       byRun.set(runId, owned);
