@@ -135,8 +135,10 @@ export async function bootStack(label: string) {
   const s = await ensureShared();
   const seeded = await lib!.seedCompanyAndAgents(s, { reviewerMode: "scripted", name: `GRR ${label}`, planDir: `${s.home}/plans-${label}` });
   const gh = await lib!.configureGitHubEndpoint(s, { companyId: seeded.companyId, reviewer: seeded.reviewer });
-  const [link] = await s.sql`select principal_id from chat_identity_links where endpoint_id=${gh.endpointId} limit 1`;
-  const stack = { shared: s, db: s.sql, k: { APP_ID: fx().APP_ID }, ...seeded, ...gh, principalId: link.principal_id as string, heldRuns: new Set<string>() };
+  const [link] = await s.sql`select principal_id, paperclip_user_id from chat_identity_links where endpoint_id=${gh.endpointId} limit 1`;
+  const stack = { shared: s, db: s.sql, k: { APP_ID: fx().APP_ID }, ...seeded, ...gh, principalId: link.principal_id as string,
+    /** The Paperclip user the seeded GitHub person is linked to; a revoked link is restored to it. */
+    linkedUserId: link.paperclip_user_id as string, heldRuns: new Set<string>() };
   await saveConfiguration(stack, { toolsEnabled: true });
   return stack;
 }

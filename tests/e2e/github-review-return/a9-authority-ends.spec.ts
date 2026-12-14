@@ -65,8 +65,20 @@ test.describe("A9: opt-in and authority changes end open returns", () => {
     await api(`/chat-endpoints/${s.endpointId}/resources`, { resources: resources.map((r: any) => ({ id: r.id, enabled: true })) }, "PUT");
     await saveConfiguration(s, { toolsEnabled: true });
     await s.db`update chat_endpoints set status='active' where id=${s.endpointId}`;
+    // Revoking through the product clears the link's Paperclip user, so a revoked link is linked again the way a
+    // person does it: a link intent for the GitHub person, confirmed by the Paperclip user. A link with only its
+    // status put back would leave the next mention filtered as an unlinked person.
     const [link] = await s.db`select status from chat_identity_links where endpoint_id=${s.endpointId} and principal_id=${s.principalId}`;
-    if (link?.status !== "linked") await s.db`update chat_identity_links set status='linked', confirmed_at=now() where endpoint_id=${s.endpointId} and principal_id=${s.principalId}`;
+    if (link?.status !== "linked") {
+      const intent = await api(`/chat-endpoints/${s.endpointId}/principals/${s.principalId}/link-intent`, { expiresInSeconds: 300 });
+      const token = new URL(intent.confirmationUrl, "https://paperclip.invalid").searchParams.get("token");
+      if (!token) throw new Error("link intent returned no confirmation token");
+      await api("/chat-identity-links/confirm", { token });
+    }
+    const [relinked] = await s.db`select status, paperclip_user_id from chat_identity_links
+      where endpoint_id=${s.endpointId} and principal_id=${s.principalId}`;
+    if (relinked?.status !== "linked" || relinked.paperclip_user_id !== s.linkedUserId)
+      throw new Error(`restore: the requester's link is ${relinked?.status} for ${relinked?.paperclip_user_id}, not the seeded user`);
     await setReturn(s, true);
   }
 
