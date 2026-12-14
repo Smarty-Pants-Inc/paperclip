@@ -50,6 +50,8 @@ queue_rules:
       - or:
           - -label = v2-review
           - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+      # Any PR, labelled or not: a FAILED Paperclip Review verdict on its head blocks it.
+      - -check-failure = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
   - name: fix-line-full
     max_checks_retries: 1
@@ -88,6 +90,8 @@ queue_rules:
               - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session-store|redaction)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
+      # Any PR, labelled or not: a FAILED Paperclip Review verdict on its head blocks it.
+      - -check-failure = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     # Its head's Boat statuses were taken on the head merged with fix-line, so the queue does not
     # build it again; the after-landing line-check covers the merged line.
     merge_conditions: []
@@ -132,6 +136,8 @@ queue_rules:
               - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session-store|redaction)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
+      # Any PR, labelled or not: a FAILED Paperclip Review verdict on its head blocks it.
+      - -check-failure = @smarty-boat-fixture-reviewbot22106/Paperclip Review
     merge_conditions: []
 priority_rules:
   - name: revert
