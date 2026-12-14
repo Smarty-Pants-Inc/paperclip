@@ -18,7 +18,9 @@ jobs:
        (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
        github.event.label.name == 'upstream-merge') &&
       !startsWith(github.head_ref, 'mergify/merge-queue/') &&
-      !github.event.pull_request.draft
+      (!github.event.pull_request.draft ||
+       startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
+       startsWith(github.event.pull_request.head.ref, 'ci-tip/'))
     # Master requires CODEOWNERS review for .github/**, including this workflow.
     # The AWS runner group permits pr-trusted.yml@refs/heads/master.
     uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master
