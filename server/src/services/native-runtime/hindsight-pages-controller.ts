@@ -498,11 +498,11 @@ export async function prepareHindsightPagesTurnInput(input: {
   if (!target.providerKey || !providers.has(target.providerKey)) return skip("provider_not_enabled", { providerKey: target.providerKey ?? null });
   const box = target.sandboxLeaseAcquisition?.providerLeaseId, leaseId = target.leaseId, environmentId = target.environmentId;
   const gatewayPublicId = input.assignedMcp.url ? new URL(input.assignedMcp.url).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1] : undefined;
-  if (!box || !leaseId || !environmentId || !gatewayPublicId || !input.assignedMcp.token) return skip("binding", { box: Boolean(box),
-    leaseId: Boolean(leaseId), environmentId: Boolean(environmentId), gateway: Boolean(gatewayPublicId), token: Boolean(input.assignedMcp.token) });
-  const binding = { gatewayPublicId, bearerToken: input.assignedMcp.token };
-  const gateway = input.gateway(), runner = target.runner, agentId = input.binding.agentId;
-  const tools = await hindsightPagesTools(gateway, binding).catch(() => null);
+  if (!box || !leaseId || !environmentId) return skip("binding", { box: Boolean(box), leaseId: Boolean(leaseId), environmentId: Boolean(environmentId) });
+  // No assigned gateway at all (the agent's last connection removed) is no page tools: the box is still guarded below.
+  const binding = gatewayPublicId && input.assignedMcp.token ? { gatewayPublicId, bearerToken: input.assignedMcp.token } : null;
+  const gateway = binding ? input.gateway() : null, runner = target.runner, agentId = input.binding.agentId;
+  const tools = binding && gateway ? await hindsightPagesTools(gateway, binding).catch(() => null) : { toolSets: [], pageLike: [], scope: "none" };
   const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
   // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped
@@ -513,13 +513,13 @@ export async function prepareHindsightPagesTurnInput(input: {
     : guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope })).catch(error => `guard:${reason(error)}`);
   pagesGuardsByBox.set(boxKey, guarded);
   void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
-  if (tools && tools.toolSets.length === 0) return (await guarded, skip("no_page_tool_pair", { pageTools: tools.pageLike }));
+  if (tools && tools.toolSets.length === 0) return (await guarded, skip(binding ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike }));
   const refused = !tools ? (await guarded, "gateway_unavailable") : await guarded, guardMs = Date.now() - guardStarted;
   // Publication: one per box at a time, held until its staging settles, so a recover never prunes a stage in flight.
   const previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve();
   const published = previous.then(() => refused || !tools || typeof program === "string" ? unavailableStart(box, refused ?? "unavailable")
     : startHindsightPagesRun({ runner, program, store, box, leaseId, agentId, scope: tools.scope, runId: input.binding.runId,
-      deriveSource: () => deriveHindsightPagesSource(gateway, binding, tools.toolSets) })).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
+      deriveSource: () => deriveHindsightPagesSource(gateway!, binding!, tools.toolSets) })).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
   const settled = published.then(start => start.background).then(() => undefined, () => undefined);
   pagesStartsByBox.set(boxKey, settled);
   void settled.then(() => { if (pagesStartsByBox.get(boxKey) === settled) pagesStartsByBox.delete(boxKey); });
