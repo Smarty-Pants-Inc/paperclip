@@ -393,6 +393,10 @@ fn decode_rich_event(value: &Value) -> Result<AcpxEventPayload, LocalRunnerError
     })
 }
 
+pub(crate) fn is_rich_display_activity(event_type: &str) -> bool {
+    rich_event_schema(event_type).is_some()
+}
+
 // Durable storage uses this same exact schema gate before lifting diagnostic
 // preview limits. This does not admit an event or grant mutation authority.
 pub(crate) fn has_bounded_rich_display_shape(event_type: &str, payload: &Value) -> bool {
