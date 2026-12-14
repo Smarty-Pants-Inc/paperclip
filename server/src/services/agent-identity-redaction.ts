@@ -41,6 +41,35 @@ function resumedSuffixLength(text: string, candidates: readonly string[]): numbe
   return longest;
 }
 
+/** Content-bearing references can repeat free text, so protected text is masked in them. */
+const CONTENT_REF_KEY = /^(?:ref|refs)$|(?:Ref|Refs)$/;
+/** Protected text: whole values, and single lines only when they are long enough to be specific. */
+const MIN_PROTECTED_LINE_LENGTH = 24;
+
+export function protectedOutputForms(texts: readonly string[]): string[] {
+  const forms = new Set<string>();
+  for (const text of texts) {
+    const lines = /[\r\n]/.test(text) ? text.split(/\r?\n|\r/).map((line) => line.trim())
+      .filter((line) => line.length >= MIN_PROTECTED_LINE_LENGTH) : [];
+    for (const form of [text, text.trim(), ...lines]) {
+      if (form.trim().length < MIN_SECRET_OUTPUT_VALUE_LENGTH) continue;
+      forms.add(form);
+      forms.add(JSON.stringify(form).slice(1, -1));
+    }
+  }
+  return [...forms].sort((a, b) => b.length - a.length);
+}
+
+/** Free text and content references only: typed protocol fields keep their validated values. */
+function redactProtectedValues<T>(input: T, values: readonly string[], key?: string): T {
+  if (values.length === 0 || (key !== undefined && PROTOCOL_KEY.test(key) && !CONTENT_REF_KEY.test(key))) return input;
+  if (typeof input === "string") return replaceValues(input, values) as T;
+  if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key)) as T;
+  if (!input || typeof input !== "object" || input instanceof Date) return input;
+  return Object.fromEntries(Object.entries(input).map(([entryKey, entry]) =>
+    [entryKey, redactProtectedValues(entry, values, entryKey)])) as T;
+}
+
 function redactOutputSecretValues<T>(input: T, values: readonly string[], key?: string): T {
   if (values.length === 0 || (key !== undefined && PROTOCOL_KEY.test(key))) return input;
   if (typeof input === "string") return replaceValues(input, values) as T;
@@ -61,6 +90,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
   ])].sort((a, b) => b.length - a.length) : [];
   const secretSources: string[] = [];
   const secretValues: string[] = [];
+  const protectedValues: string[] = [];
   const pending = new Map<string, string>();
   const seenStreams = new Set<string>();
   const maskedPending = new Map<string, number>();
@@ -71,29 +101,31 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     values,
     secretSources,
     secretValues,
+    protectedValues,
     addSecretValues(secrets: readonly string[]) {
       secretSources.splice(0, secretSources.length, ...new Set([...secretSources, ...secrets.filter(Boolean)]));
       secretValues.splice(0, secretValues.length, ...secretOutputForms(secretSources));
     },
     /**
-     * Text the run received that readers of its task must not see. It joins the in-memory
-     * `values`, never `secretSources` (which run preparation persists), and like the identity
-     * material it is masked in every field, protocol fields such as `ref` included.
+     * Text the run received that readers of its task must not see. Memory only: never
+     * `secretSources`, which run preparation persists. Masked in free text, output streams and
+     * content references (`ref`, `*Ref`); typed protocol fields keep their values.
      */
     addProtectedValues(texts: readonly string[]) {
-      const added = secretOutputForms(texts).filter((form) => !values.includes(form));
+      const added = protectedOutputForms(texts).filter((form) => !protectedValues.includes(form));
       if (added.length === 0) return;
-      values.push(...added);
-      values.sort((a, b) => b.length - a.length);
+      protectedValues.push(...added);
+      protectedValues.sort((a, b) => b.length - a.length);
     },
     redact<T>(value: T, key?: string): T {
-      return redactOutputSecretValues(redactRegisteredSecretValues(value, values), secretValues, key);
+      return redactProtectedValues(
+        redactOutputSecretValues(redactRegisteredSecretValues(value, values), secretValues, key), protectedValues, key);
     },
     // Hold only a suffix that could begin a secret. Separate buffers prevent
     // interleaved stdout/stderr from defeating matching across output chunks.
     chunk(stream: string, chunk: string): string {
       const text = (pending.get(stream) ?? "") + chunk;
-      const candidates = [...values, ...secretValues].sort((a, b) => b.length - a.length);
+      const candidates = [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
       const resumes = options.maskResumedSuffixes === true && !seenStreams.has(stream);
       const resumed = Math.max(resumes ? resumedSuffixLength(text, candidates) : 0, maskedPending.get(stream) ?? 0);
       if (resumes && resumed === 0 && text.length > 0 && text.length < MIN_RESUMED_SUFFIX_LENGTH
