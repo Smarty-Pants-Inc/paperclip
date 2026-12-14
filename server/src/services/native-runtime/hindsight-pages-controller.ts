@@ -486,6 +486,9 @@ export async function prepareHindsightPagesTurnInput(input: {
   providers?: Set<string>;
   loadProgram?: () => HindsightPagesProgram | string;
   afterFirstInput?: Promise<unknown>;
+  /** True once this run builds a new first input; false when it does not (a reattach that adopts its turn). Publication,
+   * which can switch generations, waits for it; the guard does not. */
+  newTurn?: Promise<boolean>;
 }): Promise<string | null> {
   const skip = (skipped: string, detail: Record<string, unknown> = {}) => // Every return without Pages says why, in one controller line (no token, no page data).
     (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
@@ -518,8 +521,8 @@ export async function prepareHindsightPagesTurnInput(input: {
   const refused = !tools ? (await guarded, "gateway_unavailable") : await guarded, guardMs = Date.now() - guardStarted;
   // Publication: one per box at a time, held until its staging settles, so a recover never prunes a stage in flight.
   const previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve();
-  const published = previous.then(() => refused || !tools || typeof program === "string" ? unavailableStart(box, refused ?? "unavailable")
-    : startHindsightPagesRun({ runner, program, store, box, leaseId, agentId, scope: tools.scope, runId: input.binding.runId,
+  const published = previous.then(() => input.newTurn ?? true).then(newTurn => refused || !tools || typeof program === "string"
+    ? unavailableStart(box, refused ?? "unavailable") : !newTurn ? unavailableStart(box, "no_new_turn") : startHindsightPagesRun({ runner, program, store, box, leaseId, agentId, scope: tools.scope, runId: input.binding.runId,
       deriveSource: () => deriveHindsightPagesSource(gateway!, binding!, tools.toolSets) })).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
   const settled = published.then(start => start.background).then(() => undefined, () => undefined);
   pagesStartsByBox.set(boxKey, settled);
