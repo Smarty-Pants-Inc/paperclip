@@ -80,7 +80,7 @@ The same GitHub App supports manual mentions, automatic reviews, or both:
   - **New pull request** (`opened`)
   - **Updated commits** (`synchronize`)
   - **Reopened** (`reopened`)
-  - **Ready for review** (`ready_for_review`)
+  - **Ready for review** (`ready_for_review`). If the PR's current commit already has an assessment, for example from a draft review, marking it ready starts no second review. Mention the bot to request a new one.
   - **New issues** (opt-in; starts an ordinary Paperclip task with comment tools and no PR assessment or commit check)
 - **Automatic review filters:** Draft PRs and bot-authored PRs are excluded by default (`Include draft PRs` and `Include bot authors` are off). Narrow automatic runs further by **Authors** (included/excluded usernames or globs), **Branches** (target/excluded patterns supporting `*` and `**`), and **Labels** (required/excluded).
 - **Instructions and skills:** Write shared guidance in **Instructions** (type `/` to attach a Paperclip skill) and add event-tailored guidance under **Event-specific instructions**.
