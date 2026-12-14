@@ -91,7 +91,7 @@ jobs:
       github.event_name == 'push' && github.ref == 'refs/heads/fix-line' &&
       github.run_attempt == 1 && !github.event.forced
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       actions: read
       contents: write
@@ -158,7 +158,9 @@ jobs:
           else
             printf '%s\n' "$master" > "$seen"
           fi
-          [ -z "$(git ls-remote origin "refs/heads/$REFRESH_BRANCH")" ] || fail "$REFRESH_BRANCH already exists"
+          # The maintainer may already have created REFRESH_BRANCH at GITHUB_SHA (see the publish step). Any other state refuses.
+          branch="$(git ls-remote origin "refs/heads/$REFRESH_BRANCH" | cut -f1)"
+          [ -z "$branch" ] || [ "$branch" = "$GITHUB_SHA" ] || fail "$REFRESH_BRANCH already exists at $branch, not $GITHUB_SHA"
           open="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$REFRESH_BRANCH" --json number --jq length)"
           [ "$open" = 0 ] || fail "an open PR already uses $REFRESH_BRANCH"
           for status in queued in_progress waiting requested pending; do
@@ -280,7 +282,8 @@ jobs:
           else
             printf '%s\n' "$master" > "$seen"
           fi
-          [ -z "$(git ls-remote origin "refs/heads/$REFRESH_BRANCH")" ] || fail "$REFRESH_BRANCH already exists"
+          branch="$(git ls-remote origin "refs/heads/$REFRESH_BRANCH" | cut -f1)"
+          [ -z "$branch" ] || [ "$branch" = "$GITHUB_SHA" ] || fail "$REFRESH_BRANCH already exists at $branch, not $GITHUB_SHA"
           open="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$REFRESH_BRANCH" --json number --jq length)"
           [ "$open" = 0 ] || fail "an open PR already uses $REFRESH_BRANCH"
           for status in queued in_progress waiting requested pending; do
@@ -296,10 +299,29 @@ jobs:
         run: |
           fail() { echo "::error title=Fix-line refresh refused::$1"; exit 1; }
           [ "$(git ls-remote origin refs/heads/fix-line | cut -f1)" = "$GITHUB_SHA" ] || fail "fix-line moved past $GITHUB_SHA"
-          # Create-only: the API call fails if the branch exists. Never force-push over another writer.
-          # The API creates the branch at fix-line's tip, so the push adds only the candidate commit and
-          # changes no workflow file. GitHub refused the new-branch push of fix-line history for the workflows check.
-          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$REFRESH_BRANCH" -f sha="$GITHUB_SHA" --silent
+          # GitHub refused a new-branch push of fix-line history for the workflows check. So the branch must
+          # already hold fix-line's tip, and the push below adds only the candidate commit, which changes no
+          # workflow file. The maintainer creates the branch at GITHUB_SHA right after landing this file.
+          # Wait up to 15 minutes for it (REST, every 15 s). Any other SHA refuses.
+          ref_sha() {
+            if out="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$REFRESH_BRANCH" --jq .object.sha 2>"$RUNNER_TEMP/ref-err")"; then
+              printf '%s\n' "$out"
+            elif ! grep -q 'HTTP 404' "$RUNNER_TEMP/ref-err"; then
+              cat "$RUNNER_TEMP/ref-err" >&2; return 1
+            fi
+          }
+          deadline=$(( $(date -u +%s) + 900 ))
+          until branch="$(ref_sha)" || fail "cannot read $REFRESH_BRANCH"; [ -n "$branch" ] || [ "$(date -u +%s)" -ge "$deadline" ]; do
+            sleep 15
+          done
+          if [ -z "$branch" ]; then
+            # Not created in 15 minutes: create it by API. Create-only: the call fails if the branch exists.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$REFRESH_BRANCH" -f sha="$GITHUB_SHA" --silent ||
+              fail "$REFRESH_BRANCH did not appear in 15 minutes and could not be created"
+          else
+            [ "$branch" = "$GITHUB_SHA" ] || fail "$REFRESH_BRANCH is at $branch, not $GITHUB_SHA"
+          fi
+          # Never force-push over another writer: the lease requires the branch at fix-line's tip.
           # Withdraw on any later failure: delete the branch only while it still holds fix-line's tip or this candidate.
           # Deleting the head branch also closes a PR opened on it.
           trap '[ $? = 0 ] || for sha in "$HEAD_SHA" "$GITHUB_SHA"; do git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$sha" origin ":refs/heads/$REFRESH_BRANCH" && break; done || true' EXIT
