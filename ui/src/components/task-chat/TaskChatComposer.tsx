@@ -1223,6 +1223,10 @@ export function TaskChatComposer({
       else clearDraft(draftKey);
     }
     setBody("");
+    // Empty the editor itself too: when the text arrived just before Enter (a
+    // paste), the parent's state may never have held it, so setting it to ""
+    // again is no change and would leave the editor showing the sent text.
+    editorRef.current?.clear?.();
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setActionError(null);
     if (!queuedEdit) setInterruptNoticeDraftKey(null);

@@ -409,8 +409,9 @@ function isEscapedHtmlCommentPlaceholder(node: MarkdownAstNode) {
 }
 
 /** Turns off micromark's link reference definitions, so such a line is a paragraph. */
-function remarkNoReferenceDefinitions(this: { data: () => { micromarkExtensions?: unknown[] } }) {
-  const data = this.data();
+function remarkNoReferenceDefinitions(this: unknown) {
+  // `this` is the unified processor; its data carries micromark extensions.
+  const data = (this as { data: () => { micromarkExtensions?: unknown[] } }).data();
   (data.micromarkExtensions ??= []).push({ disable: { null: ["definition"] } });
 }
 
