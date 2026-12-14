@@ -5375,6 +5375,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 : undefined,
               reason,
               liveRunExecutions,
+              runsInOtherProcesses: crossProcessWorkEnabled(),
               wakeCommentId,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
