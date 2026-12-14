@@ -7,6 +7,7 @@ dist-preview/
 dist-flow-preview/
 server/ui-dist/
 server/dist-runtime/
+server/dist-tools/
 packages/paperclip-runner/runner/target/
 ui/storybook-static/
 ui/storybook/generated/

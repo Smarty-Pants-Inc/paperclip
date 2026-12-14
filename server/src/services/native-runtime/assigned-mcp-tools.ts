@@ -273,7 +273,7 @@ export const PAPERCLIP_REFUSAL_MAX_CHARACTERS = 2000;
 const STABLE_GATEWAY_REASON_CODE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,95}$/;
 
 export function toolReportedError(details: { toolCode?: string; retryable?: boolean; paperclipRefusal?: string }): ToolGatewayHttpError {
-  const reason = details.paperclipRefusal?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) || "The connected tool reported an error.";
+  const reason = details.paperclipRefusal?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) || (details.toolCode === "deferred_to_person" ? "The connected tool did not make this change: it asked for a person to submit it by hand instead, and nothing changed. Do not call it again for this change; tell the person or your manager it still needs doing." : "The connected tool reported an error.");
   return new ToolGatewayHttpError(details.retryable ? 429 : 422, `${runnerToolCode(details.toolCode)}: ${reason}`,
     "tool_error", details.retryable ? { retryable: true } : undefined);
 }
