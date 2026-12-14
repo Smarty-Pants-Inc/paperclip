@@ -70,10 +70,12 @@ export async function foldWaitingRetriesIntoContinuation(tx: Db, input: {
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user"),
     isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`)).for("update");
-  const retries = waiting.filter(wake => queuedCommentIdsFromWakePayload(wake.payload).length === 0
-    && retrySourceRunId(wake.payload) === input.sourceRunId).map(wake => wake.id);
-  if (!retries.length) return;
   const { readTaskRetryIntent } = await import("./task-retry.js");
+  const retries = waiting.filter(wake => queuedCommentIdsFromWakePayload(wake.payload).length === 0
+    && retrySourceRunId(wake.payload) === input.sourceRunId
+    // A run the scheduler picked cannot satisfy a request for a specific model.
+    && !readTaskRetryIntent(wake.payload)?.modelCorrection).map(wake => wake.id);
+  if (!retries.length) return;
   const retry = waiting.map(wake => ({ wake, intent: readTaskRetryIntent(wake.payload) })).find(({ wake, intent }) =>
     retries.includes(wake.id) && intent && !intent.initiatedBy && intent.actorId === wake.actorId)?.intent;
   if (retry) {

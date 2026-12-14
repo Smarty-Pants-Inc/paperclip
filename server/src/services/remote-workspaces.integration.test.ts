@@ -2600,4 +2600,56 @@ require('node:module').syncBuiltinESMExports();`);
     // No refused-turn proof is recorded for a run the evidence does not clear.
     if (!("setupRecord" in options)) expect(after!.runnerProfileJson).not.toHaveProperty("failedBeforeProviderTurn");
   }, 60_000);
+
+  // The first run of a new remote workspace (epoch 1): its own preparation commits the initial save, then the provider
+  // refuses to open its session. Its fresh Runner journaled run.prepare and that session.open, and, unless
+  // providerTurn, nothing else.
+  async function firstRunRefusedAtSessionOpen(options: { providerTurn?: boolean } = {}) {
+    const reserved = await reserve({ kind: "empty" }), box = await target("first-run-refused-box");
+    const prepared = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: box });
+    const authority = readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)!;
+    expect(authority).toMatchObject({ epoch: 1, dirty: true, writerRunId: ids.run });
+    expect(authority.snapshotId).toBeTruthy();
+    const identity = { runId: ids.run, runnerInstanceId: "runner-1", environmentLeaseId: "environment-lease-1",
+      normalizedSessionId: "session-1", turnId: `turn-${ids.run}`, itemId: `item-${ids.run}` };
+    const commands = [["run.prepare", "completed"], ["session.open", options.providerTurn ? "completed" : "failed"],
+      ...(options.providerTurn ? [["turn.start", "completed"]] : []), ["runner.drain", "failed"], ["runner.suspend", "failed"]]
+      .map(([type, status], index) => ({ schema: "paperclip.prp.command.v1", commandId: `command_prp_${index + 1}`,
+        controllerSeq: index + 1, type, issuedAt: new Date().toISOString(), payload: {}, status, result: null }));
+    const state = { schema: "paperclip.runner.durable.control-plane-state.v2", identity, tickets: {}, leases: {},
+      connectionCount: 1, commandDeliveryCounts: {}, duplicateCommandResults: 0, freshBootstraps: 0, malformedFrames: 0,
+      lastLeaseId: null, lastLeaseExpiresAt: null, checkpointEventPolicy: "control-v1" };
+    const records = new Map<string, string>([
+      ["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", runnerVersion: "0.1.0",
+        runnerDigest: `sha256:${"a".repeat(64)}`, state })],
+      ["cursor", JSON.stringify({ ackedSourceSeq: 0, replayDeliveries: 0, commandCount: commands.length, eventCount: 0 })],
+      ...commands.map(command => [`command:${command.controllerSeq}`, JSON.stringify(command)] as [string, string]),
+    ]);
+    const { decodeDurablePrpCheckpoint } = await import("../vendor/paperclip-runner/index.js");
+    const { insertMigratedNativeRunnerCheckpoint } = await import("./native-runtime/native-runner-checkpoint.js");
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId: ids.company, issueId: ids.issue, runId: ids.run },
+      decodeDurablePrpCheckpoint(records)));
+    if (options.providerTurn) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId: ids.run, agentId: ids.agent,
+      eventType: "turn.started", stream: "system" });
+    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), processPid: 4242,
+      errorCode: "native_provider_model_rejected", nativePhase: "terminal_failure",
+      resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "startup",
+        category: "model_unavailable", retryability: "requires_action", message: "model not in catalog" } },
+    }).where(eq(heartbeatRuns.id, ids.run)).returning();
+    expect(failed!.runnerProfileJson?.remoteWorkspace).toMatchObject({ state: "prepared", epoch: 1, snapshotId: authority.snapshotId });
+    await db.insert(nativeRunFinalizations).values({ companyId: ids.company, runId: ids.run, issueId: ids.issue, phase: "terminal_failure",
+      recoveryState: "blocked", failureCode: "native_provider_model_rejected" });
+    return { run: failed!, workspaceId: reserved.id, snapshotId: authority.snapshotId!, remoteRoot: prepared.remoteRoot };
+  }
+
+  it("keeps the first run's full save when the refused run had opened its session and run a turn", async () => {
+    const { preserveNativeFailedWorkspace } = await import("./native-runtime/native-failed-workspace-recovery.js");
+    const f = await firstRunRefusedAtSessionOpen({ providerTurn: true });
+    expect(await preserveNativeFailedWorkspace(db, f.run)).toBeTruthy();
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, ids.run));
+    expect(after!.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed" });
+    expect(after!.runnerProfileJson).not.toHaveProperty("failedBeforeProviderTurn");
+    expect(readRemoteWorkspaceAuthority((await workspace(f.workspaceId)).metadata)).toMatchObject({ dirty: true, writerRunId: ids.run });
+    expect(await getExecutionBlocker(db, ids.company, ids.issue)).not.toBeNull();
+  }, 60_000);
 });
