@@ -89,7 +89,8 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import type { IssueAttachment, IssueComment, IssueWorkMode } from "@paperclipai/shared";
 import type { RunnerGoalCapability } from "@paperclipai/shared";
-import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
+import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS, taskRetryModelCorrectionSchema, type TaskRetryModelCorrection } from "@paperclipai/shared";
+import { useRetryDrawn } from "@/hooks/useVerifiedTaskRetry";
 import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
 import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
@@ -127,8 +128,18 @@ export interface TaskChatComposerTakeover {
   hideSkip?: boolean;
 }
 
+export interface ChatModelRetryControl {
+  runId: string;
+  rejectedModel: string;
+  enabled: boolean;
+  pending: boolean;
+  onDrawn: (runId: string) => void;
+  onRetry: (choice: TaskRetryModelCorrection) => void;
+}
+
 interface TaskChatComposerProps {
   composerRef?: Ref<IssueChatComposerHandle>;
+  modelRetryControl?: ChatModelRetryControl | null;
   onAdd?: (
     body: string,
     reopen?: boolean,
@@ -361,6 +372,7 @@ function escapeMarkdownLabel(name: string): string {
 export function TaskChatComposer({
   composerRef,
   onAdd,
+  modelRetryControl,
   creation,
   confirmedSubmissionIds,
   onRetainedSubmissionChange,
@@ -963,6 +975,16 @@ export function TaskChatComposer({
   const hasDraftContent = body.trim().length > 0 || draftAttachments.length > 0;
   const showStop = canShowStop && !submitting && !hasDraftContent;
   const showSecondaryStop = canShowStop && !showStop;
+  const modelRetry = showConversationModel && !creation && !queuedEdit && !pause && !takeover && !canShowStop
+    ? modelRetryControl : null;
+  useRetryDrawn(modelRetry?.runId, modelRetry?.onDrawn);
+  const agentModel = modelRetry ? modelAgents?.get(assigneeValue.slice(6))?.adapterConfig?.model : undefined;
+  const retryChoice = modelRetry && localRunSettings && taskRetryModelCorrectionSchema.safeParse({
+    model: localRunSettings.model ?? agentModel, effort: localRunSettings.effort,
+  }).data;
+  const namespace = typeof agentModel === "string" && agentModel.includes("/") ? agentModel.split("/")[0] : null;
+  const selectedModel = retryChoice && namespace && !retryChoice.model.includes("/") ? `${namespace}/${retryChoice.model}` : retryChoice?.model;
+  const changedModel = Boolean(selectedModel && selectedModel !== modelRetry?.rejectedModel);
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
   const takeoverVisible = Boolean(takeover && !pause);
@@ -1985,6 +2007,15 @@ export function TaskChatComposer({
               >
                 Cancel
               </button>
+            ) : null}
+            {modelRetry ? (
+              <Button type="button" variant="outline" size="sm" className={cn("shrink-0", mobile && "min-h-11")}
+                data-testid="task-chat-model-retry" aria-busy={modelRetry.pending}
+                title={changedModel ? "Retry the original message with this model" : "Choose a different model to retry the original message"}
+                disabled={disabled || !modelRetry.enabled || !changedModel || submitting || Boolean(uncertainSubmission)}
+                onClick={() => { if (retryChoice) modelRetry.onRetry(retryChoice); }}>
+                {modelRetry.pending ? "Retrying…" : "Retry"}
+              </Button>
             ) : null}
             {showSecondaryStop ? (
               <ComposerStopButton
