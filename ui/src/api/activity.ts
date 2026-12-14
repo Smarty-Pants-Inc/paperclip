@@ -11,6 +11,7 @@ export type RunWorkMark = { at: string } & (
 export interface RunForIssue {
   runId: string;
   workPreview?: RunWorkMark[];
+  hasContextCompaction?: boolean;
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;

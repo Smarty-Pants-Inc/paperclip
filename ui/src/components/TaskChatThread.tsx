@@ -1705,9 +1705,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const deferredTranscriptRunIds = useMemo(() => {
     const deferred = new Set<string>();
     if (!deferSavedCompletedTranscripts) return deferred;
-    if (compactTranscriptDeferral) {
-      for (const run of runs) if (slowSettledTranscriptRunIds.has(run.id)) deferred.add(run.id);
-    }
     const pendingInteractionRunIds = new Set<string>();
     if (interactions) {
       for (const interaction of interactions) {
@@ -1717,9 +1714,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     for (const run of runs) {
+      const meta = linkedRunMetaById.get(run.id);
+      // A saved answer cannot stand in for a divider. Keep the normal
+      // conversation-only read in Condensed, even on a slow compact open.
+      if (meta?.hasContextCompaction) continue;
+      if (compactTranscriptDeferral && slowSettledTranscriptRunIds.has(run.id)) deferred.add(run.id);
       if (requestedTranscripts.current.ids.has(run.id) || run.status !== "succeeded" ||
         !run.createdAt || toMs(run.createdAt) > openedAt) continue;
-      const meta = linkedRunMetaById.get(run.id);
       if (acceptedSemanticResultDisposition(meta?.resultJson) === "yielded" ||
         pendingInteractionRunIds.has(run.id)) continue;
       if (hasIndexedVisibleRunAnswer(visibleAgentCommentIdsByRun, run.id, meta?.resultJson)) deferred.add(run.id);
@@ -3164,7 +3165,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         continue;
       }
       previousExecutionWaitKey = null;
-      const compactionMarkers = settledCompactionMarkers(entries, source.id);
+      // Runner turns already draw dividers at their authored positions outside
+      // the work disclosure. Only generic collapsed turns need a thread marker.
+      const sourceIsPaperclipRunner = isNativePaperclipRunnerRun(source);
+      const compactionMarkers = sourceIsPaperclipRunner ? [] : settledCompactionMarkers(entries, source.id);
       for (const marker of compactionMarkers) {
         entriesWithFailures.push({ id: marker.id, ms: toMs(marker.createdAtIso), order: 3, item: marker });
       }
@@ -3196,7 +3200,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         acceptedSemanticResult(meta?.resultJson), meta?.resultJson,
         (interactions ?? []).filter(item => !isSuppressedThreadInteraction(item)), source.id, currentUserId,
       ) : null);
-      const sourceIsPaperclipRunner = isNativePaperclipRunnerRun(source);
       const sourceAllowSummaryFallback = !sourceIsPaperclipRunner ||
         (source.status === "cancelled" && isUserStop(source.id)) || terminalHydratedRunIds.has(source.id) ||
         entries.some((entry) => entry.kind === "run_terminal");

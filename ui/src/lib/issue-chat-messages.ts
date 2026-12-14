@@ -53,6 +53,7 @@ export interface IssueChatLinkedRun {
   firstTurnCommentIds?: string[] | null;
   retryOfRunId?: string | null;
   workPreview?: import("@/api/activity").RunWorkMark[];
+  hasContextCompaction?: boolean;
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";

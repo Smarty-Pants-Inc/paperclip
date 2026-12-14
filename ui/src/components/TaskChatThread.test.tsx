@@ -7526,6 +7526,29 @@ it.each(["Ran checks", "Activity"] as const)("reopens the same %s details after 
   expect(props.onExpandHistory).not.toHaveBeenCalled();
 });
 
+// #25502: a saved answer used to hide its compacted event in Condensed,
+// while a loaded transcript showed both a thread and a runner divider.
+it.each([true, false])("shows each runner compaction once beside a saved answer (compact history=%s)", async compactHistory => {
+  const run = nativeRunningRun();
+  const finishedAt = "2026-08-25T18:00:04.000Z";
+  const final = assistantEntry(finishedAt, "Saved answer", "final");
+  const linked = { ...run, runId: run.id, status: "succeeded", finishedAt, hasContextCompaction: true };
+  const saved = { ...createLongThreadComments()[0], id: "answer", authorType: "agent" as const,
+    authorAgentId: run.agentId, authorUserId: null, body: final.text, runId: run.id, createdAt: new Date(finishedAt) };
+  const cuts = ["first", "second"].map(providerEventId => ({
+    kind: "provider_activity", family: "context", eventType: "context.compacted", providerEventId,
+    ts: run.startedAt, title: "Context compacted", status: "completed", payload: { compactionId: "thread" },
+  }));
+  nativeTranscriptState.hydratedRunIds = new Set([run.id]);
+  nativeTranscriptState.transcriptByRun.set(run.id, [...cuts, final]);
+  render(<TaskChatThread issueId="saved-cuts" compactHistory={compactHistory} onExpandHistory={vi.fn()}
+    onAdd={async () => {}} linkedRuns={[linked]} comments={[saved]} />);
+  await settleThreadLayout();
+  expect(transcriptHookRuns.native.at(-1)).toMatchObject([{ id: run.id, conversationOnly: compactHistory }]);
+  expect(container.textContent?.match(/Context compacted/g)).toHaveLength(2);
+  expect(container.textContent?.match(/Saved answer/g)).toHaveLength(1);
+});
+
 it("keeps a running refresh compact and shows a saved answer without adding an empty activity row", async () => {
   const run = nativeRunningRun();
   const props = { issueId: "no-activity", compactHistory: true, onExpandHistory: vi.fn(), onAdd: async () => {} };
