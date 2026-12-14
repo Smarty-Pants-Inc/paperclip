@@ -1,5 +1,6 @@
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { protocolEnumValues } from "../vendor/paperclip-runner/index.js";
 
 export const MIN_SECRET_OUTPUT_VALUE_LENGTH = 8;
 const MIN_RESUMED_SUFFIX_LENGTH = 4;
@@ -43,12 +44,15 @@ function resumedSuffixLength(text: string, candidates: readonly string[]): numbe
 
 /** Content-bearing references can repeat free text, so protected text is masked in them. */
 const CONTENT_REF_KEY = /^(?:ref|refs)$|(?:Ref|Refs)$/;
-/** Protected text is masked as whole values only: prose is never split into lines, so ordinary lines are not masks. */
+/**
+ * Protected text is masked as whole values only: prose is never split into lines, so ordinary
+ * lines are not masks. A value that is protocol vocabulary (a schema enum or const) is never a mask.
+ */
 export function protectedOutputForms(texts: readonly string[]): string[] {
   const forms = new Set<string>();
   for (const text of texts) {
     for (const form of [text, text.trim()]) {
-      if (form.trim().length < MIN_SECRET_OUTPUT_VALUE_LENGTH) continue;
+      if (form.trim().length < MIN_SECRET_OUTPUT_VALUE_LENGTH || protocolEnumValues.has(form.trim())) continue;
       forms.add(form);
       forms.add(JSON.stringify(form).slice(1, -1));
     }
@@ -56,10 +60,13 @@ export function protectedOutputForms(texts: readonly string[]): string[] {
   return [...forms].sort((a, b) => b.length - a.length);
 }
 
-/** Free text and content references only: typed protocol fields keep their validated values. */
+/**
+ * Free text and content references only. Typed protocol fields keep their values, and so does any
+ * string that is exactly protocol vocabulary (a schema enum or const, such as a blocker scope).
+ */
 function redactProtectedValues<T>(input: T, values: readonly string[], key?: string): T {
   if (values.length === 0 || (key !== undefined && PROTOCOL_KEY.test(key) && !CONTENT_REF_KEY.test(key))) return input;
-  if (typeof input === "string") return replaceValues(input, values) as T;
+  if (typeof input === "string") return (protocolEnumValues.has(input) ? input : replaceValues(input, values)) as T;
   if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key)) as T;
   if (!input || typeof input !== "object" || input instanceof Date) return input;
   return Object.fromEntries(Object.entries(input).map(([entryKey, entry]) =>
