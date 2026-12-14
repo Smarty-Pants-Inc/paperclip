@@ -271,10 +271,15 @@ export async function publicBytes(c: { head: string; pr: number }) {
  * Public bytes with this case's ids replaced, so two runs of one assessment on two pull requests compare equal.
  * Only per-case values are replaced: the PR number, the head, ids, the id-keyed marker hashes (each marker keeps
  * its kind) and the response-version timestamp. Everything else, text, conclusion, title, markers' kinds and
- * order, must be byte-for-byte equal.
+ * order, must be byte-for-byte equal. Object keys are compared in sorted order.
  */
 export async function publicFingerprint(c: { head: string; pr: number; tr: string; tw: string | null; reviewId: string }) {
-  const text = JSON.stringify(await publicBytes(c));
+  // Canonical JSON: object keys sorted, arrays in their order. The fixture builds a stored check by merging the
+  // create and update request bodies, so its key order follows the call order, which is not public text.
+  const text = JSON.stringify(await publicBytes(c), (_key, value) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
+      : value);
   return text
     .replaceAll(c.head, "<HEAD>")
     // Before the generic SHA rule: a marker hash is longer than 40 hex digits and would be cut, not replaced.
