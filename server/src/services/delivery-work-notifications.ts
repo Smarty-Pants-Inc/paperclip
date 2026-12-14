@@ -115,6 +115,7 @@ export const DELIVERY_QUEUES = {
   chatGitHubReviewProjection: "chat-github-review-projection",
   chatGitHubReviewChecks: "chat-github-review-checks",
   chatGitHubReleases: "chat-github-releases",
+  chatGitHubReviewWriterReturns: "chat-github-review-writer-returns",
   chatGitHubTerminalResponses: "chat-github-terminal-responses",
   chatGitHubAcknowledgements: "chat-github-acknowledgements",
   chatFailedRunRetries: "chat-failed-run-retries",
