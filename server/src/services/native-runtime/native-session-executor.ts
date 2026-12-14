@@ -91,6 +91,8 @@ import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from 
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
+import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
+  nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
   inspectSandboxSessionRunner, retireSandboxRunnerPortHolders, sandboxSessionRunnerExited, type SandboxSessionRunnerInspection,
@@ -10103,6 +10105,8 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "native_provider_model_rejected" ||
     sourceFailureCode === "native_provider_approval_required" ||
     sourceFailureCode === "native_event_replay_conflict" ||
+    // Ours (T11c): the saved checkpoint is stale or missing; the person decides.
+    sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED ||
     sourceFailureCode === "command_journal_full" ||
     sourceFailureCode === "runner_remote_provider_artifact_incompatible" ||
     sourceFailureCode === "runner_remote_provider_verification_unavailable" && !options.freshBootstrap ||
@@ -10410,7 +10414,17 @@ function classifyNativeSessionFailure(
   | typeof RUNNER_REVISION_MISMATCH_CODE
   | WorkspaceStorageRetryCode
   | typeof WORKSPACE_PROVIDER_FAILED_CODE
+  | typeof NATIVE_CHECKPOINT_RESUME_REFUSED
   | "native_session_interrupted" {
+  // Ours (T11c): a refused exact resume of a stale or missing checkpoint is classified whatever
+  // wraps it, before any generic, admission or run.attach classification. A stale failover backup
+  // keeps the integrity conflict it always was (board reconciliation, no one-click Retry); the Pi
+  // driver's refusal has its own terminal code. A typed side-effect, integrity or provider
+  // terminal failure keeps its own meaning.
+  const checkpointRefusal = findNativeCheckpointResumeRefusal(error);
+  if (checkpointRefusal && !(error instanceof NativeProviderSideEffectPendingError)
+      && !(error instanceof NativeSessionProtocolIntegrityError) && !(error instanceof NativeProviderTerminalFailure))
+    return checkpointRefusal.reason === "stale_backup" ? "native_event_replay_conflict" : NATIVE_CHECKPOINT_RESUME_REFUSED;
   // Keep the controller's count-limit classification through the existing
   // notification-stream failure wrapper, without changing payload-size failures.
   if (error instanceof Error && /^(?:Notification transport failed closed: )?Durable PRP command journal bound exceeded: command_journal_full\.$/.test(error.message))
@@ -15358,6 +15372,7 @@ async function executePaperclipNativeSessionAttempt(
         && nativeRepeatedStartupFailure(error, previousStartupSignature);
       const sourceFailureCode =
         classifiedFailureCode === "native_event_replay_conflict" || classifiedFailureCode === "command_journal_full"
+          || classifiedFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
           ? classifiedFailureCode
           : providerUsageLimitObserved
             ? "native_provider_usage_limit"
@@ -15708,6 +15723,8 @@ async function executePaperclipNativeSessionAttempt(
                     ? "The computer provider rejected access. Restore the environment's credentials or permissions before retrying. Automatic retries are stopped."
                   : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                     ? NATIVE_SANDBOX_DISK_FULL_ACTION
+                  : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
+                    ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                     ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
                   : sourceFailureCode === "native_provider_terminal_failed"
@@ -15826,6 +15843,8 @@ async function executePaperclipNativeSessionAttempt(
             failureTask.checkoutRunId === input.execution.binding.runId);
         const resumeRefusedSuccessor = !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
+          // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
+          && !findNativeCheckpointResumeRefusal(error)
           ? await materializeNativeResumeRefusedContinuation({ tx: tx as unknown as Db,
             companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId,
             runId: input.execution.binding.runId, agentId: input.execution.binding.agentId },
@@ -15930,6 +15949,8 @@ async function executePaperclipNativeSessionAttempt(
                 ? "The computer provider rejected access. Restore the environment's credentials or permissions before retrying. Automatic retries are stopped."
               : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                 ? NATIVE_SANDBOX_DISK_FULL_ACTION
+              : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
+                ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
               : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                 ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
               : sourceFailureCode === "native_provider_terminal_failed"
@@ -20634,7 +20655,8 @@ async function createRunnerdBackendWithinSessionClaim(
     if (!backup) throw new Error("runner_harness_backup_unavailable");
     const cursorConflict = nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root,
       controllerState: runnerControlPlane?.store.state });
-    if (cursorConflict) throw new Error(cursorConflict);
+    // Ours (T11c): typed, so no same-run replacement or automatic successor follows a proven stale backup.
+    if (cursorConflict) throw new NativeCheckpointResumeRefusedError("stale_backup", cursorConflict);
     // Record provenance BEFORE copying. A failure during copy/inspection must
     // not leave restored files looking like an untouched own-box continuation
     // to this invocation or to a later invocation of the same retry run.
@@ -22191,6 +22213,10 @@ async function createRunnerdBackendWithinSessionClaim(
       transientResumeProviderStateReadFailure = undefined;
       try {
         const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        // Ours (T11c): the resume was refused because the saved checkpoint is stale or missing. Fail
+        // the run here, before the runtime may archive the saved state and open a replacement.
+        const checkpointRefusal = nativeCheckpointRefusalInRecovery(result as Parameters<typeof nativeCheckpointRefusalInRecovery>[0]);
+        if (checkpointRefusal) throw checkpointRefusal;
         // The reason says only "Provider request failed" for a typed refusal:
         // name it in the server log whether the run then fails or replaces.
         const refusal = result.recovered ? null
