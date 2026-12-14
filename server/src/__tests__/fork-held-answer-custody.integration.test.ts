@@ -420,6 +420,59 @@ describe("Stop-held question answers", () => {
     expect((await f.delivery()).status).toBe("delivered");
   });
 
+  it.each([
+    { word: "TUPELO", completedFirst: false }, { word: "CATALPA", completedFirst: true },
+  ])("a Pause hands back the answer with its unread message (turn completed first: $completedFirst)", async ({ word, completedFirst }) => {
+    const f = await stopped(word);
+    const { companyId, issueId, agentId, userId } = f;
+    const runId = id(), turnId = id(), sourceInstanceId = id();
+    const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    let seq = 0;
+    async function append(eventType: string, payload: Record<string, unknown>, itemId?: string) {
+      const prpEvent = { turnId, itemId, payload };
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType, payload: { prpEvent },
+        nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: ++seq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    }
+    await append("turn.accepted", {});
+    await append("item.started", { kind: "userMessage" }, `${turnId}:input`);
+    // The person's message carries the held answer into the live turn.
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Go on" }).returning();
+    const [wake] = await db.insert(wakes).values({ companyId, agentId, status: "deferred_issue_execution", source: "issue", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: message.id,
+        _paperclipWakeContext: { issueId, wakeCommentId: message.id, wakeCommentIds: [message.id] } } }).returning();
+    const actor = { actorType: "user" as const, actorId: userId, agentId: null, agentApiKeyId: null, runId: null };
+    const board = await readBoardQueuedComments({ executor: db, issue: task, activeRun: run, actor, queueState: { wake, state: "deferred", queueRun: null } });
+    const input = { issue: task, actor, queueId: wake.id, revision: board.revision, targetRunId: runId, commentId: message.id };
+    const adapter = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
+    const text = await adapter.withLockedTarget(input, async (locked, tx, current) => {
+      const queue = await locked.readPendingQueue();
+      const entry = queue.entries.find(item => item.comment.id === message.id);
+      if (!current || !entry) throw new Error("missing steering target");
+      await locked.assertDeliveryAllowed();
+      return answerCustody.steer(tx, { companyId, issueId, agentId, runId }, current, message.id, turnId, entry.comment.body);
+    });
+    expect(text.split(word)).toHaveLength(2);
+    await append("item.completed", { kind: "steering_acknowledgement" }, `${turnId}:steer:${message.id}`);
+    await adapter.withLockedTarget(input, locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: [] }));
+    expect((await f.delivery()).status).toBe("reserved");
+    // A manual Pause interrupts the turn; Pi hands the unread message back.
+    const [paused] = await db.update(runs).set({ resultJson: { ...run.resultJson, pauseTurnStop: { requestedAt: new Date().toISOString() } } })
+      .where(eq(runs.id, runId)).returning();
+    const handBack = async () => {
+      await append("provider.notice.recorded", { category: "pi_stop_returned_input", details: [{ name: "returnedCommentIds", value: message.id }] });
+      await settleProviderReturnedStopInput(db, paused, [message.id]);
+    };
+    if (!completedFirst) await handBack();
+    await append("turn.completed", {});
+    if (completedFirst) await handBack();
+    // The answer was not read: it waits with the message for the Resume, and is never counted as delivered.
+    expect((await f.delivery()).status).toBe("held");
+    await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, runId));
+    expect((await f.start((await f.send()).id))?.split(word)).toHaveLength(2);
+  });
+
   it("13: a fresh handoff does not disclose an unadopted answer", async () => {
     const f = await stopped("MAPLE");
     const packet = await buildNativeSessionHandoff({ db, ...f, before: new Date(Date.now() + 1_000) });

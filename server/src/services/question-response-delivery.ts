@@ -499,10 +499,12 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
     .where(and(eq(issues.companyId, target.companyId), eq(issues.id, target.issueId)));
   if (!task) return;
   // clear_queue names the carrier comment, not the answers appended to it.
-  if (returned?.length) await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null,
-    authorizingReceiptId: null, attemptCount: nextGeneration, updatedAt: new Date(), heldAt: at })
-    .where(and(scoped(target), owed, eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "steered"),
-      eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)));
+  // The hand-back is explicit evidence the message went unread, even after the turn's end counted it read.
+  if (returned?.length) for (const row of await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null,
+    authorizingReceiptId: null, acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date(), heldAt: at })
+    .where(and(scoped(target), sql`${delivery.heldAt} is not null`, inArray(delivery.status, ["reserved", "delivered"]),
+      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)))
+    .returning()) await project(tx, row, task.agentId);
   const rows = await tx.select({ row: delivery, author: issueThreadInteractions.resolvedByUserId })
     .from(delivery).innerJoin(issueThreadInteractions, cardScope).where(and(scoped(target), isNull(delivery.heldAt),
       eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"),
@@ -746,9 +748,17 @@ async function settleSteers(tx: Store, run: { companyId: string; runId: string }
       sql`${heartbeatRunEvents.sourceEventId} is not null`, sql`${heartbeatRunEvents.payload}#>>'{prpEvent,turnId}' = ${turnId}`,
       inArray(heartbeatRunEvents.eventType, ["turn.completed", "item.started", "item.completed"]))).orderBy(heartbeatRunEvents.seq);
   const unread = unreadSteeredMessageIds(events);
+  // A message the provider handed back unread (a Stop or Pause) was not read, whatever the turn's end implies.
+  const returned = await tx.select({ details: sql<unknown>`${heartbeatRunEvents.payload}#>'{prpEvent,payload,details}'` })
+    .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.runId),
+      eq(heartbeatRunEvents.eventType, "provider.notice.recorded"),
+      sql`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,category}' = 'pi_stop_returned_input'`));
+  const handedBack = returned.flatMap(({ details }) => Array.isArray(details) ? details : [])
+    .filter(detail => record(detail).name === "returnedCommentIds").flatMap(detail => String(record(detail).value ?? "").split(","))
+    .map(id => id.trim().toLowerCase());
   for (const row of pending) {
     const carrier = row.authorizingReceiptId ?? row.interactionId;
-    if (!unread.includes(carrier) && events.some(event => event.kind === "steering_acknowledgement" &&
+    if (!unread.includes(carrier) && !handedBack.includes(carrier.toLowerCase()) && events.some(event => event.kind === "steering_acknowledgement" &&
         event.itemId?.endsWith(`:steer:${carrier}`))) await settle(tx, run, turnId, row.interactionId, row.attemptCount);
   }
 }
