@@ -4,7 +4,7 @@ run-name: >-
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 permissions:
   actions: read
@@ -17,7 +17,8 @@ jobs:
       ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
        (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
        github.event.label.name == 'upstream-merge') &&
-      !startsWith(github.head_ref, 'mergify/merge-queue/')
+      !startsWith(github.head_ref, 'mergify/merge-queue/') &&
+      !github.event.pull_request.draft
     # Master requires CODEOWNERS review for .github/**, including this workflow.
     # The AWS runner group permits pr-trusted.yml@refs/heads/master.
     uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master
