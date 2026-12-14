@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, completionContracts, createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
+import { agents, companies, completionContracts, createDb, heartbeatRuns, issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { buildIssueMonitorClearedPatch, normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
@@ -25,11 +25,17 @@ suite("a timed check a person clears after the run's result is saved", () => {
   }, 30_000);
   afterAll(async () => { await temporary?.cleanup(); });
 
-  async function savedMonitorWait(clearedRelativeToResultMs: number) {
+  async function savedMonitorWait(clearedRelativeToResultMs: number, options: { unfinishedDependency?: boolean } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Monitors", issuePrefix: `C${companyId.slice(0, 7)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "active" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Bookmark", status: "in_progress", assigneeAgentId: agentId });
+    if (options.unfinishedDependency) {
+      // The agent linked a prerequisite that is not done yet, then waited on its own check.
+      const prerequisiteId = randomUUID();
+      await db.insert(issues).values({ id: prerequisiteId, companyId, title: "Prerequisite", status: "todo" });
+      await db.insert(issueRelations).values({ companyId, issueId: prerequisiteId, relatedIssueId: issueId, type: "blocks" } as never);
+    }
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
       status: "running", contextSnapshot: { issueId } });
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
@@ -85,6 +91,16 @@ suite("a timed check a person clears after the run's result is saved", () => {
     const replies = await db.select().from(issueComments).where(eq(issueComments.issueId, settled.issueId));
     expect(replies.map(reply => ({ body: reply.body, runId: reply.createdByRunId })))
       .toEqual([{ body: "Saved the bookmark; checking again later.", runId: settled.runId }]);
+  }, 60_000);
+
+  it("settles the same way while an unfinished prerequisite is linked", async () => {
+    const settled = await savedMonitorWait(560, { unfinishedDependency: true });
+    expect(settled.finalization, JSON.stringify(settled.finalization)).toMatchObject({ phase: "committed", failureCode: null });
+    expect(settled.reasons).toEqual(["scheduled_monitor_cleared"]);
+    expect(settled.task).toMatchObject({ status: "in_progress", checkoutRunId: null, monitorNextCheckAt: null });
+    await recoverCommittedNativeChatResponse(db, { companyId: settled.companyId, issueId: settled.issueId, runId: settled.runId });
+    expect((await db.select().from(issueComments).where(eq(issueComments.issueId, settled.issueId))).map(reply => reply.body))
+      .toEqual(["Saved the bookmark; checking again later."]);
   }, 60_000);
 
   it("still refuses a clear made before the result was saved", async () => {
