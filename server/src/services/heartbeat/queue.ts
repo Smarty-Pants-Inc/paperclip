@@ -254,7 +254,7 @@ import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 import {
-  REVIEW_RETURN_TASK_STATUSES, REVIEW_RETURN_WAKE_REASON, readReviewReturnRunRef, reviewReturnAdmissionTerminal,
+  REVIEW_RETURN_TASK_STATUSES, REVIEW_RETURN_WAKE_REASON, openReviewReturnAttempt, readReviewReturnRunRef, reviewReturnAdmissionTerminal,
   reviewReturnAdmissionWait, reviewReturnOwnsRun, reviewReturnWakeKey, settleReviewReturn, throwReviewReturnDecision,
 } from "../chat-channels/github/review-writer-return.js";
 import { revalidateReturn } from "../chat-channels/github/review-writer-return-revalidate.js";
@@ -4861,6 +4861,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             } : undefined,
           });
           const { blocker: executionBlocker, ownsReconstruction: ownsReconstructionContinuation } = recovery;
+          // The ledger owns the successor of its own failed attempt: the hold that
+          // attempt left is settled here, with this admission as the continuation
+          // (no other successor run). The commit then holds the settlement; the
+          // ledger re-admits at once on the cleared task.
+          if (reviewReturnRequest && executionBlocker?.runId && await openReviewReturnAttempt(tx as unknown as Db,
+              { companyId: issue.companyId, runId: executionBlocker.runId, returnId: reviewReturnRequest.returnId })) {
+            const settled = await continueFreshInTransaction(tx as unknown as Db, { companyId: issue.companyId,
+              runId: executionBlocker.runId, trigger: "continuation_wake", delivery: "caller_owns" });
+            if (settled.kind === "continued" || settled.kind === "already_continued") {
+              reviewReturnRequest.onPredecessorSettled?.();
+              return { kind: "deferred" as const };
+            }
+            waitForLedgerAdmission(`predecessor_${settled.kind}`, "Waiting for the previous return attempt's recovery",
+              executionBlocker.runId);
+          }
           const continuationHold = () => executionBlocker ?? {
             recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: continuationWait.message,
           };

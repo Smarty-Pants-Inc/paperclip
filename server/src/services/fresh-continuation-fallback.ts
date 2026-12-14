@@ -21,6 +21,7 @@ import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { notifyReviewWriterReturns, openReviewReturnAttempt } from "./chat-channels/github/review-writer-return.js";
 import { issueService } from "./issues.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
@@ -504,6 +505,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (!UNFINISHED_STATUSES.includes(run.status) || !run.finishedAt) return { kind: "not_applicable", reason: "run_not_unfinished" };
   if (!issue.assigneeAgentId || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId
     || ["done", "cancelled"].includes(issue.status)) return { kind: "not_applicable", reason: "task_changed" };
+  // A failed attempt run of an open review-writer return: the ledger owns its
+  // successor. It re-admits the return and, inside that admission, settles this
+  // run's holds itself (delivery "caller_owns"), so no other successor starts.
+  if (input.delivery !== "caller_owns" && await openReviewReturnAttempt(tx, { companyId, runId: run.id })) {
+    await notifyReviewWriterReturns(tx, { companyId, issueId: issue.id });
+    return { kind: "not_applicable", reason: "review_return_owns_successor" };
+  }
 
   const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
     eq(issueRecoveryActions.sourceIssueId, issue.id),
