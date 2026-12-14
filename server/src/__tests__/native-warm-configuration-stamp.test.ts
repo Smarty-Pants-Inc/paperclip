@@ -128,6 +128,9 @@ describeDatabase("warm conversation configuration stamp", () => {
         contentType: "text/plain", byteSize: 4, sha256: "0".repeat(64) }).returning();
       await db.insert(issueAttachments).values({ companyId: f.companyId, issueId: f.issue.id, assetId: asset.id });
     }],
+    ["another controller publishes a replacement session on the same row", "taskSession",
+      () => db.update(agentTaskSessions).set({ sessionParamsJson: { sessionId: "replacement" } })
+        .where(eq(agentTaskSessions.taskKey, f.issue.id))],
     ["saved task session reset", "taskSession",
       () => db.delete(agentTaskSessions).where(eq(agentTaskSessions.taskKey, f.issue.id))],
   ];
@@ -184,6 +187,19 @@ describeDatabase("warm conversation configuration stamp", () => {
       .where(eq(environmentLeases.id, lease.id));
     expect(await readNativeConfigurationStamp(db, withLease)).toBeNull();
     expect(await readNativeConfigurationStamp(db, { ...f.scope, leaseId: randomUUID() })).toBeNull();
+  });
+
+  it("gates: the saved task session must still name the warm entry's run", async () => {
+    const run = async () => (await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      status: "succeeded", runtimeMode: "native", nativeIssueId: f.issue.id }).returning())[0]!;
+    const [held, other] = [await run(), await run()];
+    await db.update(agentTaskSessions).set({ lastRunId: held.id }).where(eq(agentTaskSessions.taskKey, f.issue.id));
+    const owned = await readNativeConfigurationStamp(db, { ...f.scope, priorRunId: held.id });
+    expect(owned).toEqual(expect.any(String));
+    expect(owned).toBe(await stamp());
+    await db.update(agentTaskSessions).set({ lastRunId: other.id }).where(eq(agentTaskSessions.taskKey, f.issue.id));
+    expect(await readNativeConfigurationStampParts(db, { ...f.scope, priorRunId: held.id }))
+      .toMatchObject({ stamp: null, failedGates: ["sessionOwned"] });
   });
 
   it("a company whose secret values live outside Paperclip never matches", async () => {

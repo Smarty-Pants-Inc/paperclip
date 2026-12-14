@@ -17,7 +17,11 @@ import type { Db } from "@paperclipai/db";
  * and keep the prepared run's value on the warm entry. A later message may take
  * the live path only when its own admission stamp equals the entry's. A change
  * committed during preparation therefore sends the next message to the full
- * path, which re-checks everything and stamps again. The same read also applies
+ * path, which re-checks everything and stamps again. Content parts can repeat an
+ * earlier value (A, then B during preparation, then A again), so the caller keeps
+ * a stamp on the entry only when a second read after preparation equals the
+ * admission read; a change in between leaves the entry without a stamp, and the
+ * next message takes the full path. The same read also applies
  * cheap gates (chat still open with this agent, agent invokable, the reused
  * lease still active): a failed gate makes the stamp null, which never matches.
  *
@@ -33,6 +37,8 @@ export type NativeConfigurationStampScope = {
   issueId: string;
   /** The environment lease a live reply would reuse; when given, it must still be active and unexpired. */
   leaseId?: string;
+  /** The run that last used the warm entry; when given, the saved task session must name it as its last run. */
+  priorRunId?: string;
 };
 
 export const NATIVE_CONFIGURATION_STAMP_PARTS = [
@@ -42,7 +48,7 @@ export const NATIVE_CONFIGURATION_STAMP_PARTS = [
 export type NativeConfigurationStampPart = typeof NATIVE_CONFIGURATION_STAMP_PARTS[number];
 
 /** Gates that, when false, refuse a live reply outright (the stamp is null). */
-export const NATIVE_CONFIGURATION_STAMP_GATES = ["conversationOpen", "agentInvokable", "leaseLive"] as const;
+export const NATIVE_CONFIGURATION_STAMP_GATES = ["conversationOpen", "agentInvokable", "leaseLive", "sessionOwned"] as const;
 export type NativeConfigurationStampGate = typeof NATIVE_CONFIGURATION_STAMP_GATES[number];
 
 export type NativeConfigurationStamp = {
@@ -138,8 +144,11 @@ function partsQuery(scope: NativeConfigurationStampScope) {
       (select md5(coalesce(string_agg(d.id::text || ':' || d.status || ':' || coalesce(d.completed_at::text, ''), ',' order by d.id), ''))
         from issue_connection_content_deletions d where d.company_id = ${companyId} and d.issue_id = ${issueId}) as "contentDeletions",
       -- The saved task session's identity. Every reset deletes the row (run-state.ts:1780,
-      -- agent-configuration.ts:194, run-session-reset.ts:23); its per-run columns are excluded.
-      coalesce((select string_agg(t.id::text || ':' || t.adapter_type, ',' order by t.id) from agent_task_sessions t
+      -- agent-configuration.ts:194, run-session-reset.ts:23); a replacement session published
+      -- on the same row changes its sessionId (native-task-session-publication.ts:145-149).
+      -- The per-run columns (last run, goal source, display id) are excluded.
+      coalesce((select string_agg(t.id::text || ':' || t.adapter_type || ':' || coalesce(t.session_params_json->>'sessionId', ''),
+          ',' order by t.id) from agent_task_sessions t
         where t.company_id = ${companyId} and t.agent_id = ${agentId} and t.task_key = ${issueId}), 'none') as "taskSession",
       -- An externally managed secret value can change upstream with no write here.
       -- A new attachment must be staged into the workspace by the full path.
@@ -154,7 +163,11 @@ function partsQuery(scope: NativeConfigurationStampScope) {
         and a.status in (${sql.join(INVOKABLE_STATUSES.map(status => sql`${status}`), sql`, `)})) as "agentInvokable",
       ${scope.leaseId === undefined ? sql`true` : sql`exists(select 1 from environment_leases l
         where l.id = ${scope.leaseId} and l.company_id = ${companyId} and l.status = 'active' and l.released_at is null
-          and (l.expires_at is null or l.expires_at > now()))`} as "leaseLive"
+          and (l.expires_at is null or l.expires_at > now()))`} as "leaseLive",
+      -- No other run has published this conversation's session since the warm entry's run.
+      ${scope.priorRunId === undefined ? sql`true` : sql`exists(select 1 from agent_task_sessions t
+        where t.company_id = ${companyId} and t.agent_id = ${agentId} and t.task_key = ${issueId}
+          and t.last_run_id = ${scope.priorRunId})`} as "sessionOwned"
   `;
 }
 
