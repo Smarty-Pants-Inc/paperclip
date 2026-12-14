@@ -206,8 +206,9 @@ export function attachRoundTripSpans(timing: CommandRoundTripTiming, completedAt
   add("send", timing.queuedAt, timing.sentAt);
   add("runner_reply", timing.sentAt, timing.firstFrameAt);
   // The Runner's own phases (durations only), placed inside its reply with the network time split evenly.
-  const phases = ["save", "ackSave", "restore", "attach", "open"].map(key => [key, runner?.[`${key}Ms`]] as const)
-    .filter((phase): phase is readonly [string, number] => typeof phase[1] === "number" && Number.isFinite(phase[1]) && phase[1] >= 0);
+  const phases = ["save", "ackSave", "restore", "attach", "open"].map(key => [key, runner?.[`${key}Us`]] as const)
+    .filter((phase): phase is readonly [string, number] => Number.isSafeInteger(phase[1]) && (phase[1] as number) >= 0)
+    .map(([key, us]) => [key, us / 1000] as const);
   if (phases.length && timing.sentAt !== undefined && timing.firstFrameAt !== undefined) {
     let at = timing.sentAt + Math.max(0, timing.firstFrameAt - timing.sentAt - phases.reduce((sum, [, ms]) => sum + ms, 0)) / 2;
     for (const [key, ms] of phases) add(`runner_${key.replace("ackSave", "ack_save")}`, at, (at += ms));

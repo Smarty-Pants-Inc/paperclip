@@ -6427,28 +6427,29 @@ impl CommandExecutor for CodexCommandExecutor {
         } else {
             None
         };
-        // A run.attach that asks for performance reports where its Runner time went.
+        // A run.attach that asks for performance reports where its Runner time went, in whole
+        // microseconds: the result is hashed on both sides, and an integer serializes identically.
         let mut attach_timing = (command.command_type == "run.attach"
             && command.payload.pointer("/paperclipNextAuthority/performance").and_then(Value::as_bool) == Some(true))
         .then(|| (std::time::Instant::now(), serde_json::Map::new()));
         let mut lap = |name: &str| {
             if let Some((at, timing)) = attach_timing.as_mut() {
-                timing.insert(name.to_owned(), json!(at.elapsed().as_secs_f64() * 1000.0));
+                timing.insert(name.to_owned(), json!(u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX)));
                 *at = std::time::Instant::now();
             }
         };
         let outcome = (|| {
             self.save_before_provider_writes(false)?;
-            lap("saveMs");
+            lap("saveUs");
             if command.command_type != "semantic_tool.result" {
                 // A tool result saves the state itself before its reply, and
                 // that save carries the trimmed queue. Every other command
                 // starts from a saved queue with no acknowledged event in it.
                 self.save_acknowledged_events()?;
             }
-            lap("ackSaveMs");
+            lap("ackSaveUs");
             self.restore()?;
-            lap("restoreMs");
+            lap("restoreUs");
             if self.awaiting_new_run_attach
                 && !matches!(
                     command.command_type.as_str(),
@@ -6499,9 +6500,9 @@ impl CommandExecutor for CodexCommandExecutor {
                         } else {
                             self.attach_run(&command.payload)?
                         };
-                    lap("attachMs");
+                    lap("attachUs");
                     let mut execution = self.open_session()?;
-                    lap("openMs");
+                    lap("openUs");
                     if !expired.is_empty() {
                         execution.events.push((
                             "harness.diagnostic".to_owned(),
