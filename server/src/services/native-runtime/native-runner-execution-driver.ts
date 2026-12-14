@@ -46,9 +46,11 @@ export interface NativeRunnerExecutionDriverInput {
 // A held Runner outlives the run that constructed its driver. Pass the calling
 // run's trace across attach without changing Runner protocol or route ownership.
 export const nativeRunnerRegistrationTrace = new AsyncLocalStorage<{ runId: string; trace: NativeRunTrace }>();
+const ATTACH_ROUND_TRIP_ROWS = ["runner.attach.send", "runner.attach.runner_reply", "runner.attach.checkpoint_flush", "runner.attach.result", "runner.attach.observe"];
 const deferredRegistrationRows = new Set([
   "runner.checkpoint.register", "runner.transport.connect", "runner.artifact.prepare", "runner.ingress.acquire",
   "runner.transport.selected", "runner.transport.activation", "runner.ingress.wait_for_process", "runner.transport.ready", "runner.prp.authenticate",
+  ...ATTACH_ROUND_TRIP_ROWS,
 ]);
 function registrationTiming(input: NativeRunnerExecutionDriverInput, identity: RunnerIdentity) {
   const active = nativeRunnerRegistrationTrace.getStore();
@@ -123,6 +125,15 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
   let prefetched: { runId: string; transport: Promise<PaperclipRunnerTransport> } | undefined;
   return {
     ...input.process,
+    // Name the run.attach round trip in the attaching run's log: send, Runner reply, checkpoint flushes, result.
+    recordAttachTiming: timing => {
+      const timed = registrationTiming(input, { runId: timing.runId } as RunnerIdentity);
+      const row = (index: number, start?: number, end?: number, attributes?: Record<string, number>) => start !== undefined && end !== undefined && end >= start
+        && void timed.record({ name: ATTACH_ROUND_TRIP_ROWS[index]!, parentName: "runner.transport.command_ack", startedAtMs: start, endedAtMs: end, attributes });
+      row(0, timing.queuedAt, timing.sentAt); row(1, timing.sentAt, timing.firstFrameAt);
+      row(2, timing.firstFlushAt, timing.lastFlushEndAt, { count: timing.flushes, totalMs: timing.flushMs });
+      row(3, timing.lastFlushEndAt ?? timing.firstFrameAt, timing.resultAt); row(4, timing.resultAt, timing.completedAt);
+    },
     // A held Runner attaching a later run requests its endpoint now; registration awaits it before run.attach.
     onRunAttachmentStart: runId => {
       const timing = registrationTiming(input, { runId } as RunnerIdentity);

@@ -382,6 +382,7 @@ const NATIVE_RUN_SPAN_NAMES = new Set([
   "runner.artifact.match_controller",
   "runner.artifact.prepare",
   "runner.artifact.stage",
+  "runner.attach.send", "runner.attach.runner_reply", "runner.attach.checkpoint_flush", "runner.attach.result", "runner.attach.observe",
   "runner.environment.prepare",
   "runner.environment.project_auth",
   "runner.prp.authenticate",

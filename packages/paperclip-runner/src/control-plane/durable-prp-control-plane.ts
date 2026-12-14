@@ -189,6 +189,12 @@ interface ConnectionLeaseRecord {
   revokedAt: string | null;
 }
 
+/** Controller-side round trip of one command (epoch ms); checkpoint flushes counted while it is open. */
+export interface CommandRoundTripTiming {
+  commandId: string; queuedAt: number; sentAt?: number; firstFrameAt?: number; resultAt?: number;
+  flushes: number; flushMs: number; firstFlushAt?: number; lastFlushEndAt?: number;
+}
+
 export interface StagedRunAttachment {
   readonly sourceIdentity: DurableRecoveryIdentity;
   readonly targetIdentity: DurableRecoveryIdentity;
@@ -2581,6 +2587,13 @@ export class DurablePrpControlPlane {
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
   }
 
+  /** Diagnostic timestamps for one command's round trip. They never change delivery. */
+  #commandTiming: CommandRoundTripTiming | null = null;
+  timeCommand(commandId: string): void { this.#commandTiming = { commandId, queuedAt: Date.now(), flushes: 0, flushMs: 0 }; }
+  commandTiming(commandId: string): CommandRoundTripTiming | null {
+    return this.#commandTiming?.commandId === commandId ? { ...this.#commandTiming } : null;
+  }
+
   flushCheckpoint(): Promise<void> {
     if (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision
       || this.#queuedRevision === this.#store.revision) {
@@ -2609,7 +2622,13 @@ export class DurablePrpControlPlane {
       const checkpoint = { ...snapshot, ...checkpointChanges(snapshot.records, snapshot.runId,
         this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpoint) };
       try {
+        const timing = this.#commandTiming, startedAt = Date.now();
+        const timed = timing?.sentAt !== undefined && timing.resultAt === undefined;
         await persist(checkpoint);
+        if (timed) {
+          timing.flushes += 1; timing.flushMs += Date.now() - startedAt;
+          timing.firstFlushAt ??= startedAt; timing.lastFlushEndAt = Date.now();
+        }
         this.#lastCheckpoint = checkpoint;
         this.#publishedState = published;
         this.#persistedRevision = revision;
@@ -3535,6 +3554,7 @@ export class DurablePrpControlPlane {
             }
             return;
           }
+          this.#noteCommandFrame(decrypted);
           if (decrypted.kind === "command_result" && this.#answerOnArrival(connection, decrypted)) return;
           frame = { decrypted };
         } else {
@@ -4563,6 +4583,15 @@ export class DurablePrpControlPlane {
         this.#wireCommand(command),
       ),
     );
+    if (this.#commandTiming?.commandId === command.commandId) this.#commandTiming.sentAt ??= Date.now();
+  }
+
+  #noteCommandFrame(frame: { kind?: unknown; payload?: unknown }): void {
+    const timing = this.#commandTiming;
+    if (timing?.sentAt === undefined || timing.resultAt !== undefined) return;
+    timing.firstFrameAt ??= Date.now();
+    if (frame.kind === "command_result" && (frame.payload as Record<string, unknown> | undefined)?.commandId === timing.commandId)
+      timing.resultAt = Date.now();
   }
 
   #commandResult(
