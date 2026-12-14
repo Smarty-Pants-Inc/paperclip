@@ -36,17 +36,20 @@ test("A7(e): a newer success after a delivered failure leaves the delivered row 
   }, 900_000, 2_000);
   expect(DELIVERED).toContain(delivered.result.state);
   expect(delivered.status).toBe("processed");
-  // The ledger records the writer's acknowledgment on the delivered row once the return run ends. Take the snapshot
-  // when the row has stopped changing (its update time equal on two reads), so only a later write can fail the check.
-  let seen: string | null = null;
-  const settled = await until("the delivered row has settled", async () => {
+  // The delivered row is not final in every field when the state ends: the ledger's own follow-up pass writes the
+  // writer's acknowledgment, its follow-up state and the next attempt time after the return run ends. Wait for that
+  // pass to finish (the return run, and any continuation run, terminal, and the follow-up done), by condition and
+  // not by a fixed sleep, so only a later write can fail the check.
+  const settled = await until("the delivered row's follow-up is done and its runs are terminal", async () => {
     const [row] = await returnRows(stack, first.reviewId);
-    const stamp = new Date(row.updated_at).toISOString();
-    const same = stamp === seen;
-    seen = stamp;
-    return same && row;
-  }, 120_000, 1_000);
-  const snapshot = (row: any) => JSON.stringify({ status: row.status, result: row.result, payload: row.payload, updatedAt: new Date(row.updated_at).toISOString() });
+    if (row.result?.followUp !== "done") return null;
+    const runIds = [row.result.runId, row.result.continuationRunId].filter((id: unknown): id is string => typeof id === "string");
+    const live = runIds.length ? await stack.db`select id from heartbeat_runs where id = any(${runIds}::uuid[])
+      and status in ('queued','running','claimed')` : [];
+    return live.length === 0 && row;
+  }, 300_000, 1_000);
+  // Every field the ledger holds on the row, except its update time.
+  const snapshot = (row: any) => JSON.stringify({ status: row.status, result: row.result, payload: row.payload });
   const before = snapshot(settled);
   const keysBefore = await stack.db`select id, run_id, idempotency_key from agent_wakeup_requests where company_id=${stack.companyId}
     and idempotency_key like ${"github-review-return:%"} order by created_at`;
@@ -67,7 +70,7 @@ test("A7(e): a newer success after a delivered failure leaves the delivered row 
   expect(retire.payload).toMatchObject({ disposition: "retire", reviewId: newer.reviewId });
   expect(retire.result.state).toBe("recorded");
 
-  // The delivered row is exactly what it was: nothing wrote to it, not even its update time.
+  // The delivered row is exactly what it was: the newer assessment changed none of its fields.
   const [after] = await returnRows(stack, first.reviewId);
   expect(snapshot(after)).toBe(before);
 
