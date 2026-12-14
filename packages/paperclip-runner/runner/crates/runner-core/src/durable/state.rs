@@ -1660,7 +1660,12 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
     if normalized == "tokenbudgetcontrol" {
         return !value.is_boolean();
     }
-    if matches!(normalized.as_str(), "tokenbudget" | "tokensused") {
+    // The context.compacted schema uses null for an unmeasured token count.
+    // A redaction string here would invalidate the entire durable receipt.
+    if matches!(
+        normalized.as_str(),
+        "tokenbudget" | "tokensused" | "pretokens" | "posttokens"
+    ) {
         return !value.is_number() && !value.is_null();
     }
     if matches!(
@@ -1675,8 +1680,6 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
             | "cachedwritetokens"
             | "thoughttokens"
             | "totaltokens"
-            | "pretokens"
-            | "posttokens"
     ) {
         // A null counter (the provider did not report it; contextCompacted's postTokens is
         // [integer, null]) holds no secret. Redacting it to a string broke the event's own
@@ -3481,6 +3484,33 @@ mod tests {
             unsafe_state.processed_commands["command_unsafe"].status,
             "pending"
         );
+    }
+
+    #[test]
+    fn compaction_counts_allow_numbers_and_null_but_redact_content() {
+        let mut payload = json!({"schema":"paperclip.context.compacted.v1", "reason":"manual",
+            "compactionId":"cmp_one", "sameSession":true, "preTokens":100, "postTokens":25});
+        for key in ["postTokens", "preTokens"] {
+            assert_eq!(sanitize_value(&json!({key: 12})), json!({key: 12}));
+            for value in [
+                json!("plain-provider-secret"),
+                json!({"value":"secret"}),
+                json!(["secret"]),
+            ] {
+                assert_eq!(
+                    sanitize_value(&json!({key: value})),
+                    json!({key: "[REDACTED]"})
+                );
+            }
+            payload[key] = Value::Null;
+            let stored = preserve_bounded_display_content(
+                "context.compacted",
+                &payload,
+                sanitize_value(&payload),
+            )
+            .unwrap();
+            assert_eq!(stored, payload);
+        }
     }
 
     #[test]
