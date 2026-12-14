@@ -233,7 +233,9 @@ describe("one current-run status surface", () => {
     act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value="new-run"><TaskChatRunStatusScope runId="past">{content}</TaskChatRunStatusScope></TaskChatSessionLogContext.Provider></MemoryRouter>));
     expect(container.innerHTML).toBe(history);
     expect(container.textContent).toContain("Compaction stopped");
-    expect(container.textContent).toContain(status === "succeeded" ? "Worked for 21s" : status === "cancelled" ? "Stopped after 21s" : "Couldn't finish after 21s");
+    // An empty succeeded turn has no answer footer to end ("Worked" is shown only under an answer, 4fb2780b10).
+    if (status === "succeeded") expect(container.textContent).not.toContain("Worked for");
+    else expect(container.textContent).toContain(status === "cancelled" ? "Stopped after 21s" : "Couldn't finish after 21s");
   });
 
   it.each(["failed", "cancelled"])("keeps a %s notice before the active-run cache catches up", status => {

@@ -12,7 +12,12 @@ export type ProviderPackIdentity = {
   digest: string;
   payload: {
     compatibility?: { opencode: number; acpx: number; pi_rpc?: number };
-    pi_rpc?: { version: string; runtime: { path: string; sha256: string }; resources: { path: string; sha256: string } };
+    pi_rpc?: {
+      version: string;
+      runtime: { path: string; sha256: string };
+      resources: { path: string; sha256: string };
+      chatModels?: Partial<Record<"openai" | "anthropic", Record<string, readonly string[]>>>;
+    };
     contractDigest?: string;
     acpxProfileDigests?: Record<string, string>;
     providers?: Record<string, unknown>;

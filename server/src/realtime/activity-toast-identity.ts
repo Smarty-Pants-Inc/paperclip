@@ -1,5 +1,5 @@
-import { and, eq, isNull } from "drizzle-orm";
-import { agents, authUsers, companyMemberships, issueComments, issues, type Db } from "@paperclipai/db";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { activityLog, agents, authUsers, companyMemberships, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike, type LiveEvent } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -33,7 +33,18 @@ export async function activityToastIdentity(
         eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
         eq(issueComments.id, commentInputId), isNull(issueComments.deletedAt),
       )).limit(1);
-      return { ...actorIdentity, commentInputId: comment?.id };
+      const targetRunId = details.targetRunId;
+      if (!comment || payload.action !== "issue.queued_comment_steered" || typeof targetRunId !== "string"
+        || !isUuidLike(targetRunId)) return { ...actorIdentity, commentInputId: comment?.id };
+      // The steer's own ids, so the open page places the message on arrival, not after a re-read.
+      const [steered] = await db.select({ id: activityLog.id, createdAt: activityLog.createdAt }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.queued_comment_steered"),
+        sql`${activityLog.details}->>'commentId' = ${comment.id}`, sql`${activityLog.details}->>'targetRunId' = ${targetRunId}`,
+        sql`coalesce(${activityLog.details}->>'duplicate', 'false') <> 'true'`,
+      )).orderBy(desc(activityLog.createdAt)).limit(1);
+      return { ...actorIdentity, commentInputId: comment.id, ...(steered ? { steeredActivityId: steered.id,
+        steeredAt: steered.createdAt.toISOString(), steeredTargetRunId: targetRunId } : {}) };
     } catch (err) {
       logger.warn({ err, companyId, issueId }, "comment input identity lookup failed");
       return actorIdentity;

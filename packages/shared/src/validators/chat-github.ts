@@ -41,6 +41,7 @@ export const githubReviewPolicySchema = z
       .max(GITHUB_REVIEW_EVENTS.length),
     issueOpened: z.boolean().optional(),
     issueOpenedInstructions: z.string().max(12000).optional(),
+    returnFailuresToRegisteredTask: z.boolean().optional(),
     reviewDrafts: z.boolean(),
     reviewBotAuthors: z.boolean(),
     includeAuthors: shortList,

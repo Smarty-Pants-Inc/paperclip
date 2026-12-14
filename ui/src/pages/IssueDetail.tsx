@@ -534,6 +534,8 @@ type IssueDetailComment = (IssueComment | OptimisticChatComment) & {
   consumedByRunId?: string | null;
   consumedQueueIds?: string[];
   steeredIntoRunId?: string | null;
+  /** Client only: a send the server is steering into the live reply, not yet acknowledged. */
+  deliveryPreview?: "steer";
   conversationAnchorAt?: Date | string | null;
   conversationAnchorSequence?: number;
 };
@@ -1318,6 +1320,8 @@ type IssueDetailChatTabProps = {
   initialHistoryError?: boolean;
   onRetryInitialHistory?: () => void;
   locallyQueuedCommentRunIds: ReadonlyMap<string, string>;
+  /** Saved plain sends that the server is expected to steer into this live run, by comment id. */
+  expectedSteerCommentRunIds: ReadonlyMap<string, string>;
   interactions: IssueThreadInteraction[];
   documents: IssueDocumentSummary[];
   createdTasks: Issue[];
@@ -1490,6 +1494,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   initialHistoryError = false,
   onRetryInitialHistory,
   locallyQueuedCommentRunIds,
+  expectedSteerCommentRunIds,
   interactions,
   documents,
   createdTasks,
@@ -2447,6 +2452,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     // Stop asks for restoration; only the box's durable receipt hides a row.
     const returnedIds = new Set<string>();
     const deliveredIds = new Set(resolvedLinkedRuns.flatMap(run => Object.keys(run.resultJson?.queuedSteeringAcknowledgements ?? {})));
+    // A steer's receipt row keeps its message sent and placed even when this snapshot's copy of it
+    // lacks the receipt, as a stale queue entry's copy does when the comments read lags behind.
+    const steerReceipts = new Map<string, { runId: string; anchorAt: string; atMs: number }>();
+    for (const event of resolvedActivity) {
+      if (event.action !== "issue.queued_comment_steered" || event.details?.duplicate === true) continue;
+      const { commentId, targetRunId } = event.details ?? {};
+      const atMs = new Date(event.createdAt).getTime();
+      if (typeof commentId !== "string" || typeof targetRunId !== "string" || !Number.isFinite(atMs)) continue;
+      const known = steerReceipts.get(commentId);
+      if (!known || atMs < known.atMs) steerReceipts.set(commentId, { runId: targetRunId, anchorAt: new Date(atMs).toISOString(), atMs });
+    }
     const queueEntries = [...(effectiveQueuedCommentQueue?.entries ?? []), ...(effectiveQueuedCommentQueue?.pendingQueue?.entries ?? [])];
     const retained = paintedComments.current.rows;
     const canonicalComments = reconcileThreadComments([
@@ -2487,28 +2503,42 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           clientStatus: undefined, queueState: undefined, queueTargetRunId: null, queueReason: undefined,
         }];
       }
-      const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId);
+      const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId) ||
+        steerReceipts.has(comment.id);
       const inThread = sent || incomingIds.has(comment.id);
       const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment &&
         (comment.chatDeliveryPreview === "interrupt" ||
           (comment.chatDeliveryPreview === "steer" && queuedMessageAutoSteerDelayMs === 0));
-      const pendingPlacement = stagedSend || localSteeringPlacements.has(comment.id);
+      // A saved plain send stays "Sending into this reply" until the steer lands, unless the server
+      // refuses it for now (its queue lists it without steering available) or its run ended first.
+      const expectedSteerRunId = expectedSteerCommentRunIds.get(comment.id);
+      const expectedSteer = Boolean(expectedSteerRunId && liveRunIds.has(expectedSteerRunId) &&
+        !(authoritativeQueuedCommentQueue?.steeringDisposition !== "available" &&
+          authoritativeQueuedCommentQueue?.entries.some(entry => entry.comment.id === comment.id)));
+      const steering = expectedSteer || localSteeringPlacements.has(comment.id) ||
+        (stagedSend && "chatDeliveryPreview" in comment && comment.chatDeliveryPreview === "steer");
+      const pendingPlacement = stagedSend || expectedSteer || localSteeringPlacements.has(comment.id);
       if (inThread) sentCommentIds.add(comment.id);
       if (inThread || pendingPlacement) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!inThread && !pendingPlacement && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
-      if (!inThread) return [pendingPlacement ? { ...comment, clientStatus: "pending", queueState: undefined } : comment];
+      if (!inThread) return [pendingPlacement ? { ...comment, clientStatus: "pending", queueState: undefined,
+        ...(steering ? { deliveryPreview: "steer" as const } : {}) } : comment];
       const placement = sent ? localInterruptPlacements.get(comment.id) : undefined;
+      const receipt = comment.steeredIntoRunId ? undefined : steerReceipts.get(comment.id);
       return [{ ...comment,
-        ...(!comment.consumedByRunId && placement ? {
+        ...(receipt ? {
+          consumedByRunId: comment.consumedByRunId ?? receipt.runId, steeredIntoRunId: receipt.runId,
+          conversationAnchorAt: receipt.anchorAt, conversationAnchorSequence: 0,
+        } : !comment.consumedByRunId && placement ? {
           conversationAnchorAt: placement.anchorAt, conversationAnchorSequence: placement.sequence,
         } : {}),
         clientStatus: undefined, queueState: undefined, queueTargetRunId: null, queueReason: undefined,
       }];
     });
     const keepEntry = (entry: (typeof queueEntries)[number]) => byId.has(entry.comment.id) && !returnedIds.has(entry.comment.id) && !deliveredIds.has(entry.comment.id) &&
-      !discardedQueuedComments.has(entry.comment.id) && !startingCommentIds.has(entry.comment.id) &&
+      !steerReceipts.has(entry.comment.id) && !discardedQueuedComments.has(entry.comment.id) && !startingCommentIds.has(entry.comment.id) &&
       (!classicTaskInterfaceEnabled || !hiddenQueuedCommentIds.has(entry.comment.id));
     const visibleQueuedCommentQueue = effectiveQueuedCommentQueue ? {
       ...effectiveQueuedCommentQueue,
@@ -2521,7 +2551,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
-    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, queuedMessageAutoSteerDelayMs]);
+    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, queuedMessageAutoSteerDelayMs,
+    expectedSteerCommentRunIds, liveRunIds, authoritativeQueuedCommentQueue]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
@@ -3619,6 +3650,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const [locallyQueuedCommentRunIds, setLocallyQueuedCommentRunIds] = useState<
     Map<string, string>
   >(() => new Map());
+  const [expectedSteerCommentRunIds, setExpectedSteerCommentRunIds] = useState<
+    Map<string, string>
+  >(() => new Map());
   const [pendingCommentComposerFocusKey, setPendingCommentComposerFocusKey] =
     useState(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -4028,7 +4062,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     if (!hasLiveRuns && locallyQueuedCommentRunIds.size > 0) {
       setLocallyQueuedCommentRunIds(new Map());
     }
-  }, [hasLiveRuns, locallyQueuedCommentRunIds.size]);
+    if (!hasLiveRuns && expectedSteerCommentRunIds.size > 0) {
+      setExpectedSteerCommentRunIds(new Map());
+    }
+  }, [hasLiveRuns, locallyQueuedCommentRunIds.size, expectedSteerCommentRunIds.size]);
   const sourceBreadcrumb = useMemo(
     () =>
       readIssueDetailBreadcrumb(issueId, location.state, location.search) ?? {
@@ -5727,6 +5764,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       return {
         optimisticCommentId: optimisticComment?.clientId ?? null,
         queuedCommentTargetRunId: queuedComment?.id ?? null,
+        // The composer chose steer (explicitly, or by default into this live reply): the server steers it.
+        expectedSteer: chatDelivery?.mode === "steer" && Boolean(queuedComment) &&
+          instanceExperimentalSettings?.enableQueuedMessageSteerCountdown !== true,
         previousIssue,
         targetIssue: loadedIssue ?? previousIssue ?? null,
       };
@@ -5770,7 +5810,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         }
       }
       if (context?.queuedCommentTargetRunId) {
-        setLocallyQueuedCommentRunIds((current) => {
+        (context.expectedSteer ? setExpectedSteerCommentRunIds : setLocallyQueuedCommentRunIds)((current) => {
           const next = new Map(current);
           next.set(comment.id, context.queuedCommentTargetRunId!);
           return next;
@@ -9549,6 +9589,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     void refetchWorkProducts();
                   }}
                   locallyQueuedCommentRunIds={locallyQueuedCommentRunIds}
+                  expectedSteerCommentRunIds={expectedSteerCommentRunIds}
                   interactions={interactions}
                   documents={issue.documentSummaries ?? []}
                   createdTasks={threadCreatedTasks}

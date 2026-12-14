@@ -8,6 +8,7 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
 import { notifyInstructionCommit } from "./instruction-commit-notifications.js";
 import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation-notifications.js";
+import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { and, eq, or, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, activityLog,
   budgetReservations, costEvents, financeEvents, heartbeatRunEvents, heartbeatRuns, issueExecutionDecisions, issues, issueComments,
@@ -63,7 +64,9 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
-  await tx.update(agents).set({ reportsTo: null }).where(eq(agents.reportsTo, id));
+  const reports = await tx.update(agents).set({ reportsTo: null }).where(eq(agents.reportsTo, id)).returning({ id: agents.id });
+  // Their chain no longer passes the deleted agent; see prepareAgentConfiguration.
+  if (reports.length > 0) await notifyIssueRecovery(tx, { companyId, everyTask: true });
   await tx
     .update(issues)
     .set({

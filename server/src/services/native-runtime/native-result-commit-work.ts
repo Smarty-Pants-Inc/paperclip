@@ -56,7 +56,12 @@ function recoveryContinuationCondition(): SQL {
         and wake.status = 'queued' and wake.payload->>'issueId' = ${nativeRunFinalizations.issueId}::text)`;
 }
 
-export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
+/** A run this worker committed in place of its exited heartbeat: settle what that heartbeat's completion would have. */
+export type NativeResultCommittedRun = { id: string; companyId: string; agentId: string; status: string };
+const COMMITTED_RUN_OUTCOMES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
+
+export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun,
+  onCommitted?: (run: NativeResultCommittedRun) => Promise<void>) {
   function candidates(scope?: NativeResultCommitScope, after?: string) {
     const projection = { id: nativeRunFinalizations.runId, companyId: nativeRunFinalizations.companyId,
       issueId: nativeRunFinalizations.issueId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
@@ -140,6 +145,17 @@ export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun) {
       if (!(error instanceof NativeFinalizationDeferredError)) {
         await recordNativeFinalizationFailure({ db, runId: current.id, error, projectRunStatus: true });
       }
+    }
+    // Its heartbeat already exited (a live one would have reserved the commit above), so nothing else
+    // runs the completion step for this run: release the task and promote its queued messages, and
+    // settle the agent's status, as the heartbeat's completion does.
+    if (onCommitted) {
+      const [settled] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+        status: heartbeatRuns.status, phase: nativeRunFinalizations.phase }).from(heartbeatRuns)
+        .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+          eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+        .where(and(eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, current.id)));
+      if (settled?.phase === "committed" && COMMITTED_RUN_OUTCOMES.includes(settled.status)) await onCommitted(settled);
     }
     const [remaining] = await candidates(scope);
     if (!remaining) return null;
