@@ -621,6 +621,8 @@
   /* With the dock's pb-1, leave 12px below the card when the nav hides. */
   --tc-composer-hidden-nav-offset: calc(var(--sz-safe-bottom) + var(--spacing) * 2);
   --mobile-nav-overlay-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3 + var(--sz-safe-bottom));
+  /* On a phone chat page, the gap between the toast stack and the composer below it. */
+  --toast-composer-gap: calc(var(--spacing) * 2);
   --mobile-nav-overlay-max-h: calc(100dvh - var(--mobile-nav-overlay-bottom) - var(--spacing) * 4);
 
   /* Dashboard Board (experimental Responsibilities). Every card is this one
