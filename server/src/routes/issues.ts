@@ -77,7 +77,7 @@ import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/o
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 import { retryNativeWorkspaceExport } from "../services/native-runtime/native-workspace-export-retry.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../services/native-runtime/native-cancellation-request.js";
-import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
+import { firstTurnTakesAllQueuedComments, queuedWakeJoinsFirstTurn, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
@@ -19023,7 +19023,8 @@ export function issueRoutes(
         savedIntent = pendingInterrupt;
       }
       if (locked.activeRun && !input.issue.conversationAgentId && input.issue.executionRunId === locked.activeRun.id &&
-          deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
+          await queuedWakeJoinsFirstTurn(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
+            wake: locked.wake, run: locked.activeRun }) &&
           await firstTurnTakesAllQueuedComments(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
             responsibleUserId: locked.activeRun.responsibleUserId,
             commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&
@@ -19253,7 +19254,8 @@ export function issueRoutes(
           throw conflict("A targeted interrupt is already in progress", { code: "queued_comment_already_dispatching" });
         }
         if (locked.activeRun && !issue.conversationAgentId && issue.executionRunId === locked.activeRun.id &&
-            deferredWakeJoinsFirstTurn(locked.wake, locked.activeRun) &&
+            await queuedWakeJoinsFirstTurn(tx, { companyId: issue.companyId, issueId: issue.id,
+              wake: locked.wake, run: locked.activeRun }) &&
             await firstTurnTakesAllQueuedComments(tx, { companyId: issue.companyId, issueId: issue.id,
               responsibleUserId: locked.activeRun.responsibleUserId,
               commentIds: queuedCommentIdsFromWakePayload(locked.wake.payload) }) &&

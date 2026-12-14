@@ -558,6 +558,25 @@ describe("Stop-held question answers", () => {
     expect(JSON.stringify(await issueThreadInteractionService(db).listForIssue(f.issueId))).toContain("PLUM");
   });
 
+  it("a held answer's author: their queued message joins no live first turn, in the claim, the display and Interrupt alike", async () => {
+    const f = await stopped("FIG");
+    const { companyId, issueId, agentId, userId } = f;
+    const { firstTurnQueuedCommentIds, queuedWakeJoinsFirstTurn } = await import("../services/native-runtime/first-turn-queued-input.js");
+    const runId = id();
+    await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", responsibleUserId: userId, contextSnapshot: { issueId } });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "Also check the notes" }).returning();
+    const [wake] = await db.insert(wakes).values({ companyId, agentId, status: "deferred_issue_execution", source: "issue",
+      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: message.id,
+        _paperclipWakeContext: { issueId, wakeReason: "issue_commented", wakeCommentId: message.id, wakeCommentIds: [message.id] } } }).returning();
+    const [run] = await db.select().from(runs).where(eq(runs.id, runId));
+    expect(await firstTurnQueuedCommentIds(db, { companyId, issueId, runId, wake })).toEqual([]);
+    expect(await queuedWakeJoinsFirstTurn(db, { companyId, issueId, wake, run })).toBe(false);
+    expect((await f.start(runId)) ?? "").not.toContain("Also check the notes");
+  });
+
   it("15: Stop holds a queued answer even before steering acknowledgement", async () => {
     const f = await stopped("OPAL", { unsteered: true });
     expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");

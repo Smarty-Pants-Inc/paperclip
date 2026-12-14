@@ -150,6 +150,32 @@ export function deferredWakeJoinsFirstTurn(
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
+type JoiningWake = Parameters<typeof deferredWakeJoinsFirstTurn>[0];
+
+/** The one rule for whether a deferred message joins a live run's first turn, shared by the claim, the queue's
+ * display and Interrupt. A message from a person whose Stop held an answer never joins another turn: their Send
+ * brings that answer in its own run. */
+export function joinsFirstTurn(wake: JoiningWake, run: Parameters<typeof deferredWakeJoinsFirstTurn>[1],
+  issue: Parameters<typeof deferredWakeJoinsFirstTurn>[2], heldAnswerUsers: ReadonlySet<string>): boolean {
+  return deferredWakeJoinsFirstTurn(wake, run, issue) && !(wake.requestedByActorId && heldAnswerUsers.has(wake.requestedByActorId)) &&
+    record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true;
+}
+
+/** The people whose Stop-held answers on this task wait, in the agent's saved queue, for their next Send. */
+export async function usersWithHeldAnswers(tx: Pick<Db, "select">, scope: { companyId: string; issueId: string; agentId: string }) {
+  return usersWithStopHeldAnswers(await tx.select({ requestedByActorId: agentWakeupRequests.requestedByActorId,
+    payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
+    eq(agentWakeupRequests.agentId, scope.agentId), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`)));
+}
+
+/** joinsFirstTurn, reading the task's held answers: for a single queued message (display and Interrupt). */
+export async function queuedWakeJoinsFirstTurn(tx: Pick<Db, "select">, input: { companyId: string; issueId: string;
+  wake: JoiningWake; run: Parameters<typeof deferredWakeJoinsFirstTurn>[1]; issue?: Parameters<typeof deferredWakeJoinsFirstTurn>[2] }) {
+  return joinsFirstTurn(input.wake, input.run, input.issue, await usersWithHeldAnswers(tx,
+    { companyId: input.companyId, issueId: input.issueId, agentId: input.wake.agentId }));
+}
+
 /**
  * Whether a deferred wake carries a chat request. A chat wake keeps its own
  * delivery: the run it starts binds that request's source, so its tools act on
@@ -327,9 +353,7 @@ export async function claimFirstTurnQueuedInputInTransaction(
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
     const awaitingAdoption = usersWithStopHeldAnswers(wakes);
-    const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
-      !(wake.requestedByActorId && awaitingAdoption.has(wake.requestedByActorId)) &&
-      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
+    const joining = !ownsIssue ? [] : wakes.filter(wake => joinsFirstTurn(wake, run, issue, awaitingAdoption));
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,
@@ -481,8 +505,7 @@ export async function firstTurnQueuedCommentIds(
     return wakeIds.filter(id => sealed.has(id));
   }
   if (!ownsFirstTurnIssue(row, run) || !run.responsibleUserId) return [];
-  if (!deferredWakeJoinsFirstTurn(wake, run, row) ||
-      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession === true) return [];
+  if (!await queuedWakeJoinsFirstTurn(tx, { companyId: input.companyId, issueId: input.issueId, wake, run, issue: row })) return [];
   if (!(await runAcceptsFirstTurnQueuedInput(tx, run))) return [];
   const eligible = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     inArray(issueComments.id, wakeIds),
