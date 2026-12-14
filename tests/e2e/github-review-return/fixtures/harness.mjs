@@ -107,7 +107,7 @@ const call=async(tool,parameters,idempotencyKey)=>{const r=await fetch(base+'/ap
   const t=await r.text(); console.log('[harness-reviewer]',tool,r.status,t.slice(0,1500)); if(!r.ok) throw Error(tool+' '+r.status); return JSON.parse(t);};
 let number=null, headSha=null;
 try {
-  const pr=await call(pick('read_pull_request'),{},'read-'+issueId);
+  const pr=await call(pick('read_pull_request'),{section:'metadata'},'read-'+run);
   const seen=new Set();
   const walk=v=>{ if(!v||typeof v!=='object'||seen.has(v)) return; seen.add(v);
     if(number===null&&Number.isInteger(v.number)&&v.head&&typeof v.head.sha==='string'){number=v.number;headSha=v.head.sha;}
@@ -260,8 +260,15 @@ export async function holdWriterRun(stack, { companyId, writer, tw }) {
 }
 
 // ---------------------------------------------------------------- review request and publication
-export async function requestReview(stack, { endpointId, publicId, webhookSecret, pr = fx.PR }) {
+export async function requestReview(stack, { endpointId, publicId, webhookSecret, pr = fx.PR, planDir }) {
   const { sql, signed, until, trace } = stack;
+  // The scripted reviewer reads the head from read_pull_request(metadata); the plan's headSha for this PR
+  // is its fallback. Record the current head for this PR (keeping any plan already set for it).
+  if (planDir) {
+    const current = JSON.parse(readFileSync(planDir + '/review-plan.json', 'utf8'));
+    const prPlan = current.byPr?.[String(pr)] ?? current.default;
+    writeReviewPlan(planDir, { byPr: { ...current.byPr, [String(pr)]: { ...prPlan, headSha: fx.head(pr) } }, default: current.default });
+  }
   const mention = fx.seedComment('issue', { pr, body: `@${fx.SLUG} please review this pull request`, user: fx.PERSON });
   const { status, delivery } = await signed(publicId, 'issue_comment', { action: 'created', issue: fx.issueOfPull(pr), comment: mention,
     repository: fx.REPO, installation: { id: fx.INSTALL }, sender: fx.PERSON, organization: fx.OWNER }, webhookSecret);
@@ -297,7 +304,7 @@ export async function submitFailingReview(stack, { companyId, endpointId, public
   const current = JSON.parse(readFileSync(planDir + '/review-plan.json', 'utf8'));
   writeReviewPlan(planDir, { byPr: { ...current.byPr, [String(pr)]: { ...plan, headSha: fx.head(pr) } }, default: current.default });
   const after = new Date();
-  const { tr } = await requestReview(stack, { endpointId, publicId, webhookSecret, pr });
+  const { tr } = await requestReview(stack, { endpointId, publicId, webhookSecret, pr, planDir });
   const published = await awaitPublishedAssessment(stack, { companyId, endpointId, pr, timeoutMs, after });
   if (published.tr !== tr) throw Error('published assessment belongs to another reviewer task');
   return published;

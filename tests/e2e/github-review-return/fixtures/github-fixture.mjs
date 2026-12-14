@@ -77,6 +77,7 @@ const state = { nextId: 880000, seq: 0 };
 const prs = new Map([[PR, { number: PR, head: INITIAL_HEAD, state: 'open', title: 'Fixture change', files: null }]]);
 const tokens = new Map(); // sha256(token) -> granted
 let databaseUrl = null;
+const hookConfig = { url: '', content_type: 'json', insecure_ssl: '0' }; // GitHub never returns the secret
 /** The in-process harness calls this right after the server starts; it also binds the control endpoint
  *  in THIS process (the server process), see startControlServer. */
 export const setDatabaseUrl = url => { databaseUrl = url; startControlServer(); };
@@ -144,7 +145,10 @@ function defaultResponse(method, p, q, body, ctx) {
   const m = re => re.exec(p);
   let r;
   if (method === 'GET' && p === '/app') return json(200, { id: APP_ID, slug: SLUG, name: 'Paperclip Review fixture', owner: OWNER, permissions: PERMS, events: EVENTS });
-  if (method === 'PATCH' && p === '/app/hook/config') return json(200, { url: body?.url, content_type: body?.content_type, insecure_ssl: body?.insecure_ssl });
+  if (p === '/app/hook/config' && (method === 'GET' || method === 'PATCH')) {
+    if (method === 'PATCH') for (const k of ['url', 'content_type', 'insecure_ssl']) if (body?.[k] !== undefined) hookConfig[k] = body[k];
+    return json(200, { ...hookConfig });
+  }
   if (method === 'GET' && p === '/app/installations') return json(200, [{ id: INSTALL, account: OWNER, permissions: PERMS, suspended_at: null, app_id: APP_ID, repository_selection: 'selected', events: EVENTS }]);
   if (method === 'GET' && p === `/app/installations/${INSTALL}`) return json(200, { id: INSTALL, account: OWNER, permissions: PERMS, suspended_at: null, app_id: APP_ID, repository_selection: 'selected', events: EVENTS });
   if (method === 'POST' && p === `/app/installations/${INSTALL}/access_tokens`) {
