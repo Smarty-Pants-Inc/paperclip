@@ -34,6 +34,22 @@ async function nativeWriterWithoutModel(stack: Stack) {
 }
 
 /**
+ * Bind the model writer to the gateway connection the shared harness created. A run resolves its AI account
+ * from the agent's runtimeConfig.aiConnection; without that binding the native provider gets no connection
+ * and Codex falls back to its own default endpoint with no key.
+ */
+async function bindWriterToGatewayConnection(stack: Stack) {
+  const [grant] = await stack.db`select g.id as grant_id, c.id as connection_id from tool_connections c
+    join connection_grants g on g.connection_id = c.id and g.company_id = c.company_id
+    where c.company_id=${stack.companyId} and c.connection_purpose = 'ai' order by c.created_at desc, g.id limit 1`;
+  if (!grant) throw new Error("precondition failed: no AI connection grant for the writer");
+  const provider = process.env.HARNESS_GATEWAY_PROTOCOL === "messages" ? "anthropic" : "openai";
+  const binding = { provider, method: "api_key", mode: "shared", connectionId: grant.connection_id, grantId: grant.grant_id };
+  await stack.db`update agents set runtime_config = coalesce(runtime_config, '{}'::jsonb) || ${stack.db.json({ aiConnection: binding })}
+    where id=${stack.writer}`;
+}
+
+/**
  * Optional: run the model writer on an existing remote target instead of the local one (a native Pi writer
  * needs a remote target and its provider pack). HARNESS_WRITER_ENVIRONMENT is a JSON object
  * {"driver":"ssh","config":{host,port,username,remoteWorkspacePath,knownHosts|strictHostKeyChecking}} without
@@ -76,7 +92,7 @@ async function nativeCase(stack: Stack, o: { assess: (head: string) => ReturnTyp
     and status in ('queued','running')`).length === 0);
   const busy = o.busyWriter ? await lib.holdWriterRun(stack.shared, { companyId: stack.companyId, writer: stack.writer, tw }) : null;
   if (busy) stack.heldRuns.add(busy.runId);
-  if (o.writer === "model") { await useRunnerWriter(stack); await useWriterEnvironment(stack); } else await nativeWriterWithoutModel(stack);
+  if (o.writer === "model") { await useRunnerWriter(stack); await bindWriterToGatewayConnection(stack); await useWriterEnvironment(stack); } else await nativeWriterWithoutModel(stack);
   const baseline = new Date();
   const requestMark = (await githubLog(0)).at(-1)?.seq ?? 0;
   const published = await lib.submitFailingReview(stack.shared, {
