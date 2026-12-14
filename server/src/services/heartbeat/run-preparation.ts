@@ -2439,6 +2439,7 @@ export async function buildPaperclipWakePayload(input: {
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
   const conversationMode = input.contextSnapshot.conversationMode === true;
+  const boardChat = conversationMode && input.contextSnapshot.source === "issue.comment";
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
   const agentMessage = parseObject(
     input.contextSnapshot[PAPERCLIP_AGENT_MESSAGE_KEY],
@@ -2504,6 +2505,20 @@ export async function buildPaperclipWakePayload(input: {
   const wakeOrder = [...commentIds], wakePlace = (id: unknown) => wakeOrder.indexOf(String(id));
   const budgetRank = (id: string) => id === wakeOrder.at(-1) ? 2 : Number(carriedFirst.has(id));
   if (carriedFirst.size) commentIds.sort((a, b) => budgetRank(a) - budgetRank(b));
+  const inlineBody = (row: (typeof commentRows)[number]) => {
+    if (row.deletedAt) return "";
+    const safeBody = input.exposeLowTrustRaw ? row.body : sanitizeQuarantinedCommentForHigherTrust(row).body;
+    return row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeBody}` : safeBody;
+  };
+  // A carried message is still owed an answer. The newest board chat message
+  // may take the rest of the budget, but not the room each carried message
+  // had under the per-message cap, so they stay inline and stay owed.
+  const carriedRoom = boardChat
+    ? commentIds.reduce((room, id) => {
+        const row = id !== wakeOrder.at(-1) && carriedFirst.has(id) ? commentsById.get(id) : undefined;
+        return row ? room + Math.max(1, Math.min(maxCommentChars, inlineBody(row).length)) : room;
+      }, 0)
+    : 0;
 
   for (let index = commentIds.length - 1; index >= 0; index -= 1) {
     const commentId = commentIds[index];
@@ -2514,10 +2529,10 @@ export async function buildPaperclipWakePayload(input: {
       missingCommentCount += 1;
       continue;
     }
-    const allowedBodyChars = Math.max(0, Math.min(
-      maxCommentChars,
-      remainingBodyChars,
-    ));
+    const newestBoardChatComment = boardChat && index === commentIds.length - 1;
+    const allowedBodyChars = newestBoardChatComment
+      ? Math.max(Math.min(maxCommentChars, remainingBodyChars), remainingBodyChars - carriedRoom)
+      : Math.max(0, Math.min(maxCommentChars, remainingBodyChars));
     if (selectedComments.length >= maxComments || allowedBodyChars <= 0) {
       truncated = true;
       cutExistingIds.push(row.id);
@@ -2529,10 +2544,11 @@ export async function buildPaperclipWakePayload(input: {
       deletedAt || input.exposeLowTrustRaw
         ? row
         : sanitizeQuarantinedCommentForHigherTrust(row);
-    const fullBody = deletedAt ? "" : row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeRow.body}` : safeRow.body;
+    const fullBody = inlineBody(row);
+    const cutAt = /[\uD800-\uDBFF]/.test(fullBody.charAt(allowedBodyChars - 1)) ? allowedBodyChars - 1 : allowedBodyChars;
     const body =
       fullBody.length > allowedBodyChars
-        ? fullBody.slice(0, allowedBodyChars)
+        ? fullBody.slice(0, cutAt)
         : fullBody;
     const bodyTruncated = body.length < fullBody.length;
     if (bodyTruncated) truncated = true;
