@@ -5453,7 +5453,7 @@ function reviewReturnHeader(envelope: PaperclipReviewReturnEnvelope, included: n
     "",
     `A reviewer's recorded assessment failed pull request ${envelope.repository}#${envelope.pullNumber} at head ${envelope.headSha} (score ${envelope.score}/5).`,
     "This task registered that pull request. Verify the pull request head is still that commit before changing anything; if it moved, say so and correct nothing.",
-    `Cite \`review-return:${envelope.returnId}\` in your result evidence when you act on it.`,
+    `Cite \`review-return:${envelope.returnId}\` in your result evidence in every case: when you correct, check or wait.`,
     "",
     `Return: ${envelope.returnId} · review: ${envelope.reviewId} · assessment digest: ${envelope.assessmentDigest}`,
     `Findings included: ${included} of ${envelope.total}.`,
