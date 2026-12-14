@@ -2066,9 +2066,15 @@ struct NormalizationTrace {
     emitted_event_ids: Vec<String>,
 }
 
-/// Answer item ids kept per turn. Past this the turn's answers are not all
-/// known, so no delta is corrected until the next turn.
+/// Answer and open reasoning item ids kept per turn. Past this the turn's
+/// items are not all known, so no delta is corrected until the next turn.
 const MAX_TRACKED_ANSWER_IDS: usize = 256;
+/// Item ids are compared and kept at the normalizer's own item-id bound.
+const MAX_TRACKED_ID_CHARS: usize = 160;
+
+fn tracked_id(id: &str) -> String {
+    id.chars().take(MAX_TRACKED_ID_CHARS).collect()
+}
 
 /// Codex sends a reasoning summary that streams while an answer is written
 /// under the answer's item id. A reasoning delta never belongs to an answer:
@@ -2093,28 +2099,27 @@ impl CodexReasoningOwners {
             }
             "item/started" | "item/completed" => {
                 let item = params.get("item")?;
-                let id = item.get("id")?.as_str()?;
+                let id = tracked_id(item.get("id")?.as_str()?);
                 match item.get("type")?.as_str()? {
                     "agentMessage" => self.record_answer(id),
-                    "reasoning" if method == "item/started" => {
-                        self.open_reasoning.insert(id.to_owned());
-                    }
+                    "reasoning" if method == "item/started" => self.record_open_reasoning(id),
                     "reasoning" => {
-                        self.open_reasoning.remove(id);
+                        self.open_reasoning.remove(&id);
                     }
                     _ => {}
                 }
                 None
             }
             "item/agentMessage/delta" => {
-                self.record_answer(params.get("itemId")?.as_str()?);
+                self.record_answer(tracked_id(params.get("itemId")?.as_str()?));
                 None
             }
             "item/reasoning/summaryTextDelta"
             | "item/reasoning/summaryPartAdded"
             | "item/reasoning/textDelta" => {
-                let id = params.get("itemId")?.as_str()?;
-                if self.overflowed || !self.answers.contains(id) || self.open_reasoning.len() != 1 {
+                let id = tracked_id(params.get("itemId")?.as_str()?);
+                if self.overflowed || !self.answers.contains(&id) || self.open_reasoning.len() != 1
+                {
                     return None;
                 }
                 let mut params = params.clone();
@@ -2125,17 +2130,33 @@ impl CodexReasoningOwners {
         }
     }
 
-    fn record_answer(&mut self, id: &str) {
-        if self.overflowed || self.answers.contains(id) {
+    fn record_answer(&mut self, id: String) {
+        if self.overflowed || self.answers.contains(&id) {
             return;
         }
         if self.answers.len() >= MAX_TRACKED_ANSWER_IDS {
-            self.overflowed = true;
-            self.answers.clear();
-            self.open_reasoning.clear();
+            self.overflow();
             return;
         }
-        self.answers.insert(id.to_owned());
+        self.answers.insert(id);
+    }
+
+    fn record_open_reasoning(&mut self, id: String) {
+        if self.overflowed || self.open_reasoning.contains(&id) {
+            return;
+        }
+        if self.open_reasoning.len() >= MAX_TRACKED_ANSWER_IDS {
+            self.overflow();
+            return;
+        }
+        self.open_reasoning.insert(id);
+    }
+
+    /// Stops recording and correcting until the next turn.
+    fn overflow(&mut self) {
+        self.overflowed = true;
+        self.answers.clear();
+        self.open_reasoning.clear();
     }
 }
 
