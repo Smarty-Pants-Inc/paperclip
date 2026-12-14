@@ -59,7 +59,22 @@ describe("sandbox provider outages during a requested creation", () => {
     expect(captureExceptionMock).not.toHaveBeenCalled();
   });
 
+  it("answers a refusal that names only a time with 503 and Retry-After until that time", async () => {
+    const until = new Date(Date.now() + 90_000).toISOString();
+    const res = await request(createApp(refusal({ schema: "paperclip/environment-acquire-error/v1",
+      providerDiagnostic: { unavailableUntil: until } }))).post("/start");
+
+    expect(res.status).toBe(503);
+    expect(Number(res.headers["retry-after"])).toBeGreaterThanOrEqual(89);
+    expect(Number(res.headers["retry-after"])).toBeLessThanOrEqual(90);
+    expect(res.body).toEqual({ error: `The sandbox provider is not starting sandboxes until ${until}. Try again then.`,
+      code: "environment_provider_unavailable" });
+    expect(captureExceptionMock).not.toHaveBeenCalled();
+  });
+
   it.each([
+    ["a time that has passed", refusal({ schema: "paperclip/environment-acquire-error/v1",
+      providerDiagnostic: { unavailableUntil: "2020-01-01T00:00:00.000Z" } })],
     ["a definite provider status", refusal({ schema: "paperclip/environment-acquire-error/v1", providerDiagnostic: { httpStatus: 401 } })],
     ["no structured evidence", refusal(undefined)],
     ["a forged envelope on another error", Object.assign(new Error("x"), { data: { schema: "paperclip/environment-acquire-error/v1",

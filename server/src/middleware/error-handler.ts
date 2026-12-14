@@ -370,7 +370,7 @@ export function errorHandler(
   const providerRefusal = readTransientSandboxCreationRefusal(rootError);
   if (providerRefusal) {
     if (!res.headersSent) {
-      res.set("Retry-After", "30");
+      res.set("Retry-After", String(providerRefusal.retryAfterSeconds));
       res.status(503).json({ error: providerRefusal.message, code: ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE });
     } else {
       res.end();
