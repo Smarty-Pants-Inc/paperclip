@@ -18874,6 +18874,11 @@ export function createRemoteRunnerProcessLauncher(input: {
                 String(identity.pid),
                 ...(identity.processStartFingerprint ? [identity.processStartFingerprint] : []),
               ],
+              // Transport metadata, not guest environment: the monitor probes
+              // on its own schedule and holds no lock or transaction across
+              // the probe, so a provider may spread its wake-up after a shared
+              // rate-limit pause.
+              env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "monitor" },
               bypassSession: true,
             },
           });

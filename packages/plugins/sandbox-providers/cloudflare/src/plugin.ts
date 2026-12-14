@@ -23,6 +23,10 @@ import {
 
 const SANDBOX_EXEC_CHANNEL_ENV = "PAPERCLIP_SANDBOX_EXEC_CHANNEL";
 const SANDBOX_EXEC_CHANNEL_BRIDGE = "bridge";
+// The bridge poll loop's own commands ride the same bridge lane.
+const SANDBOX_EXEC_CHANNEL_BRIDGE_POLL = "bridge-poll";
+const isBridgeLane = (env: Record<string, string> | undefined) =>
+  env?.[SANDBOX_EXEC_CHANNEL_ENV] === SANDBOX_EXEC_CHANNEL_BRIDGE || env?.[SANDBOX_EXEC_CHANNEL_ENV] === SANDBOX_EXEC_CHANNEL_BRIDGE_POLL;
 const CLOUDFLARE_EXEC_STDOUT_PREFIX = "[cloudflare exec stdout]";
 const CLOUDFLARE_EXEC_STDERR_PREFIX = "[cloudflare exec stderr]";
 
@@ -84,7 +88,7 @@ function resolveExecuteSession(
   config: ReturnType<typeof parseCloudflareDriverConfig>,
   env: Record<string, string> | undefined,
 ) {
-  if (env?.[SANDBOX_EXEC_CHANNEL_ENV] !== SANDBOX_EXEC_CHANNEL_BRIDGE) {
+  if (!isBridgeLane(env)) {
     return {
       sessionStrategy: config.sessionStrategy,
       sessionId: config.sessionId,
@@ -322,7 +326,7 @@ const plugin = definePlugin({
       // the final stdout chunk when the inner shell exits the same tick as it
       // writes (e.g. `cat ready.json && exit 0`), so we never stream for
       // bridge control traffic — only adapter sessions get live log forwarding.
-      const isBridgeChannel = params.env?.[SANDBOX_EXEC_CHANNEL_ENV] === SANDBOX_EXEC_CHANNEL_BRIDGE;
+      const isBridgeChannel = isBridgeLane(params.env);
       const streamingOptions = pluginLogger && !isBridgeChannel
         ? {
             onOutput: async (stream: "stdout" | "stderr", chunk: string) => {
