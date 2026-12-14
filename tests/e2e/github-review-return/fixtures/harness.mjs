@@ -18,8 +18,8 @@
 // writer with a signed run JWT by default (seedWriterTask registration 'signed'); 'legacyUnsigned' inserts directly.
 // Reviewer modes: 'scripted' (process-adapter agent; begin_review/submit_review through the real
 // tool gateway with its run's own JWT, assessment from a plan file) and 'runner' (paperclip_runner
-// with a real model through an OpenAI-compatible gateway; env HARNESS_GATEWAY_BASE_URL,
-// HARNESS_GATEWAY_KEY_FILE, HARNESS_MODEL_ID [, HARNESS_GATEWAY_PROTOCOL=chat, HARNESS_THINKING=high,
+// with a real model through the existing gateway (OpenAI- or Anthropic-style); env HARNESS_GATEWAY_BASE_URL,
+// HARNESS_GATEWAY_KEY_FILE, HARNESS_MODEL_ID [, HARNESS_GATEWAY_PROTOCOL=chat|responses|messages, HARNESS_THINKING=high,
 // HARNESS_REVIEWER_ADAPTER_CONFIG=<json>]; the host must already run Paperclip's native Runner).
 
 import { createHash, createHmac, generateKeyPairSync, randomUUID } from 'node:crypto';
@@ -159,12 +159,17 @@ export async function seedCompanyAndAgents(stack, { reviewerMode = 'scripted', p
     const apiKey = readFileSync(env('GATEWAY_KEY_FILE'), 'utf8').trim(); // never logged
     const model = env('MODEL_ID');
     await api('/instance/settings/experimental', { enableNativeRunner: true }, 'PATCH');
-    const connection = await api(`/companies/${companyId}/ai-connections`, { provider: 'openai', method: 'api_key', name: 'Existing gateway',
-      ownership: 'shared', allAgents: true, apiKey, routing: { kind: 'gateway', protocol: env('GATEWAY_PROTOCOL') ?? 'chat',
+    // Paperclip requires the connection's provider to match the endpoint's API format:
+    // protocol 'messages' -> provider anthropic; 'responses' | 'chat' -> provider openai.
+    const protocol = env('GATEWAY_PROTOCOL') ?? 'chat';
+    if (!['messages', 'responses', 'chat'].includes(protocol)) throw Error('HARNESS_GATEWAY_PROTOCOL must be messages|responses|chat');
+    const provider = protocol === 'messages' ? 'anthropic' : 'openai';
+    const connection = await api(`/companies/${companyId}/ai-connections`, { provider, method: 'api_key', name: 'Existing gateway',
+      ownership: 'shared', allAgents: true, apiKey, routing: { kind: 'gateway', protocol,
         baseUrl: env('GATEWAY_BASE_URL'), auth: 'bearer', models: [{ id: model }] } });
-    trace('ai-connection', { id: connection?.id ?? connection?.connection?.id ?? null, keySha: sha1(apiKey).slice(0, 12), model });
+    trace('ai-connection', { id: connection?.id ?? connection?.connection?.id ?? null, keySha: sha1(apiKey).slice(0, 12), model, provider, protocol });
     const adapterConfig = env('REVIEWER_ADAPTER_CONFIG') ? JSON.parse(env('REVIEWER_ADAPTER_CONFIG'))
-      : { provider: 'pi_rpc', model: `openai/${model}`, piRpcThinkingLevel: env('THINKING') ?? 'high' };
+      : { provider: 'pi_rpc', model: `${provider}/${model}`, piRpcThinkingLevel: env('THINKING') ?? 'high' };
     reviewer = (await sql`insert into agents (company_id,name,adapter_type,adapter_config,runtime_config)
       values (${companyId},'Reviewer (runner, real model)','paperclip_runner',${sql.json(adapterConfig)},
       ${sql.json({ heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } })}) returning id`)[0].id;
