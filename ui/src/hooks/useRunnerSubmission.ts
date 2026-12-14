@@ -36,6 +36,7 @@ export function useRunnerSubmission({
   runId,
   linkedRuns = [],
   interruption,
+  discardedQueuedRequestIds,
   onRefresh,
 }: {
   issueId: string | null;
@@ -47,6 +48,7 @@ export function useRunnerSubmission({
   runId: string | null;
   linkedRuns?: readonly IssueChatLinkedRun[];
   interruption?: TaskInterruptionPresentation | null;
+  discardedQueuedRequestIds?: ReadonlySet<string>;
   onRefresh?: () => void | Promise<unknown>;
 }) {
   const [submission, setSubmission] = useState<Submission | null>(null);
@@ -77,6 +79,7 @@ export function useRunnerSubmission({
       comment.clientRequestId === submission.clientRequestId && returned.includes(comment.id));
   }));
   const settled = Boolean(submission && (
+    discardedQueuedRequestIds?.has(submission.clientRequestId) ||
     (runId && (!submission.runIds.has(runId) || Boolean(savedComment))) || startupBlocked || returnedByStop ||
     (isTerminalIssueStatus(issueStatus) && submission.reopeningStatus !== issueStatus) ||
     (submission.agentId !== agentId && submission.previousAgentId !== agentId) ||

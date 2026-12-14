@@ -1,7 +1,8 @@
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
-import { aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, aiRoutingHarness, aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
+import { useConnectionModels } from "@/components/ai-connections/useConnectionModels";
 import { agentsApi, type AdapterModel } from "@/api/agents";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
@@ -56,7 +57,7 @@ interface Props {
 
 const HARNESS_LABELS: Record<string, string> = {
   claude_local: "Claude Code", codex_local: "Codex", opencode_local: "OpenCode",
-  pi_local: "Pi", pi_rpc: "Pi", kimi_local: "Kimi Code", gemini_local: "Gemini CLI",
+  pi_local: "Pi", kimi_local: "Kimi Code", gemini_local: "Gemini CLI",
   cursor: "Cursor", cursor_cloud: "Cursor Cloud", grok_local: "Grok CLI",
   hermes_local: "Hermes CLI", paperclip_runner: "Paperclip Runner",
   process: "Process", http: "HTTP", openclaw_gateway: "OpenClaw Gateway",
@@ -138,6 +139,7 @@ export function ComposerRunSettingsPicker({
   const poolId = binding?.mode === "router" ? binding.connectionId : undefined;
   const nativeCatalog = nativeTaskModelCatalogOptions(agent);
   const acpxAgent = agent?.adapterType === "paperclip_runner" && provider === "acpx" && typeof agent.adapterConfig.acpxAgent === "string" ? agent.adapterConfig.acpxAgent : undefined;
+  const connectionModels = useConnectionModels(agent && modelSupported && !modelOptionsOverride ? companyId : null, aiConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data, aiRoutingHarness(agent?.adapterType ?? "", provider, acpxAgent));
   const preferenceScope = rememberTaskSettings && agent && modelSupported
     ? JSON.stringify([companyId, agentId, agent.adapterType, provider, acpxAgent, poolId])
     : null;
@@ -156,7 +158,7 @@ export function ComposerRunSettingsPicker({
       environmentId: agent!.defaultEnvironmentId ?? null, provider, poolId, acpxAgent, ...nativeCatalog,
     }),
     ...(nativeCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
-    enabled: Boolean(agent && modelSupported && !modelOptionsOverride && (!nativeCatalog || requestNativeModels)),
+    enabled: Boolean(agent && modelSupported && !modelOptionsOverride && !connectionModels && (!nativeCatalog || requestNativeModels)),
   });
   useEffect(() => {
     if (requestNativeModels) void refreshModels();
@@ -164,8 +166,8 @@ export function ComposerRunSettingsPicker({
   // The server resolves instance-declared models first and otherwise returns the
   // adapter's curated catalog. Do not replace a declared Codex list locally.
   const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
-    ?? fetchedModels;
-  const catalogPending = modelsPending && !modelOptionsOverride;
+    ?? connectionModels?.models ?? fetchedModels;
+  const catalogPending = (connectionModels ? connectionModels.isLoading : modelsPending) && !modelOptionsOverride;
   const base = assigneeValue === currentAssigneeValue
     ? readComposerRunSettings(overrides, agent?.adapterType, agent?.adapterConfig)
     : DEFAULT_COMPOSER_RUN_SETTINGS;

@@ -707,8 +707,9 @@ export async function applyRunnerGoalPrpEvent(
       const prior = owners.find((run) => run.id === priorRunId);
       const next = owners.find((run) => run.id === nextRunId);
       const priorGoal = storedGoal(session);
+      // A follow-up on a task in review runs under the same execution lock and assignee (tracker #24976).
       const currentFreshSession = issue?.executionRunId === nextRunId &&
-        issue.assigneeAgentId === binding.agentId && issue.status === "in_progress" &&
+        issue.assigneeAgentId === binding.agentId && ["in_progress", "in_review"].includes(issue.status) &&
         next?.runtimeMode === "native" && prior?.runtimeMode === "native" &&
         !!prior.nativeSessionId && (session.goalJson === null || priorGoal?.status === "complete");
       if (

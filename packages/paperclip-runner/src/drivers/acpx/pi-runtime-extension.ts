@@ -150,13 +150,19 @@ async function physicalPath(path: string): Promise<string> {
   }
 }
 
-/** Match the pinned Pi 1.7.0 tools/path-utils.js (unchanged since 1.0.0) before authorizing a path.
+/** Match the pinned Pi tools/path-utils.js before authorizing a path.
  * Read may select any of its filename fallbacks; validate all of them so an
  * alternate spelling cannot select an unchecked symlink after approval.
  */
 export function piNativeToolPaths(value: string, workspace: string, read: boolean): string[] {
+  // Pi 1.10 treats a leading @ literally. Check that actual path first,
+  // and keep checking the previous expansion for existing @ references.
+  const paths = piPathVariants(value, workspace, read);
+  return value.startsWith("@") ? [...new Set([...paths, ...piPathVariants(value.slice(1), workspace, read)])] : paths;
+}
+
+function piPathVariants(value: string, workspace: string, read: boolean): string[] {
   let normalized = value.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
-  if (normalized.startsWith("@")) normalized = normalized.slice(1);
   if (normalized === "~") normalized = homedir();
   else if (normalized.startsWith("~/")) normalized = join(homedir(), normalized.slice(2));
   else if (normalized.startsWith("file://")) normalized = fileURLToPath(normalized);

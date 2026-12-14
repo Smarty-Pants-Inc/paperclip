@@ -192,7 +192,9 @@ export function createHttpLogger(baseLogger: Logger) {
     customLogLevel(_req, res, err) {
       if (err || (res as ServerResponse & { err?: unknown }).err || res.statusCode >= 500) return "error";
       if (_req.readableAborted || !res.writableFinished) return "warn";
-      if (shouldSilenceHttpSuccessLog(_req.method, _req.url, res.statusCode)) {
+      // Match on the full request path: inside a mounted router req.url is
+      // router-relative when the response finishes (/api/x is seen as /x).
+      if (shouldSilenceHttpSuccessLog(_req.method, requestClassificationUrl(_req), res.statusCode)) {
         return "silent";
       }
       if (res.statusCode >= 400) return "warn";

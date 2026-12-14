@@ -52,7 +52,7 @@ import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
-import { continuationAllowance } from "./assigned-work-invariant.js";
+import { continuationAllowance, SETTLING_MAX_MS } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -2492,15 +2492,6 @@ export function recoveryService(
     const [result] = await db.execute<{ awaiting: boolean }>(sql`SELECT
       ${onboardingFirstTaskAwaitingUserSql(sql`${issue.companyId}`, sql`${issue.id}`, sql`${issue.originKind}`)} AS awaiting`);
     return result?.awaiting === true;
-  }
-
-  async function isCompanyPaused(companyId: string) {
-    const company = await db
-      .select({ status: companies.status })
-      .from(companies)
-      .where(eq(companies.id, companyId))
-      .then((rows) => rows[0] ?? null);
-    return company?.status === "paused";
   }
 
   async function readInvocationBudgetBlock(
@@ -5114,7 +5105,9 @@ export function recoveryService(
 
     for (const issue of candidates) {
       if (handledIssueIds.has(issue.id)) continue;
-      if (await isCompanyPaused(issue.companyId)) {
+      const [company] = await db.select({ status: companies.status, lastResumedAt: companies.lastResumedAt })
+        .from(companies).where(eq(companies.id, issue.companyId));
+      if (company?.status === "paused") {
         result.skipped += 1;
         continue;
       }
@@ -5263,6 +5256,18 @@ export function recoveryService(
       if (agent?.companyId === issue.companyId && isAgentAwaitingSetup(agent)) {
         result.skipped += 1;
         continue;
+      }
+      // The company can be active before lifecycle clears its holds from the agent.
+      // Give lifecycle time to settle instead of making the board own the task.
+      if (!agentInvokable && agent?.companyId === issue.companyId && company?.status === "active" && company.lastResumedAt &&
+        (agent.lifecycleState === "pausing" || (agent.lifecycleState === "paused" && agent.lifecycleHolds.length > 0)) &&
+        agent.lifecycleHolds.every(hold => hold === "company_paused" || hold === "company_archived")) {
+        const until = company.lastResumedAt.getTime() + SETTLING_MAX_MS;
+        if (Date.now() < until) {
+          opts?.onDeferredDeadline?.(until);
+          result.skipped += 1;
+          continue;
+        }
       }
       if (
         agent?.status === "paused" &&

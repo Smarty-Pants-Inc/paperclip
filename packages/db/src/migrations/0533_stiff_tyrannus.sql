@@ -1,0 +1,1 @@
+ALTER TABLE "companies" ADD COLUMN "last_resumed_at" timestamp with time zone;

@@ -95,6 +95,7 @@ import {
 } from "./heartbeat/scheduling.js";
 import { canApplyTaskWorkspaceSelectionAtAdmission, taskWorkspaceRuntimeSelectionEnabled } from "./execution-workspace-policy.js";
 import { agentExecutionStopBlocker } from "./agent-execution-stop.js";
+import { withoutQueuedRunsKeptForCompanyPause } from "./pause-turn-before-cancel.js";
 import {
   cancelHeartbeatNativeRun,
   terminateHeartbeatRunProcess,
@@ -3457,12 +3458,19 @@ export function heartbeatService(
         && executionTarget.sandboxLeaseAcquisition?.outcome === "created"
         && !executionTarget.sandboxLeaseAcquisition.restoredFromSnapshotAt
         && !executionTarget.sandboxLeaseAcquisition.handledProcessRestartKey;
-      let freshManagedPiRuntimeResolution: ReturnType<typeof resolveHeartbeatNativeRuntimeMode> | null = null;
-      if (freshManagedPiSandboxStart) {
+      const warmManagedPiSandboxReturn = !useHostGitHub && !providerApiPlacement
+        && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && !runOptions.portablePreparationLeaseId
+        && !run.retryOfRunId && !isFailedChatRunRetry
+        && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" && !!executionTarget.runner
+        && !executionTarget.sandboxLeaseAcquisition?.restoredFromSnapshotAt
+        && !executionTarget.sandboxLeaseAcquisition?.rebootedAt
+        && Boolean(warmReturnPreparationProcess(executionTarget, agent.companyId, agent.id, taskSessionForRun?.lastRunId));
+      let probeElisionRuntime: ReturnType<typeof resolveHeartbeatNativeRuntimeMode> | null = null;
+      if (freshManagedPiSandboxStart || warmManagedPiSandboxReturn) {
         try {
           // This optional decision uses the run's persisted selection. The authoritative runtime
           // resolver runs again after the agent is marked running; probe elision never blocks a run.
-          freshManagedPiRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+          probeElisionRuntime = resolveHeartbeatNativeRuntimeMode({
             persisted: run,
             enabled: resolvedInstanceSettings.experimental.enableNativeRunner === true,
             museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
@@ -3506,12 +3514,11 @@ export function heartbeatService(
           ),
         ),
         hostCredentials: useHostGitHub,
-        // The managed Pi connector does not consume the Codex Runner's Git/network roots.
-        skipExecutionTargetContextProbe: freshManagedPiSandboxStart
-          && agent.adapterType === "paperclip_runner"
-          && freshManagedPiRuntimeResolution !== null
-          && freshManagedPiRuntimeResolution.kind === "native"
-          && freshManagedPiRuntimeResolution.profile.backend === "pi_rpc",
+        // Direct managed Pi uses the sandbox's OS boundary, not Codex's extra Git/network roots.
+        // The warm process hint only bounds this optimization; attach still verifies live authority.
+        skipExecutionTargetContextProbe: agent.adapterType === "paperclip_runner"
+          && probeElisionRuntime?.kind === "native"
+          && probeElisionRuntime.profile.backend === "pi_rpc",
         // Networking is a controller-owned trust decision, independent of
         // whether GitHub is configured or a credential can be acquired.
         networkAccess:
@@ -4889,7 +4896,7 @@ export function heartbeatService(
 
   async function agentInvocationStopBlocker(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {
     await cancelInvocationsForAgentsInternal(agentIds, reason, options);
-    const runs = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
+    const runs = await withoutQueuedRunsKeptForCompanyPause(db, await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds)), options);
     const leasesToRelease = await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
       .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))
       .where(and(inArray(heartbeatRuns.agentId, agentIds),
@@ -4915,7 +4922,7 @@ export function heartbeatService(
           ...(options.trigger ? { trigger: options.trigger } : {}) });
       }
     }
-    return blocker ?? agentExecutionStopBlocker(db, agentIds);
+    return blocker ?? agentExecutionStopBlocker(db, agentIds, options);
   }
 
   async function stopInvocationsForAgents(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {

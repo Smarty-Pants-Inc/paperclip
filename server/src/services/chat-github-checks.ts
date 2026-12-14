@@ -50,6 +50,9 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       ...config.configuration.repositories[event.repositoryId],
     };
     if (policy.ratingThreshold === null && !admitted) return;
+    // GitHub does not merge a draft, and marking it ready sends a new event
+    // that is admitted on its own. A refused draft gets no check.
+    if (event.draft && !admitted) return;
     await db.transaction(async tx => {
       await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
         repositoryId: event.repositoryId, number: event.pullNumber });
@@ -128,8 +131,11 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             ...source.configuration.repositories[event.repositoryId],
           };
           const conclusion = policy.ratingThreshold === null ? "neutral" : "action_required";
-          const title =
-            state === "manual_required"
+          // A fork head starts no work, so no mention can bring a review for it.
+          const forkHead = state === "manual_required" && fresh.payload.reason === "fork_head";
+          const title = forkHead
+            ? "Not reviewed: the head is in another repository"
+            : state === "manual_required"
               ? "Authorized manual review required"
               : state === "incomplete"
                 ? "Agent finished without a complete assessment"
@@ -222,7 +228,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     : {}),
                   output: {
                     title,
-                    summary: `${title}. ${state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
+                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
                   },
                 },
               },

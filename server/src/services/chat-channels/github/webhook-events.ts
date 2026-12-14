@@ -6,7 +6,7 @@ import { parseMarkdown } from "chat";
 import { githubPublicAttachmentsFromMessage } from "../../chat-github-attachments.js";
 import { githubReviewCheckService } from "../../chat-github-checks.js";
 import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
-import { githubReviewPrompt, GITHUB_CONFIGURED_SKILL_GUIDANCE } from "../../chat-github-review-policy.js";
+import { githubReviewPrompt, githubHeadIsOutsideRepository, GITHUB_CONFIGURED_SKILL_GUIDANCE } from "../../chat-github-review-policy.js";
 import { createHash } from "node:crypto";
 
 import type { Db } from "@paperclipai/db";
@@ -37,6 +37,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       responsible_user_unavailable: "The member responsible for automatic tasks is unavailable.",
       repository_disabled: "Destination is not enabled in Paperclip",
       bot_tools_disabled: "This bot's GitHub tools are disabled.",
+      fork_head: "The pull request's head is in another repository. Paperclip starts no work for it, so its code never reaches an agent's box.",
     };
     await db.transaction(async (tx) => {
       const current = await runtimeCallbackEndpoint(tx, endpoint.id, runtimeContext, ["verifying", "active"]);
@@ -58,6 +59,12 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       request.headers.get("x-github-delivery") ?? "",
       endpoint.botUsername,
     );
+    // When the event states the head, a fork head is refused here. An
+    // issue_comment does not; its wake asks GitHub first (assertGitHubWakePullHead).
+    if (mention && githubHeadIsOutsideRepository(mention.repository, mention.headRepository)) {
+      await recordGitHubAutomaticSkip(endpoint, request.headers.get("x-github-delivery") ?? mention.messageId, "mention", "fork_head", runtimeContext);
+      return new Response("ignored", { status: 200 });
+    }
     if (mention) {
       const thread = endpointRuntime.thread(mention.threadId);
       const message = {

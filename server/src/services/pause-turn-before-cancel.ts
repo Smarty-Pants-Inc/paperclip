@@ -1,13 +1,20 @@
-import { and, eq, sql } from "drizzle-orm";
-import { agents, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
+import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { isPersonOwnWakeSql } from "./person-own-wake.js";
+import { deferredWorkIntentWait } from "./work-intent-outbox.js";
+import type { StopInvocationOptions } from "./heartbeat/run-control.js";
+import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
+import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
+import { processMayOwnRuns } from "./server-process-role.js";
 
 // The lifecycle worker revisits a nonterminal run. End this grace period before
 // the finalizer's first retry.
 const ACCEPTED_RESULT_FINISH_MS = 30_000;
+const PAUSE_TURN_INTERRUPT_MS = 10_000;
 
-/** True defers cancellation while a recently accepted result finishes finalization. */
 export async function deferManualPauseForAcceptedResult(db: Db, runId: string, reason: string): Promise<boolean> {
   if (reason !== AGENT_PAUSE_STOP_REASON && reason !== AGENT_LIFECYCLE_STOP_REASON) return false;
   const [row] = await db.select({ run: heartbeatRuns, agent: agents }).from(heartbeatRuns)
@@ -26,13 +33,161 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
   const accepted = sql`coalesce(${nativeRunResults.createdAt}, (select min(${heartbeatRunEvents.createdAt})
     from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
     and ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.eventType} = 'run.result.accepted'))`;
-  const [current] = await db.select({ status: heartbeatRuns.status, resultId: nativeRunFinalizations.resultId,
-    phase: nativeRunFinalizations.phase,
-    ageMs: sql<number | null>`(extract(epoch from (now() - ${accepted})) * 1000)::float8` }).from(heartbeatRuns)
-    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
-      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
-    .leftJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
-      eq(nativeRunResults.companyId, heartbeatRuns.companyId))).where(scope);
-  return current?.status === "running" && !!current.resultId && current.phase !== "committed" &&
-    current.phase !== "terminal_failure" && current.ageMs !== null && current.ageMs < ACCEPTED_RESULT_FINISH_MS;
+  const finishing = async () => {
+    const [current] = await db.select({ status: heartbeatRuns.status, resultId: nativeRunFinalizations.resultId,
+      phase: nativeRunFinalizations.phase,
+      ageMs: sql<number | null>`(extract(epoch from (now() - ${accepted})) * 1000)::float8` }).from(heartbeatRuns)
+      .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+      .leftJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+        eq(nativeRunResults.companyId, heartbeatRuns.companyId))).where(scope);
+    return current?.status === "running" && !!current.resultId && current.phase !== "committed" &&
+      current.phase !== "terminal_failure" && current.ageMs !== null && current.ageMs < ACCEPTED_RESULT_FINISH_MS;
+  };
+  const mark = sql`${heartbeatRuns.resultJson}->'pauseTurnStop'`;
+  const clearMark = (saved: unknown, onlyAfterGrace: boolean) => db.update(heartbeatRuns).set({
+    resultJson: sql`${heartbeatRuns.resultJson} - 'pauseTurnStop'`,
+  }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${mark} = ${JSON.stringify(saved)}::jsonb`, onlyAfterGrace
+    ? sql`now() - (${mark}->>'requestedAt')::timestamptz >= ${`${PAUSE_TURN_INTERRUPT_MS} milliseconds`}::interval` : undefined))
+    .returning({ id: heartbeatRuns.id });
+  if (await finishing()) return true;
+  const saved = row.run.resultJson?.pauseTurnStop;
+  if (saved) return (await clearMark(saved, true)).length === 0;
+  if (!processMayOwnRuns()) return Boolean(await readActiveNativeTurn(db, row.run.companyId, runId));
+  const [claimed] = await db.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+      jsonb_build_object('pauseTurnStop', jsonb_build_object('requestedAt', now()))`,
+  }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${mark} is null`,
+    sql`not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+      and ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.resultId} is not null)`))
+    .returning({ mark: sql<unknown>`${heartbeatRuns.resultJson}->'pauseTurnStop'` });
+  if (!claimed) {
+    const [current] = await db.select({ marked: sql<boolean>`${mark} is not null` }).from(heartbeatRuns).where(scope);
+    return current?.marked === true;
+  }
+  const outcome = await interruptNativeTurn({ runId, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS }).catch(() => null);
+  if (outcome && outcome !== "no_turn") return true;
+  if ((await clearMark(claimed.mark, false)).length === 0) return true;
+  return finishing();
 }
+
+/**
+ * The wake's agent is stopping for an ordinary company pause: the cause saved when the pause
+ * started is the company hold alone, with no budget reason, and no other hold has been added
+ * since (a resume that already lifted it leaves none). A budget, manual or archive pause, a
+ * termination and a person's Stop keep upstream's cancellation.
+ */
+const ordinaryCompanyPauseSql = sql`exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId}
+  and ${agents.companyId} = ${agentWakeupRequests.companyId} and ${agents.lifecycleState} = 'pausing'
+  and ${agents.lifecycleOperation}->'pauseCause'->'holds' = '["company_paused"]'::jsonb
+  and ${agents.lifecycleOperation}->'pauseCause'->>'companyPauseReason' is null
+  and coalesce(${agents.lifecycleHolds}, '[]'::jsonb) <@ '["company_paused"]'::jsonb)`;
+
+/** A person's own comment, saved without a run, that names its comment and the context its admission replays. */
+const personSavedCommentSql = and(
+  eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+  isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`, companyId: sql`${agentWakeupRequests.companyId}`,
+    requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`, payload: sql`${agentWakeupRequests.payload}`,
+    idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }),
+  // A chat's inbound receipt resumes through its own live authorization; an Interrupt's queue through its own resume.
+  sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
+  sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
+  sql`jsonb_typeof(${agentWakeupRequests.payload}->'_paperclipWakeContext') = 'object'`,
+  sql`coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeCommentId', ${agentWakeupRequests.payload}->>'commentId') is not null`,
+)!;
+
+/**
+ * An ordinary company pause is temporary, and an accepted message is not a terminal outcome
+ * (work-intent-outbox.ts). A person's comment saved behind the run this pause stops, or behind a
+ * hold of its own, can lose its release to the pause: the release drain never promotes work behind
+ * an acknowledged pause stop, and a hold's one release that fires while the company is paused is
+ * refused without a receipt. In the stop's transaction the comment gets the receipt a message
+ * refused by the paused company gets, in place: same wake, actor and comments, with the wait it
+ * had kept as `heldWait`. The stop keeps it, and the lifted pause admits it once through normal
+ * admission, which applies any hold still in force.
+ */
+export async function saveCompanyPauseMessages(tx: Db, agentIds: string[]) {
+  if (agentIds.length === 0) return 0;
+  const owed = and(inArray(agentWakeupRequests.agentId, agentIds), personSavedCommentSql, ordinaryCompanyPauseSql,
+    sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') <> 'pause_lifted'`,
+    // The lifted pause sends only the task assignee's saved messages.
+    sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
+      and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
+      and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);
+  const rows = await tx.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
+    .from(agentWakeupRequests).where(owed).orderBy(asc(agentWakeupRequests.id)).for("update");
+  if (rows.length === 0) return 0;
+  for (const companyId of new Set(rows.map(row => row.companyId))) await notifyDeferredExecutionWork(tx, { companyId });
+  const executionWait = deferredWorkIntentWait("company.inactive", "Company is not active. Your message is saved.",
+    { status: "paused", savedAtPauseStop: true });
+  const saved = await tx.update(agentWakeupRequests).set({
+    payload: sql`${agentWakeupRequests.payload} || jsonb_build_object('executionWait', ${JSON.stringify(executionWait)}::jsonb
+      || case when ${agentWakeupRequests.payload} ? 'executionWait'
+        then jsonb_build_object('heldWait', ${agentWakeupRequests.payload}->'executionWait') else '{}'::jsonb end)`, updatedAt: new Date(),
+  }).where(and(inArray(agentWakeupRequests.id, rows.map(row => row.id)), owed)).returning({ id: agentWakeupRequests.id });
+  return saved.length;
+}
+
+type PausingAgent = Pick<typeof agents.$inferSelect, "lifecycleState" | "lifecycleHolds" | "lifecycleOperation">;
+type QueuedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "status" | "startedAt" | "controllerBootId"
+  | "controllerLeaseExpiresAt" | "processPid" | "executionStage">;
+
+/**
+ * This stop is the agent's own ordinary company pause: the stop is a pause's (`preservePauseDeferred`), its trigger
+ * is this agent's lifecycle operation, and that operation's cause is the company hold alone (as `ordinaryCompanyPauseSql`).
+ * Any other stop that reaches a pausing agent, such as its manager's termination, keeps upstream's cancellation.
+ */
+function stopsForOrdinaryCompanyPause(agent: PausingAgent, stop: StopInvocationOptions) {
+  const operation = agent.lifecycleOperation;
+  const cause = operation?.pauseCause;
+  return stop.preservePauseDeferred === true && !!operation?.id && stop.trigger === `lifecycle:${operation.id}`
+    && agent.lifecycleState === "pausing" && cause?.holds.length === 1 && cause.holds[0] === "company_paused"
+    && cause.companyPauseReason == null && (agent.lifecycleHolds ?? []).every(hold => hold === "company_paused");
+}
+
+/** Queued and never started: no start, controller, process or execution stage. */
+function neverStarted(run: QueuedRun) {
+  return run.status === "queued" && !run.startedAt && !run.controllerBootId && !run.controllerLeaseExpiresAt
+    && run.processPid == null && !run.executionStage;
+}
+
+/**
+ * The queued runs an ordinary company pause's own stop keeps: never started, with no environment lease, of the agent
+ * that pause stops. Dispatch refuses them while the agent is paused, and the agent's ready step starts
+ * them again (`resumeQueuedRunsForAgent`). A run admitted just before the pause committed is one of them.
+ */
+async function queuedRunsKeptForCompanyPause(db: Db, runs: QueuedRun[], stop: StopInvocationOptions): Promise<Set<string>> {
+  if (!stop.preservePauseDeferred) return new Set();
+  const candidates = runs.filter(neverStarted);
+  if (!candidates.length) return new Set();
+  const pausing = await db.select({ id: agents.id, lifecycleState: agents.lifecycleState, lifecycleHolds: agents.lifecycleHolds,
+    lifecycleOperation: agents.lifecycleOperation }).from(agents)
+    .where(inArray(agents.id, [...new Set(candidates.map(run => run.agentId))]));
+  const stopping = new Set(pausing.filter(agent => stopsForOrdinaryCompanyPause(agent, stop)).map(agent => agent.id));
+  const kept = candidates.filter(run => stopping.has(run.agentId));
+  if (!kept.length) return new Set();
+  const leased = new Set((await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
+    .where(inArray(environmentLeases.heartbeatRunId, kept.map(run => run.id)))).map(row => row.runId));
+  return new Set(kept.filter(run => !leased.has(run.id)).map(run => run.id));
+}
+
+/** True leaves this run queued instead of cancelling it, for the lifecycle stop of its agent's own ordinary company pause. */
+export async function keepQueuedRunForCompanyPause(db: Db, runId: string, reason: string, stop: StopInvocationOptions = {}): Promise<boolean> {
+  if (reason !== AGENT_LIFECYCLE_STOP_REASON || !stop.preservePauseDeferred) return false;
+  const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  return Boolean(run) && (await queuedRunsKeptForCompanyPause(db, [run!], stop)).has(runId);
+}
+
+/** The runs a stop waits for, without the queued runs this stop, an ordinary company pause's own, keeps. */
+export async function withoutQueuedRunsKeptForCompanyPause<T extends QueuedRun>(db: Db, runs: T[], stop: StopInvocationOptions = {}): Promise<T[]> {
+  const kept = await queuedRunsKeptForCompanyPause(db, runs, stop);
+  return kept.size ? runs.filter(run => !kept.has(run.id)) : runs;
+}
+
+/**
+ * Kept by an ordinary company pause's stop: the canonical native review repair, which stays
+ * queued on its own outbox behind the company pause gate (#1002), and a person's saved comment
+ * that already waits on its own hold, whose release admits it under the gates then current.
+ */
+export const notKeptByCompanyPauseSql = sql`not (${ordinaryCompanyPauseSql} and (${nativeReviewRepairIntentSql}
+  or (${personSavedCommentSql} and ${agentWakeupRequests.payload}->'executionWait' is not null)))`;

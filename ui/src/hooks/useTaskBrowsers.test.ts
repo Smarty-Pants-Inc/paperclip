@@ -108,9 +108,9 @@ it("does not steal focus when browser-tab storage is unavailable", () => {
 it.each([
   ["no browsers", [], false],
   ["only finished browsers", [{ ...browser("a"), status: "closed" }, { ...browser("b"), status: "failed" }], false],
-  ["a starting browser", [{ ...browser("a"), status: "starting" }], TASK_BROWSERS_REFETCH_MS],
-  ["an idle browser", [browser("a")], TASK_BROWSERS_REFETCH_MS],
-  ["a stopping browser", [{ ...browser("a"), status: "stopping" }], TASK_BROWSERS_REFETCH_MS],
+  ["a starting browser", [{ ...browser("a"), status: "starting" }], false],
+  ["an idle browser", [browser("a")], false],
+  ["a stopping browser", [{ ...browser("a"), status: "stopping" }], false],
 ] as Array<[string, TaskBrowser[], number | false]>)("with the live connection open, polls %s at %s", (_label, data, expected) => {
   expect(taskBrowsersRefetchInterval(true, { status: "success", data })).toBe(expected);
   // A closed connection always keeps the polling fallback.

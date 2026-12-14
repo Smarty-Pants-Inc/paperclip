@@ -31,7 +31,7 @@ export const listAgentsAction = {
   },
   "documentation": {
     "title": "List company agents",
-    "description": "List redacted actor profiles.",
+    "description": "List redacted actor profiles, one page at a time.",
     "note": null
   },
   "examples": {
@@ -42,7 +42,7 @@ export const listAgentsAction = {
     "success": {
       "ok": true,
       "operationId": "list_agents",
-      "result": {}
+      "result": { "actors": [], "limit": 50, "returnedCount": 0, "hasMore": false, "nextCursor": null }
     }
   },
   "live": {
@@ -52,7 +52,7 @@ export const listAgentsAction = {
       "operationId": "list_agents",
       "version": 1,
       "title": "List company agents",
-      "description": "List redacted actor profiles.",
+      "description": "List redacted actor profiles in ascending actor-ID order, one page at a time. Returns actors, effective limit, returnedCount, hasMore and nextCursor. Use query to find an agent by name or title. Follow nextCursor with the same query until null before treating the roster as complete.",
       "exposure": "optional",
       "requiredClaims": [
         "discovery:agents:read"
@@ -65,7 +65,24 @@ export const listAgentsAction = {
       ],
       "inputSchema": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Optional text to match in an agent's name or title."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50
+          },
+          "cursor": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The nextCursor from the previous page. Keep query unchanged. Omit for the first page."
+          }
+        },
         "required": [],
         "additionalProperties": false
       },
