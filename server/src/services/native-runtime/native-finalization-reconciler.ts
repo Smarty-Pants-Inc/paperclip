@@ -1,5 +1,6 @@
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
+import { NATIVE_PROVIDER_START_WAIT, providerStartWaitResumesByRestart } from "./native-recovery-wait-codes.js";
 import { appendBoundedRecoveryHistory } from "./native-restart-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
@@ -138,6 +139,9 @@ export async function claimNativeSessionResumptions(input: {
         isNull(heartbeatRuns.processGroupId),
         isNull(nativeRunFinalizations.resultId),
         eq(nativeRunFinalizations.phase, "retryable_failure"),
+        // Restart recovery resumes its own incomplete bootstrap after a provider wait.
+        sql`not (${nativeRunFinalizations.failureCode} is not distinct from ${NATIVE_PROVIDER_START_WAIT}
+          and coalesce(${nativeRunFinalizations.failureDetail}->>'restartRecovery', '') = 'true')`,
         or(
           isNull(nativeRunFinalizations.nextAttemptAt),
           lte(nativeRunFinalizations.nextAttemptAt, now),
@@ -198,6 +202,8 @@ export async function claimNativeSessionResumptions(input: {
         row.run.processGroupId !== null ||
         row.coordinator.resultId ||
         row.coordinator.phase !== "retryable_failure" ||
+        // Restart recovery resumes its own incomplete bootstrap after a provider wait.
+        providerStartWaitResumesByRestart(row.coordinator) ||
         (row.coordinator.nextAttemptAt &&
           row.coordinator.nextAttemptAt > now) ||
         (row.coordinator.leaseOwner &&

@@ -217,10 +217,13 @@ export const NATIVE_PROVIDER_START_WAITS_KEY = "providerStartWaits";
  * then resumes the same lease. The wait is a durable due time, not a wait held
  * by preparation or any lock. Counted on the run and bounded; a Stop, a moved
  * claim or the bound refuses, and the caller fails the run as before.
+ * `restartRecovery`: the claim is restart recovery's incomplete bootstrap. It
+ * waits as a bootstrap retry, whatever checkpoint it carries from its
+ * predecessor, and only restart recovery resumes it.
  */
 export async function deferNativeRunForProviderStartWait(db: Db, input: {
   companyId: string; runId: string; leaseOwner: string; retryAt: Date; unavailableUntil: string;
-  maxWaits?: number;
+  maxWaits?: number; restartRecovery?: boolean;
 }): Promise<{ deferred: true; count: number } | { deferred: false; reason: "refused" | "bound_reached"; count: number }> {
   return db.transaction(async tx => {
     const [current] = await tx.select({ issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
@@ -256,6 +259,8 @@ export async function deferNativeRunForProviderStartWait(db: Db, input: {
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
         providerSessionEstablished: false, providerEventsExist: false,
         ...detail,
+        ...(input.restartRecovery ? { recoveryMode: "bootstrap_retry" } : {}),
+        restartRecovery: input.restartRecovery === true,
         originalFailureCode: detail.originalFailureCode ?? NATIVE_PROVIDER_START_WAIT,
         unavailableUntil: input.unavailableUntil,
         message: "The sandbox provider starts no sandbox before the time it named; this run resumes its sandbox then.",

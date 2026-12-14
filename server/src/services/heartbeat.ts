@@ -77,7 +77,7 @@ import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } fro
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
 import { handBackFailedReattachPreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS } from "./native-runtime/native-execution-lease.js";
-import { reattachProviderWaitUntil } from "./heartbeat/reattach-provider-wait.js";
+import { reattachProviderWaitBudgetEndsAt, reattachProviderWaitRetryAt, reattachProviderWaitUntil } from "./heartbeat/reattach-provider-wait.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
@@ -2299,11 +2299,13 @@ export function heartbeatService(
     const handBackReattachForProviderWait = async (error: unknown) => {
       const claim = runOptions.nativeRestartRecovery;
       if (legacyAdapterEntered || nativeDispatchStarted || dispatchGateEntered) return false;
-      const unavailableUntil = reattachProviderWaitUntil(error);
+      // A restart claim waits only within the no-progress budget its interruption has left.
+      const nowMs = Date.now();
+      const budgetEndsAtMs = claim ? await reattachProviderWaitBudgetEndsAt(db, run.id, nowMs).catch(() => nowMs) : undefined;
+      const unavailableUntil = reattachProviderWaitUntil(error, nowMs, budgetEndsAtMs);
       if (!unavailableUntil) return false;
-      // Never before the named time (every same-run claimer honours it); a
-      // little spread so runs refused together do not return together.
-      const nextAttemptAt = new Date(Math.max(Date.now(), Date.parse(unavailableUntil)) + 50 + Math.floor(Math.random() * 1_000));
+      // Never before the named time (every same-run claimer honours it).
+      const nextAttemptAt = reattachProviderWaitRetryAt(unavailableUntil);
       // Other same-run recoveries (a session resume of the run's retained
       // sandbox, a bootstrap restart to its own unsaved copy): the claim goes
       // back to the run's own lane, due then; the same run resumes the same lease.
@@ -2311,7 +2313,7 @@ export function heartbeatService(
         : !claim ? runOptions.nativeLeaseOwner : undefined;
       if (sameRunLeaseOwner) {
         const deferral = await deferNativeRunForProviderStartWait(db, { companyId: run.companyId, runId: run.id,
-          leaseOwner: sameRunLeaseOwner, retryAt: nextAttemptAt, unavailableUntil }).catch(deferError => {
+          leaseOwner: sameRunLeaseOwner, retryAt: nextAttemptAt, unavailableUntil, restartRecovery: Boolean(claim) }).catch(deferError => {
           logger.warn({ runId: run.id, err: deferError }, "a provider wait during same-run recovery could not be deferred");
           return null;
         });
