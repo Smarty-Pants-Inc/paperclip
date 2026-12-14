@@ -3818,7 +3818,10 @@ export class DurablePrpControlPlane {
       // A retained connection: the Runner rotated without reconnecting, so this
       // frame is the new authority's first. Activate exactly as a reconnect would.
       if (prepared?.phase === "prepared" && connection.replayOnly && !connection.activationReceipt
-        && connection.lease.credentialId === prepared.credentialId
+        && connection.lease.credentialId === prepared.credentialId && connection.lease.leaseId === prepared.receipt.leaseId
+        && connection.lease.expiresAtUnixMs === prepared.receipt.leaseExpiresAtUnixMs && connection.lease.revocationEpoch === prepared.receipt.leaseRevocationEpoch
+        && (envelope.payload as Record<string, unknown> | undefined)?.transitionId === prepared.receipt.transitionId
+        && isRecord(prepared.command.payload.paperclipNextAuthority) && prepared.command.payload.paperclipNextAuthority.retainConnection === true
         && Object.entries(prepared.receipt.newIdentity).every(([key, value]) => envelope[key] === value)) {
         connection.lease = this.#activatePreparedTransition(prepared, connection.lease);
         connection.identity = structuredClone(prepared.receipt.newIdentity);

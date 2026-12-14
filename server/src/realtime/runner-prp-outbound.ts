@@ -369,6 +369,7 @@ export function connectRunnerPrpIngress(input: {
     // terminal error name it instead of a generic transport loss.
     let leaseFailureCode: RunnerIngressFailureCode | null = null;
     while (!abort.signal.aborted) {
+      const attempted = endpoint; // a retarget during this attempt outranks its refresh
       try {
         input.onStateChange?.(attempt === 0 ? "connecting" : "reconnecting");
         if (abort.signal.aborted) return;
@@ -445,10 +446,9 @@ export function connectRunnerPrpIngress(input: {
             // Preview credentials can rotate without changing the sandbox
             // generation. Refresh every rejected credential, but never let a
             // successful refresh reset or step past the fixed recovery budget.
-            if (Date.now() < recoveryDeadline) {
-              endpoint = refreshedEndpoint;
-              continue;
-            }
+            if (endpoint !== attempted) void refreshedEndpoint.close().catch(() => undefined);
+            else if (Date.now() < recoveryDeadline) endpoint = refreshedEndpoint;
+            if (Date.now() < recoveryDeadline) continue;
           } catch (refreshError) {
             if (abort.signal.aborted) return;
             failure = refreshError;
