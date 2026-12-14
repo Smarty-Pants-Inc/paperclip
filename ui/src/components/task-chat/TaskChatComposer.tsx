@@ -369,6 +369,16 @@ function escapeMarkdownLabel(name: string): string {
   return name.replace(/[[\]]/g, "\\$&");
 }
 
+/**
+ * A one-line message is trimmed. A message of several lines keeps each line's
+ * own whitespace (a pasted indented block); only wholly blank leading and
+ * trailing lines go.
+ */
+function trimMessage(body: string): string {
+  const lines = body.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+  return lines.includes("\n") ? lines : lines.trim();
+}
+
 export function TaskChatComposer({
   composerRef,
   onAdd,
@@ -1094,7 +1104,8 @@ export function TaskChatComposer({
       setActionError("Send /swarm without changing the assignee.");
       return;
     }
-    const trimmed = swarmCommand ? swarmCommand.request : planCommand.kind === "send" ? planCommand.text : submittedBody.trim();
+    const trimmed = swarmCommand ? swarmCommand.request : planCommand.kind === "send" ? planCommand.text
+      : creation ? submittedBody.trim() : trimMessage(submittedBody);
     const goalCommand = queuedEdit
       ? ({ matched: false } as const)
       : parseRunnerGoalCommand(submittedBody);

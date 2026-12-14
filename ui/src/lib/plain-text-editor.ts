@@ -1,6 +1,7 @@
 import { $createImageNode, $isImageNode, createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
 import { $createLinkNode, $isLinkNode } from "@lexical/link";
 import {
+  $createRangeSelectionFromDom,
   $createLineBreakNode,
   $createParagraphNode,
   $createTextNode,
@@ -9,13 +10,19 @@ import {
   $isElementNode,
   $isLineBreakNode,
   $isRangeSelection,
+  $isTextNode,
+  $setSelection,
   COMMAND_PRIORITY_CRITICAL,
+  COPY_COMMAND,
+  CUT_COMMAND,
   FORMAT_TEXT_COMMAND,
+  getDOMSelection,
   INSERT_PARAGRAPH_COMMAND,
+  PASTE_COMMAND,
   mergeRegister,
-  type ElementNode,
   type LexicalEditor,
   type LexicalNode,
+  type RangeSelection,
 } from "lexical";
 import { parseMentionChipHref } from "./mention-chips";
 
@@ -32,32 +39,43 @@ export const PLAIN_TEXT_LOAD_TAG = "paperclip-plain-text-load";
 
 const NODE_SYNTAX = /(!?)\[([^\]\n]*)\]\(([^()\s]+)(?: "([^"\n]*)")?\)/g;
 
-function appendLine(paragraph: ElementNode, line: string) {
-  let last = 0;
-  for (const match of line.matchAll(NODE_SYNTAX)) {
-    const [whole, bang, label, href, title] = match;
-    const image = bang === "!";
-    if (!image && (!label || title !== undefined || !parseMentionChipHref(href))) continue;
-    const start = match.index ?? 0;
-    if (start > last) paragraph.append($createTextNode(line.slice(last, start)));
-    paragraph.append(image
-      ? $createImageNode({ src: href, altText: label, title })
-      : $createLinkNode(href).append($createTextNode(label)));
-    last = start + whole.length;
+/**
+ * Inline nodes for `text`: text, a line break per newline, a chip for internal
+ * mention syntax and, when `images` is set, an image node for image syntax.
+ */
+function $plainTextNodes(text: string, images: boolean): LexicalNode[] {
+  const nodes: LexicalNode[] = [];
+  for (const [index, line] of text.split("\n").entries()) {
+    if (index > 0) nodes.push($createLineBreakNode());
+    let last = 0;
+    for (const match of line.matchAll(NODE_SYNTAX)) {
+      const [whole, bang, label, href, title] = match;
+      const image = bang === "!";
+      if (image ? !images : !label || title !== undefined || !parseMentionChipHref(href)) continue;
+      const start = match.index ?? 0;
+      if (start > last) nodes.push($createTextNode(line.slice(last, start)));
+      nodes.push(image
+        ? $createImageNode({ src: href, altText: label, title })
+        : $createLinkNode(href).append($createTextNode(label)));
+      last = start + whole.length;
+    }
+    if (last < line.length) nodes.push($createTextNode(line.slice(last)));
   }
-  if (last < line.length) paragraph.append($createTextNode(line.slice(last)));
+  return nodes;
 }
 
-/** Replace the editor content with `text`: one paragraph, a line break per newline, chips and images for their syntax. */
+/** Replace the editor content with `text`: one paragraph of text and line breaks, chips and images for their syntax. */
 export function $loadPlainText(text: string) {
   const root = $getRoot();
   root.clear();
-  const paragraph = $createParagraphNode();
-  for (const [index, line] of text.split("\n").entries()) {
-    if (index > 0) paragraph.append($createLineBreakNode());
-    appendLine(paragraph, line);
-  }
-  root.append(paragraph);
+  root.append($createParagraphNode().append(...$plainTextNodes(text, true)));
+}
+
+/** Insert `text` at the selection as typed; internal mention syntax becomes a chip. */
+function $insertPlainText(selection: RangeSelection, text: string) {
+  const nodes = $plainTextNodes(text, false);
+  if (nodes.some((node) => $isLinkNode(node))) selection.insertNodes(nodes);
+  else selection.insertRawText(text);
 }
 
 function inlineText(node: LexicalNode): string {
@@ -74,6 +92,56 @@ function inlineText(node: LexicalNode): string {
   if ($isElementNode(node)) return node.getChildren().map(inlineText).join("");
   return node.getTextContent();
 }
+
+/** The selected text, with the stored syntax of each chip or image it touches. */
+function $selectedPlainText(selection: RangeSelection): string {
+  const [start, end] = selection.isBackward() ? [selection.focus, selection.anchor] : [selection.anchor, selection.focus];
+  const written = new Set<string>();
+  let text = "";
+  for (const node of selection.getNodes()) {
+    const parent = node.getParent();
+    const holder = $isLinkNode(node) ? node : $isLinkNode(parent) ? parent : null;
+    if (holder) {
+      if (!written.has(holder.getKey())) text += inlineText(holder);
+      written.add(holder.getKey());
+      continue;
+    }
+    if ($isTextNode(node)) {
+      const content = node.getTextContent();
+      const from = node.is(start.getNode()) ? start.offset : 0;
+      const to = node.is(end.getNode()) ? end.offset : content.length;
+      text += content.slice(from, to);
+    } else if (!$isElementNode(node)) {
+      text += inlineText(node);
+    }
+  }
+  return text;
+}
+
+/**
+ * The selection the person sees. A keyboard command can run before the
+ * editor has read a selection the person just made with Shift+arrow keys, so
+ * the browser's selection is read again first.
+ */
+function $visibleSelection(editor: LexicalEditor): RangeSelection | null {
+  const fromDom = $createRangeSelectionFromDom(getDOMSelection(window), editor);
+  if (fromDom) $setSelection(fromDom);
+  const selection = $getSelection();
+  return $isRangeSelection(selection) ? selection : null;
+}
+
+function copySelection(editor: LexicalEditor, event: ClipboardEvent | KeyboardEvent | null, cut: boolean): boolean {
+  if (!(event instanceof ClipboardEvent) || !event.clipboardData) return false;
+  const selection = $visibleSelection(editor);
+  if (!selection || selection.isCollapsed()) return false;
+  event.clipboardData.setData("text/plain", $selectedPlainText(selection));
+  event.preventDefault();
+  if (cut) selection.removeText();
+  return true;
+}
+
+/** Markdown markers that Ctrl+B and Ctrl+I type around the selection. */
+const FORMAT_MARKERS: Partial<Record<string, string>> = { bold: "**", italic: "*" };
 
 /** The editor content as text: lines of each paragraph, paragraphs joined by one newline. */
 export function $readPlainText(): string {
@@ -101,8 +169,36 @@ export const plainTextEditorPlugin = realmPlugin<PlainTextEditorParams>({
       (editor) => {
         params?.onEditor(editor);
         const unregister = mergeRegister(
-          // Formatting has no plain-text form: Ctrl+B and Ctrl+I do nothing.
-          editor.registerCommand(FORMAT_TEXT_COMMAND, () => true, COMMAND_PRIORITY_CRITICAL),
+          // Formatting has no plain-text form: Ctrl+B and Ctrl+I type the Markdown
+          // markers around the selection (or a pair with the caret inside); the
+          // other formats do nothing.
+          editor.registerCommand(FORMAT_TEXT_COMMAND, (format) => {
+            const marker = FORMAT_MARKERS[format];
+            const selection = $visibleSelection(editor);
+            if (!marker || !selection) return true;
+            if (selection.isCollapsed()) {
+              selection.insertText(marker + marker);
+              const caret = selection.anchor;
+              if (caret.type === "text") caret.getNode().select(caret.offset - marker.length, caret.offset - marker.length);
+              return true;
+            }
+            $insertPlainText(selection, marker + $selectedPlainText(selection) + marker);
+            return true;
+          }, COMMAND_PRIORITY_CRITICAL),
+          // Paste inserts the plain-text flavour as it is (line endings made
+          // `\n`); internal mention syntax becomes a chip. Files go elsewhere.
+          editor.registerCommand(PASTE_COMMAND, (event) => {
+            const data = event instanceof ClipboardEvent ? event.clipboardData : null;
+            if (!data || Array.from(data.types).includes("Files")) return false;
+            const selection = $visibleSelection(editor);
+            if (!selection) return false;
+            $insertPlainText(selection, data.getData("text/plain").replace(/\r\n?/g, "\n"));
+            event.preventDefault();
+            return true;
+          }, COMMAND_PRIORITY_CRITICAL),
+          // Copy and cut carry the chips' stored syntax, so a moved chip stays a chip.
+          editor.registerCommand(COPY_COMMAND, (event) => copySelection(editor, event, false), COMMAND_PRIORITY_CRITICAL),
+          editor.registerCommand(CUT_COMMAND, (event) => copySelection(editor, event, true), COMMAND_PRIORITY_CRITICAL),
           // A new line is a line break, as in the stored text, not a paragraph.
           editor.registerCommand(INSERT_PARAGRAPH_COMMAND, () => {
             const selection = $getSelection();

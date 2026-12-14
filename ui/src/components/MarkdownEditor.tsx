@@ -1116,7 +1116,6 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       return [
         linkPlugin({ validateUrl: isSafeMarkdownLinkUrl, disableAutoLink: true }),
         mentionDeletionPlugin(),
-        pasteNormalizationPlugin({ plainText: true }),
         plainTextEditorPlugin({
           onEditor: (editor) => {
             lexicalEditorRef.current = editor;

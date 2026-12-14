@@ -25,9 +25,8 @@ function isPastedLinkTarget(text: string): boolean {
  * markdown content before the editor processes it. Fixes issues with
  * extra leading spaces when pasting from terminals or consoles.
  */
-export const pasteNormalizationPlugin = realmPlugin<{ plainText?: boolean }>({
-  init(realm, params) {
-    const plainText = params?.plainText === true;
+export const pasteNormalizationPlugin = realmPlugin({
+  init(realm) {
     realm.pub(createRootEditorSubscription$, [
       (editor) => {
         let skipNext = false;
@@ -48,17 +47,6 @@ export const pasteNormalizationPlugin = realmPlugin<{ plainText?: boolean }>({
             if (!text) return false;
 
             const html = clipboardData.getData("text/html");
-
-            // A plain-text field takes the plain-text flavour as it is: no
-            // Markdown or HTML import, only line endings made `\n`.
-            if (plainText) {
-              const selection = $getSelection();
-              if (!$isRangeSelection(selection)) return false;
-              $addUpdateTag(PASTE_TAG);
-              selection.insertRawText(text.replace(/\r\n?/g, "\n"));
-              event.preventDefault();
-              return true;
-            }
 
             // Markdown-looking pastes are handled by MarkdownEditor.tsx via
             // insertMarkdown(), so the plugin only owns the plain-text fallback.
