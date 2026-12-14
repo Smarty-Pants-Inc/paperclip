@@ -8,6 +8,8 @@
  * versioned task-keyed record; legacy text drafts remain plain strings.
  */
 
+import { BROWSER_DATA_OWNER_KEY, heldRecoveryOwner } from "./account-browser-data";
+
 /** Debounce before a keystroke lands in browser storage. */
 export const DRAFT_DEBOUNCE_MS = 800;
 
@@ -15,6 +17,25 @@ export const DRAFT_DEBOUNCE_MS = 800;
 // submission fence across tabs prevents intentional concurrent conversation turns.
 function draftStorage(draftKey: string): Storage {
   return draftKey.startsWith("paperclip:agent-chat-draft:") ? sessionStorage : localStorage;
+}
+
+/**
+ * Another account's record that storage refused to park stays at its shared
+ * key (`account-browser-data.ts`). Only its owner may read it; nobody else may
+ * write over it (`mayWriteDraft` still sees the raw send fence).
+ */
+function heldElsewhere(storage: Storage, key: string, owner = heldRecoveryOwner(storage, key)): boolean {
+  try {
+    const current = storage.getItem(BROWSER_DATA_OWNER_KEY);
+    return owner !== null && current !== null && owner !== current;
+  } catch { return false; }
+}
+
+function draftHeldElsewhere(draftKey: string): boolean {
+  const storage = draftStorage(draftKey);
+  if (heldElsewhere(storage, draftKey) || heldElsewhere(storage, `${draftKey}:submission:v1`)) return true;
+  const owner = readDraftSubmission(draftKey)?.requestOwner;
+  return owner !== undefined && owner !== "detached" && heldElsewhere(storage, draftKey, owner);
 }
 
 // A restored message (a Pi Stop hands back what the agent hadn't taken) must outlive a tab-scoped chat draft.
@@ -52,6 +73,7 @@ function mergeStoppedOrder(existing: readonly string[], received: readonly strin
 }
 
 function readStoppedBody(draftKey: string, id: string): string | undefined {
+  if (heldElsewhere(localStorage, stoppedKey(draftKey, id))) return undefined;
   const row = JSON.parse(localStorage.getItem(stoppedKey(draftKey, id)) ?? "null");
   return row?.id === id && typeof row.body === "string" ? row.body : undefined;
 }
@@ -137,10 +159,11 @@ export function loadDraft(draftKey: string): string {
 
 /** Distinguish an empty stored draft from unavailable browser storage. */
 export function loadDraftIfAvailable(draftKey: string): string | null {
+  if (draftHeldElsewhere(draftKey)) return "";
   let body: string | null = null;
   try { body = draftStorage(draftKey).getItem(draftKey); } catch { /* Try durable recovery independently. */ }
   if (body === null) {
-    try { body = localStorage.getItem(restoredKey(draftKey)) ?? ""; } catch { /* Do not mask a usable session draft. */ }
+    try { body = heldElsewhere(localStorage, restoredKey(draftKey)) ? "" : localStorage.getItem(restoredKey(draftKey)) ?? ""; } catch { /* Do not mask a usable session draft. */ }
   }
   const pending = loadDraftSubmission(draftKey);
   let included: string[] = [];
@@ -217,7 +240,7 @@ function syncDraftRecoveryMarker(draftKey: string) {
 }
 
 function mayWriteDraft(draftKey: string, attemptId?: string) {
-  const pending = loadDraftSubmission(draftKey);
+  const pending = readDraftSubmission(draftKey);
   return !pending || pending.attemptId === attemptId;
 }
 
@@ -337,6 +360,13 @@ export function isComposerSendRequest(value: unknown): value is ComposerSendRequ
 /** Retained client request ID. It is not delivery proof until a matching
  * server receipt is observed; use the same ID for submission and reconciliation. */
 export function loadDraftSubmission(
+  draftKey: string,
+  keepEmptyStopped = false,
+): ComposerDraftSubmission | null {
+  return draftHeldElsewhere(draftKey) ? null : readDraftSubmission(draftKey, keepEmptyStopped);
+}
+
+function readDraftSubmission(
   draftKey: string,
   keepEmptyStopped = false,
 ): ComposerDraftSubmission | null {
@@ -484,6 +514,7 @@ export function loadDraftAttachments(
   draftKey: string,
 ): ComposerDraftAttachment[] {
   try {
+    if (draftHeldElsewhere(draftKey)) return [];
     const raw = draftStorage(draftKey).getItem(`${draftKey}:attachments:v1`);
     if (!raw || raw.length > 32_768) return [];
     const value: unknown = JSON.parse(raw);
