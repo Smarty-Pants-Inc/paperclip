@@ -1,5 +1,5 @@
 -- paperclip:migration-compat online_compatible: Nullable columns and a wider NOT VALID check retain every existing write. Import only outstanding Stop receipts by unique interaction identity.
-ALTER TABLE "issue_question_response_deliveries" DROP CONSTRAINT "issue_question_response_deliveries_status_check";--> statement-breakpoint
+ALTER TABLE "issue_question_response_deliveries" DROP CONSTRAINT IF EXISTS "issue_question_response_deliveries_status_check";--> statement-breakpoint
 ALTER TABLE "issue_question_response_deliveries" ADD COLUMN "answering_user_id" text;--> statement-breakpoint
 ALTER TABLE "issue_question_response_deliveries" ADD COLUMN "authorizing_receipt_id" uuid;--> statement-breakpoint
 ALTER TABLE "issue_question_response_deliveries" ADD COLUMN "held_at" timestamp with time zone;--> statement-breakpoint
