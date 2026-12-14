@@ -13950,6 +13950,8 @@ export function issueService(db: Db) {
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
+        /** "plain" for a person's literal text from the plain chat composer; ignored for agent comments. */
+        bodyFormat?: "plain" | null;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
@@ -14346,6 +14348,7 @@ export function issueService(db: Db) {
           authorType,
           createdByRunId,
           body: redactedBody,
+          bodyFormat: options?.bodyFormat === "plain" && !actor.agentId ? "plain" : null,
           clientRequestId: options?.clientRequestId ?? null,
           presentation,
           metadata,

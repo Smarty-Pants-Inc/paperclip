@@ -1195,6 +1195,8 @@ export interface IssueComment {
   derivedCreatedByRunId?: string | null;
   derivedAuthorSource?: IssueCommentDerivedAuthorSource | null;
   body: string;
+  /** "plain": the body is the person's literal text from the plain chat composer, shown exactly. Absent or null: Markdown. */
+  bodyFormat?: "plain" | null;
   presentation: IssueCommentPresentation | null;
   metadata: IssueCommentMetadata | null;
   deletedAt?: Date | null;

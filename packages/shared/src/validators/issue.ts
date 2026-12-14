@@ -1345,6 +1345,11 @@ export const addIssueCommentSchema = z.object({
    * `\n` in a single-line body into a line break (`printf '%s\n' x`, `C:\new`).
    */
   literalBody: z.literal(true).optional(),
+  /**
+   * "plain": the body is a person's text from the plain chat composer, shown
+   * exactly as typed. Absent: Markdown. Agent comments are always Markdown.
+   */
+  bodyFormat: z.literal("plain").optional(),
 });
 
 export type AddIssueComment = z.infer<typeof addIssueCommentSchema>;

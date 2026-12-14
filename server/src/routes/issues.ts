@@ -15648,7 +15648,11 @@ export function issueRoutes(
       }
       next();
     },
-    (req, res, next) => (req.body?.literalComment === true ? validateIssueMutationBody(updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() })) : validateIssueMutationBody(updateIssueRouteSchema))(req, res, next),
+    (req, res, next) => {
+      // Validation drops this flag: the comment is a person's text from the plain chat composer.
+      res.locals.plainComment = req.body?.commentBodyFormat === "plain";
+      return (req.body?.literalComment === true ? validateIssueMutationBody(updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() })) : validateIssueMutationBody(updateIssueRouteSchema))(req, res, next);
+    },
     async (req, res) => {
       // Snapshot-guarded writes are policy-only. Do not admit task-control
       // actions that can stop execution before the service takes its row lock.
@@ -17197,6 +17201,7 @@ export function issueRoutes(
                   onBehalfOfUserId: authenticatedActorResponsibleUserId(req),
                 },
                 {
+                  ...(actor.actorType === "user" && res.locals.plainComment === true ? { bodyFormat: "plain" as const } : {}),
                   attachmentIds: commentAttachmentIds,
                   ...(validatedPatchCommentKvLabels !== undefined
                     ? { kvLabels: validatedPatchCommentKvLabels }
@@ -17856,6 +17861,7 @@ export function issueRoutes(
             onBehalfOfUserId: authenticatedActorResponsibleUserId(req),
           },
           {
+            ...(actor.actorType === "user" && res.locals.plainComment === true ? { bodyFormat: "plain" as const } : {}),
             authorizationReason: issueMutationAuthorizationReason,
             ...(validatedPatchCommentKvLabels !== undefined
               ? { kvLabels: validatedPatchCommentKvLabels }
@@ -21200,6 +21206,7 @@ export function issueRoutes(
           } : undefined;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            ...(req.body.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
             ...(chatDeliveryIntent ? { chatDeliveryIntent } : {}),
             ...(validatedCommentKvLabels !== undefined ? { kvLabels: validatedCommentKvLabels } : {}),
             ...(validatedCommentSchemaBlocks.length > 0 || req.body.schemaBlocks !== undefined
@@ -21676,6 +21683,8 @@ export function issueRoutes(
           authorType:
             req.body.authorType ??
             (actor.actorType === "agent" ? "agent" : "user"),
+          // A person's text from the plain chat composer is shown exactly, as sent.
+          bodyFormat: actor.actorType === "user" && req.body.bodyFormat === "plain" ? "plain" as const : null,
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
           attachmentIds: req.body.attachmentIds,
@@ -21802,6 +21811,8 @@ export function issueRoutes(
           authorType:
             req.body.authorType ??
             (actor.actorType === "agent" ? "agent" : "user"),
+          // A person's text from the plain chat composer is shown exactly, as sent.
+          bodyFormat: actor.actorType === "user" && req.body.bodyFormat === "plain" ? "plain" as const : null,
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
           attachmentIds: req.body.attachmentIds,

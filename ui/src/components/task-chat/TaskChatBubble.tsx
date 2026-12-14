@@ -21,6 +21,7 @@ import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { PlainMessageBody } from "@/components/PlainMessageBody";
 import { chatReplayContent } from "@/lib/analytics/privacy";
 import {
   ImageGalleryModal,
@@ -199,11 +200,17 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
           : "w-full bg-transparent px-1 text-foreground",
       )}
     >
-      <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
-        softBreaks linkIssueReferences onImageClick={onImageClick}
-        replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
-        {text}
-      </MarkdownBody>
+      {item.bodyFormat === "plain" ? (
+        <PlainMessageBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined} onImageClick={onImageClick}>
+          {text}
+        </PlainMessageBody>
+      ) : (
+        <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
+          softBreaks linkIssueReferences onImageClick={onImageClick}
+          replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
+          {text}
+        </MarkdownBody>
+      )}
       {children}
     </div>
   );
@@ -305,8 +312,10 @@ function TaskChatBubbleContent({
   );
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
-  const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } =
-    extractAttachmentRefs(item.text);
+  // A plain message shows its text as typed: a link line stays in the body.
+  const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } = item.bodyFormat === "plain"
+    ? { refs: [], text: item.text }
+    : extractAttachmentRefs(item.text);
   const embeddedImageRefs = extractImageRefs(bodyWithoutAttachmentLinks);
   const bodyText = stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);

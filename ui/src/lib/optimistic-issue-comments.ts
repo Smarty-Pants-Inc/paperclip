@@ -55,6 +55,7 @@ export function createOptimisticIssueComment(params: {
   companyId: string;
   issueId: string;
   body: string;
+  bodyFormat?: "plain";
   authorUserId: string | null;
   clientStatus?: OptimisticIssueComment["clientStatus"];
   queueTargetRunId?: string | null;
@@ -70,6 +71,7 @@ export function createOptimisticIssueComment(params: {
     authorAgentId: null,
     authorUserId: params.authorUserId,
     body: params.body,
+    ...(params.bodyFormat ? { bodyFormat: params.bodyFormat } : {}),
     presentation: null,
     metadata: null,
     clientStatus: params.clientStatus ?? "pending",
