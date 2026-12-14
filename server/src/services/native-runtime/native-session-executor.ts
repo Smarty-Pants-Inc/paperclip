@@ -902,7 +902,23 @@ type WarmNativeSession = {
   afterIdleClose?: () => void;
   idleTimer: ReturnType<typeof setTimeout> | null;
   lastActivityAt: string;
+  /** Change-time invalidation (configuration, model, skill, secret or instruction change):
+   * the next message to this conversation takes the full start path, never the live branch. */
+  stale?: string;
+  /** The configuration stamp read at the admission of the run that last held this entry
+   * (warm-configuration-stamp.ts). The live branch requires an exact match at its own admission. */
+  configurationStamp?: string;
+  /** The environment lease row and sandbox directory of the run that last held this entry (live lease reuse). */
+  leaseId?: string;
+  remoteCwd?: string;
 };
+
+/** The live-branch fields a run's registration writes on its warm entry. Never clears `stale`. */
+function liveWarmEntryFields(target: AdapterExecutionTarget | null | undefined, configurationStamp: string | undefined):
+  Pick<WarmNativeSession, "configurationStamp" | "leaseId" | "remoteCwd"> {
+  const remote = target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask ? target : null;
+  return { configurationStamp, leaseId: remote?.leaseId ?? undefined, remoteCwd: remote?.remoteCwd };
+}
 
 const WARM_CLOSE_FAILURE_DETAIL_MAX = 2_000;
 const WARM_NATIVE_SESSION_CLOSE_CONCURRENCY = 4;
@@ -1172,6 +1188,42 @@ async function detachReleasedWarmNativeSession(entry: WarmNativeSession) {
 }
 
 const warmNativeSessions = new Map<string, WarmNativeSession>();
+
+/** Change-time invalidation: later messages to the matching conversations take the full start path.
+ * Holds even when no run is running; an entry stays stale until it is closed or replaced. */
+export function markWarmNativeSessionsStale(scope: { companyId: string; agentId?: string; issueId?: string }, reason: string): number {
+  let marked = 0;
+  for (const entry of warmNativeSessions.values()) {
+    if (entry.companyId !== scope.companyId || (scope.agentId !== undefined && entry.agentId !== scope.agentId)
+      || (scope.issueId !== undefined && entry.issueId !== scope.issueId)) continue;
+    entry.stale ??= reason;
+    marked += 1;
+  }
+  return marked;
+}
+
+/** The conversation's open session when this process holds it idle, current and unclaimed, and its
+ * configuration stamp equals the one read at this message's admission; otherwise null.
+ * Only a hint for the live branch: the executor's own warm-entry claim remains the authority. */
+export type LiveWarmNativeSession = { sessionId: string; priorRunId: string; environmentId: string | null;
+  leaseId: string | null; providerLeaseId: string | null; remoteCwd: string | null };
+export function liveWarmNativeSession(scope: { companyId: string; agentId: string; issueId: string }, configurationStamp: string):
+  LiveWarmNativeSession | null {
+  let live: LiveWarmNativeSession | null = null;
+  for (const [sessionId, entry] of warmNativeSessions) {
+    if (entry.companyId !== scope.companyId || entry.agentId !== scope.agentId || entry.issueId !== scope.issueId) continue;
+    // More than one owner for one conversation is ambiguous: take the full path.
+    if (live) return null;
+    if (entry.configurationStamp === undefined || entry.configurationStamp !== configurationStamp) return null;
+    if (entry.busy || entry.released || entry.stale !== undefined || entry.controllerDetachedForRestart
+      || entry.closeOnReleaseReason !== undefined || entry.retirementUnproven || entry.forbidUnsettledStop
+      || entry.preparingRunId !== undefined || entry.idleTimer === null || entry.checkpointInFlight !== undefined
+      || closingWarmNativeSessions.has(sessionId) || executingRunnerdSessionScopes.has(sessionId)) return null;
+    live = { sessionId, priorRunId: entry.runId, environmentId: entry.environmentId, leaseId: entry.leaseId ?? null,
+      providerLeaseId: entry.providerLeaseId ?? null, remoteCwd: entry.remoteCwd ?? null };
+  }
+  return live;
+}
 // Launch/recovery identifies the OS process; session publication binds that receipt to the
 // authenticated Runner. A controller restart or replacement session never inherits a hint.
 const preparationProcesses = new WeakMap<AdapterExecutionTarget, { check: string; generation: string }>();
@@ -12042,6 +12094,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   runnerInstanceId: string;
   /** Trusted task identity from the heartbeat orchestration. */
   conversationMode?: boolean;
+  /** The configuration stamp read at this run's admission (warm-configuration-stamp.ts); recorded on
+   * the warm entry so a later message's live branch can require an exact match. */
+  configurationStamp?: string;
   /** Configured total turn bound; zero/unset is unlimited. */
   turnTimeoutMs?: number;
   leaseOwner?: string;
@@ -15035,6 +15090,7 @@ async function executePaperclipNativeSessionAttempt(
                     lastActivityAt: new Date().toISOString(),
                   });
                 const owner = warmNativeSessions.get(warmSessionId);
+                if (owner) Object.assign(owner, liveWarmEntryFields(input.runnerExecutionTarget, input.configurationStamp));
                 if (owner && input.instructionWorkingCopy?.runId && input.instructionWorkingCopy.checkpointWarm) owner.instructionCopy = {
                   runId: input.instructionWorkingCopy.runId, root: input.instructionWorkingCopy.root, targetIdentity: instructionTargetIdentity(input.runnerExecutionTarget),
                   collectStopped: input.instructionWorkingCopy.collectStopped,
