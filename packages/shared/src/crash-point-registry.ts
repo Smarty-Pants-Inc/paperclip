@@ -148,6 +148,27 @@ export const CRASH_POINTS = {
     kinds: ["execution_workspace_runtime_lease", "workspace_runtime_service"],
     invariants: ["I2"],
   },
+  "review_return.worker.after_wake_id_before_admission": {
+    description: "A review return's attempt and its pre-assigned wake id are saved on the ledger row; heartbeat admission has not run. Recovery must admit the return once, under a fresh attempt, and never leave a skipped receipt holding the id.",
+    environments: ["local", "daytona"],
+    kinds: [],
+    invariants: ["I2", "I7"],
+    prerequisite: "the review-return switches on, a published complete failure on a pull request registered by a native writer's own run",
+  },
+  "review_return.seal.after_receipt_before_turn_start": {
+    description: "The return run's seal committed its receipt and the turn reservation; the provider turn has not started. Recovery must repeat the same sealed block once, and the row becomes delivered only after an accepted turn.",
+    environments: ["local", "daytona"],
+    kinds: ["native_executor_claim"],
+    invariants: ["I2", "I7"],
+    prerequisite: "as for review_return.worker.after_wake_id_before_admission, with a writer model that accepts turns",
+  },
+  "review_return.worker.after_accepted_before_settle": {
+    description: "The return run's provider accepted the sealed turn; the ledger row still says sealed. Recovery must settle it delivered exactly once, without a second run.",
+    environments: ["local", "daytona"],
+    kinds: [],
+    invariants: ["I4", "I7"],
+    prerequisite: "as for review_return.seal.after_receipt_before_turn_start",
+  },
   "wake.claim.after_run_running_before_wakeup_claimed": {
     description: "The claimed run is running; its wake request still says queued. The wake must be delivered exactly once.",
     environments: ["local", "daytona"],

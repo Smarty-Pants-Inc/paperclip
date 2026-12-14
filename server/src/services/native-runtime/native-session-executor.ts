@@ -14841,7 +14841,10 @@ async function executePaperclipNativeSessionAttempt(
               if (!("id" in admitted)) throw new NativeCancellationPendingRecoveryError();
               // A review return's first turn takes no queued comments; a later
               // message gets its own run.
-              if (admitted.reviewReturnText !== null) return admitted.reviewReturnText;
+              if (admitted.reviewReturnText !== null) {
+                crashPoint("review_return.seal.after_receipt_before_turn_start");
+                return admitted.reviewReturnText;
+              }
               if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
                 if (admitted.parkedOpening) throw new ParkedOpeningNotSealedError(input.execution.binding.runId, error);

@@ -5,6 +5,9 @@
 // api.github.com (the shared fixture). A1 also needs a native writer with a real model through an
 // existing OpenAI-compatible gateway (HARNESS_GATEWAY_*); without one it is skipped, not faked.
 import { createHash } from "node:crypto";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import {
   renderPaperclipReviewReturn, type PaperclipReviewReturnFinding,
 } from "../../../packages/adapter-utils/src/server-utils.ts";
@@ -15,6 +18,12 @@ import {
 } from "./harness.ts";
 
 const END = (row: any) => row?.result?.final === true;
+
+// The product's own crash points, armed at run time through a control file (fail mode: the armed hit
+// throws once, as its step failing would). Set before the stack boots; disarmed while the file is absent.
+const crashControl = path.join(mkdtempSync(path.join(tmpdir(), "grr-crash-")), "control");
+process.env.PAPERCLIP_CRASH_POINT_CONTROL = crashControl;
+const armFailure = (point: string) => writeFileSync(crashControl, `${Date.now()} ${point}:1 fail pid=${process.pid}\n`);
 
 /** A native writer without a model: enough for every case that must end before any turn. */
 async function nativeWriterWithoutModel(stack: Stack) {
@@ -113,6 +122,24 @@ test("A8: a busy writer parks the return with zero GitHub reads, then gets exact
   // The writer-side rows carry ids and digests only.
   expect(JSON.stringify(run.context_snapshot)).not.toContain("GRR-FINDING-");
   expect(JSON.stringify(receipts)).not.toContain("GRR-FINDING-");
+});
+
+test("A4: a failure after the attempt's wake id is saved, before admission: one admitted receipt, the id never burned", async () => {
+  const stack = await stackOnce();
+  armFailure("review_return.worker.after_wake_id_before_admission");
+  const c = await nativeCase(stack, { assess: (head) => assessment(head, { score: 1, findings: [finding("a4-div")] }) });
+  const row = await until("admitted after the failed attempt", async () => {
+    const r = (await returnRows(stack, c.reviewId))[0];
+    return (["admitted", "sealed"].includes(r?.result?.state) || END(r)) && Number(r?.result?.attempt) >= 2 ? r : null;
+  }, 240_000);
+  const receipts = await stack.db`select idempotency_key, status, run_id from agent_wakeup_requests
+    where company_id=${stack.companyId} and idempotency_key like ${`github-review-return:${row.id}:%`} order by created_at`;
+  // The failed attempt inserted nothing; the next attempt is the one admitted receipt, with its run.
+  expect(receipts.filter((r: any) => r.idempotency_key.endsWith(":1"))).toHaveLength(0);
+  expect(receipts.filter((r: any) => r.status === "skipped")).toHaveLength(0);
+  const admitted = receipts.filter((r: any) => r.run_id);
+  expect(admitted.length).toBeGreaterThanOrEqual(1);
+  expect(admitted[0].idempotency_key).toBe(`github-review-return:${row.id}:2`);
 });
 
 for (const status of ["in_progress", "in_review"] as const) {

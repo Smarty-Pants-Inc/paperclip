@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatActions, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { crashPoint } from "@paperclipai/shared/crash-points";
 import { logger } from "../../../middleware/logger.js";
 import { githubReviewReturnRead, type GitHubReviewReturnReadResult } from "../../chat-github-client.js";
 import { issueExecutionReadiness } from "../../heartbeat/issue-execution-readiness.js";
@@ -59,6 +60,7 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
         sql`${heartbeatRunEvents.createdAt} >= ${result.sealedAt}::timestamptz - interval '1 second'`,
       )).orderBy(asc(heartbeatRunEvents.createdAt)).limit(1);
       if (accepted) {
+        crashPoint("review_return.worker.after_accepted_before_settle");
         const state = result.noticeOnly === true || (result.included ?? 0) === 0 ? "notice_only"
           : (result.included ?? 0) < (result.total ?? 0) ? "delivered_partial" : "delivered_full";
         await settleReviewReturn(db, row, { state, acceptedAt: new Date(accepted.createdAt).toISOString(),
@@ -201,6 +203,7 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
     const wakeId = randomUUID();
     const requestedAt = new Date();
     await settleReviewReturn(db, row, { state: row.result!.state, attempt, wakeId, runId: null, requests, owner, issueStatusVersion });
+    crashPoint("review_return.worker.after_wake_id_before_admission");
     try {
       await options.heartbeat.wakeup(owner.agentId, {
         source: "automation",
