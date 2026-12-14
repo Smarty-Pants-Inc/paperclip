@@ -1,0 +1,148 @@
+// A1, A2 and A8: the return's delivery into the registered writer's own run.
+//
+// Black box: the reviewer's governed submit_review on the real tool gateway, the real publication
+// worker, the return ledger, heartbeat admission, the claim and the native seal. Simulated: only
+// api.github.com (the shared fixture). A1 also needs a native writer with a real model through an
+// existing OpenAI-compatible gateway (HARNESS_GATEWAY_*); without one it is skipped, not faked.
+import { createHash } from "node:crypto";
+import {
+  renderPaperclipReviewReturn, type PaperclipReviewReturnFinding,
+} from "../../../packages/adapter-utils/src/server-utils.ts";
+import {
+  assessment, bootStack, expect, finding, fixture, githubLog, holdReadOnlyReads, heldReads, isReadOnlyRequest,
+  releaseReads, returnRows, reviewCase, runnerWriterConfigured, setReturn, test, until, useRunnerWriter, writerActivity,
+  type Stack,
+} from "./harness.ts";
+
+const END = (row: any) => row?.result?.final === true;
+
+/** A native writer without a model: enough for every case that must end before any turn. */
+async function nativeWriterWithoutModel(stack: Stack) {
+  await stack.db`update agents set adapter_type='paperclip_runner',
+    adapter_config=${stack.db.json({ provider: "pi_rpc", model: "openai/none" })},
+    runtime_config=${stack.db.json({ heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } })}
+    where id=${stack.writer}`;
+}
+
+type SharedHarness = {
+  fx: { setPull(o: Record<string, unknown>): unknown; prUrl(n: number): string };
+  seedWriterTask(s: unknown, o: Record<string, unknown>): Promise<{ tw: string }>;
+  holdWriterRun(s: unknown, o: Record<string, unknown>): Promise<{ runId: string; release(): Promise<void> }>;
+  submitFailingReview(s: unknown, o: Record<string, unknown>): Promise<{ reviewId: string; tr: string }>;
+};
+let nextNativePr = 500;
+/**
+ * One reviewed PR whose registered writer is a native agent. The writer becomes native only after the
+ * registration run the shared seed makes has settled, so no recovery of that seeded run starts on a host
+ * without a working Runner; the review is then submitted on the real tool gateway as in every case.
+ */
+async function nativeCase(stack: Stack, o: { assess: (head: string) => ReturnType<typeof assessment>; busyWriter?: boolean; status?: string; writer?: "no_model" | "model" }) {
+  const lib = (await import("./fixtures/harness.mjs")) as unknown as SharedHarness;
+  const pr = nextNativePr++;
+  const head = createHash("sha1").update(`grr-native-head-${pr}`).digest("hex");
+  lib.fx.setPull({ number: pr, headSha: head, state: "open", title: `Fixture change ${pr}` });
+  const { tw } = await lib.seedWriterTask(stack.shared, { companyId: stack.companyId, writer: stack.writer, pr, identifier: `GRN-${pr}`, status: o.status ?? "in_review" });
+  await until("registration settled", async () => (await stack.db`select id from heartbeat_runs where company_id=${stack.companyId}
+    and status in ('queued','running')`).length === 0);
+  const busy = o.busyWriter ? await lib.holdWriterRun(stack.shared, { companyId: stack.companyId, writer: stack.writer, tw }) : null;
+  if (busy) stack.heldRuns.add(busy.runId);
+  if (o.writer === "model") await useRunnerWriter(stack); else await nativeWriterWithoutModel(stack);
+  const baseline = new Date();
+  const requestMark = (await githubLog(0)).at(-1)?.seq ?? 0;
+  const published = await lib.submitFailingReview(stack.shared, {
+    companyId: stack.companyId, endpointId: stack.endpointId, publicId: stack.publicId, webhookSecret: stack.webhookSecret,
+    planDir: stack.planDir, pr, plan: o.assess(head), timeoutMs: 240_000,
+  });
+  // Precondition: at publication the writer task is an open, eligible owner (never a pass on a done task).
+  const [task] = await stack.db`select status, assignee_agent_id from issues where id=${tw}`;
+  if (!["todo", "in_progress", "in_review"].includes(task.status) || task.assignee_agent_id !== stack.writer)
+    throw new Error(`precondition failed: writer task is ${task.status} at publication`);
+  return { pr, head, tw, busy, baseline, requestMark, tr: published.tr, reviewId: published.reviewId, assessment: o.assess(head) };
+}
+
+test.describe.configure({ mode: "serial" });
+
+// One company, endpoint, reviewer and writer for the whole file; each case uses its own pull request.
+let booted: Promise<Stack> | undefined;
+const stackOnce = () => (booted ??= (async () => { const stack = await bootStack("p5"); await setReturn(stack, true); return stack; })());
+
+test("A2: the head moves before the pull read: stale_head, no run, no turn", async () => {
+  const stack = await stackOnce();
+  const hold = await holdReadOnlyReads("/pulls/[0-9]+$");
+  const c = await nativeCase(stack, { assess: (head) => assessment(head, { score: 1, findings: [finding("a2-div")] }) });
+  await until("pull read held", async () => (await heldReads(hold)) > 0).catch(async (error) => {
+    console.log("[a2-debug] rows", JSON.stringify(await returnRows(stack, c.reviewId)));
+    console.log("[a2-debug] runs", JSON.stringify(await stack.db`select id, status, error_code, invocation_source, context_snapshot->>'wakeReason' as reason, created_at from heartbeat_runs where company_id=${stack.companyId} order by created_at`));
+    console.log("[a2-debug] wakes", JSON.stringify(await stack.db`select id, reason, status, payload->>'issueId' as issue from agent_wakeup_requests where company_id=${stack.companyId} order by created_at`));
+    console.log("[a2-debug] tw", c.tw, "tr", c.tr);
+    throw error;
+  });
+  await fixture("/pr", { number: c.pr, headSha: createHash("sha1").update(`moved-${c.pr}`).digest("hex"), state: "open" });
+  await releaseReads(hold);
+  const row = await until("ended", async () => { const r = (await returnRows(stack, c.reviewId))[0]; return END(r) && r; });
+  expect(row.payload.disposition).toBe("deliver");
+  expect(["stale_head"]).toContain(row.result.state);
+  const activity = await writerActivity(stack, c);
+  expect(activity.runs).toHaveLength(0);
+  expect(JSON.stringify(row)).not.toContain("GRR-FINDING-");
+});
+
+test("A8: a busy writer parks the return with zero GitHub reads, then gets exactly one return run", async () => {
+  const stack = await stackOnce();
+  const c = await nativeCase(stack, { busyWriter: true, assess: (head) => assessment(head, { score: 1, findings: [finding("a8-div")] }) });
+  const parked = await until("parked", async () => {
+    const r = (await returnRows(stack, c.reviewId))[0];
+    return r?.result?.state === "parked" && r;
+  });
+  expect(parked.result.reason).toMatch(/issue_run_active|execution_owner_settling|predecessor_cleanup_pending|issue_execution_active/);
+  // While the writer is busy: no read-only mint and no read-only GET for this return.
+  expect((await githubLog(c.requestMark)).filter(isReadOnlyRequest)).toHaveLength(0);
+  await c.busy!.release();
+  const admitted = await until("admitted after release", async () => {
+    const r = (await returnRows(stack, c.reviewId))[0];
+    return ["admitted", "sealed"].includes(r?.result?.state) || END(r) ? r : null;
+  }, 180_000);
+  expect(admitted.result.state === "admitted" || admitted.result.state === "sealed" || END(admitted)).toBe(true);
+  // Exactly one admitted receipt for the first attempt, carrying its own run.
+  const receipts = await stack.db`select id, run_id, status from agent_wakeup_requests where company_id=${stack.companyId}
+    and idempotency_key = ${`github-review-return:${admitted.id}:1`}`;
+  expect(receipts).toHaveLength(1);
+  expect(receipts[0].run_id).toBeTruthy();
+  const [run] = await stack.db`select context_snapshot from heartbeat_runs where id=${receipts[0].run_id}`;
+  expect(run.context_snapshot.reviewReturn.returnId).toBe(admitted.id);
+  // The writer-side rows carry ids and digests only.
+  expect(JSON.stringify(run.context_snapshot)).not.toContain("GRR-FINDING-");
+  expect(JSON.stringify(receipts)).not.toContain("GRR-FINDING-");
+});
+
+for (const status of ["in_progress", "in_review"] as const) {
+  test(`A1: a complete failure reaches an idle writer (${status}): one return run, sealed receipt, accepted turn, delivered_full`, async () => {
+    test.skip(!runnerWriterConfigured(), "needs a native writer with a real model (HARNESS_GATEWAY_*)");
+    const stack = await stackOnce();
+    await useRunnerWriter(stack);
+    const findings = [finding("a1-div"), finding("a1-info", { severity: "info", line: 3, body: "GRR-FINDING-a1-info: name the constant." })];
+    const c = await nativeCase(stack, { status, writer: "model", assess: (head) => assessment(head, { score: 1, findings }) });
+    const row = await until("delivered", async () => {
+      const r = (await returnRows(stack, c.reviewId))[0];
+      return END(r) && r;
+    }, 600_000);
+    expect(row.result.state).toBe("delivered_full");
+    const runs = await stack.db`select id, context_snapshot from heartbeat_runs where company_id=${stack.companyId}
+      and context_snapshot->'reviewReturn'->>'returnId' = ${row.id}`;
+    expect(runs).toHaveLength(1);
+    const receipt = runs[0].context_snapshot.reviewReturnReceipt;
+    expect(receipt).toMatchObject({ schema: "paperclip.first-turn-review-return.v1", runId: runs[0].id, returnId: row.id,
+      included: 2, total: 2, omittedKeys: [] });
+    // The harness's own render of the same assessment gives the same digest.
+    const ordered: PaperclipReviewReturnFinding[] = c.assessment.findings.map((f, i) => ({ ordinal: i + 1, severity: f.severity,
+      category: f.category, path: f.path, line: f.line, side: f.side, body: f.body }));
+    const text = renderPaperclipReviewReturn({ returnId: row.id, reviewId: c.reviewId, repository: row.payload.repository,
+      pullNumber: c.pr, headSha: c.head, assessmentDigest: row.payload.assessmentDigest, score: 1, total: 2 }, ordered, []);
+    expect(receipt.projectionDigest).toBe(`sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`);
+    const [accepted] = await stack.db`select created_at from heartbeat_run_events where run_id=${runs[0].id}
+      and event_type in ('turn.accepted','turn.started') order by created_at limit 1`;
+    expect(new Date(accepted.created_at).getTime()).toBeGreaterThanOrEqual(new Date(receipt.sealedAt).getTime() - 1000);
+    expect(JSON.stringify(row)).not.toContain("GRR-FINDING-");
+    expect(JSON.stringify(runs[0].context_snapshot)).not.toContain("GRR-FINDING-");
+  });
+}
