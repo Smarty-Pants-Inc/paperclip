@@ -272,6 +272,7 @@ function RunnerTurnContent({
   finalResponse,
   savedFinalIsStopMarker = false,
   nativeStopMarkerId,
+  ownedNativeFinalId,
   savedStopMarkerId,
   finalCommentAnchorId,
   savedResponses,
@@ -312,6 +313,8 @@ function RunnerTurnContent({
   savedFinalIsStopMarker?: boolean;
   /** The exact native and saved copies may also be present outside the final slot. */
   nativeStopMarkerId?: string;
+  /** The native answer that the saved final already contains; never drawn as prose. */
+  ownedNativeFinalId?: string;
   savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
@@ -423,16 +426,24 @@ function RunnerTurnContent({
   // replay an older final beside the saved bubble the thread kept visible.
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
   const savedIds = new Set(savedResponses?.map(reply => reply.id));
-  const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
-    item.kind !== "message" || (item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
-  ).map((item) =>
+  const timelineCandidates = turnItems.filter(item =>
+    item.kind !== "message" || (item.id !== nativeStopMarkerId && item.id !== ownedNativeFinalId &&
+      !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
+  );
+  // A turn can write several answers; each was visible live. An answer
+  // written before the turn's own answer is kept as prose instead of being
+  // skipped as the reply and drawn nowhere. The answer, any copy of it and
+  // anything after it stay final, as before.
+  const answerPosition = Math.max(
+    ownedNativeFinalId ? turnItems.findIndex(item => item.id === ownedNativeFinalId) : -1,
+    turnItems.findLastIndex(item => item.kind === "message" && item.channel === "final" && Boolean(item.text.trim())),
+  );
+  const timelineItems = paperclipRunnerTimelineItems(timelineCandidates.map((item) =>
     item.kind === "message" && item.id !== final?.id ? {
       ...item,
       interstitial: true,
-      // A turn can write several answers; each was visible live. Only the
-      // answer and its own copy stay final, so an earlier answer is kept as
-      // prose instead of being skipped as the reply and drawn nowhere.
-      ...(final && item.channel === "final" && item.text.trim() !== final.text.trim() ? { channel: "progress" as const } : {}),
+      ...(final && item.channel === "final" && turnItems.indexOf(item) < answerPosition &&
+        item.text.trim() !== final.text.trim() ? { channel: "progress" as const } : {}),
     } : item,
   ));
   // The latest streaming prose may acquire its final channel only at seal.
