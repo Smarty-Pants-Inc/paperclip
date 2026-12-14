@@ -9,6 +9,8 @@ import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
+import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
+import { taskAttemptCondition } from "./task-retry-eligibility.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 /** Run event: the conversation agent read its handed-off task after it was done. */
@@ -32,6 +34,21 @@ export class ChatCompletionSupersededError extends Error {
     super("chat_completion_superseded");
     this.name = "ChatCompletionSupersededError";
   }
+}
+
+/** #23884: the conversation's latest attempt is a Pi chat turn the provider refused at startup for its model, which
+ * now waits on the person (choose a model and Retry, or send again). An automatic turn would start on that refused
+ * model, fail on top of the person's turn and take over its Retry, so the completion report waits for the person. */
+async function awaitsPersonModelChoice(db: Connection, input: { companyId: string; conversationId: string; agentId: string }) {
+  const [latest] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId), taskAttemptCondition(),
+    sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+      ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.conversationId}`))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (latest?.errorCode !== "native_provider_model_rejected") return false;
+  const provider = latest.runnerProfileJson?.nativeExecutionInput as { provider?: { kind?: unknown } } | undefined;
+  return isPiChatStartupModelRejection(latest, typeof provider?.provider?.kind === "string" ? provider.provider.kind : null,
+    await readPiChatTerminalAttempt(db, latest));
 }
 
 /** Human-confirmed suggestions use the same durable audience as native create_task.
@@ -448,6 +465,9 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         await notifyDeliveryWork(db, DELIVERY_QUEUES.chatCompletion);
         return;
       }
+      // Stays pending; its lease lapses and the sweep offers it again once the person's Retry or message ran.
+      if (await awaitsPersonModelChoice(db, { companyId: claimed.companyId, conversationId: row.handoff.conversationId,
+        agentId: row.handoff.agentId })) return;
       const run = await heartbeat.wakeup(row.handoff.agentId, {
         source: "automation", triggerDetail: "system", reason: CHAT_COMPLETION_WAKE_REASON, idempotencyKey: key, allowRunCoalescing: false,
         requestedByActorType: "system", requestedByActorId: "chat_completion_delivery",
