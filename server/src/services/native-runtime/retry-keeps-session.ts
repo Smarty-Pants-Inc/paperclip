@@ -3,6 +3,7 @@ import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRun
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
+import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
 
 /** A stopped run that says its own session can never be loaded again. */
 const SESSION_CANNOT_CONTINUE_CODES = new Set(["native_provider_state_incompatible", "native_provider_side_effect_pending",
@@ -79,6 +80,10 @@ export async function retryKeepsSession(tx: Db, input: {
       || currentRunFailureText(source)?.trim() === RETAINED_BINDING_MISSING) return false;
   const checkpoint = record(record(record(source.runnerProfileJson).sessionCheckpoint).identity);
   if (checkpoint.runId !== source.id || checkpoint.sessionId !== sessionId) return false;
+  // A turn the provider refused at startup for its model left its own failure as the session pointer's run
+  // (run-completion's failure upsert), but its reopen had already rotated the Runner's authority to it, and no resume
+  // takes a refused attach back. Its model Retry starts a fresh session, as the next message and recovery do.
+  if (isPiChatStartupModelRejection(source, source.driverKind, await readPiChatTerminalAttempt(tx, source))) return false;
   // One resume per failed chain: stock's own continuation, or an earlier Retry that kept the session (or a bounded
   // retry that copied that Retry's context), already tried it. Stock's own Retry context always asks for fresh.
   // One exception (smarty-dev#23133): this person's Retry may resume after the automatic continuation when that
