@@ -5,7 +5,7 @@ import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordina
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
 import { githubResponseExecution } from "./response-execution.js";
-import { readGitHubResponseRuns, runWokeForComment, type GitHubResponseRunRead } from "./response-run-state.js";
+import { readGitHubResponseRuns, runActsForComment, type GitHubResponseRunRead } from "./response-run-state.js";
 import { githubResponseReconstructionIntervalMs, type GitHubResponseSweepScope as Scope } from "./response-sweep-scope.js";
 import { HttpError } from "../../../errors.js";
 export const GITHUB_TERMINAL_RESPONSE_DECISION_VERSION = "v3";
@@ -91,7 +91,7 @@ export function registerGitHubTerminalResponseWork(
               and q.company_id = ${chatActions.companyId}
             where sl.company_id = ${chatActions.companyId} and sl.endpoint_id = ${chatActions.endpointId}
               and sl.delivery_id = ${chatActions.deliveryId} and sl.direction = 'inbound'
-              and ${runWokeForComment(sql`q`, sql`sl.comment_id`)})))`,
+              and ${runActsForComment(sql`q`, sql`sl.comment_id`, sql`${chatConversations.issueId}`)})))`,
         sql`(${issues.status} = 'blocked' or ${latestIssueRun.status} in ('succeeded', 'failed', 'interrupted', 'timed_out', 'cancelled'))`,
         broad(scope) && !actionId ? sql`${chatActions.result}->>'terminalWaitKey' is distinct from ${waitKey}` : undefined,
         scope ? eq(chatActions.companyId, scope.companyId) : undefined,

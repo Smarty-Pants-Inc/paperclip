@@ -7,7 +7,7 @@ import {
 } from "@paperclipai/db";
 import { registerGitHubTerminalResponseWork } from "./chat-channels/github/terminal-response-work.js";
 import { awaitsAutomaticContinuation, GITHUB_HANDLED_CHECK_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice } from "./chat-channels/github/response-execution.js";
-import { FINISHED_RUN_STATUSES, finishedRunStatusSql, runBoundToIssue, runWokeForComment } from "./chat-channels/github/response-run-state.js";
+import { FINISHED_RUN_STATUSES, finishedRunStatusSql, runActsForComment, runBoundToIssue, runWokeForComment } from "./chat-channels/github/response-run-state.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { registerGitHubAcknowledgementWork } from "./chat-channels/github/acknowledgement-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -507,7 +507,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
             and date_trunc('milliseconds', r.created_at) > coalesce((${chatActions.result}->>'revisitParkedAt')::timestamptz, '-infinity'::timestamptz)
             and exists (select 1 from ${chatMessageLinks} sl where sl.company_id = ${chatActions.companyId}
               and sl.endpoint_id = ${chatActions.endpointId} and sl.delivery_id = ${chatActions.deliveryId}
-              and sl.direction = 'inbound' and ${runWokeForComment(sql`r`, sql`sl.comment_id`)})))
+              and sl.direction = 'inbound' and ${runActsForComment(sql`r`, sql`sl.comment_id`, sql`${chatConversations.issueId}`)})))
           and r.agent_id = ${chatEndpoints.assignedAgentId}
           and coalesce(r.native_issue_id::text, r.context_snapshot->>'issueId') = ${chatConversations.issueId}::text
           and ${finishedRunStatusSql(sql`r.status`)}

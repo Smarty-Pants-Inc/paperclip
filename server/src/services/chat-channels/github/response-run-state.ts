@@ -118,6 +118,29 @@ export const runWokeForComment = (run: SQL, commentId: SQL) => sql`(${wokeFor(sq
   or exists (select 1 from ${runIdentityContexts} c where c.id = ${run}.active_identity_context_id
     and c.run_id = ${run}.id and c.company_id = ${run}.company_id and c.status = 'accepted' and c.message_id = ${commentId}))`;
 
+/** Whether the message of the identity context aliased `context` arrived over a channel. */
+const inboundMessage = (context: SQL) => sql`exists (select 1 from ${chatMessageLinks} cl
+  where cl.company_id = ${context}.company_id and cl.comment_id = ${context}.message_id and cl.direction = 'inbound')`;
+/** Whether the run aliased `run` acts for the comment: it woke for it, or it
+ * continues it through its identity lineage. A run that a person's task message
+ * woke after a stopped run acts for that run's request (chatRunSourceMessageId):
+ * walking from its active context through accepted parents of the same person
+ * and agent on the issue, the first message that arrived over a channel is the
+ * comment. */
+export const runActsForComment = (run: SQL, commentId: SQL, issueId: Value) => sql`(${runWokeForComment(run, commentId)}
+  or exists (with recursive lineage(parent_context_id, message_id, linked, depth) as (
+      select c.parent_context_id, c.message_id, ${inboundMessage(sql`c`)}, 1 from ${runIdentityContexts} c
+      where c.id = ${run}.active_identity_context_id and c.run_id = ${run}.id and c.company_id = ${run}.company_id
+        and c.status = 'accepted' and c.responsible_user_id is not distinct from ${run}.responsible_user_id
+    union all
+      select p.parent_context_id, p.message_id, ${inboundMessage(sql`p`)}, l.depth + 1 from lineage l
+      join ${runIdentityContexts} p on p.id = l.parent_context_id and p.company_id = ${run}.company_id
+        and p.status = 'accepted' and p.responsible_user_id is not distinct from ${run}.responsible_user_id
+      join ${heartbeatRuns} pr on pr.id = p.run_id and pr.company_id = p.company_id and pr.agent_id = ${run}.agent_id
+        and ${runBoundToIssue(sql`pr`, issueId)}
+      where not l.linked and l.depth < 20)
+    select 1 from lineage where linked and message_id = ${commentId}))`;
+
 const finishedRequestRunId = (of: Of) => sql<string | null>`(select case
     when ${finishedRunStatusSql(sql`q.status`)} then q.id end
   from ${heartbeatRuns} q
