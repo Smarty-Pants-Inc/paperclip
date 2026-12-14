@@ -90,7 +90,7 @@ import {
   isNonAssigneeWorkspaceBusyRetry,
   isResolvedInteractionContinuationWakeContext,
   isPreparationWaitRetryReason,
-  allowsDependencyBlockedCommentWake,
+  allowsIssueInteractionWake,
 } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
 
@@ -1917,9 +1917,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         {
           now,
           retryReason: WORKSPACE_BUSY_RETRY_REASON,
-          // A person's comment keeps its wake reason on the retry: both dependency gates (the
-          // scheduled-retry gate and the claim-time gate) admit a blocked task's run only for it.
-          wakeReason: allowsDependencyBlockedCommentWake(runContext, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)
+          // A person's comment that admission ran on a blocked task in the reply-only scope keeps its
+          // wake reason, so both dependency gates still see the comment when the retry comes due.
+          wakeReason: runContext.dependencyBlockedInteraction === true
+            && allowsIssueInteractionWake(runContext, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)
             ? String(runContext.wakeReason) : WORKSPACE_BUSY_RETRY_WAKE_REASON,
           // Always admit the next attempt: workspace-busy deferral is bounded by
           // holder liveness, not by an attempt counter.

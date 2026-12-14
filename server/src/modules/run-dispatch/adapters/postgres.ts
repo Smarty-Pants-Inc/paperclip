@@ -83,7 +83,6 @@ import {
   MAX_TURN_CONTINUATION_RETRY_REASON,
   PENDING_INTERACTION_WAKE_REASON,
   WORKSPACE_BUSY_RETRY_REASON,
-  allowsDependencyBlockedCommentWake,
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
@@ -545,11 +544,11 @@ export function createPostgresRunDispatchAdapter(
       && input.contextSnapshot.dependencyBlockedInteraction === true
       && preparationWait && typeof preparationWait === "object" && !Array.isArray(preparationWait)
       && typeof (preparationWait as Record<string, unknown>).kind === "string");
-    // A person's comment admitted in the bounded reply-only scope keeps that right through its
-    // workspace-busy retry, which keeps the comment's wake reason (heartbeat/retries.ts). The
-    // claim-time gate uses the same test.
-    const commentWakeAdmitted = Boolean(readiness && !readiness.isDependencyReady
-      && allowsDependencyBlockedCommentWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
+    // A person's comment that admission ran in the reply-only scope keeps that scope and its wake
+    // reason through its workspace-busy retry (heartbeat/retries.ts finalizeWorkspaceBusyDeferral).
+    const commentRetryAdmitted = Boolean(readiness && !readiness.isDependencyReady
+      && retryReason === WORKSPACE_BUSY_RETRY_REASON && input.contextSnapshot.dependencyBlockedInteraction === true
+      && allowsIssueInteractionWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
     const monitorAdmitted = readiness && !readiness.isDependencyReady
       ? await verifyIssueMonitorWake(dbOrTx, {
           companyId: input.companyId,
@@ -561,7 +560,7 @@ export function createPostgresRunDispatchAdapter(
       : false;
     facts.dependenciesBlocked =
       readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
-        && !commentWakeAdmitted && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
+        && !commentRetryAdmitted && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
         ? {
             unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
             unresolvedBlockerCount: readiness.unresolvedBlockerCount,
