@@ -217,6 +217,23 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       beforePress: paused ? sql<boolean>`false` : sql<boolean>`${issueComments.createdAt} <= ${stop?.requestedAt}::timestamptz` }).from(issueComments).where(and(inArray(issueComments.id, ids),
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "user"),
       isNull(issueComments.deletedAt))) : [];
+    // A task Pause (a subtree pause hold) ends the turn with Stop's interrupt. Unlike a Stop, nothing goes
+    // back to the input box: every person message Pi hands back is held on the run and sent with the
+    // Resume's restart of this work (issue-tree-resume.ts), so nobody has to send it again. While the hold
+    // is active a saved wake would be cancelled, so the run, not a wake, keeps them.
+    if (typeof stop?.requestedAt === "string" && typeof asRecord(current.resultJson?.treeHoldTurnStop)?.holdId === "string") {
+      const delivered = await deliveredQueuedCommentIds(tx, { companyId: run.companyId, issueId, agentId: run.agentId,
+        commentIds: comments.map(comment => comment.id) });
+      const known = new Set(comments.map(comment => comment.id.toLowerCase()));
+      const held = ids.map(id => id.toLowerCase()).filter(id => known.has(id) && !delivered.has(id));
+      const saved = Array.isArray(current.resultJson?.treeHoldReturned)
+        ? (current.resultJson.treeHoldReturned as unknown[]).filter((id): id is string => typeof id === "string") : [];
+      const merged = [...new Set([...saved, ...held])];
+      // The run row is locked above; Pi's order is kept, and a replay adds nothing.
+      if (merged.length > saved.length) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+        jsonb_build_object('treeHoldReturned', ${JSON.stringify(merged)}::jsonb)` }).where(eq(heartbeatRuns.id, run.id));
+      return;
+    }
     const eligible = new Set(comments.filter(comment => comment.beforePress && comment.authorUserId === stop?.userId).map(comment => comment.id));
     const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
     // The issue lock serializes admission and replay. Lock only this issue's

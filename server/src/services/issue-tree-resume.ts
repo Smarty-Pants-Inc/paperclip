@@ -4,6 +4,8 @@ import { isUniqueViolation } from "../db-errors.js";
 import { logActivity } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
+import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES, issueTreeControlService } from "./issue-tree-control.js";
 
 type ResumeActor = {
@@ -85,16 +87,25 @@ async function dispatch(db: Db, input: {
   companyId: string; issueId: string; agentId: string; runId: string; holdId: string;
   claimedAt: string; rootIssueId: string | null; actor: ResumeActor; wakeup: Wakeup;
 }) {
+  // The messages a task Pause's turn stop held (person-stop-before-turn.ts) go with this restart, once.
+  const [interrupted] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  const heldIds = Array.isArray(interrupted?.resultJson?.treeHoldReturned)
+    ? (interrupted.resultJson.treeHoldReturned as unknown[]).filter((id): id is string => typeof id === "string") : [];
+  const delivered = heldIds.length ? await deliveredQueuedCommentIds(db, { companyId: input.companyId, issueId: input.issueId,
+    agentId: input.agentId, commentIds: heldIds }) : new Set<string>();
+  const carried = heldIds.filter(id => !delivered.has(id));
   const saved = await input.wakeup(input.agentId, {
     source: "assignment",
     triggerDetail: "system",
     reason: "issue_tree_resumed",
-    payload: { issueId: input.issueId, rootIssueId: input.rootIssueId, holdId: input.holdId, interruptedRunId: input.runId },
+    payload: withQueuedCommentIdsInWakePayload({ issueId: input.issueId, rootIssueId: input.rootIssueId, holdId: input.holdId,
+      interruptedRunId: input.runId }, carried, { preserveSource: true }),
     requestedByActorType: input.actor.actorType,
     requestedByActorId: input.actor.actorId,
     // The saved wake request is the durable receipt the recovery sweep checks.
     idempotencyKey: pauseResumeWakeKey(input.runId),
-    contextSnapshot: {
+    contextSnapshot: withQueuedCommentIdsInRunContext({
       issueId: input.issueId,
       taskId: input.issueId,
       wakeReason: "issue_tree_resumed",
@@ -102,7 +113,7 @@ async function dispatch(db: Db, input: {
       rootIssueId: input.rootIssueId,
       holdId: input.holdId,
       interruptedRunId: input.runId,
-    },
+    }, carried),
   }).then((run) => run ? "saved" as const : "not_admitted" as const, (error: unknown) => {
     // Another dispatcher already saved this run's resume wake; it owns the work.
     if (isUniqueViolation(error, PAUSE_RESUME_WAKE_INDEX)) return "duplicate" as const;
