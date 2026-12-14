@@ -22,6 +22,9 @@ HARNESS_GATEWAY_BASE_URL=... HARNESS_GATEWAY_KEY_FILE=<mode-600 file> HARNESS_MO
 These specs are excluded from the default e2e lane (`testIgnore`, `IGNORED_SPECS`): they use their own config.
 Heavy runs go to the proof host, not a lane.
 
+Each spec file's GitHub request log (every request the stack made to the GitHub family, blocked ones included) is kept
+as `test-results/github-requests-<spec>.jsonl` when its worker ends.
+
 ## What each spec reads
 
 | Spec | Case | Reads |

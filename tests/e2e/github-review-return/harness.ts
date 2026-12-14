@@ -11,7 +11,7 @@
 // `payload.disposition` deliver|retire, mutable state in `result.state`, a final end state with
 // `result.final = true`.
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -95,9 +95,24 @@ async function assertDisposableInstance(stack: Shared, home: string, port: numbe
   }
 }
 
-/** Stops the worker's stack when the worker ends. */
+/**
+ * Stops the worker's stack when the worker ends. First it keeps the fixture's GitHub request log, which otherwise
+ * lives only in this worker's memory, as `github-requests-<project>.jsonl` in the project's output directory, so a
+ * posted run carries every request the stack made to the GitHub family (blocked ones included).
+ */
 export const test = base.extend<object, { stackLifecycle: void }>({
-  stackLifecycle: [async ({}, use) => { await use(); if (shared) await (await shared).stop(); }, { scope: "worker", auto: true }],
+  stackLifecycle: [async ({}, use, workerInfo) => {
+    await use();
+    if (!shared) return;
+    const stack = await shared;
+    try {
+      mkdirSync(workerInfo.project.outputDir, { recursive: true });
+      writeFileSync(path.join(workerInfo.project.outputDir, `github-requests-${workerInfo.project.name}.jsonl`),
+        fx().requestLog().map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    } finally {
+      await stack.stop();
+    }
+  }, { scope: "worker", auto: true }],
 });
 
 export async function api<T = any>(route: string, body?: unknown, method?: string, headers?: Record<string, string>): Promise<T> {
