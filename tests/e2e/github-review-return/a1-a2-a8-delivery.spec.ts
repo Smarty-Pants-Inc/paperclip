@@ -175,9 +175,12 @@ for (const status of ["in_progress", "in_review"] as const) {
       return END(r) && r;
     }, 600_000);
     expect(row.result.state).toBe("delivered_full");
-    const runs = await stack.db`select id, context_snapshot from heartbeat_runs where company_id=${stack.companyId}
-      and context_snapshot->'reviewReturn'->>'returnId' = ${row.id}`;
-    expect(runs).toHaveLength(1);
+    // The return run is the one its ledger receipt (the attempt's wake key) names. Other runs of W on T_w
+    // (for example Paperclip's own review-path recovery after the return run ends) are not counted.
+    const receipts = await stack.db`select run_id from agent_wakeup_requests where company_id=${stack.companyId}
+      and idempotency_key like ${`github-review-return:${row.id}:%`} and run_id is not null`;
+    expect(receipts).toHaveLength(1);
+    const runs = await stack.db`select id, context_snapshot from heartbeat_runs where id=${receipts[0].run_id}`;
     const receipt = runs[0].context_snapshot.reviewReturnReceipt;
     expect(receipt).toMatchObject({ schema: "paperclip.first-turn-review-return.v1", runId: runs[0].id, returnId: row.id,
       included: 2, total: 2, omittedKeys: [] });
