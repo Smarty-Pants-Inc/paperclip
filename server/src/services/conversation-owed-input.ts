@@ -12,7 +12,9 @@ function committedDeliveryOwner() {
       where w.company_id = issues.company_id and w.agent_id = issues.assignee_agent_id
         and w.payload->>'issueId' = issues.id::text
         and w.status in ('queued', 'deferred_issue_execution')
-        and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)
+        and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+        -- A completion report carries no person input and its reply answers none (chat-completion-delivery.ts).
+        and not (w.requested_by_actor_type = 'system' and coalesce(w.payload ? 'chatCompletionDeliveryIds', false)))
     or exists (select 1 from heartbeat_runs r
       where r.company_id = issues.company_id and r.agent_id = issues.assignee_agent_id
         and coalesce(r.native_issue_id::text, r.issue_id::text, r.context_snapshot->>'issueId') = issues.id::text

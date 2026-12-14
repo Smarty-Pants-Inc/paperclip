@@ -36,15 +36,17 @@ export class ChatCompletionSupersededError extends Error {
   }
 }
 
-/** #23884: the conversation's latest attempt is a Pi chat turn the provider refused at startup for its model, which
- * now waits on the person (choose a model and Retry, or send again). An automatic turn would start on that refused
- * model, fail on top of the person's turn and take over its Retry, so the completion report waits for the person. */
-async function awaitsPersonModelChoice(db: Connection, input: { companyId: string; conversationId: string; agentId: string }) {
+/** #23884: the conversation's latest attempt is a turn that is still queued or starting, or a Pi chat turn the
+ * provider refused at startup for its model, which waits on the person (choose a model and Retry, or send again).
+ * A report woken now would be saved behind that turn without its input, or start on the refused model on top of it,
+ * and either takes over its Retry. The report stays in its outbox until that turn ran or the person acted. */
+async function conversationTurnHoldsReport(db: Connection, input: { companyId: string; conversationId: string; agentId: string }) {
   const [latest] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId), taskAttemptCondition(),
     sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
       ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.conversationId}`))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (latest && activeRuns.includes(latest.status)) return true;
   if (latest?.errorCode !== "native_provider_model_rejected") return false;
   const provider = latest.runnerProfileJson?.nativeExecutionInput as { provider?: { kind?: unknown } } | undefined;
   return isPiChatStartupModelRejection(latest, typeof provider?.provider?.kind === "string" ? provider.provider.kind : null,
@@ -436,6 +438,17 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         if (advanced && claimed.attempts + 1 < MAX_ATTEMPTS) await deliver(id);
         return;
       }
+      const held = { companyId: claimed.companyId, conversationId: row.handoff.conversationId, agentId: row.handoff.agentId };
+      // A report saved behind a turn the provider then refused for its model waits on no drain: the refusal holds it.
+      // Retire only that report-only receipt; the delivery takes a new key below and stays in its outbox.
+      if (wakes.length && wakes.every(w => w.status === "deferred_issue_execution" && !w.runId)
+          && await conversationTurnHoldsReport(db, held)) {
+        await db.update(agentWakeupRequests).set({ status: "skipped", error: "chat_completion_held", finishedAt: new Date(),
+          updatedAt: new Date() }).where(and(eq(agentWakeupRequests.companyId, claimed.companyId),
+          eq(agentWakeupRequests.idempotencyKey, key), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          isNull(agentWakeupRequests.runId)));
+        return;
+      }
       if (wakes.some(w => ["queued", "claimed", "deferred_issue_execution", "coalesced"].includes(w.status))) return;
       if (wakes.length) {
         // Terminal receipts must advance the key; reusing them collides forever.
@@ -465,9 +478,8 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         await notifyDeliveryWork(db, DELIVERY_QUEUES.chatCompletion);
         return;
       }
-      // Stays pending; its lease lapses and the sweep offers it again once the person's Retry or message ran.
-      if (await awaitsPersonModelChoice(db, { companyId: claimed.companyId, conversationId: row.handoff.conversationId,
-        agentId: row.handoff.agentId })) return;
+      // Stays pending; its lease lapses and the sweep offers it again once that turn ran or the person acted.
+      if (await conversationTurnHoldsReport(db, held)) return;
       const run = await heartbeat.wakeup(row.handoff.agentId, {
         source: "automation", triggerDetail: "system", reason: CHAT_COMPLETION_WAKE_REASON, idempotencyKey: key, allowRunCoalescing: false,
         requestedByActorType: "system", requestedByActorId: "chat_completion_delivery",
