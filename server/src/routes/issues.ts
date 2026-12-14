@@ -8956,7 +8956,10 @@ export function issueRoutes(
         skipLivenessBackfill: true,
         precomputedExecutionProjections: presencePromise.then((result) => result.executionProjections),
       }),
-      issueThreadInteractionService(db).listForIssue(issue.id, issue),
+      // An agent's read withholds an answer the person's Stop held, as its prompt does.
+      req.actor.type === "agent"
+        ? issueThreadInteractionService(db).listForIssue(issue.id, issue, { withholdHeldAnswers: true })
+        : issueThreadInteractionService(db).listForIssue(issue.id, issue),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
       presencePromise,
     ]);

@@ -43,6 +43,7 @@ import { QueuedCommentMutationError, QueuedCommentMutationForbiddenError, readSt
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 import { wakeDispatchOrder } from "../dispatch-order.js";
+import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "../../../services/held-answer-reads.js";
 import { answerCustody } from "../../../services/question-response-delivery.js";
 import { isPersonStopHeldAnswer } from "../../../lib/person-stop-answer-hold.js";
 import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, type ChatDispatchIssue } from "./chat-dispatch-group.js";
@@ -526,7 +527,10 @@ export async function readBoardQueuedComments(input: {
   if (wake && queuedInteractionId(wake.payload)) {
     if (response?.source.requiresFreshSession || isPersonStopHeldAnswer(wake.payload)) queue.steeringDisposition = "unsupported";
     const entry = response && comments.some(comment => comment.id === response.comment.id) ? queuedInteractionEntry(response, input.actor) : null;
-    queue.entries = entry ? [entry] : [];
+    // An agent's read withholds an answer the person's Stop held until a turn takes it, as its prompt does.
+    const withheld = entry && input.actor.actorType === "agent"
+      && (await heldAnswerIds(input.executor, { companyId: input.issue.companyId, issueId: input.issue.id })).has(entry.comment.id);
+    queue.entries = !entry ? [] : withheld ? [{ ...entry, comment: { ...entry.comment, body: HELD_ANSWER_PLACEHOLDER } }] : [entry];
   } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
     // A starting run (a booting sandbox, say) cannot be steered yet, but its
     // first turn takes these messages. The view shows them as sent.

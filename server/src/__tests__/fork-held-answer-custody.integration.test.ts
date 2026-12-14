@@ -777,3 +777,39 @@ describe("an answer to the live source run's own question", () => {
     expect(await db.select().from(wakes).where(eq(wakes.companyId, companyId))).toEqual([]);
   });
 });
+
+describe("agent-facing reads of a held answer", () => {
+  async function routes(actor: Record<string, unknown>) {
+    const [{ default: express }, { issueRoutes }, { errorHandler }] = await Promise.all([
+      import("express"), import("../routes/issues.js"), import("../middleware/index.js")]);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = actor; next(); });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    return app;
+  }
+  async function held(word: string) {
+    const f = await stopped(word);
+    // A card as the UI creates it: the reads hydrate it against the question schema.
+    await db.update(issueThreadInteractions).set({ payload: { version: 1, questions: [{ id: "q", prompt: "Which word?",
+      selectionMode: "single", options: [{ id: "word", label: "A word", freeText: true }] }] } })
+      .where(eq(issueThreadInteractions.id, f.interactionId));
+    const agent = await routes({ type: "agent", agentId: f.agentId, companyId: f.companyId, runId: null, source: "agent_key" });
+    const person = await routes({ type: "board", userId: f.userId, companyIds: [f.companyId], source: "session",
+      memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false });
+    return { ...f, agent, person };
+  }
+
+  it.each(["interactions", "chat-bootstrap", "queued-comments"])("GET /issues/:id/%s withholds it from the agent, not the person", async path => {
+    const { default: request } = await import("supertest");
+    const word = { "interactions": "MANGO", "chat-bootstrap": "PAPAYA", "queued-comments": "GUAVA" }[path]!;
+    const f = await held(word);
+    const agentRead = await request(f.agent).get(`/api/issues/${f.issueId}/${path}`);
+    expect(agentRead.status).toBe(200);
+    expect(JSON.stringify(agentRead.body)).not.toContain(word);
+    const personRead = await request(f.person).get(`/api/issues/${f.issueId}/${path}`);
+    expect(personRead.status).toBe(200);
+    expect(JSON.stringify(personRead.body)).toContain(word);
+  });
+});

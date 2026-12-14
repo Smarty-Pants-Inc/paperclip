@@ -184,7 +184,8 @@ import {
   readAcceptedPlanConfirmationTarget,
   runWorkspaceIsFinalized,
 } from "./issues.js";
-import { heldAndNotSettled, questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "./held-answer-reads.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
 import {
   cancelPendingIssueInteractionChatPublications,
@@ -204,9 +205,6 @@ import {
   type GitHubPullRequestReference,
   type PullRequestMergeState,
 } from "./github-pull-request-merge.js";
-
-/** What an agent reads for an answer the person's Stop held, until it arrives (the prompt says the same). */
-const HELD_ANSWER_PLACEHOLDER = "Answered; arrives with the person’s next message.";
 
 export { extractGitHubPullRequestReferences } from "./github-pull-request-merge.js";
 export type { GitHubPullRequestReference } from "./github-pull-request-merge.js";
@@ -4924,9 +4922,8 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
-      const withheld = new Set(options.withholdHeldAnswers ? (await db.select({ id: issueThreadInteractions.id })
-        .from(issueThreadInteractions).where(and(eq(issueThreadInteractions.issueId, issueId), heldAndNotSettled)))
-        .map(row => row.id) : []);
+      const withheld = options.withholdHeldAnswers && issue
+        ? await heldAnswerIds(db, { companyId: issue.companyId, issueId }) : new Set<string>();
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
         .map((row) => hydrateInteractionForIssue(row, issue))
