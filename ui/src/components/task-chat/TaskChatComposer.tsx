@@ -973,6 +973,24 @@ export function TaskChatComposer({
   useLayoutEffect(() => {
     if (revealChoices && reducedMotion) onWelcomeChoicesRevealed?.();
   }, [revealChoices, reducedMotion, onWelcomeChoicesRevealed]);
+  // Phone row: the text keeps a readable minimum width (index.css). When the
+  // controls beside it leave less, the text takes its own line above them.
+  const [phoneRowElement, setPhoneRowElement] = useState<HTMLDivElement | null>(null);
+  const fitPhoneRow = useCallback(() => {
+    const row = phoneRowElement;
+    if (!row) return;
+    row.removeAttribute("data-input-line");
+    if (row.scrollWidth > row.clientWidth) row.setAttribute("data-input-line", "own");
+  }, [phoneRowElement]);
+  // Each render can add or remove a control (Stop, delivery menu, mode chip, model label).
+  useLayoutEffect(fitPhoneRow);
+  useLayoutEffect(() => {
+    if (!phoneRowElement || typeof ResizeObserver === "undefined") return;
+    // Width changes (rotation, label fonts) reach the row's children.
+    const observer = new ResizeObserver(fitPhoneRow);
+    for (const child of Array.from(phoneRowElement.children)) observer.observe(child);
+    return () => observer.disconnect();
+  }, [phoneRowElement, fitPhoneRow]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
   useEffect(() => {
     if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit) {
@@ -1863,9 +1881,8 @@ export function TaskChatComposer({
             data-testid="task-chat-composer-actions"
           >
             <div className={phoneRow ? "task-chat-composer-row" : "contents"} data-testid={phoneRow ? "task-chat-composer-row" : undefined}
-              // Mid-reply Stop and delivery menu leave no room for text beside them on a phone.
-              data-input-line={phoneRow && (showSecondaryStop || offerDelivery) ? "own" : undefined}>
-            <div className="flex min-w-0 max-w-full items-center gap-2">
+              ref={phoneRow ? setPhoneRowElement : undefined}>
+            <div className={cn("flex min-w-0 max-w-full items-center gap-2", phoneRow && "task-chat-phone-add-group")}>
             {canAcceptFiles ? (
               <input ref={fileInputRef} type="file" className="hidden" multiple onChange={handleFileInputChange} />
             ) : null}
