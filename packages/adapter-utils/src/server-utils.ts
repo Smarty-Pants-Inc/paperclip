@@ -2405,9 +2405,33 @@ export function trimMessageBody(body: string): string {
   return trimBlankEdgeLines(body);
 }
 
-/** Remove wholly blank leading and trailing lines; every other byte stays. */
+/**
+ * Remove wholly blank leading and trailing lines; every other byte stays. A
+ * linear scan, so a long run of blank lines costs no backtracking.
+ */
 function trimBlankEdgeLines(text: string): string {
-  return text.replace(/^(?:[ \t]*\r?\n)+/, "").replace(/(?:\r?\n[ \t]*)+$/, "");
+  const spaceOrTab = (index: number) => text[index] === " " || text[index] === "\t";
+  // Leading lines of spaces or tabs, each ended by LF or CRLF.
+  let start = 0;
+  for (;;) {
+    let index = start;
+    while (index < text.length && spaceOrTab(index)) index += 1;
+    if (text[index] === "\r" && text[index + 1] === "\n") index += 1;
+    if (text[index] !== "\n") break;
+    start = index + 1;
+  }
+  // Trailing lines of spaces or tabs, each started by LF or CRLF; the last
+  // real line keeps its own trailing spaces.
+  let end = text.length;
+  for (;;) {
+    let index = end;
+    while (index > start && spaceOrTab(index - 1)) index -= 1;
+    if (index <= start || text[index - 1] !== "\n") break;
+    index -= 1;
+    if (index > start && text[index - 1] === "\r") index -= 1;
+    end = index;
+  }
+  return text.slice(start, end);
 }
 
 function renderPaperclipWakePromptBody(
