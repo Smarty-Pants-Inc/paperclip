@@ -5484,11 +5484,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
     }
     if (this.#releaseEpisode) await this.#resumeReleasedRunner(input.runId);
-    // An idle, unstaged return goes straight to run.attach: runnerd refuses an unsettled session before it
-    // changes anything, and that refusal falls back to the readiness wait below. A staged attach keeps the wait.
-    const direct = ["codex", "pi_rpc"].includes(this.options.provider ?? "codex") // the backend whose refusal is typed
-      && this.#quietWarmReturn() && !inspectStagedRunAttachment(core.store.state)
-      && !((this.options.provider ?? "codex") === "codex" && !this.options.prepareLaunch && this.options.onStagedRunAttachment);
+    // An idle, unstaged Pi return goes straight to run.attach: runnerd refuses an unsettled session with a typed
+    // refusal before it changes anything, and that refusal falls back to the readiness wait below.
+    const direct = this.options.provider === "pi_rpc" && this.#quietWarmReturn() && !inspectStagedRunAttachment(core.store.state);
     if (direct) await this.#awaitWarmRunnerConnection(Date.now() + this.#warmReconnectGraceMs());
     else await this.#awaitWarmRunAttachmentReady();
     if (retainingSource && !core.semanticToolResultsSettled()) {
