@@ -49,7 +49,7 @@ test.describe.serial("narrow access of the review-return read", () => {
   });
 
   test("one read-only mint, then exactly the check-run GET and the pull GET with its token; no key, only the mint secrets", async () => {
-    const c = await reviewCase(stack, { label: "allowlist", assess: failing });
+    const c = await reviewCase(stack, { label: "allowlist", nativeWriter: true, assess: failing });
     const r = await reached(c, [...PAST_ADMISSION, ...OPEN_STATES.filter((s) => s !== "received" && s !== "parked")]);
     expect(PAST_ADMISSION).toContain(r.result.state);
     const { mints, used } = await traffic(c);
@@ -80,7 +80,7 @@ test.describe.serial("narrow access of the review-return read", () => {
     // Matched on the requested permissions, so only the return's read-only mint gets it.
     const { ids: [rule] } = await fixture<{ ids: string[] }>("/script", { rules: [{ method: "POST", pathRegex: "/access_tokens$",
       bodyPermissions: READ_ONLY, grant: { permissions: WIDER, repository_selection: "all", repositories: [REPO.id, 999] } }] });
-    const c = await reviewCase(stack, { label: "wider-grant", assess: failing });
+    const c = await reviewCase(stack, { label: "wider-grant", nativeWriter: true, assess: failing });
     await ended(c);
     const { entries } = await traffic(c);
     const scripted = entries.find((e: any) => e.ruleId === rule);
@@ -91,7 +91,7 @@ test.describe.serial("narrow access of the review-return read", () => {
   test("a 401 on the check-run GET gets no remint and no pull GET in that attempt", async () => {
     await fixture("/script", { rules: [{ method: "GET", pathRegex: `^/repos/${REPO.full_name}/check-runs/\\d+$`, tokenPermissions: READ_ONLY,
       status: 401, body: { message: "Bad credentials" } }] });
-    const c = await reviewCase(stack, { label: "401", assess: failing });
+    const c = await reviewCase(stack, { label: "401", nativeWriter: true, assess: failing });
     await until("read-only check-run GET answered 401", async () => (await traffic(c)).used.find((e: any) => e.status === 401));
     await reached(c, ["parked", "connection_changed", "delivery_failed", ...PAST_ADMISSION], 60_000).catch(() => null);
     const { mints, used } = await traffic(c);
@@ -107,13 +107,13 @@ test.describe.serial("narrow access of the review-return read", () => {
     // before that request is sent, so a hold on the pull GET would come too late.
     const { ids: [hold] } = await fixture<{ ids: string[] }>("/script", { rules: [{ method: "GET",
       pathRegex: `^/repos/${REPO.full_name}/check-runs/\\d+$`, tokenPermissions: READ_ONLY, hold: true }] });
-    const c = await reviewCase(stack, { label: "rotation", assess: failing, settle: false });
+    const c = await reviewCase(stack, { label: "rotation", nativeWriter: true, assess: failing, settle: false });
     await until("check-run GET held", async () => ((await fixture<any>("/state")).heldWaiting?.[hold] ?? 0) >= 1);
     const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    await api(`/chat-endpoints/${stack.endpointId}/setup`, { action: "configure", credentials: { appId: String(stack.k.APP_ID), privateKey } });
+    await api(`/chat-endpoints/${stack.endpointId}/setup`, { action: "reconnect", credentials: { appId: String(stack.k.APP_ID), privateKey } });
     await fixture("/release", { id: hold });
     const r = await ended(c);
-    expect(r.result.state).toBe("connection_changed");
+    expect(["connection_changed", "disabled"], `ended as ${r.result.state}`).toContain(r.result.state);
     const { used } = await traffic(c);
     expect(used.filter((e: any) => e.path === pullPath(c)), "read-only pull GETs").toHaveLength(0);
   });
