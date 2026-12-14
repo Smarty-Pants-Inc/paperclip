@@ -169,7 +169,7 @@ export function activityService(db: Db) {
   // A denied user needs the selected connection's name to repair their task.
   // Other readers need the connection's existing human sharing permission.
   // A malformed present Stop receipt must stay unconfirmed, not disappear.
-  const summarizedResultJson = (viewerUserId: string | null) => sql<Record<string, unknown> | null>`
+  const summarizedResultJson = (viewerUserId: string | null, issueId: string) => sql<Record<string, unknown> | null>`
     case
       when ${heartbeatRuns.resultJson} is null then null
       else jsonb_strip_nulls(jsonb_build_object(
@@ -256,13 +256,42 @@ export function activityService(db: Db) {
             and ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}' ~ '[^[:space:]]'
             and jsonb_typeof(${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}') = 'string'
             and ${heartbeatRuns.resultJson} #>> '{presentationDecision,sourceEventId}' ~ '[^[:space:]]'
+            -- The saved reply is a comment this run wrote on the requested issue.
+            and exists (
+              select 1 from ${issueComments} reply
+              where reply.id = case when ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                  then (${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}')::uuid end
+                and reply.company_id = ${heartbeatRuns.companyId}
+                and reply.created_by_run_id = ${heartbeatRuns.id}
+                and reply.issue_id = ${issueId}
+            )
           then jsonb_build_object(
             'commentId', ${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}',
             'sourceEventId', ${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}'
           ) end,
+        -- A Board reply saved with its passive wait records the native message it carries.
+        'boardResponseReply', case
+          when jsonb_typeof(${heartbeatRuns.resultJson} #> '{boardResponseReply,commentId}') = 'string'
+            and ${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}' ~ '[^[:space:]]'
+            and jsonb_typeof(${heartbeatRuns.resultJson} #> '{boardResponseReply,sourceEventId}') = 'string'
+            and ${heartbeatRuns.resultJson} #>> '{boardResponseReply,sourceEventId}' ~ '[^[:space:]]'
+            -- The saved reply is a comment this run wrote on the requested issue.
+            and exists (
+              select 1 from ${issueComments} reply
+              where reply.id = case when ${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                  then (${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}')::uuid end
+                and reply.company_id = ${heartbeatRuns.companyId}
+                and reply.created_by_run_id = ${heartbeatRuns.id}
+                and reply.issue_id = ${issueId}
+            )
+          then jsonb_build_object(
+            'commentId', ${heartbeatRuns.resultJson} #> '{boardResponseReply,commentId}',
+            'sourceEventId', ${heartbeatRuns.resultJson} #> '{boardResponseReply,sourceEventId}'
+          ) end,
         -- Progress comments this run posted with report_progress: the ids in the
         -- run's own receipts, looked up by primary key and kept only when that
-        -- run wrote them. A comment reused as the run's answer is not listed.
+        -- run wrote them on the requested issue. A comment reused as the run's
+        -- answer is not listed.
         'progressCommentIds', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'semanticToolReceipts') = 'object' then (
           select jsonb_agg(progress.id::text order by progress.id)
           from ${issueComments} progress
@@ -274,6 +303,7 @@ export function activityService(db: Db) {
             ))
             and progress.created_by_run_id = ${heartbeatRuns.id}
             and progress.company_id = ${heartbeatRuns.companyId}
+            and progress.issue_id = ${issueId}
             and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}'
         ) end,
         'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
@@ -697,7 +727,7 @@ export function activityService(db: Db) {
               and ${heartbeatRuns.error} = 'This credential is not shared with the responsible user'
             then 'This credential is not shared with the responsible user' else null end`,
           usageJson: summarizedUsageJson,
-          resultJson: summarizedResultJson(viewerUserId),
+          resultJson: summarizedResultJson(viewerUserId, issueId),
           // Bounded cause of a generic failure code; validated below, legacy rows have none.
           failureCause: sql<string | null>`case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'failureCause') = 'string'
             then left(${heartbeatRuns.resultJson} ->> 'failureCause', ${RUN_FAILURE_CAUSE_MAX_LENGTH + 1}) end`,
