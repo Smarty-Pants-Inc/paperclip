@@ -237,8 +237,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     try {
       if (!await input.store.stillCurrent(rec).catch(() => false)) return "superseded";
       if (gen.n !== rec.accepted?.n && gen.n !== rec.pending?.n) return "unexpected_n";
-      if (!(now() <= gen.validUntil)) return "expired";
-      return treeMismatch(rb, rec, gen, state);
+      return treeMismatch(rb, rec, gen, state) ?? (now() <= gen.validUntil ? null : "expired"); // a change wins over expiry
     } finally { receipt.accept_ms += Date.now() - started; }
   };
 
