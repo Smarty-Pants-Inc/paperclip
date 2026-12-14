@@ -43,6 +43,7 @@ type Lib = {
     head(n: number): string | undefined; prUrl(n: number): string; requestLog(): any[];
   };
   startStack(o: { home: string; serverDir: string }): Promise<Shared>;
+  writeReviewPlan(planDir: string, o: { byPr?: Record<string, unknown>; default?: unknown }): void;
   seedCompanyAndAgents(s: Shared, o: Record<string, unknown>): Promise<{ companyId: string; reviewer: string; writer: string; planDir: string }>;
   configureGitHubEndpoint(s: Shared, o: Record<string, unknown>): Promise<{ endpointId: string; publicId: string; webhookSecret: string }>;
   seedWriterTask(s: Shared, o: Record<string, unknown>): Promise<{ tw: string; registeringRun: string; workProductId: string; prUrl: string; pr: number; registration: string }>;
@@ -194,6 +195,9 @@ export async function reviewCase(stack: Stack, o: {
   const baseline = new Date();
   const requestMark = await githubLogMark();
   const assessmentToSubmit = o.assess(head);
+  // The scripted reviewer reads its PR head from read_pull_request and falls back to the plan's own head. Cases run
+  // one at a time, so the default plan carries this case's head: the fallback then works on any round of the shared harness.
+  lib!.writeReviewPlan(stack.planDir, { byPr: {}, default: { ...assessmentToSubmit, headSha: head } });
   const published = await lib!.submitFailingReview(stack.shared, {
     companyId, endpointId: stack.endpointId, publicId: stack.publicId, webhookSecret: stack.webhookSecret, planDir: stack.planDir, pr,
     plan: assessmentToSubmit, timeoutMs: 240_000,
