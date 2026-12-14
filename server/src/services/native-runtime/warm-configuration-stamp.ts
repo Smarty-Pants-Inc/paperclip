@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { ORPHANED_SANDBOX_RECOVERY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "../sandbox-stop-and-retain.js";
+import { NATIVE_WORKSPACE_EXPORT_RESUME_KEY } from "./native-workspace-export-resume.js";
 
 /**
  * Per-message freshness of a conversation's open warm session (#22134).
@@ -35,7 +37,7 @@ export type NativeConfigurationStampScope = {
   companyId: string;
   agentId: string;
   issueId: string;
-  /** The environment lease a live reply would reuse; when given, it must still be held (active or retained) and unexpired. */
+  /** The environment lease a live reply would reuse; when given, it must still be this agent's running warm lease. */
   leaseId?: string;
   /** The run that last used the warm entry; when given, the saved task session must name it as its last run. */
   priorRunId?: string;
@@ -162,9 +164,16 @@ function partsQuery(scope: NativeConfigurationStampScope) {
       exists(select 1 from agents a where a.id = ${agentId} and a.company_id = ${companyId}
         and a.status in (${sql.join(INVOKABLE_STATUSES.map(status => sql`${status}`), sql`, `)})) as "agentInvokable",
       ${scope.leaseId === undefined ? sql`true` : sql`exists(select 1 from environment_leases l
-        where l.id = ${scope.leaseId} and l.company_id = ${companyId}
-          -- Between runs a warm lease is retained (environments.ts:1816-1818), not released.
-          and l.status in ('active', 'retained') and l.released_at is null and l.cleanup_status is null
+        where l.id = ${scope.leaseId} and l.company_id = ${companyId} and l.metadata->>'agentId' = ${agentId}
+          -- Exactly the tuple a run leaves on a sandbox it keeps running for reuse
+          -- (environment-runtime.ts:4886-4901, environments.ts:1816-1823). Never an
+          -- active lease (another run holds it), a failed cleanup, or a stopped, parked,
+          -- export-resuming or orphaned sandbox, or one whose cleanup is in flight.
+          and l.status = 'retained' and l.cleanup_status = 'success' and l.lease_policy = 'reuse_by_environment'
+          and l.released_at is null
+          and not jsonb_exists_any(coalesce(l.metadata, '{}'::jsonb), array[${SANDBOX_STOP_AND_RETAIN_KEY},
+            ${NATIVE_WORKSPACE_EXPORT_RESUME_KEY}, ${ORPHANED_SANDBOX_RECOVERY_KEY}]::text[])
+          and coalesce(l.metadata->>'pendingCleanupInFlight', 'false') <> 'true'
           -- The stored deadline: a renewal that is not written back fails this gate (full path).
           and (l.expires_at is null or l.expires_at > now()))`} as "leaseLive",
       -- No other run has published this conversation's session since the warm entry's run.

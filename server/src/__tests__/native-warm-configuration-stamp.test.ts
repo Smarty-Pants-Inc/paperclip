@@ -173,25 +173,36 @@ describeDatabase("warm conversation configuration stamp", () => {
     expect(await readNativeConfigurationStampParts(db, f.scope)).toMatchObject({ stamp: null, failedGates: ["conversationOpen"] });
   });
 
-  it("gates: the reused lease must be held (active or retained), unreleased and unexpired", async () => {
-    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, environmentId: f.environment.id,
-      issueId: f.issue.id, status: "active", expiresAt: new Date(Date.now() + 600_000) }).returning();
+  it("gates: the reused lease must be this agent's running warm lease", async () => {
+    // The row a run leaves on a sandbox it keeps running (environment-runtime.ts:4886-4901).
+    const warm = { companyId: f.companyId, environmentId: f.environment.id, issueId: f.issue.id, status: "retained",
+      leasePolicy: "reuse_by_environment", cleanupStatus: "success", releasedAt: null,
+      expiresAt: new Date(Date.now() + 600_000), metadata: { agentId: f.agentId } };
+    const [lease] = await db.insert(environmentLeases).values(warm).returning();
     const withLease = { ...f.scope, leaseId: lease.id };
     const live = await readNativeConfigurationStamp(db, withLease);
     expect(live).toEqual(expect.any(String));
     // The lease gates; it is not part of the stamp, so the stored entry stamp still matches.
     expect(live).toBe(await stamp());
-    // Between runs the warm lease is retained, which still counts.
-    await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, lease.id));
+    const refused: Array<[string, Record<string, unknown>]> = [
+      ["held by a running run", { status: "active", cleanupStatus: null }],
+      ["cleanup failed", { cleanupStatus: "failed" }],
+      ["sandbox stopped and kept", { metadata: { agentId: f.agentId, sandboxStopAndRetain: { attemptId: "a" } } }],
+      ["export resume pending", { metadata: { agentId: f.agentId, nativeWorkspaceExportResume: {} } }],
+      ["orphan recovery", { metadata: { agentId: f.agentId, orphanedRunLeaseRecovery: {} } }],
+      ["cleanup in flight", { metadata: { agentId: f.agentId, pendingCleanupInFlight: true } }],
+      ["another agent's lease", { metadata: { agentId: randomUUID() } }],
+      ["ephemeral", { leasePolicy: "ephemeral" }],
+      ["released", { status: "released", releasedAt: new Date() }],
+      ["expired", { expiresAt: new Date(Date.now() - 1_000) }],
+    ];
+    for (const [name, change] of refused) {
+      await db.update(environmentLeases).set({ ...warm, ...change } as never).where(eq(environmentLeases.id, lease.id));
+      expect({ name, ...await readNativeConfigurationStampParts(db, withLease) })
+        .toMatchObject({ name, stamp: null, failedGates: ["leaseLive"] });
+    }
+    await db.update(environmentLeases).set(warm as never).where(eq(environmentLeases.id, lease.id));
     expect(await readNativeConfigurationStamp(db, withLease)).toBe(live);
-    await db.update(environmentLeases).set({ cleanupStatus: "failed" }).where(eq(environmentLeases.id, lease.id));
-    expect(await readNativeConfigurationStamp(db, withLease)).toBeNull();
-    await db.update(environmentLeases).set({ cleanupStatus: null }).where(eq(environmentLeases.id, lease.id));
-    await db.update(environmentLeases).set({ expiresAt: new Date(Date.now() - 1_000) }).where(eq(environmentLeases.id, lease.id));
-    expect(await readNativeConfigurationStampParts(db, withLease)).toMatchObject({ stamp: null, failedGates: ["leaseLive"] });
-    await db.update(environmentLeases).set({ expiresAt: new Date(Date.now() + 600_000), status: "released", releasedAt: new Date() })
-      .where(eq(environmentLeases.id, lease.id));
-    expect(await readNativeConfigurationStamp(db, withLease)).toBeNull();
     expect(await readNativeConfigurationStamp(db, { ...f.scope, leaseId: randomUUID() })).toBeNull();
   });
 
