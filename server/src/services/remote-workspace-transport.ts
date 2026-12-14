@@ -972,8 +972,14 @@ async function captureSandboxWorkspaceArchive(input: {
   });`;
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree. A capture refused on a lazy FUSE restore layer waits up to 120 s for the real disk, then runs once more.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
-  const { layout, availableBytes, restoreWaitMs, ...receipt } = JSON.parse(await command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, 2 * captureTimeoutMs + 120_000)) as {
+  const commandStarted = performance.now();
+  const output = await command(input.target, "capture", ["-e", capture, staged.helper, input.remoteCwd, staged.directory,
+    String(captureTimeoutMs)], undefined, 2 * captureTimeoutMs + 120_000).catch((error: unknown) => {
+    // The script stops a helper run at its budget; report that as the capture's time-out, as the command's own limit did.
+    throw error instanceof RemoteWorkspaceOperationError && /\bhelper_killed=true\b/.test(error.message)
+      && performance.now() - commandStarted >= captureTimeoutMs ? new RemoteWorkspaceOperationTimeoutError("capture", captureTimeoutMs) : error;
+  });
+  const { layout, availableBytes, restoreWaitMs, ...receipt } = JSON.parse(output) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number; restoreWaitMs?: number;
   };
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
