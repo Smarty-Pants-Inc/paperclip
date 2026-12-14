@@ -1,1 +1,0 @@
-CREATE INDEX CONCURRENTLY IF NOT EXISTS "issue_comments_issue_run_created_at_idx" ON "issue_comments" USING btree ("issue_id",coalesce("created_by_run_id", "derived_created_by_run_id"),"created_at","id") WHERE coalesce("issue_comments"."created_by_run_id", "issue_comments"."derived_created_by_run_id") IS NOT NULL;

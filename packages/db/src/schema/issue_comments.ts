@@ -63,11 +63,6 @@ export const issueComments = pgTable(
       table.createdByRunId, table.companyId, table.issueId, table.authorAgentId,
     ).where(sql`${table.authorType} = 'agent' AND ${table.metadata}->>'authorizationReason' = 'allow_chat_run_presentation'`),
     companyIdx: index("issue_comments_company_idx").on(table.companyId),
-    // A run's comments on an issue in order: tells whether a run wrote a later reply.
-    issueRunCreatedAtIdx: index("issue_comments_issue_run_created_at_idx")
-      .on(table.issueId, sql`coalesce(${table.createdByRunId}, ${table.derivedCreatedByRunId})`, table.createdAt, table.id)
-      .where(sql`coalesce(${table.createdByRunId}, ${table.derivedCreatedByRunId}) IS NOT NULL`)
-      .concurrently(),
     companyCreatedAtIdx: index("issue_comments_company_created_at_idx")
       .on(table.companyId, table.createdAt)
       .concurrently(),
