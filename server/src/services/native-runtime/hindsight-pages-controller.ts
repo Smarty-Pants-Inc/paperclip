@@ -54,7 +54,7 @@ export type PagesReceipt = {
   start_wait_ms: number; publish_ms: number | null; readback_ms: number | null; accept_ms: number;
   offered: string | null; unavailable: string | null; counts_as_7b_success: boolean;
   generation_id: string | null; generation_digest: string | null;
-  refresh_stamps?: Record<string, string>; epoch?: number; box?: string; cleanup?: string;
+  refresh_stamps?: Record<string, string>; epoch?: number; box?: string; cleanup?: string; submit_wait_ms?: number; ready_in_time?: boolean;
 };
 
 export type PagesRunStart = { turnInput: string; receipt: PagesReceipt; background: Promise<unknown> };
@@ -498,10 +498,13 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
     mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now() };
 }
 
+const pagesStartsByBox = new Map<string, Promise<void>>();
+
 /**
- * Run-start entry for the native executor. Returns the text to add to this run's first turn input, or null when
- * Pages do not apply to this run (not an enabled sandbox provider, no box, or no page tools assigned). The
- * receipt goes out as one controller log line and one run event; neither carries page bytes.
+ * Run-start entry for the native executor, started at run start and never awaited by the turn. Null when Pages do not
+ * apply to this run. Otherwise finish(inTime) is called once, when the first input is sealed: the text goes in only if
+ * this start was ready by then; a later offer is not this run's (the next turn's start offers it). The receipt goes out
+ * then, as one controller log line and one run event; neither carries page bytes.
  */
 export async function prepareHindsightPagesTurnInput(input: {
   db: Db; gateway: () => GatewayLike; providerKind: string;
@@ -513,7 +516,7 @@ export async function prepareHindsightPagesTurnInput(input: {
   log: { info(obj: object, msg: string): void; warn(obj: object, msg: string): void };
   providers?: Set<string>;
   loadProgram?: () => HindsightPagesProgram | string;
-}): Promise<string | null> {
+}): Promise<{ finish(inTime: boolean): string | null } | null> {
   // Every return without Pages says why, in one controller line (no token, no page data).
   const skip = (skipped: string, detail: Record<string, unknown> = {}) =>
     (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
@@ -534,16 +537,23 @@ export async function prepareHindsightPagesTurnInput(input: {
   if (tools && tools.toolSets.length === 0) return skip("no_page_tool_pair", { pageTools: tools.pageLike });
   const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
-  const start = !tools || typeof program === "string" ? unavailableStart(box, typeof program === "string" ? program : "gateway_unavailable")
-    : await startHindsightPagesRun({ runner: target.runner, program, store, box, leaseId, agentId: input.binding.agentId,
+  // One start per box at a time: a late start this run no longer waits for must finish before the next run's begins.
+  const boxKey = `${environmentId}:${box}`, previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve(), runner = target.runner;
+  const started = previous.then(() => !tools || typeof program === "string" ? unavailableStart(box, typeof program === "string" ? program : "gateway_unavailable")
+    : startHindsightPagesRun({ runner, program, store, box, leaseId, agentId: input.binding.agentId,
       scope: tools.scope, runId: input.binding.runId, deriveSource: () => deriveHindsightPagesSource(gateway, binding, tools.toolSets),
-    }).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
-  const fields = { runId: input.binding.runId, agentId: input.binding.agentId, leaseId, ...start.receipt };
-  input.log.info({ hindsightPages: fields }, "hindsight_pages.receipt");
-  const recorded = await (input.onEvent?.({ eventType: "hindsight_pages.receipt", level: start.receipt.offered ? "info" : "warn",
-    message: start.receipt.offered ? `Hindsight Pages offered: ${start.receipt.offered}` : `${HINDSIGHT_PAGES_UNAVAILABLE_LINE} (${start.receipt.unavailable})`,
-    payload: fields }) ?? Promise.resolve()).then(() => true, () => false);
-  if (!recorded && start.receipt.offered) {
+    })).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
+  const settled = started.then(() => undefined);
+  pagesStartsByBox.set(boxKey, settled);
+  void settled.then(() => { if (pagesStartsByBox.get(boxKey) === settled) pagesStartsByBox.delete(boxKey); });
+  const start = await started;
+  const report = async (receipt: PagesReceipt) => {
+    const fields = { runId: input.binding.runId, agentId: input.binding.agentId, leaseId, ...receipt };
+    input.log.info({ hindsightPages: fields }, "hindsight_pages.receipt");
+    const recorded = await (input.onEvent?.({ eventType: "hindsight_pages.receipt", level: receipt.offered ? "info" : "warn",
+      message: receipt.offered ? `Hindsight Pages offered: ${receipt.offered}` : `${HINDSIGHT_PAGES_UNAVAILABLE_LINE} (${receipt.unavailable})`,
+      payload: fields }) ?? Promise.resolve()).then(() => true, () => false);
+    if (recorded || !receipt.generation_id) return;
     // A generation an agent may have read is disposable only once its id and digest are in that run's own
     // record: until then the box is not reused across a boundary.
     for (let attempt = 0; attempt < 3; attempt += 1) { // a background save in between makes this one retry
@@ -551,8 +561,14 @@ export async function prepareHindsightPagesTurnInput(input: {
       if (!loaded?.record || await store.save({ ...loaded.record, unconfirmedRuns: [...loaded.record.unconfirmedRuns,
         input.binding.runId].slice(-20) }).then(() => true, () => false)) break;
     }
-  }
+  };
   void start.background.then(result => input.log.info({ hindsightPages: { runId: input.binding.runId, box, background: result } }, "hindsight_pages.background"),
     error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.background_failed"));
-  return start.turnInput;
+  let decided: string | null | undefined;
+  return { finish(inTime) { // start_wait_ms is the controller's own time; the turn never waits for it (submit_wait_ms 0)
+    if (decided !== undefined) return decided;
+    void report({ ...start.receipt, submit_wait_ms: 0, ready_in_time: inTime,
+      ...(inTime ? {} : { offered: null, counts_as_7b_success: false, unavailable: start.receipt.unavailable ?? "first_turn_went_without" }) });
+    return decided = inTime ? start.turnInput : null;
+  } };
 }

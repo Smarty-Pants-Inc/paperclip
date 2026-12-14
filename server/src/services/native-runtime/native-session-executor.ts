@@ -12273,16 +12273,18 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       });
       const wakeStages: Promise<NativeRunnerAttachmentStage>[] = [];
       let closed = false;
-      // Hindsight Pages: once per run start, before the first turn; its text joins that turn's input.
-      let pagesPrompt: Promise<string | null> | undefined;
-      const preparePagesPrompt = () => pagesPrompt ??= Promise.resolve().then(() => prepareHindsightPagesTurnInput({
+      // Hindsight Pages start now, beside the bootstrap, and are never awaited: the first input carries them only if
+      // they are ready when it is sealed; a later offer goes to the next turn (no line at all in this one).
+      const pagesStart = Promise.resolve().then(() => prepareHindsightPagesTurnInput({
         db: input.db, gateway: () => { const gateway = getAssignedMcpGateway(input.db); return { executeTool: input => gateway.executeTool(input), listToolsForNamedGateway: binding => listAssignedGatewayTools(gateway, binding) }; }, providerKind: input.execution.provider.kind,
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
       })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
-      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await preparePagesPrompt()]
-        .filter(Boolean).join("\n\n");
+      let pagesReady: Awaited<typeof pagesStart> | undefined, pagesSealed = false, pagesText: string | null = null;
+      void pagesStart.then(ready => { pagesReady = ready; if (pagesSealed) ready?.finish(false); });
+      const sealPages = () => { if (!pagesSealed) { pagesSealed = true; pagesText = pagesReady?.finish(true) ?? null; } return pagesText; };
+      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), sealPages()].filter(Boolean).join("\n\n");
       const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
@@ -12303,6 +12305,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       };
       cleanupStagedAttachments = async () => {
         closed = true;
+        if (!pagesSealed) { pagesSealed = true; pagesReady?.finish(false); } // a run that never sealed its first input
         const cleanupResults = await Promise.allSettled([
           chatAttachmentReadScope.close(),
           ...wakeStages.map(wake => wake.then(stage => stage.cleanup(), () => undefined)),
