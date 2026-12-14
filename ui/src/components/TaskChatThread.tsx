@@ -3797,7 +3797,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 (toMs(comment.createdAt) >= segment.startMs && toMs(comment.createdAt) < segment.endMs))))
             .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))[occurrence];
           const saved = reply ? messageItemsById.get(reply.id) : undefined;
-          return saved ? { ...saved, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
+          // A steering anchor puts an accepted response wake here too. With no saved reply and no
+          // authored final, its whole-run answer below must still render (#26319).
+          if (saved || final || !sourceAcceptedResponseWake) {
+            return saved ? { ...saved, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
+          }
         }
         if (sourceYielded) {
           if (!sourceYieldedResponse) return undefined;
