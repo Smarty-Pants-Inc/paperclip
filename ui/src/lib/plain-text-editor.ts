@@ -202,8 +202,12 @@ function copySelection(editor: LexicalEditor, event: ClipboardEvent | KeyboardEv
 }
 
 /**
- * Text of Lexical's own clipboard data (copied from another editor), with
- * the stored syntax of its chips and images; null when there is none.
+ * Text of Lexical's own clipboard data (copied from another editor, for
+ * example a New task description), read as it is drawn there: its Markdown.
+ * Every node needs an explicit converter below (a table through its mdast
+ * node); if any node has none, null is returned and the paste takes the
+ * clipboard's plain-text flavour as it is, so a node is never dropped or
+ * renumbered silently. Text is copied as it is, never escaped.
  */
 function $lexicalClipboardText(data: DataTransfer): string | null {
   const json = data.getData("application/x-lexical-editor");
@@ -217,12 +221,6 @@ function $lexicalClipboardText(data: DataTransfer): string | null {
   }
 }
 
-/**
- * A copied node from another editor (for example the New task description),
- * read as it is drawn there: its Markdown text. Code blocks, headings, lists
- * and quotes keep their content and markers, so nothing is dropped; the
- * nodes need not exist in this editor.
- */
 interface SerializedNodeJson {
   type?: string;
   text?: string;
@@ -233,14 +231,29 @@ interface SerializedNodeJson {
   meta?: string;
   tag?: string;
   listType?: string;
+  start?: number;
   checked?: boolean;
   url?: string;
   src?: string;
   altText?: string;
   title?: string;
+  mdastNode?: MdastJson;
 }
 
-const INLINE_TYPES = new Set(["text", "tab", "linebreak", "link", "autolink", "image"]);
+interface MdastJson {
+  type?: string;
+  value?: string;
+  url?: string;
+  alt?: string | null;
+  title?: string | null;
+  align?: Array<string | null>;
+  children?: MdastJson[];
+}
+
+/** A node with no converter: the whole paste takes the plain-text flavour. */
+class Unconvertible extends Error {}
+
+const INLINE_TYPES = new Set(["text", "tab", "linebreak", "link", "autolink", "mention-aware-link", "image"]);
 
 function serializedInlineText(node: SerializedNodeJson): string {
   switch (node.type) {
@@ -249,30 +262,89 @@ function serializedInlineText(node: SerializedNodeJson): string {
     case "text": {
       const text = node.text ?? "";
       const format = node.format ?? 0;
-      // Bold 1, italic 2, code 16: written as their Markdown markers.
+      // Bold 1, italic 2, strikethrough 4, code 16: written as their Markdown markers.
       if (format & 16) return `\`${text}\``;
-      const marker = `${format & 1 ? "**" : ""}${format & 2 ? "*" : ""}`;
+      const marker = `${format & 1 ? "**" : ""}${format & 2 ? "*" : ""}${format & 4 ? "~~" : ""}`;
       return marker ? `${marker}${text}${[...marker].reverse().join("")}` : text;
     }
     case "link":
-    case "autolink": return `[${(node.children ?? []).map(serializedInlineText).join("")}](${node.url ?? ""})`;
+    case "autolink":
+    case "mention-aware-link": return `[${(node.children ?? []).map(serializedInlineText).join("")}](${node.url ?? ""})`;
     case "image": return imageSyntax(node.altText ?? "", node.src ?? "", node.title);
-    default: return node.text ?? (node.children ?? []).map(serializedInlineText).join("");
+    default: throw new Unconvertible(node.type);
   }
+}
+
+/** Markdown of a table cell's mdast content. */
+function mdastInlineText(node: MdastJson): string {
+  const children = () => (node.children ?? []).map(mdastInlineText).join("");
+  switch (node.type) {
+    case "text": return (node.value ?? "").replaceAll("|", "\\|");
+    case "inlineCode": return `\`${(node.value ?? "").replaceAll("|", "\\|")}\``;
+    case "strong": return `**${children()}**`;
+    case "emphasis": return `*${children()}*`;
+    case "delete": return `~~${children()}~~`;
+    case "link": return `[${children()}](${node.url ?? ""})`;
+    case "image": return imageSyntax(node.alt ?? "", node.url ?? "", node.title ?? undefined);
+    case "break": return " ";
+    default: throw new Unconvertible(node.type);
+  }
+}
+
+function mdastTableText(table: MdastJson): string {
+  if (table.type !== "table") throw new Unconvertible(table.type);
+  const rows = (table.children ?? []).map((row) => {
+    if (row.type !== "tableRow") throw new Unconvertible(row.type);
+    return `| ${(row.children ?? []).map((cell) => (cell.children ?? []).map(mdastInlineText).join("")).join(" | ")} |`;
+  });
+  const columns = table.children?.[0]?.children?.length ?? 0;
+  const delimiter = `| ${Array.from({ length: columns }, (_, index) => {
+    const align = table.align?.[index];
+    return align === "left" ? ":---" : align === "right" ? "---:" : align === "center" ? ":---:" : "---";
+  }).join(" | ")} |`;
+  return [rows[0] ?? "", delimiter, ...rows.slice(1)].join("\n");
+}
+
+/** A list: only items with their own content get a marker and a number. */
+function serializedListText(list: SerializedNodeJson): string {
+  let number = list.start ?? 1;
+  return (list.children ?? []).map((item) => {
+    if (item.type !== "listitem") throw new Unconvertible(item.type);
+    // The item's own text, then its blocks (a nested list, a code block),
+    // each converted at its own depth and indented under the item.
+    const children = item.children ?? [];
+    const inline = children.filter((child) => INLINE_TYPES.has(child.type ?? "")).map(serializedInlineText).join("");
+    const blocks = children.filter((child) => !INLINE_TYPES.has(child.type ?? ""))
+      .map((child) => (child.type === "list" ? serializedListText(child) : serializedBlockText(child)).replace(/^/gm, "   "));
+    const lines: string[] = [];
+    // An item holding only a nested list is its wrapper: no marker, no number.
+    if (inline || children.some((child) => !INLINE_TYPES.has(child.type ?? "") && child.type !== "list")) {
+      const marker = list.listType === "number" ? `${number++}. ` : list.listType === "check" ? `- [${item.checked ? "x" : " "}] ` : "- ";
+      lines.push(marker + inline);
+    }
+    lines.push(...blocks);
+    return lines.join("\n");
+  }).join("\n");
 }
 
 function serializedBlockText(node: SerializedNodeJson): string {
   const inline = () => (node.children ?? []).map(serializedInlineText).join("");
   switch (node.type) {
-    case "codeblock": return `\`\`\`${node.language ?? ""}${node.meta ? ` ${node.meta}` : ""}\n${node.code ?? ""}\n\`\`\``;
+    case "paragraph": return inline();
+    case "codeblock": {
+      // A fence one backtick longer than the longest backtick run inside.
+      const code = node.code ?? "";
+      const fence = "`".repeat(Math.max(3, ...[...code.matchAll(/`+/g)].map((run) => run[0].length + 1)));
+      return `${fence}${node.language ?? ""}${node.meta ? ` ${node.meta}` : ""}\n${code}\n${fence}`;
+    }
     case "heading": return `${"#".repeat(Number(node.tag?.slice(1)) || 1)} ${inline()}`;
     case "quote": return inline().split("\n").map((line) => `> ${line}`).join("\n");
-    case "list": return (node.children ?? []).map((item, index) => {
-      const marker = node.listType === "number" ? `${index + 1}. ` : node.listType === "check" ? `- [${item.checked ? "x" : " "}] ` : "- ";
-      return (item.children ?? []).map((child) => child.type === "list" ? serializedBlockText(child).replace(/^/gm, "  ") : serializedInlineText(child))
-        .join("").replace(/^/, marker);
-    }).join("\n");
-    default: return INLINE_TYPES.has(node.type ?? "") ? serializedInlineText(node) : inline();
+    case "list": return serializedListText(node);
+    case "horizontalrule": return "---";
+    case "table": return mdastTableText(node.mdastNode ?? {});
+    default:
+      if (INLINE_TYPES.has(node.type ?? "")) return serializedInlineText(node);
+      throw new Unconvertible(node.type);
   }
 }
 
