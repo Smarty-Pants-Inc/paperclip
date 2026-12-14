@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { readThreadScrollAnchor, refreshThreadScrollAnchor, threadScrollAnchorDelta, type ThreadScrollAnchor } from "./scroll-anchor";
+import { readThreadScrollAnchor, refreshThreadScrollAnchor, threadReadingLine, threadScrollAnchorDelta, type ThreadScrollAnchor } from "./scroll-anchor";
 import { cn } from "@/lib/utils";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
@@ -115,7 +115,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     if (el?.clientHeight) {
       const rect = el.getBoundingClientRect();
       pinnedRef.current = false;
-      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom);
+      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, threadReadingLine(el).line);
       navigation.remember(el.scrollTop, anchorRef.current, false);
     }
     Promise.resolve().then(() => scrollingHistory.load()).catch(() => {}).finally(() => {
@@ -208,7 +208,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       anchorRef.current = null;
     } else if (capture) {
       const rect = el.getBoundingClientRect();
-      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom);
+      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, threadReadingLine(el).line);
     }
     if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, pinnedRef.current);
   }, [navigation.key, navigation.hash, navigation.ready]);
@@ -356,6 +356,27 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     releasePointer.current?.();
   }, []);
 
+  // A control the reader presses or focuses (a disclosure, a file row) is
+  // what they are reading: hold it, so what it opens grows below it.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const holdTarget = (event: Event) => {
+      if (pinnedRef.current || !(event.target instanceof Element) || !el.contains(event.target)) return;
+      const rect = el.getBoundingClientRect();
+      const target = event.target.getBoundingClientRect();
+      if (target.height <= 0 || target.bottom <= rect.top || target.top >= rect.bottom) return;
+      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, Math.max(rect.top, target.top) + 1);
+      if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, false);
+    };
+    el.addEventListener("pointerdown", holdTarget, true);
+    el.addEventListener("focusin", holdTarget, true);
+    return () => {
+      el.removeEventListener("pointerdown", holdTarget, true);
+      el.removeEventListener("focusin", holdTarget, true);
+    };
+  }, [navigation.key, navigation.hash, navigation.ready]);
+
   // A scroll sequence that the reader started has ended (momentum, a smooth
   // key or wheel scroll, a released drag). Resting at the bottom ends the input.
   useEffect(() => {
@@ -383,7 +404,15 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     // The viewport itself does not resize when an image or historical row
     // grows. Observe the content box too, before the browser paints it.
     for (const child of el.children) observer.observe(child);
-    return () => observer.disconnect();
+    // A row can move without any size change (a message placed above an
+    // answer, an answer moved to another segment). Correct it before paint.
+    // A scroll whose event has not run yet is the reader's (or navigation's)
+    // move, not drift: leave it to the scroll handler to record.
+    const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => {
+      if (el.scrollTop === previousScrollTop.current) reconcileContent();
+    });
+    mutations?.observe(el, { childList: true, subtree: true });
+    return () => { observer.disconnect(); mutations?.disconnect(); };
   }, [followViewportResize, hidePill, reconcileContent, navigation.ready]);
 
   // Follow new content only when already pinned; otherwise hold position.

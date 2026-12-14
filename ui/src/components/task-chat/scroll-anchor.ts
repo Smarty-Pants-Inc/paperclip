@@ -52,12 +52,51 @@ function firstVisibleRow(scope: Element, viewportTop: number, viewportBottom: nu
   return null;
 }
 
-export function readThreadScrollAnchor(root: Element, viewportTop: number, viewportBottom: number): ThreadScrollAnchor | null {
-  // A running reply is one row that grows inside. Hold the innermost row at
-  // the reading position, so growth above it inside the same reply is seen.
-  // Go into a child row only when it starts at or above the viewport top: when
-  // the row's own content (a header or a closed disclosure) is read first,
-  // that row stays the anchor and its own content does not move.
+function rowAtLine(scope: Element, line: number) {
+  for (const row of scope.querySelectorAll<HTMLElement>("[data-thread-anchor]")) {
+    const rect = row.getBoundingClientRect();
+    if (rect.height > 0 && rect.top <= line && rect.bottom > line) return { row, rect };
+  }
+  return null;
+}
+
+/** Marks an element drawn over the thread (a docked composer, a sticky header). */
+export const THREAD_OVERLAY_ATTRIBUTE = "data-thread-overlay";
+
+/**
+ * The part of the scroller the reader can see, without overlays drawn over
+ * it, and the reading line a third of the way down that part.
+ */
+export function threadReadingLine(scroller: Element) {
+  const rect = scroller.getBoundingClientRect();
+  let top = rect.top;
+  let bottom = rect.bottom;
+  for (const overlay of scroller.ownerDocument.querySelectorAll(`[${THREAD_OVERLAY_ATTRIBUTE}]`)) {
+    const box = overlay.getBoundingClientRect();
+    if (box.height <= 0 || box.right <= rect.left || box.left >= rect.right || box.bottom <= top || box.top >= bottom) continue;
+    if (box.top <= top) top = Math.max(top, box.bottom);
+    else bottom = Math.min(bottom, box.top);
+  }
+  return { top, bottom, line: top + Math.max(0, bottom - top) / 3 };
+}
+
+export function readThreadScrollAnchor(root: Element, viewportTop: number, viewportBottom: number, readingLine?: number): ThreadScrollAnchor | null {
+  // Hold the innermost row under the reading line, with the rows containing it
+  // as fallbacks, so anything inserted or grown above the line (a message, a
+  // header, a work row, an earlier answer) is compensated. A row's own content
+  // (a header, a closed disclosure) under the line keeps that row the anchor.
+  if (readingLine !== undefined) {
+    let anchor = null as ThreadScrollAnchor | null;
+    let scope: Element = root;
+    for (let crossing = rowAtLine(scope, readingLine); crossing; crossing = rowAtLine(scope, readingLine)) {
+      const id = crossing.row.dataset.threadAnchor!;
+      if (id !== anchor?.id) anchor = { id, top: crossing.rect.top - viewportTop, ...(anchor ? { outer: anchor } : {}) };
+      scope = crossing.row;
+    }
+    if (anchor) return anchor;
+  }
+  // Nothing under the line: hold the first visible row. Go into a child row
+  // only when it starts at or above the viewport top.
   let anchor = null as ThreadScrollAnchor | null;
   let scope: Element = root;
   for (let visible = firstVisibleRow(scope, viewportTop, viewportBottom); visible;
