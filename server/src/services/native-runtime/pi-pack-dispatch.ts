@@ -1,4 +1,6 @@
 import { nativeSha256 } from "./canonical.js";
+import { reconcilePiPackRestart } from "./pi-pack-restart.js";
+import type { PiPackOwner } from "./pi-pack-readmission.js";
 import { assertNoPendingPiPack, piPackBlocker, piPackHasRoom, piPackModelSupported, piPackSelected, waitForEndedPiPack } from "./pi-pack-readmission.js";
 import type { ProviderPackIdentity } from "./provider-pack-compatibility.js";
 import { providerPackWorkspaceId, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
@@ -61,6 +63,15 @@ export async function preparePiPackDispatch(input: Dispatch) {
   if (!input.restartRecovery) await waitForEndedPiPack(input.db, execution.binding, session, input.signal);
   return {
     refreshTools: input.refreshTools || await needsPackRefresh(input, path.trim()),
-    checkPiPack: () => assertNoPendingPiPack(input.db, execution.binding, session),
+    checkPiPack: async (owner: PiPackOwner) => {
+      if (input.restartRecovery) {
+        try { await reconcilePiPackRestart(input.db, execution, owner, target, path.trim()); }
+        catch (error) {
+          if (error instanceof Error && error.message.startsWith("pi_pack_readmission_held:")) throw error;
+          throw Error("pi_pack_readmission_held:restart_evidence", { cause: error });
+        }
+      }
+      await assertNoPendingPiPack(input.db, execution.binding, session);
+    },
   };
 }

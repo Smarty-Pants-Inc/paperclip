@@ -214,12 +214,14 @@ history starts with the exact saved bytes: hash that prefix using the record's
 `bytes` count and compare it with `sha256`. A reply alone proves neither.
 
 **If interrupted**, preserve both packs and the checkpoint. Do not replay the
-grant, edit the record or resubmit work. Let Paperclip reconcile a `pending`
-record on a separate dispatch for the same session. A matching run must have
-failed, been cancelled, been interrupted or timed out, and its lease must be
-released or expired. Paperclip marks the record `interrupted`, not `verified`.
-If it stays `pending`, check the run and lease owner and use normal recovery
-rather than forcing a restart.
+grant, edit the record or resubmit work. On restart, a new controller that
+claims the interrupted run can reconcile its pack record from the suspended
+save or the Runner's receipt for the exact attachment. This does not authorize
+a turn. On a separate dispatch for that session, the previous run must have
+ended without a turn or result and its lease must be released or expired.
+Paperclip marks the record `interrupted`, not `verified`. This is not proof
+that the thread resumed. If it stays `pending`, check the run and lease owner
+and use normal recovery rather than forcing a restart.
 
 ### Hiding settings surfaces
 
