@@ -20160,8 +20160,6 @@ async function createRunnerdBackendWithinSessionClaim(
   let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
-  // Set once a provider session of this invocation opened or resumed: see persistRemoteRunnerCheckpoint.
-  let providerSessionOpened = false;
   // Set when this invocation's authority rotation moved the live Runner state
   // into its epoch archive. Later host preparation validates that snapshot
   // instead of requiring, or re-staging, the retired live state.
@@ -21294,11 +21292,6 @@ async function createRunnerdBackendWithinSessionClaim(
     )
       return false;
     if (warm && !warm.isIdle()) return false;
-    // A harness restored from a failover backup whose provider never
-    // opened in this invocation is still exactly that backup. Saving it again would only re-own the same state to this
-    // failed run and supersede the predecessor's backup, which later continuations can no longer bind to (a provider
-    // that refused its resume on a fresh box then fails every retry). Keep the predecessor's backup current instead.
-    if (harnessStateRestored && !providerSessionOpened && !warm) return false;
     const inspectCheckpointState = () => inspectRemoteHarnessState("live", warm ? "idle_ready" : "suspended");
     const durableStorage = warm ? null : durableNativeHarnessStorage();
     const currentAuthority = sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch;
@@ -22305,7 +22298,6 @@ async function createRunnerdBackendWithinSessionClaim(
   });
   const boundManagedSessions = new WeakSet<NativeSession>();
   const wrapManagedSession = (session: NativeSession): NativeSession => {
-    providerSessionOpened = true;
     credentialUpdates?.bindSession(session);
     if (cursorCloudRuntime && !boundManagedSessions.has(session)) {
       boundManagedSessions.add(session);
