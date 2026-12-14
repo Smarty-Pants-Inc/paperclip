@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   check,
   foreignKey,
   index,
@@ -146,6 +147,12 @@ export const chatGitHubReviews = pgTable(
     summaryId: text("summary_id"),
     summaryUrl: text("summary_url"),
     /** Receipts are also recovered from provider markers before retrying writes. */
+    /**
+     * Publication order per pull request. Stamped once, under the
+     * PR's order lock, in the commit that marks the assessment published.
+     * Null on every row a release before it wrote, and on unpublished rows.
+     */
+    publicationSequence: bigint("publication_sequence", { mode: "number" }),
     publicationReceipts: jsonb("publication_receipts")
       .$type<Record<string, { id: string; url: string; digest: string }>>()
       .notNull()

@@ -206,6 +206,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableGitHubReviewReturn: {
+    title: "GitHub review return",
+    description:
+      "Return a published GitHub review failure to the pull request's registered writer task. Each repository must also opt in.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableAgentChat: {
     title: "Agent Chat (compatibility)",
     description: "Deprecated compatibility key. Agent Chat is always enabled; stored and managed values are ignored.",

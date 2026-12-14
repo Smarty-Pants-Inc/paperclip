@@ -152,6 +152,7 @@ describe("instance settings service", () => {
       enableExternalObjects: false,
       enableSmokeLab: false,
       enableCases: false,
+      enableGitHubReviewReturn: false,
       enableCloudTrialInference: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
