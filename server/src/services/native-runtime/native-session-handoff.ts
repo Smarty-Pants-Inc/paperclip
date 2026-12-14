@@ -217,5 +217,7 @@ export async function buildNativeSessionHandoff(input: {
   const redacted = await createRunSecretRedactionRegistry(db).redactForIssue(companyId, issueId, [...prioritized, ...earlier]);
   return renderNativeSessionHandoff({ issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
-      provisional: Number(recent.length > LIMIT), beyond: Number(recent.length > LIMIT + EARLIER_LIMIT) } });
+      provisional: Number(recent.length > LIMIT),
+      // The row past the window is not missing when it is the original request, already included.
+      beyond: Number(recent.length > LIMIT + EARLIER_LIMIT && !addedCommentIds.has(recent[LIMIT + EARLIER_LIMIT]!.id)) } });
 }
