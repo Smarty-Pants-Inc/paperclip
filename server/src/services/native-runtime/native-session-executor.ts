@@ -20504,21 +20504,17 @@ async function createRunnerdBackendWithinSessionClaim(
     const escapedProviderState = posix
       .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
       .replaceAll("'", "'\\''");
-    const inspect = () => remoteCommandRunner.execute({
-      command: "sh",
-      args: [
-        "-c",
-        // One exec reads both files; a suspended read takes the provider state inline only up to 512 KiB (else the fenced sync-out).
+    // One exec reads both files: a suspended read takes the provider state inline only up to 512 KiB (Boat answers up to
+    // 8 MiB per stream, docs.boat.dev/limits), else, or after a cut answer, through the fenced sync-out.
+    const inspect = (inlineMax = 524288) => remoteCommandRunner.execute({ command: "sh", args: ["-c",
         `${requirements.join(" && ")} && test -f '${escapedProviderState}' && (base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; `
-          + `${accept === "idle_ready" ? "" : `[ "$(wc -c < '${escapedProviderState}')" -le 524288 ] && `}base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`,
-      ],
-      bypassSession: true,
-      timeoutMs: 10_000,
-    });
+          + `${accept === "idle_ready" ? "" : `[ "$(wc -c < '${escapedProviderState}')" -le ${inlineMax} ] && `}base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`,
+      ], bypassSession: true, timeoutMs: 10_000 });
     let inspected: Awaited<ReturnType<typeof inspect>>;
     try {
       inspected = await inspect();
     } catch (error) {
+      if (accept !== "idle_ready" && `${error} ${(error as Error)?.cause}`.includes("boat_command_output_incomplete")) inspected = await inspect(-1); else {
       // F140 run c240995d: a Boat command whose result the add-on could not
       // confirm says nothing about the saved conversation. While preparing a
       // resume it fails this run and keeps the conversation (the provider
@@ -20540,7 +20536,7 @@ async function createRunnerdBackendWithinSessionClaim(
         transientResumeProviderStateReadFailure = reRunError instanceof Error ? reRunError : error as Error;
         throw reRunError;
       }
-    }
+    } }
     if (inspected.exitCode !== 0 || inspected.timedOut) {
       const unpreparedBootstrapRunId = source === "host_preparation" ? await inspectOwnUnpreparedBootstrap() : null;
       if (unpreparedBootstrapRunId) {
