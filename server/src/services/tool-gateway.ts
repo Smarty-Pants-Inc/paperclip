@@ -520,15 +520,26 @@ function explicitToolCode(code: unknown): string | undefined {
   return typeof code === "string" && code.length <= 91 && /^[a-z][a-z0-9_.-]*$/.test(code) && !/[_.-]$/.test(code) ? code : undefined;
 }
 
+/** Paperclip's own words for a call the tool handed to a person's form instead of doing it. */
+export const TOOL_DEFERRED_TO_PERSON_REFUSAL = "The connected tool did not do this. It showed a form for a person to review and submit "
+  + "instead, so nothing was created or changed. Do not call it again for the same change. Tell the person or your manager "
+  + "that it waits for them, or ask for the connection's form deferral to be turned off.";
+
 /**
  * A connected tool's own stable error code and retryability, normalized once for
  * every caller. Structured fields win; then the plugin marker, a JSON "code", and
  * a first-line prefix that contains a separator, so prose labels are never codes.
+ * An MCP Apps form deferral (an error result whose structured status is
+ * "awaiting_user_submission", as GitHub's MCP server sends) is told apart, with
+ * Paperclip's own text and never the provider's.
  */
-export function toolResultErrorDetails(result: Record<string, unknown>): { toolCode?: string; retryable?: true } {
+export function toolResultErrorDetails(result: Record<string, unknown>): { toolCode?: string; retryable?: true; paperclipRefusal?: string } {
   const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const data = object(result.data);
   const structured = object(result.structuredContent ?? data.structuredContent);
+  if (structured.status === "awaiting_user_submission") {
+    return { toolCode: "deferred_to_person", paperclipRefusal: TOOL_DEFERRED_TO_PERSON_REFUSAL };
+  }
   const sources = [result, structured, data];
   const content = Array.isArray(result.content) ? result.content : Array.isArray(data.content) ? data.content : [];
   const text = [
