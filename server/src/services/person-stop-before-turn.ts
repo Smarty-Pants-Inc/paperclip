@@ -13,6 +13,7 @@ import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
+import { PERSON_STOP_ANSWER_HOLD } from "../modules/wake-queue/application/fresh-issue-run.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -250,7 +251,11 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       readmitted[comment.id] = wake.id;
     }
     // A person's answer to the agent's question that Pi hands back unread: the steer's acknowledgement spent the
-    // answer's fallback wake (`question-response:<id>`), so nothing else would act on it. Restore that wake once.
+    // answer's fallback wake (`question-response:<id>`), so nothing else would act on it. Restore that wake once,
+    // held: after a Stop it waits, shown to the person, until their next Send or Continue on the task adopts it
+    // (wake-queue fresh-issue-run.ts); release keeps it (use-cases.ts). Nothing automatic lifts this hold.
+    const stopWait = { reason: PERSON_STOP_ANSWER_HOLD, trigger: null,
+      message: "Your answer is saved. The agent gets it when you send a message or continue the task." };
     const pausedWait = deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
       { status: "paused", reason: "paused" });
     const acknowledged = asRecord(current.resultJson?.queuedSteeringAcknowledgements) ?? {};
@@ -266,9 +271,9 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       if (!spent) continue;
       const reservations = { ...(asRecord(spent.wake.payload?.queuedSteeringReservations) ?? {}) };
       delete reservations[id];
-      // Like a returned comment: after a Stop it waits for the task's next run; after a Pause, for the Resume.
+      // After a Pause it waits for the Resume, as returned comments do; after a Stop, for the person's next Send or Continue.
       await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: new Date(),
-        payload: { ...spent.wake.payload, queuedSteeringReservations: reservations, ...(paused ? { executionWait: pausedWait } : {}) } })
+        payload: { ...spent.wake.payload, queuedSteeringReservations: reservations, executionWait: paused ? pausedWait : stopWait } })
         .where(and(eq(agentWakeupRequests.id, spent.wake.id), eq(agentWakeupRequests.status, "cancelled")));
       readmitted[id] = spent.wake.id;
     }

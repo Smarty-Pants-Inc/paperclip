@@ -87,6 +87,14 @@ type FreshIssueRunInput = {
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
+/** The hold on a person's answer that Pi handed back unread at a Stop (person-stop-before-turn.ts). */
+export const PERSON_STOP_ANSWER_HOLD = "person_stop_answer";
+
+export function isPersonStopHeldAnswer(payloadValue: unknown): boolean {
+  const payload = parseObject(payloadValue);
+  return isInteractionResolutionWakePayload(payload) && parseObject(payload.executionWait).reason === PERSON_STOP_ANSWER_HOLD;
+}
+
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
@@ -120,13 +128,18 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
     const requiredReceiptId = isPromotedDurableChat ? null : rawRequiredReceiptId;
     const exactWakeId = executionWaitRequestId ?? requiredReceiptId;
+    const commentScope = canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId)
+      ? { kind: "all" as const }
+      : exactWakeId ? { kind: "exact" as const, wakeId: exactWakeId } : null;
+    // A person's own Send or Continue (never an automatic or system wake, never another answer) adopts the answers
+    // their Stop held, so each is acted on once, by this run.
+    const liftsStopHold = receipt.requestedByActorType === "user" && source !== "automation" &&
+      !isInteractionResolutionWakePayload(parseObject(payload));
     const readCandidates = () => store.readCommentCandidates({
       issueId: issue.id,
       agentId,
       handoffRunId,
-      receiptScope: canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId)
-        ? { kind: "all" }
-        : exactWakeId ? { kind: "exact", wakeId: exactWakeId } : null,
+      receiptScope: commentScope ?? (liftsStopHold ? { kind: "all" } : null),
       checkExecutionBlocker: !input.ownsReconstructionContinuation,
       ...(input.conversationResetCommentId ? { conversationResetCommentId: input.conversationResetCommentId } : {}),
     });
@@ -141,10 +154,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
-    const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
+    const heldAnswers = liftsStopHold ? candidates.filter(wake => isPersonStopHeldAnswer(wake.payload)) : [];
+    const adopted = candidates.filter((wake) => !heldAnswers.includes(wake) && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || isOrdinaryBoardComment(wake));
-    const adoptedWakeIds = adopted.map((wake) => wake.id);
+      wake.id === input.boardRetryReceiptId || (commentScope !== null && isOrdinaryBoardComment(wake))));
+    // A held answer brings no comment of its own: every run's context already carries the task's answers.
+    const adoptedWakeIds = [...adopted, ...heldAnswers].map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
     const primary = promotedPrimary ?? await store.saveReceipt({
@@ -178,7 +193,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       responsibleUserId,
       wakeupRequestId: primary.id,
       retryOfRunId: input.reconciledSourceRunId || input.retryOfRunId,
-      contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
+      contextSnapshot: adoptedWakeIds.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
       sessionIdBefore: input.explicitContinuationRunId ? null : await input.resolveSessionIdBefore(),
       continuationAttempt: input.continuationAttempt,
       ...(input.reconciledRestoreRetryCount !== null ? {
@@ -191,7 +206,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       wakeId: primary.id,
       runId: run.id,
       failedChatRetryReceiptId: input.failedChatRetryReceiptId,
-      adopted: adopted.length ? {
+      adopted: adoptedWakeIds.length ? {
         wakeIds: adoptedWakeIds,
         payload: withQueuedCommentIdsInWakePayload(payload, commentIds),
       } : undefined,

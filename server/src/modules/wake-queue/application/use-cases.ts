@@ -36,6 +36,7 @@ import type {
 } from "./ports.js";
 import type { PostCommitEffect, ReleaseOutcome } from "./types.js";
 import { WakeQueueApplicationError } from "./types.js";
+import { isPersonStopHeldAnswer } from "./fresh-issue-run.js";
 
 const ISSUE_DISPOSITION_REPAIR_RETRY_REASON = "issue_disposition_repair";
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS = new Set([
@@ -172,6 +173,11 @@ async function runReleaseDrain(
     processedWakeIds.add(candidate.id);
 
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
+      preservedWakeIds.push(candidate.id);
+      continue;
+    }
+    // An answer a Stop handed back unread waits for the person's next Send or Continue, never for a release.
+    if (isPersonStopHeldAnswer(candidate.payload)) {
       preservedWakeIds.push(candidate.id);
       continue;
     }
