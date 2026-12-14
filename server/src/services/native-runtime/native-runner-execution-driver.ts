@@ -2,7 +2,7 @@ import { markReattachAuthenticated } from "../heartbeat/run-admission.js";
 import { existsSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { resolvePaperclipRunnerTransport, type PaperclipRunnerTransport } from "@paperclipai/adapter-utils/runner-connectivity";
+import { resolvePaperclipRunnerTransport, runnerIngressListenRoute, type PaperclipRunnerTransport, type RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import type { RunnerExecutionDriver } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
@@ -55,6 +55,8 @@ function registrationTiming(input: NativeRunnerExecutionDriverInput, identity: R
   const retained = active !== undefined && active.runId === identity?.runId && active.runId !== input.binding.runId;
   const trace = retained ? active.trace : input.trace;
   return {
+    /** A held Runner attaches a later run (a warm return), not its own startup. */
+    attachesHeldRunner: retained,
     measure<T>(name: string, work: () => Promise<T>, options: { parentName?: string } = {}) {
       return trace ? trace.measure(name, work, { ...options, deferRunLog: retained && deferredRegistrationRows.has(name) }) : work();
     },
@@ -197,7 +199,8 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             target: input.target,
             runnerIngressAuthorized: input.runnerIngressAuthorized === true,
           });
-          let transport: PaperclipRunnerTransport;
+          let transport: PaperclipRunnerTransport | Omit<Extract<PaperclipRunnerTransport, { mode: "provider_ingress" }>, "ingress">;
+          let pendingIngress: Promise<RunnerIngressEndpoint> | undefined;
           if (requiredMode === "dial_wss") {
             // Validate eligibility before staging any artifact.
             transport = await timing.measure(
@@ -215,23 +218,39 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             );
             // Provider endpoint acquisition happens only after runnerd is staged
             // and its listener capability has been verified.
-            try {
-              transport = await timing.measure(
-                "runner.ingress.acquire",
-                () =>
-                  resolvePaperclipRunnerTransport({
-                    target: input.target,
-                    runId: attachmentIdentity?.runId ?? input.binding.runId,
-                    localConnectUrl: "ws://127.0.0.1/unused",
-                    runnerPublicUrl: input.runnerPublicUrl,
-                    runnerCaBundlePath: input.runnerCaBundlePath,
-                    runnerIngressAuthorized: true,
-                  }),
-              );
-            } catch (error) {
-              const failure = readEnvironmentRunnerIngressFailure(error);
-              if (failure) throw new NativeRunnerIngressAcquisitionError(failure);
-              throw error;
+            const runId = attachmentIdentity?.runId ?? input.binding.runId;
+            const acquire = async () => {
+              try {
+                return await timing.measure(
+                  "runner.ingress.acquire",
+                  () =>
+                    resolvePaperclipRunnerTransport({
+                      target: input.target,
+                      runId,
+                      localConnectUrl: "ws://127.0.0.1/unused",
+                      runnerPublicUrl: input.runnerPublicUrl,
+                      runnerCaBundlePath: input.runnerCaBundlePath,
+                      runnerIngressAuthorized: true,
+                    }),
+                );
+              } catch (error) {
+                const failure = readEnvironmentRunnerIngressFailure(error);
+                if (failure) throw new NativeRunnerIngressAcquisitionError(failure);
+                throw error;
+              }
+            };
+            if (timing.attachesHeldRunner && input.processStarted) {
+              // A held Runner's run.attach names only the listen route. The provider
+              // endpoint is first used at activation, so it is acquired meanwhile.
+              // A failure still fails this attachment, with the same error.
+              transport = { mode: "provider_ingress", ...runnerIngressListenRoute(runId) };
+              pendingIngress = acquire().then(resolved => {
+                if (resolved.mode !== "provider_ingress") throw new Error("runner_transport_mode_changed_after_dispatch");
+                return resolved.ingress;
+              });
+              void pendingIngress.catch(() => undefined);
+            } else {
+              transport = await acquire();
             }
           }
 
@@ -292,13 +311,17 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           if (transport.mode !== "provider_ingress") {
             throw new Error("runner_transport_mode_changed_after_dispatch");
           }
+          const ingress = pendingIngress ?? ("ingress" in transport
+            ? Promise.resolve(transport.ingress) : Promise.reject(new Error("runner_ingress_unavailable")));
+          void ingress.catch(() => undefined);
           if (!input.processStarted) {
-            await transport.ingress.close();
+            await (await ingress).close();
             throw new Error("runner_process_start_barrier_unavailable");
           }
           let outbound: ReturnType<typeof connectRunnerPrpIngress> | null =
             null;
           let activation: Promise<void> | null = null;
+          let released = false;
           return {
             connection: {
               mode: "listen" as const,
@@ -314,9 +337,11 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                     "runner.ingress.wait_for_process",
                     () => input.processStarted!,
                   );
+                  const endpoint = await ingress;
+                  if (released) throw new Error("runner_ingress_unavailable");
                   outbound = connectRunnerPrpIngress({
                     authority,
-                    endpoint: transport.ingress,
+                    endpoint,
                     onStateChange: (state, failureCode) => {
                       void input.onLog?.(
                         "stderr",
@@ -359,8 +384,9 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             checkpoint: input.checkpoint,
             quiesce: () => { outbound?.quiesce(); },
             release: async () => {
+              released = true;
               if (outbound) await outbound.close();
-              else await transport.ingress.close();
+              else await (await ingress.catch(() => null))?.close();
             },
           };
         },
