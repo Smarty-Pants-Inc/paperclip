@@ -523,7 +523,7 @@ function explicitToolCode(code: unknown): string | undefined {
 /**
  * A connected tool's own stable error code and retryability, normalized once for
  * every caller. Structured fields win; then the plugin marker, a JSON "code", and
- * a first-line prefix that contains a separator, so prose labels are never codes. A form deferral: deferred_to_person.
+ * a first-line prefix that contains a separator, so prose labels are never codes. Manual-submission deferral: deferred_to_person.
  */
 export function toolResultErrorDetails(result: Record<string, unknown>): { toolCode?: string; retryable?: true } {
   const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
