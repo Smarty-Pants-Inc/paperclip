@@ -551,3 +551,27 @@ describe("Stop-held question answers", () => {
     expect((await f.start((await f.send()).id))?.match(/OPAL/g)).toHaveLength(1);
   });
 });
+
+describe("an answer to the live source run's own question", () => {
+  it("stays reserved while its native input request is only queued, never delivered and never a wake", async () => {
+    const companyId = id(), issueId = id(), agentId = id(), userId = id(), interactionId = id(), runId = id();
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "QUEUED", issuePrefix: "QUEUED", defaultResponsibleUserId: userId });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner", role: "engineer", status: "running", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(runs).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
+      driverKind: "codex", status: "running", startedAt: new Date(), contextSnapshot: { issueId } });
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, id: interactionId, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "answered", sourceRunId: runId, resolvedByUserId: userId, resolvedAt: new Date(),
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
+      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: "QUINCE" }], summaryMarkdown: "Which word? QUINCE" } }).returning();
+    await db.insert(deliveries).values(questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction));
+    // The Runner took the answer into its pending input request but has not yet reported the provider reading it.
+    const outcome = await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db),
+      resolveNativeQuestion: async () => "queued" as const }).deliver(interactionId);
+    expect(outcome).toMatchObject({ status: "reserved", mode: "steered", targetRunId: runId });
+    expect((await db.select().from(deliveries).where(eq(deliveries.interactionId, interactionId)))[0])
+      .toMatchObject({ status: "reserved", deliveryMode: "steered", targetRunId: runId });
+    expect(await db.select().from(wakes).where(eq(wakes.companyId, companyId))).toEqual([]);
+  });
+});
