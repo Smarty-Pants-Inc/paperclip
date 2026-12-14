@@ -216,6 +216,8 @@ test("A13: a return run that fails after its seal, before turn.start, is re-admi
     where r.company_id=${stack.companyId} and r.retry_of_run_id = any(${[...ledgerRuns]}::uuid[])`;
   test.info().annotations.push({ type: "review-return continuation runs outside the ledger",
     description: JSON.stringify(continuations.map((c: any) => ({ runId: c.id, wakeReason: c.reason, receiptNamesRun: c.receipt_run }))) });
+  // The ledger owns the successor of its failed attempt: no other run continues it.
+  expect(continuations).toHaveLength(0);
   for (const continuation of continuations) {
     expect(ledgerRuns.has(continuation.id)).toBe(false);
     expect(String(continuation.idempotency_key ?? "")).not.toMatch(/^github-review-return:/);
