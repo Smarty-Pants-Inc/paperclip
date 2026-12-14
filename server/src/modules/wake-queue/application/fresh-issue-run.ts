@@ -6,6 +6,7 @@ import {
   withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
+import { PERSON_STOP_ANSWER_HOLD } from "../../../lib/person-stop-answer-hold.js";
 import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
@@ -86,9 +87,6 @@ type FreshIssueRunInput = {
   resolveResponsibleUserId(): Promise<string>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
-
-/** The hold on a person's answer that Pi handed back unread at a Stop (person-stop-before-turn.ts). */
-export const PERSON_STOP_ANSWER_HOLD = "person_stop_answer";
 
 export function isPersonStopHeldAnswer(payloadValue: unknown): boolean {
   const payload = parseObject(payloadValue);

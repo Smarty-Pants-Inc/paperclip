@@ -13,7 +13,7 @@ import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
-import { PERSON_STOP_ANSWER_HOLD } from "../modules/wake-queue/application/fresh-issue-run.js";
+import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
