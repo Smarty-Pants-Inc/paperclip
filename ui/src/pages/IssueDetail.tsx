@@ -9045,8 +9045,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       {taskChatPinnedHeader ? null : createdFromNote}
       {/* The non-streamlined subtask list stays in the thread, outside the pinned brief. */}
       {showCompactBrief && taskChatPinnedHeader ? subTasksTree : null}
-      {!issue.conversationAgentId && issue.status === "blocked" && boardDecisionAfterSuccess &&
-        activeRecoveryAction?.cause === "stranded_assigned_issue" &&
+      {/* A stalled review stage returns through Send for review: a task Retry
+          does not restore the stage, so it cannot finish the review. */}
+      {!issue.conversationAgentId && issue.status === "blocked" &&
+        (boardDecisionAfterSuccess && activeRecoveryAction?.cause === "stranded_assigned_issue"
+          || activeRecoveryAction?.cause === "execution_review_participant_recovery" && activeRecoveryAction.ownerType === "board") &&
         (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") && (
           <IssueRecoveryActionCard
             key={activeRecoveryAction.id}
