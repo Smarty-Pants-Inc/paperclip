@@ -7,6 +7,7 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody } from "@paperclipai/shared";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
+import { heldAndNotSettled } from "../question-response-delivery.js";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 const ENTRY_MAX_CHARS = 4_000;
@@ -108,8 +109,9 @@ export async function buildNativeSessionHandoff(input: {
     // connection authorization payload, credentials, or approval as live authority.
     db.select({ id: issueThreadInteractions.id, kind: issueThreadInteractions.kind, status: issueThreadInteractions.status,
       title: sql<string>`left(coalesce(${issueThreadInteractions.title}, ''), 256)`,
-      body: excerpt(sql`coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')`),
-      truncated: sql<boolean>`length(coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')) > ${ENTRY_MAX_CHARS}`,
+      body: sql<string>`case when ${heldAndNotSettled} then 'Answered; arrives with the person’s next message.' else
+        ${excerpt(sql`coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')`)} end`,
+      truncated: sql<boolean>`not ${heldAndNotSettled} and length(coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')) > ${ENTRY_MAX_CHARS}`,
     }).from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
       eq(issueThreadInteractions.createdByAgentId, agentId), sql`${issueThreadInteractions.status} <> 'pending'`,
       sql`${issueThreadInteractions.kind} in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'connection_intent')`,

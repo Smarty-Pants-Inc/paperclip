@@ -1,3 +1,4 @@
+import { answerCustody } from "./question-response-delivery.js";
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { readNativeEventEvidenceOutcome } from "./native-runtime/evidence-classifier.js";
@@ -162,13 +163,35 @@ function withAttemptOwner(input: AppendHeartbeatRunEventInput): AppendHeartbeatR
   return owner ? { ...input, owner } : input;
 }
 
+function carriesAnswerEvidence(input: AppendHeartbeatRunEventInput) {
+  if (!input.nativeSource) return false;
+  const event = input.payload?.prpEvent as { payload?: { kind?: string } } | undefined;
+  return ["turn.started", "turn.accepted", "turn.completed", "runtime_request.resolved"].includes(input.eventType) ||
+    (input.eventType === "item.started" && event?.payload?.kind === "userMessage") ||
+    (input.eventType === "item.completed" && event?.payload?.kind === "steering_acknowledgement");
+}
+
+// Commit the run-bound seal's consumption with the authenticated event. A
+// process crash cannot leave an accepted prompt looking safe to retry.
+async function withAnswerEvidence(db: Db, inputs: readonly AppendHeartbeatRunEventInput[],
+  append: (target: Db) => Promise<AppendHeartbeatRunEventResult[]>) {
+  if (!inputs.some(carriesAnswerEvidence)) return append(db);
+  return db.transaction(async tx => {
+    const receipts = await append(tx as unknown as Db);
+    for (const [index, receipt] of receipts.entries()) {
+      if (carriesAnswerEvidence(inputs[index]!)) await answerCustody.accept(tx, receipt.row);
+    }
+    return receipts;
+  });
+}
+
 export async function appendHeartbeatRunEvent(
   db: Db,
   input: AppendHeartbeatRunEventInput,
 ): Promise<AppendHeartbeatRunEventResult> {
   input = withAttemptOwner(input);
   return trackRunIntake(input.runId, "write", input.eventType,
-    () => retryRunEventAppend(db, () => appendRunEvent(db, input)));
+    () => retryRunEventAppend(db, async () => (await withAnswerEvidence(db, [input], async target => [await appendRunEvent(target, input)]))[0]!));
 }
 
 function isRetryableRunEventError(error: unknown): boolean {
@@ -261,7 +284,7 @@ export async function appendHeartbeatRunEventBatch(
   const first = inputs[0];
   if (!first) return [];
   return trackRunIntake(first.runId, "write", `${first.eventType} x${inputs.length}`,
-    () => retryRunEventAppend(db, () => appendRunEventBatch(db, inputs, assertWritable)));
+    () => retryRunEventAppend(db, () => withAnswerEvidence(db, inputs, target => appendRunEventBatch(target, inputs, assertWritable))));
 }
 
 async function appendRunEventBatch(

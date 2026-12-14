@@ -68,10 +68,8 @@ export function buildNativeContinuationPrompt(input: {
       .filter((key) => input.issue[key] !== input.previousIssue[key])
       .map((key) => [key, input.issue[key]]),
   );
-  // This wake's own answer, and any answer a Stop held that this run adopted from the person's Send or Continue.
-  const heldAnswerIds = Array.isArray(rawWake.stopHeldAnswerIds) ? rawWake.stopHeldAnswerIds : [];
-  const humanResponses = (continuation?.humanResponses ?? []).filter((answer) =>
-    answer.id === wake.interactionId || heldAnswerIds.includes(answer.id));
+  // Stop-held answers arrive through the same dispatch seal as fresh and chat turns.
+  const humanResponses = (continuation?.humanResponses ?? []).filter(answer => answer.id === wake.interactionId);
   // Do not substitute an unverified interaction outcome for an authorized answer.
   if (wake.interactionId && humanResponses.length === 0) return null;
   // Compact resumes bypass the full wake renderer. The native wake carries

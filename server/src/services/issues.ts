@@ -109,6 +109,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
+import { answerCustody } from "./question-response-delivery.js";
 import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -12375,6 +12376,7 @@ export function issueService(db: Db) {
           }
         }
         if (assigneeChanged) {
+          await answerCustody.reproject(tx, { companyId: receiptExisting.companyId, issueId: id }, nextAgentId);
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.

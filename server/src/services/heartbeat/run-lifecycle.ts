@@ -15,7 +15,7 @@ import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notificat
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
-import { restoreUndispatchedAnswers } from "../../lib/person-stop-answer-hold.js";
+import { answerCustody } from "../question-response-delivery.js";
 import { personStopHoldsRunEndRecovery, preservePersonStopResultSql } from "../person-stop-result.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
@@ -1181,11 +1181,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
           contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
       const updated = await write(tx);
-      // A queued Stop can lose to dispatch. Return custody only with the
-      // successful cancellation, never on the caller's pre-Stop snapshot.
-      if (previous?.status === "queued" && updated?.status === "cancelled" && !updated.startedAt) {
-        await restoreUndispatchedAnswers(tx, updated);
-      }
+      if (updated && isHeartbeatRunTerminalStatus(updated.status)) await answerCustody.release(tx, updated);
       return updated;
     });
   }
@@ -2689,6 +2685,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       },
       "status_only",
     );
+    delete retryContextSnapshot.stopHeldAnswerIds;
+    delete retryContextSnapshot.firstTurnQueuedInput;
     delete retryContextSnapshot.skillVersions;
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
@@ -2761,6 +2759,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         .returning()
         .then((rows) => rows[0]);
 
+      await answerCustody.inherit(tx, { companyId: run.companyId, issueId, agentId: run.agentId, runId: queuedRun.id }, run.id);
       await tx
         .update(agentWakeupRequests)
         .set({

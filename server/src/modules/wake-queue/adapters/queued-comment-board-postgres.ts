@@ -43,6 +43,7 @@ import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMuta
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 import { wakeDispatchOrder } from "../dispatch-order.js";
+import { answerCustody } from "../../../services/question-response-delivery.js";
 import { isPersonStopHeldAnswer, usersWithStopHeldAnswers } from "../../../lib/person-stop-answer-hold.js";
 import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, type ChatDispatchIssue } from "./chat-dispatch-group.js";
 
@@ -445,10 +446,17 @@ export async function readBoardQueuedComments(input: {
   queueState?: IssueQueueState | null;
   steeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
 }): Promise<IssueQueuedCommentQueue> {
-  const queueState =
-    input.queueState === undefined
-      ? await findQueuedCommentWake(input.executor, input.issue, firstTurnClaimedCommentIds(input.activeRun))
-      : input.queueState;
+  let queueState = input.queueState === undefined
+    ? await findQueuedCommentWake(input.executor, input.issue, firstTurnClaimedCommentIds(input.activeRun))
+    : input.queueState;
+  // A task without an agent has no wake queue. Its delivery record still
+  // projects the same immutable card; never use this view for mutations.
+  if (!queueState && input.queueState === undefined) {
+    const saved = await answerCustody.savedAnswer(input.executor, { companyId: input.issue.companyId, issueId: input.issue.id });
+    if (saved) queueState = { state: "deferred", queueRun: null, wake: { id: saved.id, companyId: input.issue.companyId,
+      agentId: input.issue.assigneeAgentId ?? "", status: "deferred_issue_execution", runId: null, reason: "issue_commented",
+      requestedByActorId: saved.userId, requestedByActorType: "user", payload: saved.payload } };
+  }
   const wake = queueState?.wake ?? null;
   // Read an interaction receipt once per snapshot.
   const response = wake && queuedInteractionId(wake.payload)
@@ -859,6 +867,8 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             // A steered answer's fallback wake is spent with it, so the next run never acts on it again.
             const spentQuestionResponse = remainingIds.length > 0 &&
               await readStandaloneQuestionResponse(tx, issue, wake, commentId);
+            if (queuedInteractionId(wake.payload) === commentId) await answerCustody.queuedSteer(tx,
+              { companyId, issueId: issue.id, agentId: wake.agentId, runId: targetRunId }, commentId, turnId);
             let nextWake: IssueQueueWake | null = null;
             if (command && (wake.status !== "deferred_issue_execution" || acknowledgedRun.status !== "running")) {
               nextWake = null;

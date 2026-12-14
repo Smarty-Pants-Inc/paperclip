@@ -1,5 +1,5 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
-import { notStopHeldAnswer, restoreUndispatchedAnswers, stopHeldAnswersFor } from "../../lib/person-stop-answer-hold.js";
+import { notStopHeldAnswer, stopHeldAnswersFor } from "../../lib/person-stop-answer-hold.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
@@ -1790,7 +1790,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     )
                     .returning();
                   if (!cancelled) return { kind: "stale" as const, run: null };
-                  await restoreUndispatchedAnswers(tx as unknown as Db, cancelled);
                   await tx
                     .update(agentWakeupRequests)
                     .set({
@@ -1911,7 +1910,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     ),
                   )
                   .returning();
-                if (cancelled) await restoreUndispatchedAnswers(tx as unknown as Db, cancelled);
                 await tx
                   .update(agentWakeupRequests)
                   .set({
@@ -4783,7 +4781,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .returning();
             if (cancelled.length > 0) {
               cancelledRunsToEmit.push(cancelled[0]);
-              if (!cancelled[0].startedAt) await restoreUndispatchedAnswers(tx as unknown as Db, cancelled[0]);
               if (activeExecutionRun.wakeupRequestId) {
                 await tx
                   .update(agentWakeupRequests)
@@ -5378,7 +5375,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const [needsAdoption] = opts.requestedByActorType === "user" && opts.requestedByActorId &&
               (wakeCommentId || opts.manualUserWake) && payload?.mutation !== "interaction"
               ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
-                .where(stopHeldAnswersFor(issue.companyId, agentId, issue.id, opts.requestedByActorId)).limit(1) : [];
+                .where(stopHeldAnswersFor(issue.companyId, issue.id, opts.requestedByActorId)).limit(1) : [];
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,

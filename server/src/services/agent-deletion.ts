@@ -14,6 +14,8 @@ import { agents, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeup
   budgetReservations, costEvents, financeEvents, heartbeatRunEvents, heartbeatRuns, issueExecutionDecisions, issues, issueComments,
   caseHandoffs, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
+import { issueThreadInteractions } from "@paperclipai/db";
+import { answerCustody } from "./question-response-delivery.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { deleteAgentAdmissionHistory } from "../modules/execution-admission/index.js";
 
@@ -61,6 +63,13 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   await notifyAttentionRetentionWork(tx, { companyId });
   await notifyExternalConversationSettlement(tx, { companyId });
   await issueThreadInteractionService(tx).cancelPendingForDeletedAddressee(companyId, id);
+  await answerCustody.detachAgent(tx, companyId, id);
+  // Both references are nullable but have NO ACTION foreign keys. Keep the
+  // interaction and its human resolution when the agent is purged.
+  await tx.update(issueThreadInteractions).set({ createdByAgentId: null }).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.createdByAgentId, id)));
+  await tx.update(issueThreadInteractions).set({ resolvedByAgentId: null }).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.resolvedByAgentId, id)));
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
@@ -78,8 +87,9 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
     .where(eq(issues.conversationAgentId, id));
   await tx
     .update(issues)
-    .set({ assigneeAgentId: null, createdByAgentId: null })
-    .where(or(eq(issues.assigneeAgentId, id), eq(issues.createdByAgentId, id)));
+    .set({ assigneeAgentId: null })
+    .where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, id)));
+  await tx.update(issues).set({ createdByAgentId: null }).where(and(eq(issues.companyId, companyId), eq(issues.createdByAgentId, id)));
   await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, id));
   await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, id));
   await tx.delete(activityLog).where(

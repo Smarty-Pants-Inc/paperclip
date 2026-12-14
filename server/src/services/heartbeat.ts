@@ -3320,7 +3320,7 @@ export function heartbeatService(
         );
       }
       const dispatchResolvedInteractionContinuationAfterAdmission = async <T>(
-        dispatch: (markDispatchStarted: () => void) => Promise<T>,
+        dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>,
         reservation: { id: string; reused: boolean },
       ): Promise<
         { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
@@ -3382,7 +3382,7 @@ export function heartbeatService(
         return { dispatched: false };
       };
       const dispatchResolvedInteractionContinuationWithAtomicGate = async <T>(
-        dispatch: (markDispatchStarted: () => void) => Promise<T>,
+        dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>,
       ) => {
         const relinquished = async () => runOptions.nativeLeaseOwner !== undefined && await nativeRecoveryClaimRelinquished({
           db, companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner });
@@ -3395,10 +3395,10 @@ export function heartbeatService(
         crashPoint("budget.reservation.after_hold_before_dispatch");
         let entered = false, handedOff = false, superseded = false;
         try {
-          return await dispatchResolvedInteractionContinuationAfterAdmission((markDispatchStarted) => {
+          return await dispatchResolvedInteractionContinuationAfterAdmission((markDispatchStarted, answers) => {
             entered = true;
             dispatchGateEntered = true;
-            return dispatch(markDispatchStarted);
+            return dispatch(markDispatchStarted, answers);
           }, reservation);
         } catch (error) {
           superseded = error instanceof ConfigurationSupersededFailure;

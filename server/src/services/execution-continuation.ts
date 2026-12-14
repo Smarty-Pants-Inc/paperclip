@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { heldAndNotSettled } from "./question-response-delivery.js";
+import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   agentWakeupRequests,
@@ -357,19 +357,14 @@ export async function buildExecutionContinuation(input: {
     )
     .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
   const interactions = await db
-    .select()
+    .select({ ...getTableColumns(issueThreadInteractions), withheld: heldAndNotSettled,
+      result: sql<typeof issueThreadInteractions.$inferSelect.result>`case when ${heldAndNotSettled}
+        then null else ${issueThreadInteractions.result} end` })
     .from(issueThreadInteractions)
     .where(
       and(
         eq(issueThreadInteractions.companyId, companyId),
         eq(issueThreadInteractions.issueId, issueId),
-        // A fresh bootstrap normally sees the whole task. Do not leak an unread
-        // answer into another person's or an automatic turn before adoption.
-        sql`not exists (select 1 from ${agentWakeupRequests}
-          where ${agentWakeupRequests.companyId} = ${companyId}
-            and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${issueThreadInteractions.id}::text
-            and ${agentWakeupRequests.status} = 'deferred_issue_execution'
-            and ${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${PERSON_STOP_ANSWER_HOLD})`,
       ),
     )
     .orderBy(
@@ -377,7 +372,7 @@ export async function buildExecutionContinuation(input: {
       asc(issueThreadInteractions.id),
     );
   const triggerInteraction = interactions.find(
-    (row) => row.id === input.context.interactionId,
+    (row) => !row.withheld && row.id === input.context.interactionId,
   );
   const explicitContinuation = object(input.context.explicitUserContinuation);
   const explicitUserSource = string(explicitContinuation.previousRunId);
@@ -825,7 +820,7 @@ export async function buildExecutionContinuation(input: {
         id: row.id,
         kind: row.kind,
         status: row.status,
-        result: row.result,
+        result: row.withheld ? { summaryMarkdown: "Answered; arrives with the person’s next message." } : row.result,
       })), ...await childReviewOutcomes(db, companyId, issueId, { type: "agent", agentId: input.agentId, companyId, onBehalfOfUserId: issue.responsibleUserId })],
     // Low-trust evidence only: renderPaperclipWakePrompt removes completedWork
     // from requestContext and encodes it in the fenced, non-authoritative

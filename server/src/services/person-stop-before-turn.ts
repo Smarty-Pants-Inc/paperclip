@@ -13,7 +13,7 @@ import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
-import { PERSON_STOP_ANSWER_HOLD, restoreUndispatchedAnswers } from "../lib/person-stop-answer-hold.js";
+import { answerCustody } from "./question-response-delivery.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -98,6 +98,7 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   // A routed Stop keeps the run's key lock weaker than event inserts need (it never changes the run's key).
   const [run] = await tx.select({ result: heartbeatRuns.resultJson, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
     .for(options.lockedWakeIds ? "no key update" : "update");
+  await answerCustody.hold(tx, { ...stopped, runId }, pressedAt);
   const wakes = options.lockedWakeIds
     ? options.lockedWakeIds.length ? await tx.select().from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.id, options.lockedWakeIds),
       queuedStopWakes(stopped))).orderBy(agentWakeupRequests.id) : []
@@ -193,7 +194,6 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
     if (current.resultJson?.firstTurnDispatchCommitted || started || finalization?.resultId) return null;
     const returned = await returnWakeComments(tx as unknown as Db, current, stop, true, lockedWakeIds);
     if (terminal && !returned && !current.resultJson?.personStop) return null;
-    await restoreUndispatchedAnswers(tx as unknown as Db, current);
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
       startupCancellation: { requestedAt: pressedAt, beforeNativeSelection: stillPreparing },
       cancelledByActorType: "user", cancelledByUserId: stop.userId,
@@ -272,30 +272,24 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         idempotencyKey: `person-stop-postpress:${run.id}:${comment.id}` }).returning({ id: agentWakeupRequests.id });
       readmitted[comment.id] = wake.id;
     }
-    // A person's answer to the agent's question that Pi hands back unread: the steer's acknowledgement spent the
-    // answer's fallback wake (`question-response:<id>`), so nothing else would act on it. Restore that wake once,
-    // held: after a Stop it waits, shown to the person, until their next Send or Continue on the task adopts it
-    // (wake-queue insertIssueRun). Nothing automatic lifts this hold.
-    const stopWait = { reason: PERSON_STOP_ANSWER_HOLD, trigger: null,
-      message: "Your answer is saved. The agent gets it when you send a message or continue the task." };
+    if (!paused && typeof stop?.requestedAt === "string" && ids.length) {
+      await answerCustody.hold(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id }, stop.requestedAt, ids);
+    }
     const pausedWait = deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
       { status: "paused", reason: "paused" });
-    const acknowledged = asRecord(current.resultJson?.queuedSteeringAcknowledgements) ?? {};
-    for (const id of ids.map(id => id.toLowerCase()).filter(id => !comments.some(comment => comment.id === id) && !readmitted[id])) {
-      const ack = asRecord(acknowledged[id]);
-      if (ack?.status !== "acknowledged" || typeof ack.queueId !== "string" || !isUuidLike(ack.queueId)) continue;
+    // Pause is not Stop. Its returned input remains eligible for Resume.
+    if (paused) for (const id of ids.map(id => id.toLowerCase()).filter(id => !comments.some(comment => comment.id === id) && !readmitted[id])) {
       const [spent] = await tx.select({ wake: agentWakeupRequests }).from(agentWakeupRequests).innerJoin(issueThreadInteractions, and(
         eq(issueThreadInteractions.id, id), eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId),
         eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"))).where(and(
-        eq(agentWakeupRequests.id, ack.queueId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+        eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
         eq(agentWakeupRequests.idempotencyKey, `question-response:${id}`), eq(agentWakeupRequests.status, "cancelled"),
         isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).for("update", { of: agentWakeupRequests });
       if (!spent) continue;
       const reservations = { ...(asRecord(spent.wake.payload?.queuedSteeringReservations) ?? {}) };
       delete reservations[id];
-      // After a Pause it waits for the Resume, as returned comments do; after a Stop, for the person's next Send or Continue.
       await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: new Date(),
-        payload: { ...spent.wake.payload, queuedSteeringReservations: reservations, executionWait: paused ? pausedWait : stopWait } })
+        payload: { ...spent.wake.payload, queuedSteeringReservations: reservations, executionWait: pausedWait } })
         .where(and(eq(agentWakeupRequests.id, spent.wake.id), eq(agentWakeupRequests.status, "cancelled")));
       readmitted[id] = spent.wake.id;
     }
@@ -351,6 +345,8 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
       .filter((id): id is string => typeof id === "string" && isUuidLike(id)))]; };
   const wakeIds = (payload: unknown) => [...new Set([...queuedCommentIdsFromWakePayload(payload),
     ...contextIds(asRecord(payload)?._paperclipWakeContext), ...contextIds(payload)])];
+  if (settleWakeInput && typeof issueId === "string") await answerCustody.hold(target, {
+    companyId: run.companyId, agentId: run.agentId, issueId, runId }, pressedAt);
   const wakes = settleWakeInput ? await target.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     or(eq(agentWakeupRequests.runId, run.id), ...(run.wakeupRequestId ? [eq(agentWakeupRequests.id, run.wakeupRequestId)] : []),

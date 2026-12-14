@@ -102,7 +102,7 @@ import type {
   WakeQueueTransaction,
 } from "../application/ports.js";
 import type { AnswerContinuation, FreshIssueRunStore } from "../application/fresh-issue-run.js";
-import { stopHeldAnswersFor } from "../../../lib/person-stop-answer-hold.js";
+import { answerCustody } from "../../../services/question-response-delivery.js";
 import { readTaskRetryIntent } from "../../../services/task-retry.js";
 import type { IssueWakeAdmissionOutcome } from "../application/issue-wake-admission.js";
 import type { RunSummary } from "../application/types.js";
@@ -273,11 +273,7 @@ function buildHost(_tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
 async function insertIssueRun(tx: Db, seed: typeof heartbeatRuns.$inferInsert, continuation?: AnswerContinuation) {
   const { companyId, agentId, contextSnapshot } = seed;
   const issueId = readNonEmptyString(contextSnapshot?.issueId);
-  const held = continuation && issueId ? await tx.select({ id: agentWakeupRequests.id,
-    interactionId: sql<string>`${agentWakeupRequests.payload}->>'interactionId'`,
-  }).from(agentWakeupRequests).where(stopHeldAnswersFor(companyId, agentId, issueId, continuation.userId))
-    .orderBy(...wakeDispatchOrder).for("update") : [];
-  if (held.length && issueId && continuation?.retryId) {
+  if (issueId && continuation?.retryId) {
     // Background recovery and budget resumption also dispatch Task Retry on
     // behalf of a user. Only the original, deliberate click lifts a Stop.
     const [receipt] = await tx.select().from(agentWakeupRequests).where(and(
@@ -287,18 +283,20 @@ async function insertIssueRun(tx: Db, seed: typeof heartbeatRuns.$inferInsert, c
     ));
     const retry = readTaskRetryIntent(receipt?.payload);
     if (retry?.generationId !== continuation.retryId || retry.initiatedBy || retry.actorId !== continuation.userId ||
-        receipt.idempotencyKey === `task-retry:budget-resume:${retry.sourceRunId}`) held.length = 0;
-  } else if (held.length && issueId && continuation?.commentId &&
+        receipt.idempotencyKey === `task-retry:budget-resume:${retry.sourceRunId}`) continuation = undefined;
+  } else if (issueId && continuation?.commentId &&
       !(await undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, [continuation.commentId], continuation.userId)).length) {
-    held.length = 0;
+    continuation = undefined;
   }
-  const [run] = await tx.insert(heartbeatRuns).values(held.length ? {
-    ...seed, contextSnapshot: { ...contextSnapshot, stopHeldAnswerIds: held.map(row => row.interactionId) },
-  } : seed).returning();
-  if (held.length) {
-    const now = new Date();
-    await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: run.id, finishedAt: now, updatedAt: now })
-      .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, held.map(row => row.id))));
+  const [run] = await tx.insert(heartbeatRuns).values(seed).returning();
+  if (issueId && run.retryOfRunId && !continuation) {
+    await answerCustody.inherit(tx, { companyId, issueId, agentId, runId: run.id }, run.retryOfRunId);
+  }
+  if (issueId && continuation && run.wakeupRequestId) {
+    // A model correction excludes unrelated queued comments, not the click's own answer.
+    const ids = await answerCustody.reserve(tx, { companyId, issueId, agentId, runId: run.id },
+      continuation.userId, continuation.retryId ?? run.wakeupRequestId, continuation.commentId);
+    if (ids) run.contextSnapshot = { ...run.contextSnapshot, stopHeldAnswerIds: ids };
   }
   return run;
 }
@@ -868,6 +866,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         })
         .returning()
         .then((rows) => rows[0]);
+      await answerCustody.inherit(tx, { companyId, issueId: issue.id, agentId: recoveryAgent.id, runId: queuedRun.id }, finishingRun.id);
 
       await tx
         .update(agentWakeupRequests)
@@ -934,6 +933,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         })
         .returning()
         .then((rows) => rows[0]);
+      await answerCustody.inherit(tx, { companyId, issueId: issue.id, agentId: recoveryAgent.id, runId: queuedRun.id }, finishingRun.id);
 
       await tx
         .update(agentWakeupRequests)

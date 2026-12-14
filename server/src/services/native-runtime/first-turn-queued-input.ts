@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
+import { answerCustody, type SealedAnswer } from "../question-response-delivery.js";
 import { usersWithStopHeldAnswers } from "../../lib/person-stop-answer-hold.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
@@ -45,6 +46,7 @@ export type FirstTurnQueuedInputReceipt = {
   commentIds: string[];
   /** Card answers are typed receipts, not editable issue comments. Optional for v1 readers. */
   interactionIds?: string[];
+  answers?: SealedAnswer[];
   claimedAt: string;
 };
 
@@ -75,6 +77,7 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
     wakeupRequestIds: stringIds(receipt.wakeupRequestIds),
     commentIds: stringIds(receipt.commentIds),
     interactionIds: stringIds(receipt.interactionIds),
+    ...(Array.isArray(receipt.answers) ? { answers: receipt.answers as SealedAnswer[] } : {}),
     claimedAt,
   };
 }
@@ -249,6 +252,26 @@ async function readQueuedMessages(
   });
 }
 
+async function sealAnswers(tx: Pick<Db, "select" | "update" | "insert">, binding: {
+  companyId: string; issueId: string; runId: string; agentId: string;
+}) {
+  const answers = await answerCustody.seal(tx, binding);
+  if (!answers.length) return {};
+  const safe = await createRunSecretRedactionRegistry(tx as Db).redactForIssue(binding.companyId, binding.issueId, answers);
+  return { answers: safe, interactionIds: safe.map(answer => answer.interactionId) };
+}
+
+export async function sealLegacyAnswers(tx: Db, binding: { companyId: string; issueId: string; runId: string; agentId: string }) {
+  const input = await sealAnswers(tx, binding);
+  if (!input.answers) return;
+  const receipt: FirstTurnQueuedInputReceipt = { ...input, schema: FIRST_TURN_QUEUED_INPUT_SCHEMA, runId: binding.runId,
+    wakeupRequestIds: [], commentIds: [], claimedAt: new Date().toISOString() };
+  await tx.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)
+    || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: receipt })}::jsonb` })
+    .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId)));
+  return input.answers.map(answer => answer.text).join("\n\n");
+}
+
 /**
  * Seals the first provider turn's input. Returns the queued messages to add to
  * that turn, or null. Called once per turn start, immediately before
@@ -286,8 +309,9 @@ export async function claimFirstTurnQueuedInput(
     if (!run || run.status !== "running" || run.runtimeMode !== "native" || !run.responsibleUserId) return null;
     const receipt = readFirstTurnQueuedInputReceipt(run);
     const opening = parkedInputOpeningIds(run);
-    // A restart before the provider accepted the turn repeats the sealed input.
+    // A crash after sealing is ambiguous: never automatically replay an answer.
     if (receipt) {
+      if (receipt.answers?.length) await answerCustody.release(tx, { ...run, companyId: binding.companyId });
       const messages = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
         commentIds: receipt.commentIds.filter(id => !opening.includes(id)), excludeDelivered: false });
       return renderFirstTurnQueuedInput(await redact(messages));
@@ -323,9 +347,12 @@ export async function claimFirstTurnQueuedInput(
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
     const selected = await redact(taken);
-    const text = renderFirstTurnQueuedInput(selected);
+    const answers = ownsIssue ? await sealAnswers(tx, binding) : {};
+    const text = [renderFirstTurnQueuedInput(selected), ...(answers.answers ?? []).map(answer => answer.text)]
+      .filter(Boolean).join("\n\n") || null;
     // Seal even when nothing joined: later messages wait for the turn boundary.
     const sealed: FirstTurnQueuedInputReceipt = {
+      ...answers,
       schema: FIRST_TURN_QUEUED_INPUT_SCHEMA,
       runId: run.id,
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)

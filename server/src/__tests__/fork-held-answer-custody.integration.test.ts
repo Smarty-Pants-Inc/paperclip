@@ -1,0 +1,312 @@
+import { randomUUID as id } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import {
+  agents, agentWakeupRequests as wakes, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs,
+  issueComments, issueQuestionResponseDeliveries as deliveries, issues, issueThreadInteractions, nativeRunFinalizations, type Db,
+} from "@paperclipai/db";
+import type { AskUserQuestionsInteraction } from "@paperclipai/shared";
+import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createFreshIssueRunStore } from "../modules/wake-queue/adapters/postgres.js";
+import { readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { deleteAgentDependencies } from "../services/agent-deletion.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
+import { buildExecutionContinuation } from "../services/execution-continuation.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { issueService } from "../services/issues.js";
+import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
+import { materializeNativeProviderCapacityRetry } from "../services/native-runtime/native-provider-capacity-retry.js";
+import { invalidateNativeReplacementDiscovery, NATIVE_PRE_CLAIM_FAILURE_CODE, reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
+import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
+import { returnQueuedStopInput, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
+import { questionResponseDeliveryValues } from "../services/question-response-delivery.js";
+
+let database: EmbeddedPostgresTestDatabase;
+let db: Db;
+beforeAll(async () => {
+  database = await startEmbeddedPostgresTestDatabase("held-answers-");
+  db = createDb(database.connectionString);
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+afterAll(async () => {
+  await db?.$client.end({ timeout: 5 });
+  await database?.cleanup();
+});
+
+async function stopped(word: string, options: { chat?: boolean; unsteered?: boolean } = {}) {
+  const companyId = id(), issueId = id(), agentId = id(), userId = id(), interactionId = id(), runId = id();
+  const earlier = new Date(Date.now() - 30_000);
+  const scope = { companyId, issueId };
+  await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+  await db.insert(companies).values({ id: companyId, name: word, issuePrefix: word, defaultResponsibleUserId: userId });
+  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+  const worker = async (workerId: string) => db.insert(agents).values({ id: workerId, companyId, name: workerId, role: "engineer", status: "idle", adapterType: "process" });
+  await worker(agentId);
+  const [task] = await db.insert(issues).values({ companyId, id: issueId, title: "Question", status: "in_progress", assigneeAgentId: agentId,
+    responsibleUserId: userId, ...(options.chat ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" as const } : {}) }).returning();
+  const [source] = await db.insert(runs).values({ ...scope, agentId, status: "succeeded", createdAt: earlier, finishedAt: earlier }).returning();
+  const [card] = await db.insert(issueThreadInteractions).values({ ...scope, id: interactionId, createdByAgentId: agentId,
+    kind: "ask_user_questions", status: "answered", sourceRunId: source.id, resolvedByUserId: userId, resolvedAt: earlier,
+    payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
+    result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: word }], summaryMarkdown: `Which word? ${word}` } }).returning();
+  const [answer] = await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented",
+    requestedByActorType: "user", requestedByActorId: userId, requestedAt: earlier,
+    status: options.unsteered ? "deferred_issue_execution" : "cancelled", idempotencyKey: `question-response:${interactionId}`,
+    payload: { issueId, interactionId, mutation: "interaction", interactionKind: "ask_user_questions", interactionStatus: "answered",
+      _paperclipWakeContext: { issueId, interactionId, source: "issue.interaction.respond" } } }).returning();
+  const pressedAt = new Date().toISOString();
+  const [run] = await db.insert(runs).values({ ...scope, agentId, id: runId, runtimeMode: "native", nativeIssueId: issueId,
+    status: "cancelled", contextSnapshot: { issueId }, resultJson: { personStop: { userId, requestedAt: pressedAt },
+      queuedSteeringAcknowledgements: options.unsteered ? {} : { [interactionId]: { status: "acknowledged", queueId: answer.id } } } }).returning();
+  await db.insert(deliveries).values({ ...questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction),
+    status: options.unsteered ? "fallback_queued" : "delivered", deliveryMode: options.unsteered ? "wake_fallback" : "steered", targetRunId: runId });
+  if (options.unsteered) await db.transaction(tx => returnQueuedStopInput(tx, { ...scope, agentId, id: runId }, { userId, pressedAt }));
+  else await settleProviderReturnedStopInput(db, run, [interactionId]);
+
+  async function send(to = agentId, by = userId) {
+    return db.transaction(async tx => {
+      await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+      const [comment] = await tx.insert(issueComments).values({ ...scope, authorType: "user", authorUserId: by, body: "Please continue" }).returning();
+      const [wake] = await tx.insert(wakes).values({ companyId, agentId: to, source: "issue", reason: "issue_commented", status: "queued",
+        requestedByActorType: "user", requestedByActorId: by, payload: { issueId, commentId: comment.id } }).returning();
+      const store = createFreshIssueRunStore(tx, companyId);
+      const admitted = await store.insertQueuedRun({ agentId: to, scopeKind: "issue", issueId, invocationSource: "issue", triggerDetail: "comment",
+        responsibleUserId: userId, wakeupRequestId: wake.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
+        contextSnapshot: { issueId, wakeCommentId: comment.id, conversationSessionGeneration: task.conversationSessionGeneration } },
+      { userId: by, commentId: comment.id });
+      await store.bindReceipts({ wakeId: wake.id, runId: admitted.id });
+      return admitted;
+    });
+  }
+  async function start(target: string, to = agentId) {
+    await db.update(issues).set({ executionRunId: target }).where(eq(issues.id, issueId));
+    await db.update(runs).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId }).where(eq(runs.id, target));
+    return claimFirstTurnQueuedInput(db, { ...scope, runId: target, agentId: to });
+  }
+  async function queue() {
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    return readBoardQueuedComments({ executor: db, issue, activeRun: null,
+      actor: { actorType: "user", actorId: userId, agentId: null, agentApiKeyId: null, runId: null } });
+  }
+  async function removeAgent() {
+    await db.transaction(async tx => {
+      await deleteAgentDependencies(tx as unknown as Db, companyId, agentId);
+      await tx.delete(agents).where(eq(agents.id, agentId));
+    });
+  }
+  const delivery = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, interactionId)))[0];
+  const reassign = (to: string | null) => issueService(db).update(issueId, { assigneeAgentId: to, assigneeUserId: to ? null : userId, actorUserId: userId });
+  return { ...scope, agentId, userId, interactionId, send, start, queue, delivery, worker, reassign, removeAgent };
+}
+
+describe("Stop-held question answers", () => {
+  it.each([false, true])("5: bounded retry inherits only the unsealed Send (Stop retry: %s)", async stop => {
+    const word = stop ? "SAGE" : "FIR";
+    const f = await stopped(word);
+    const first = await f.send();
+    await db.update(issues).set({ executionRunId: first.id }).where(eq(issues.id, f.issueId));
+    await db.update(runs).set({ status: "failed", errorCode: "native_runner_process_exited", finishedAt: new Date(),
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(runs.id, first.id));
+    const heartbeat = heartbeatService(db);
+    const scheduled = await heartbeat.scheduleBoundedRetry(first.id, { now: new Date() });
+    expect(scheduled.outcome).toBe("scheduled");
+    if (scheduled.outcome !== "scheduled" || !scheduled.run) throw new Error("missing retry");
+    if (stop) {
+      const cancelled = await heartbeat.cancelRun(scheduled.run.id, "Cancelled by a user", {
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
+      expect(cancelled?.status).toBe("cancelled");
+      expect((await f.delivery()).status).toBe("held");
+    }
+    expect((await f.start(stop ? (await f.send()).id : scheduled.run.id))?.split(word)).toHaveLength(2);
+  });
+
+  it.each([false, true])("5: capacity successor takes the undelivered reservation (Stop retry: %s)", async stop => {
+    const f = await stopped(stop ? "SPARK" : "EMBER");
+    const first = await f.send();
+    await db.update(runs).set({ status: "failed", runtimeMode: "native", nativeIssueId: f.issueId }).where(eq(runs.id, first.id));
+    const retry = await db.transaction(tx => materializeNativeProviderCapacityRetry({ ...f, tx: tx as unknown as Db, runId: first.id }));
+    if (stop) {
+      const result = await heartbeatService(db).cancelRun(retry, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
+      expect(result?.status).toBe("cancelled");
+      expect((await f.delivery()).status).toBe("held");
+      expect((await f.start((await f.send()).id))?.match(/SPARK/g)).toHaveLength(1);
+    } else {
+      expect((await f.start(retry))?.match(/EMBER/g)).toHaveLength(1);
+      expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: retry });
+    }
+  });
+
+  it.each([
+    { word: "ALDER", preClaim: false, stop: false }, { word: "OAK", preClaim: false, stop: true },
+    { word: "CEDAR", preClaim: true, stop: false }, { word: "BIRCH", preClaim: true, stop: true },
+  ])("5: safe replacement (pre-claim: $preClaim, Stop retry: $stop)", async ({ word, preClaim, stop }) => {
+    const f = await stopped(word);
+    const { companyId, agentId, issueId } = f;
+    const first = await f.send();
+    const workspace = await mkdtemp(join(tmpdir(), "answer-replacement-"));
+    try {
+      await db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, agentId));
+      await db.update(runs).set({ status: "failed", runtimeMode: "native", nativeIssueId: issueId,
+        driverKind: preClaim ? "grok_bot_mcp" : "codex", runnerProfileJson: { recoveryEventInventoryVersion: 1,
+          nativeExecutionInput: { schema: "paperclip.native-execution-input.v6", binding: { companyId, agentId, issueId, runId: first.id },
+            provider: { kind: preClaim ? "grok_bot" : "codex" }, workspace: preClaim ? { access: "none", cwd: null } : { cwd: workspace } } },
+      }).where(eq(runs.id, first.id));
+      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: first.id, phase: "terminal_failure", attempt: preClaim ? 0 : 1,
+        failureCode: preClaim ? NATIVE_PRE_CLAIM_FAILURE_CODE : "native_provider_terminal_failed",
+        failureDetail: { originalFailureCode: "fixture_checkpoint_unusable" } });
+      invalidateNativeReplacementDiscovery(db);
+      expect((await reconcileSafeNativeReplacements(db)).scheduled).toBe(1);
+      const [retry] = await db.select().from(runs).where(eq(runs.retryOfRunId, first.id));
+      expect(retry.status).toBe("scheduled_retry");
+      if (stop) {
+        const cancelled = await heartbeatService(db).cancelRun(retry.id, "Cancelled by a user", {
+          resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
+        expect(cancelled?.status).toBe("cancelled");
+        expect((await f.delivery()).status).toBe("held");
+      }
+      expect((await f.start(stop ? (await f.send()).id : retry.id))?.split(word)).toHaveLength(2);
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("5: exhausting configuration recovery without an execution claim keeps the answer", async () => {
+    const f = await stopped("ROWAN");
+    const first = await f.send();
+    // Requeue cannot reacquire the task's lost execution claim. This is the
+    // last allowed cleanup attempt; run the actual recovery/terminal writer.
+    await db.update(runs).set({ status: "scheduled_retry", scheduledRetryAt: new Date(0),
+      errorCode: "configuration_superseded", scheduledRetryReason: "configuration_superseded",
+      resultJson: { configurationSupersession: { state: "cleanup_pending", recoveryAttempts: 2,
+        controllerBootId: currentControllerBootId() } } }).where(eq(runs.id, first.id));
+    await heartbeatService(db).promoteDueScheduledRetries(new Date());
+    const [terminal] = await db.select().from(runs).where(eq(runs.id, first.id));
+    expect(terminal.errorCode).toBe("configuration_incomplete");
+    expect((await f.delivery()).status).toBe("held");
+    expect((await f.start((await f.send()).id))?.match(/ROWAN/g)).toHaveLength(1);
+  });
+
+  it("6: a missing-comment successor cannot replay an accepted opening, even with copied context", async () => {
+    const f = await stopped("FLINT");
+    const first = await f.send();
+    const opening = await f.start(first.id);
+    const sourceInstanceId = id();
+    async function recordTurn(eventType: string, sourceSeq: number, turnId: string, prompt?: string) {
+      const prpEvent = { turnId, payload: prompt ? { text: JSON.stringify({ task: { prompt } }) } : {} };
+      await appendHeartbeatRunEvent(db, { companyId: f.companyId, agentId: f.agentId, runId: first.id,
+        eventType, payload: { prpEvent }, nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq,
+          protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    }
+    await recordTurn("turn.submitted", 1, "other-turn", "unrelated work");
+    await recordTurn("turn.accepted", 2, "other-turn");
+    expect((await f.delivery()).status).toBe("reserved");
+    await recordTurn("turn.submitted", 3, "accepted-turn", `Please continue\n\n${opening}`);
+    await recordTurn("turn.accepted", 4, "accepted-turn");
+    const [finished] = await db.update(runs).set({ status: "succeeded" }).where(eq(runs.id, first.id)).returning();
+    const [retry] = await db.insert(runs).values({ companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, retryOfRunId: first.id,
+      responsibleUserId: f.userId, contextSnapshot: { ...finished.contextSnapshot, wakeReason: "missing_issue_comment", missingIssueCommentForRunId: first.id } }).returning();
+    expect((await f.start(retry.id)) ?? "").not.toContain("FLINT");
+    expect(await f.delivery()).toMatchObject({ status: "delivered", targetRunId: first.id, targetTurnId: "accepted-turn" });
+    expect(opening?.match(/FLINT/g)).toHaveLength(1);
+  });
+
+  it("7: an Agent Chat opening carries the question and answer, not just ids", async () => {
+    const f = await stopped("GROVE", { chat: true });
+    const opening = await f.start((await f.send()).id);
+    expect(opening).toContain("Which word?");
+    expect(opening?.match(/GROVE/g)).toHaveLength(1);
+  });
+
+  it("10: an answer follows the task through a person to another agent", async () => {
+    const f = await stopped("JUNIPER");
+    const next = id();
+    await f.worker(next);
+    await f.reassign(null);
+    expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
+    await f.reassign(next);
+    expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
+    expect((await f.start((await f.send(next)).id, next))?.match(/JUNIPER/g)).toHaveLength(1);
+    await f.removeAgent();
+    expect((await f.delivery()).status).toBe("reserved");
+  });
+
+  it("10: deleting the questioner preserves the card and its saved answer", async () => {
+    const f = await stopped("PINE");
+    await f.removeAgent();
+    expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
+    const next = id();
+    await f.worker(next);
+    await f.reassign(next);
+    expect((await f.start((await f.send(next)).id, next))?.match(/PINE/g)).toHaveLength(1);
+  });
+
+  it("8: an ambiguous dispatch stays visible across recovery and needs a new Send", async () => {
+    const f = await stopped("HAZEL");
+    const first = await f.send();
+    expect(await f.start(first.id)).toContain("HAZEL");
+    expect(await f.start(first.id)).toBeNull();
+    expect((await f.delivery()).status).toBe("held");
+    await db.update(runs).set({ status: "failed" }).where(eq(runs.id, first.id));
+    const retry = await db.transaction(tx => materializeNativeProviderCapacityRetry({ ...f, tx: tx as unknown as Db, runId: first.id }));
+    expect(await f.start(retry)).toBeNull();
+    expect((await f.start((await f.send()).id))?.match(/HAZEL/g)).toHaveLength(1);
+  });
+
+  it("10: reassignment revokes a queued run's reservation", async () => {
+    const f = await stopped("LIME");
+    const old = await f.send();
+    const next = id();
+    await f.worker(next);
+    await f.reassign(next);
+    expect(await f.start(old.id)).toBeNull();
+    expect((await f.start((await f.send(next)).id, next))?.match(/LIME/g)).toHaveLength(1);
+  });
+
+  it("11: another person's message cannot take the answer", async () => {
+    const f = await stopped("KESTREL");
+    const other = id();
+    await db.insert(authUsers).values({ id: other, name: "Other", email: `${other}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    expect(await f.start((await f.send(f.agentId, other)).id)).toBeNull();
+    expect((await f.delivery()).status).toBe("held");
+    expect(await f.start((await f.send()).id)).toContain("KESTREL");
+  });
+
+  it("a deliberate model correction Retry carries the answer even without comment coalescing", async () => {
+    const f = await stopped("MOSS", { chat: true });
+    const requestId = id();
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const retry = await db.transaction(async tx => {
+      const sourceRunId = id();
+      const taskRetry = { schema: "paperclip.task-retry.v1", generationId: requestId, actorId: f.userId, sourceRunId, strategy: "continue",
+        modelCorrection: { model: "model", effort: "high", resolvedModel: "provider/model", sessionGeneration: issue.conversationSessionGeneration } };
+      await tx.insert(wakes).values({ companyId: f.companyId, agentId: f.agentId, id: requestId, status: "deferred_issue_execution",
+        requestedByActorType: "user", requestedByActorId: f.userId, source: "on_demand", triggerDetail: "manual", reason: "task_retry",
+        idempotencyKey: `task-retry:${requestId}`, payload: { issueId: f.issueId, taskRetry } });
+      return createFreshIssueRunStore(tx, f.companyId).insertQueuedRun({ agentId: f.agentId, scopeKind: "issue", issueId: f.issueId,
+        invocationSource: "on_demand", triggerDetail: "manual", responsibleUserId: f.userId, wakeupRequestId: requestId,
+        retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
+        contextSnapshot: { issueId: f.issueId, conversationSessionGeneration: issue.conversationSessionGeneration } },
+      { userId: f.userId, retryId: requestId });
+    });
+    expect((await f.start(retry.id))?.match(/MOSS/g)).toHaveLength(1);
+  });
+
+  it("13: a fresh handoff does not disclose an unadopted answer", async () => {
+    const f = await stopped("MAPLE");
+    const packet = await buildNativeSessionHandoff({ db, ...f, before: new Date(Date.now() + 1_000) });
+    expect(packet).toContain("Answered; arrives");
+    expect(packet).not.toContain("MAPLE");
+    const bootstrap = await buildExecutionContinuation({ ...f, db, context: { issueId: f.issueId }, summary: null, exposeLowTrustRaw: false });
+    expect(JSON.stringify(bootstrap)).not.toContain("MAPLE");
+    expect(JSON.stringify(bootstrap.interactionOutcomes)).toContain("Answered; arrives");
+  });
+
+  it("15: Stop holds a queued answer even before steering acknowledgement", async () => {
+    const f = await stopped("OPAL", { unsteered: true });
+    expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
+    expect((await f.start((await f.send()).id))?.match(/OPAL/g)).toHaveLength(1);
+  });
+});

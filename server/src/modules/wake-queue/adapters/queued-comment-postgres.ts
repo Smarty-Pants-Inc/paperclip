@@ -1,4 +1,3 @@
-import { restoreUndispatchedAnswers } from "../../../lib/person-stop-answer-hold.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { assertAgentInteraction } from "../../../services/agent-interaction-policy.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
@@ -175,10 +174,9 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         .update(heartbeatRuns)
         .set({ status: "cancelled", finishedAt: now, error: reason, errorCode: "queued_comment_discarded", updatedAt: now })
         .where(and(eq(heartbeatRuns.id, queueRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")))
-        .returning({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, contextSnapshot: heartbeatRuns.contextSnapshot })
+        .returning({ id: heartbeatRuns.id })
         .then((rows) => rows[0] ?? null);
-      if (row) await restoreUndispatchedAnswers(tx, row);
-      return row ? { id: row.id } : null;
+      return row;
     },
 
     async clearExecutionLockAndTouchIssue({ issueId, executionRunId, updatedAt }) {
