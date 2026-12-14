@@ -2,7 +2,9 @@
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 #
 # Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
-# labelled v2-review also needs the Paperclip Review check to pass. A pending or missing review holds the PR.
+# labelled v2-review also needs the Paperclip Review check to pass. The one exception is the ordinary
+# fix-line rule below: there a labelled PR may land on the Paperclip Review check while `review` has not
+# failed. A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
 queue_rules:
   # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
@@ -94,13 +96,18 @@ queue_rules:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
       - check-success = deterministic-check
-      # Every landing needs the review gate's final verdict on its exact head, not just no failure:
-      # one PR merged 6 minutes before its verdict. A PR labelled v2-review also needs the
-      # Paperclip Review check to pass on its head.
-      - check-success = review
+      # Every unlabelled landing needs the review gate's final verdict on its exact head, not just no
+      # failure: one PR merged 6 minutes before its verdict. A PR labelled v2-review may land on the
+      # Paperclip Review check alone, but a review gate failure posted before it lands still holds it.
+      # This rule excludes the review-first paths above; those, solo and reverts still need both.
       - or:
-          - -label = v2-review
-          - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+          - and:
+              - -label = v2-review
+              - check-success = review
+          - and:
+              - label = v2-review
+              - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+              - -check-failure = review
     merge_conditions: []
 priority_rules:
   - name: revert
