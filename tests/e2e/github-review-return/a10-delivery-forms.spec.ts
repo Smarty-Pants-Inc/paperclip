@@ -59,7 +59,7 @@ const cases: { name: string; assess: (head: string) => Assessment; policy?: Reco
   },
 ];
 
-test.describe.serial("A10: delivery forms", () => {
+test.describe("A10: delivery forms", () => {
   let stack: Stack;
   test.beforeAll(async () => {
     expect(runnerWriterConfigured(), `set ${runnerWriterEnv.join(", ")}: A10 needs a native writer with a real model`).toBe(true);

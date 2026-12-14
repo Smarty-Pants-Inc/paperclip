@@ -6,14 +6,15 @@ import {
 // A11: the idle-history proof passes after the terminal states
 // and blocks while a return row is pending or parked. Read through the
 // instance's own idle report, check `chat_actions`, which covers every row.
-test.describe.serial("A11: idle-history proof", () => {
+test.describe("A11: idle-history proof", () => {
   let stack: Stack;
   test.beforeAll(async () => { stack = await bootStack("a11"); await setReturn(stack, true); });
 
   test("passes after a retire row and after a delivery row's terminal end", async () => {
     const retired = await reviewCase(stack, { label: "a11 retire", assess: (h) => assessment(h, { score: 5 }) });
-    const [row] = await returnRows(stack, retired.reviewId);
-    expect(row.result).toMatchObject({ final: true });
+    const retiredRows = await returnRows(stack, retired.reviewId);
+    expect(retiredRows, "a retire row exists for the processed assessment").toHaveLength(1);
+    expect(retiredRows[0].result).toMatchObject({ final: true });
     await until("chat_actions check passes", async () => (await idleReport()).chatActions === "none", 60_000);
 
     // A complete failure whose writer cannot be woken ends without delivery: the PR is unregistered.
@@ -22,8 +23,9 @@ test.describe.serial("A11: idle-history proof", () => {
       const rows = await returnRows(stack, ended.reviewId);
       return rows.length === 1 && rows[0].result?.final === true ? rows[0] : null;
     }, 120_000);
-    const [end] = await returnRows(stack, ended.reviewId);
-    expect(end.result.state).toBe("owner_missing");
+    const endRows = await returnRows(stack, ended.reviewId);
+    expect(endRows).toHaveLength(1);
+    expect(endRows[0].result.state).toBe("owner_missing");
     await until("chat_actions check passes after the end state", async () => (await idleReport()).chatActions === "none", 60_000);
   });
 

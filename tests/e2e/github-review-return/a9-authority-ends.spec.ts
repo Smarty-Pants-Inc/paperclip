@@ -14,7 +14,7 @@ import {
 // change lands, the writer is released, and the row must already be final.
 const TERMINAL = ["disabled", "connection_changed"];
 
-test.describe.serial("A9: opt-in and authority changes end open returns", () => {
+test.describe("A9: opt-in and authority changes end open returns", () => {
   let stack: Stack;
   test.beforeAll(async () => { stack = await bootStack("a9"); });
 
