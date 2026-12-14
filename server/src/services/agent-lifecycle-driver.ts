@@ -29,6 +29,8 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
     async onReady(agent) {
       await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: agent.companyId, trigger: "pause_lifted" }));
       await heartbeat.resumeQueuedRunsForAgent(agent.companyId, agent.id);
+      // A Pause that stopped a live turn owes that work one restart now (agent-pause-resume.ts).
+      await heartbeat.resumeAgentPauseTurnStops(agent.companyId, agent.id);
     },
     async requiredPluginIds(agent) {
       const selected = agent.lifecycleRequiredPluginIds;
