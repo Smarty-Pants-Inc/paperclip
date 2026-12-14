@@ -1,4 +1,4 @@
-import { and, eq, isNull, ne } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import {
   chatActions,
   chatGitHubConfigurations,
@@ -6,6 +6,7 @@ import {
   chatGitHubReleaseHeadClaims,
   type Db,
 } from "@paperclipai/db";
+import { HttpError } from "../../../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { githubReleasePolicy } from "./release-decision.js";
 
@@ -21,6 +22,78 @@ export type ReleaseScope = {
 };
 
 export const RELEASE_WORK_KIND = "github_review_release";
+
+/** What a GitHub write's failure proves about the write. */
+export type GitHubWriteOutcome = "rejected" | "not_sent" | "unknown";
+
+/**
+ * Only a failure before transport, a 401, or GitHub's 408 or 429 proves that
+ * GitHub did not act: those are `not_sent` and safe to send again later. Any
+ * other 4xx is GitHub refusing the write. Everything else may have landed.
+ */
+export function githubWriteFailure(error: unknown): { outcome: GitHubWriteOutcome; detail: Record<string, unknown> } {
+  if (error instanceof HttpError) {
+    const details = (error.details && typeof error.details === "object" ? error.details : {}) as
+      { providerStatus?: number; code?: string };
+    const status = details.providerStatus;
+    if (status === 401 || status === 408 || status === 429) return { outcome: "not_sent", detail: { status } };
+    if (status && status >= 400 && status < 500) return { outcome: "rejected", detail: { status, message: error.message } };
+    if (error.status === 403 && !status) return { outcome: "not_sent", detail: { code: "invalid_request_path" } };
+    return { outcome: "unknown", detail: { status: status ?? null, code: details.code ?? null } };
+  }
+  return { outcome: "unknown", detail: { code: "transport" } };
+}
+
+/** A Paperclip Review write refused because another open PR holds the head's claim. */
+export class GitHubReleaseHeadOwned extends Error {
+  constructor(readonly owner: number) { super("github_review_head_owned"); }
+}
+
+const PCR_SETTLED = new Set(["pcr_pass", "pcr_non_pass", "pcr_not_landed"]);
+
+/**
+ * PCR writes on a PR, across every attempt and head, that have no outcome
+ * yet: an intent with no outcome, or an unknown outcome nobody resolved.
+ */
+export async function unresolvedGitHubReleasePcrWrites(
+  db: Pick<Db, "select">,
+  scope: { endpointId: string; repositoryId: string; pullNumber: number; headSha?: string },
+) {
+  const edges = await db.select().from(chatGitHubReleaseEdges).where(and(
+    eq(chatGitHubReleaseEdges.endpointId, scope.endpointId), eq(chatGitHubReleaseEdges.repositoryId, scope.repositoryId),
+    eq(chatGitHubReleaseEdges.pullNumber, scope.pullNumber), eq(chatGitHubReleaseEdges.source, "pcr"),
+    scope.headSha ? eq(chatGitHubReleaseEdges.headSha, scope.headSha) : undefined));
+  const byKey = new Map(edges.map(edge => [edge.sourceKey, edge]));
+  return edges.filter(edge => edge.kind === "pcr_intent").flatMap(edge => {
+    const attemptKey = edge.sourceKey.replace(/:intent$/, "");
+    const outcome = byKey.get(`${attemptKey}:outcome`);
+    if (byKey.has(`${attemptKey}:resolved`) || (outcome && PCR_SETTLED.has(outcome.kind))) return [];
+    return [{ attemptKey, headSha: edge.headSha, outcome: outcome?.kind ?? null }];
+  });
+}
+
+/**
+ * Takes the head's claim for a PR, or reports the open PR that holds it. The
+ * partial unique index keeps one open claim per head; the row lock orders
+ * this against a claim being given up.
+ */
+export async function acquireGitHubReleaseHeadClaim(
+  tx: Writer,
+  scope: { companyId: string; endpointId: string; repositoryId: string; pullNumber: number; headSha: string },
+): Promise<{ allowed: true } | { allowed: false; owner: number }> {
+  const held = () => tx.select({ pullNumber: chatGitHubReleaseHeadClaims.pullNumber }).from(chatGitHubReleaseHeadClaims)
+    .where(and(eq(chatGitHubReleaseHeadClaims.endpointId, scope.endpointId),
+      eq(chatGitHubReleaseHeadClaims.repositoryId, scope.repositoryId),
+      eq(chatGitHubReleaseHeadClaims.headSha, scope.headSha), isNull(chatGitHubReleaseHeadClaims.endedAt)))
+    .limit(1).for("update");
+  let [claim] = await held();
+  if (!claim) {
+    await tx.insert(chatGitHubReleaseHeadClaims).values({ companyId: scope.companyId, endpointId: scope.endpointId,
+      repositoryId: scope.repositoryId, headSha: scope.headSha, pullNumber: scope.pullNumber }).onConflictDoNothing();
+    [claim] = await held();
+  }
+  return claim?.pullNumber === scope.pullNumber ? { allowed: true } : { allowed: false, owner: claim?.pullNumber ?? 0 };
+}
 
 /** The repository's release policy, or null when the step is `off` (or absent). */
 export async function githubRepositoryRelease(db: Writer, endpointId: string, repositoryId: string) {
@@ -84,10 +157,21 @@ export function githubReleasePcrEdges(db: Db, scope: ReleaseScope, headSha: stri
   let open = false;
   const enabled = async () => (release ??= await githubRepositoryRelease(db, scope.endpointId, scope.repositoryId)) !== null;
   return {
+    /**
+     * In `release` mode the intent is committed only while this PR holds the
+     * head's claim, in the same transaction, so a claim cannot be given up
+     * between the check and a write that is about to be sent.
+     */
     async intent(commit: <R>(write: (tx: Transaction) => Promise<R>) => Promise<R>) {
       if (!(await enabled())) return;
-      await commit(tx => appendGitHubReleaseEdge(tx, scope, { headSha, source: "pcr", kind: "pcr_intent",
-        sourceKey: `${attemptKey}:intent` }));
+      await commit(async tx => {
+        if (release!.mode === "release") {
+          const claim = await acquireGitHubReleaseHeadClaim(tx, { ...scope, headSha });
+          if (!claim.allowed) throw new GitHubReleaseHeadOwned(claim.owner);
+        }
+        await appendGitHubReleaseEdge(tx, scope, { headSha, source: "pcr", kind: "pcr_intent",
+          sourceKey: `${attemptKey}:intent` });
+      });
       open = true;
     },
     async outcome(commit: <R>(write: (tx: Transaction) => Promise<R>) => Promise<R>, conclusion: string | null) {
@@ -97,34 +181,30 @@ export function githubReleasePcrEdges(db: Db, scope: ReleaseScope, headSha: stri
         detail: { conclusion } }));
       open = false;
     },
-    async unknown(commit: <R>(write: (tx: Transaction) => Promise<R>) => Promise<R>) {
+    /** A failed write: settled when the failure proves it did not land, otherwise unknown. */
+    async unknown(commit: <R>(write: (tx: Transaction) => Promise<R>) => Promise<R>, error?: unknown) {
       if (!open) return;
-      await commit(tx => appendGitHubReleaseEdge(tx, scope, { headSha, source: "pcr", kind: "pcr_unknown",
-        sourceKey: `${attemptKey}:outcome` }));
+      const failure = error === undefined ? { outcome: "unknown" as const, detail: {} } : githubWriteFailure(error);
+      await commit(tx => appendGitHubReleaseEdge(tx, scope, { headSha, source: "pcr",
+        kind: failure.outcome === "unknown" ? "pcr_unknown" : "pcr_not_landed", sourceKey: `${attemptKey}:outcome`,
+        detail: failure.detail }));
       open = false;
     },
   };
 }
 
 /**
- * One guard in front of every PCR check write for a repository whose release
- * step is not `off`: a head claimed by another open PR refuses the write.
- * It reads only the database.
+ * One guard in front of every PCR check write for a repository in `release`
+ * mode: the PR takes the head's claim before it writes, and a head claimed by
+ * another open PR refuses the write. It reads only the database. `watch`
+ * takes no claim and refuses nothing.
  */
 export async function githubReleaseHeadGuard(
-  db: Writer,
-  scope: { endpointId: string; repositoryId: string; pullNumber: number; headSha: string },
+  db: Db,
+  scope: { companyId: string; endpointId: string; repositoryId: string; pullNumber: number; headSha: string },
 ): Promise<{ allowed: true } | { allowed: false; owner: number }> {
-  if (!(await githubRepositoryRelease(db, scope.endpointId, scope.repositoryId))) return { allowed: true };
-  const [claim] = await db.select({ pullNumber: chatGitHubReleaseHeadClaims.pullNumber })
-    .from(chatGitHubReleaseHeadClaims).where(and(
-      eq(chatGitHubReleaseHeadClaims.endpointId, scope.endpointId),
-      eq(chatGitHubReleaseHeadClaims.repositoryId, scope.repositoryId),
-      eq(chatGitHubReleaseHeadClaims.headSha, scope.headSha),
-      isNull(chatGitHubReleaseHeadClaims.endedAt),
-      ne(chatGitHubReleaseHeadClaims.pullNumber, scope.pullNumber),
-    )).limit(1);
-  return claim ? { allowed: false, owner: claim.pullNumber } : { allowed: true };
+  if ((await githubRepositoryRelease(db, scope.endpointId, scope.repositoryId))?.mode !== "release") return { allowed: true };
+  return db.transaction(tx => acquireGitHubReleaseHeadClaim(tx, scope));
 }
 
 /** Every `pull_request` delivery for a repository with the step on commits a work item at ingress. */

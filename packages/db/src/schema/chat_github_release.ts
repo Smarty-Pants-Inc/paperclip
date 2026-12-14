@@ -121,7 +121,7 @@ export const chatGitHubReleaseEdges = pgTable(
     headSha: text("head_sha"),
     /** issue_event or pcr. */
     source: text("source").notNull(),
-    /** Issue event name, or pcr_intent, pcr_pass, pcr_non_pass, pcr_unknown, pcr_resolved. */
+    /** Issue event name, or pcr_intent, pcr_pass, pcr_non_pass, pcr_not_landed, pcr_unknown, pcr_resolved. */
     kind: text("kind").notNull(),
     /** GitHub's event id, or the PCR attempt key with its phase. */
     sourceKey: text("source_key").notNull(),
@@ -138,7 +138,11 @@ export const chatGitHubReleaseEdges = pgTable(
   ],
 );
 
-/** The database's write token for a head: the lowest-numbered open PR on it. */
+/**
+ * The database's write token for a head. In `release` mode a PR takes it
+ * before its first Paperclip Review write on the head, and only that PR's
+ * own reconcile gives it up, once nothing of the PR's is in flight there.
+ */
 export const chatGitHubReleaseHeadClaims = pgTable(
   "chat_github_release_head_claims",
   {

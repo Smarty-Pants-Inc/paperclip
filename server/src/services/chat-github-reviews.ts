@@ -1306,7 +1306,7 @@ export function githubChatReviewService(
             if (!review?.assessment)
               throw conflict("Review assessment is unavailable");
             // A head claimed by another open PR refuses this PR's publication.
-            const guard = await githubReleaseHeadGuard(db, { endpointId: action.endpointId,
+            const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
               repositoryId: source.repositoryId, pullNumber: source.number, headSha: review.headSha });
             if (!guard.allowed) throw conflict("github_review_head_owned");
             releaseEdges = githubReleasePcrEdges(db, { companyId: action.companyId, endpointId: action.endpointId,
@@ -1629,7 +1629,7 @@ export function githubChatReviewService(
           });
         } catch (error) {
           // A check write that may have landed leaves its intent unresolved.
-          await releaseEdges?.unknown(lease.commit).catch(() => {});
+          await releaseEdges?.unknown(lease.commit, error).catch(() => {});
           if (error instanceof GitHubPublicationLeaseLost) return;
           const attempts = Number(fresh.result?.attempts ?? 0) + 1;
           const headOwned = error instanceof Error && error.message === "github_review_head_owned";

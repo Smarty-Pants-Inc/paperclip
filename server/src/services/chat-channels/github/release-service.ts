@@ -15,6 +15,7 @@ import type { GitHubReviewReleasePolicy } from "@paperclipai/shared";
 import { HttpError } from "../../../errors.js";
 import { logActivity } from "../../activity-log.js";
 import { githubReleaseEffectClient } from "../../chat-github-client.js";
+import { githubReviewAllowsBoardMetadata, githubReviewCheckTarget } from "../../chat-github-review-check-target.js";
 import { GitHubPublicationLeaseLost, withGitHubPublicationLease } from "../../chat-github-publication-lease.js";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
@@ -46,9 +47,12 @@ import {
 } from "./release-decision.js";
 import {
   RELEASE_WORK_KIND,
+  acquireGitHubReleaseHeadClaim,
   appendGitHubReleaseEdge,
   githubRepositoryRelease,
+  githubWriteFailure,
   stageGitHubReleaseWork,
+  unresolvedGitHubReleasePcrWrites,
   type ReleaseScope,
 } from "./release-ledger.js";
 
@@ -59,10 +63,10 @@ type Intent = typeof chatGitHubReleaseIntents.$inferSelect;
 type Transfer = typeof chatGitHubReleaseTransfers.$inferSelect;
 type Client = Awaited<ReturnType<typeof githubReleaseEffectClient>>;
 type Gh = <T>(path: string, options?: { method?: string; body?: unknown }) => Promise<T>;
-type Pull = ReleasePull & { nodeId: string };
+type Pull = ReleasePull & { nodeId: string; allowBoardMetadata: boolean };
 type Outcome = "landed" | "rejected" | "not_sent" | "unknown";
 type Step =
-  | { kind: "done"; code: string; detail?: Record<string, unknown> }
+  | { kind: "done"; code: string; detail?: Record<string, unknown>; waitForPolicy?: true }
   | { kind: "again"; code: string; dueAt?: Date; detail?: Record<string, unknown> };
 
 const LIVE_STATES = ["issuing", "announced", "standing", "suspended", "withdrawing"] as const;
@@ -76,6 +80,9 @@ const RETRY_LIMIT = 8;
 const READY_MUTATION = "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }";
 const DRAFT_MUTATION = "mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { isDraft } } }";
 const backoff = (attempt: number) => new Date(Date.now() + Math.min(300_000, 1000 * 2 ** attempt));
+/** A write GitHub did not take (401, 408, 429) is sent again after 60 s, doubling up to 3600 s, at most RETRY_LIMIT times. */
+const notSentBackoff = (attempt: number) => new Date(Date.now() + Math.min(3_600_000, 60_000 * 2 ** attempt));
+const UNSETTLED_APPLICATION = ["pending", "applied"];
 
 class ReleaseReadUnknown extends Error {
   constructor(readonly code: string) { super(code); }
@@ -102,20 +109,10 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       actorId: "github-review-release", action, entityType: "chat_github_release", entityId: release.id, details });
   }
 
-  /** Only a failure before transport, or a 401, proves GitHub did not act. */
+  /** Only a failure before transport, a 401, or GitHub's 408 or 429 proves GitHub did not act. */
   function classify(error: unknown): { outcome: Outcome; detail: Record<string, unknown> } {
     if (error instanceof GitHubPublicationLeaseLost) return { outcome: "unknown", detail: { code: "lease_lost" } };
-    if (error instanceof HttpError) {
-      const details = (error.details && typeof error.details === "object" ? error.details : {}) as
-        { providerStatus?: number; code?: string };
-      if (details.providerStatus === 401) return { outcome: "not_sent", detail: { status: 401 } };
-      if (details.providerStatus && details.providerStatus >= 400 && details.providerStatus < 500)
-        return { outcome: "rejected", detail: { status: details.providerStatus, message: error.message } };
-      if (error.status === 403 && !details.providerStatus)
-        return { outcome: "not_sent", detail: { code: "invalid_request_path" } };
-      return { outcome: "unknown", detail: { status: details.providerStatus ?? null, code: details.code ?? null } };
-    }
-    return { outcome: "unknown", detail: { code: "transport" } };
+    return githubWriteFailure(error);
   }
 
   async function maxPosition(scope: ReleaseScope, head?: string) {
@@ -162,11 +159,14 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     await ingestIssueEvents(scope, gh);
     const pull = await readPull(gh, scope);
     const botUserId = await readBotUserId(client, endpoint.botUsername);
+    await giveUpClaims(scope, claim => pull.state !== "open" || pull.headSha !== claim.headSha);
 
     const policy = await readProjection(gh, release?.policyFile ?? null);
     const files = pull.changedFiles <= 99 ? await readFiles(gh, scope.pullNumber, pull.changedFiles) : null;
     const path = policy ? releasePath(policy.projection, pull, files) : { kind: "unknown" as const, reason: "no_projection" };
-    const owner = !release ? "none" : path.kind === "ours" ? "self" : path.kind === "not_ours" ? "none" : null;
+    // Only `release` takes ownership. `watch` never does, so it never owes a
+    // handoff; an obligation left from an earlier `release` is retired as in `off`.
+    const owner = release?.mode !== "release" ? "none" : path.kind === "ours" ? "self" : path.kind === "not_ours" ? "none" : null;
     const recorded = transfer?.toReleaser ?? "none";
     // Every change of owner opens a fresh transfer epoch, but only after the previous one drained.
     if (owner && owner !== recorded && transfer?.state !== "open") {
@@ -192,7 +192,9 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       return drainAndHandoff(scope, lease, gh, client, transfer, pull);
     }
     if (transfer?.state === "open") return { kind: "done", code: "awaiting_other_releaser_handoff" };
-    const applications = policy && release ? await syncApplications(scope, gh, policy.defaultBranch) : null;
+    // Policy applications, and their acknowledgments, belong to `release` alone.
+    const applications = policy && release?.mode === "release"
+      ? await syncApplications(scope, gh, policy.defaultBranch, predecessor) : null;
 
     const evaluation = await evaluate(scope, gh, release, policy, pull, path, appId, botUserId);
     if (live) return liveStep(scope, lease, gh, client, live, pull, evaluation, release, policy, applications, transfer);
@@ -212,7 +214,8 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       return sendDraftForHandReady(scope, lease, client, pull, handReady.sourceKey);
     }
     if (evaluation.issue !== true) return { kind: "done", code: "not_issued", detail: { reason: evaluation.reason } };
-    if (!applications?.settled) return { kind: "done", code: "policy_application_pending" };
+    // The wait is durable: the acknowledgment that settles the last application wakes it.
+    if (!applications?.settled) return { kind: "done", code: "policy_application_pending", waitForPolicy: true };
     if (await blocked(scope, pull.headSha, botUserId)) return { kind: "done", code: "blocked" };
     return issue(scope, lease, pull, evaluation, policy!, applications, transfer, predecessor);
   }
@@ -239,9 +242,11 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
 
   async function readPull(gh: Gh, scope: ReleaseScope): Promise<Pull> {
     const raw = await gh<{ number: number; state: string; draft?: boolean; node_id: string; changed_files: number;
-      head: { sha: string; repo?: { full_name?: string } | null }; base: { ref: string };
+      head: { sha: string; repo?: { full_name?: string } | null };
+      base: { ref: string; repo?: { id?: number; private?: boolean; visibility?: string } | null };
       labels: Array<{ name: string }>; user?: { login?: string } }>(`/pulls/${scope.pullNumber}`);
     return { number: raw.number, state: raw.state, draft: raw.draft === true, nodeId: raw.node_id,
+      allowBoardMetadata: githubReviewAllowsBoardMetadata(raw, scope.repositoryId),
       headSha: raw.head.sha, headRepository: raw.head.repo?.full_name ?? null, repository: scope.repository,
       baseRef: raw.base.ref, labels: raw.labels.map(label => label.name), changedFiles: raw.changed_files,
       authorLogin: raw.user?.login ?? "" };
@@ -284,11 +289,37 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
   type Policy = NonNullable<Awaited<ReturnType<typeof readProjection>>>;
 
   /**
+   * Called in the transaction that acknowledges an application. When no
+   * application is left unsettled, every reconcile that recorded a wait for
+   * policy is queued again and its wait is consumed. A waiter commits under a
+   * lock on the unsettled rows (see `dispatch`), so it either sees this
+   * acknowledgment or is seen by it.
+   */
+  async function wakePolicyWaiters(tx: Transaction, scope: Omit<ReleaseScope, "pullNumber">, applicationId: string) {
+    const [unsettled] = await tx.select({ id: chatGitHubReleasePolicyApplications.id }).from(chatGitHubReleasePolicyApplications)
+      .where(and(eq(chatGitHubReleasePolicyApplications.endpointId, scope.endpointId),
+        eq(chatGitHubReleasePolicyApplications.repositoryId, scope.repositoryId),
+        inArray(chatGitHubReleasePolicyApplications.state, UNSETTLED_APPLICATION))).limit(1);
+    if (unsettled) return;
+    const waiters = await tx.select({ id: chatActions.id, payload: chatActions.payload }).from(chatActions).where(and(
+      eq(chatActions.endpointId, scope.endpointId), eq(chatActions.kind, RELEASE_WORK_KIND),
+      sql`${chatActions.payload}->>'repositoryId' = ${scope.repositoryId}`,
+      sql`${chatActions.result}->>'waitsForPolicy' = 'true'`));
+    for (const waiter of waiters) {
+      const pullNumber = Number(waiter.payload.pullNumber);
+      if (Number.isSafeInteger(pullNumber) && pullNumber > 0)
+        await stageGitHubReleaseWork(tx, { ...scope, pullNumber }, `wake:${scope.repositoryId}:${pullNumber}:${applicationId}`);
+      await tx.update(chatActions).set({ result: sql`${chatActions.result} || '{"waitsForPolicy":false}'::jsonb`,
+        updatedAt: new Date() }).where(eq(chatActions.id, waiter.id));
+    }
+  }
+
+  /**
    * Each policy-changing commit on the default branch gets its own durable
    * application, ordered by epoch. Issuance waits until every application is
    * acknowledged and is decided against the current tip.
    */
-  async function syncApplications(scope: ReleaseScope, gh: Gh, defaultBranch: string) {
+  async function syncApplications(scope: ReleaseScope, gh: Gh, defaultBranch: string, predecessor: string) {
     const commits = await gh<Array<{ sha: string }>>(
       `/commits?sha=${encodeURIComponent(defaultBranch)}&path=.mergify.yml&per_page=100`);
     const appFilter = and(eq(chatGitHubReleasePolicyApplications.endpointId, scope.endpointId),
@@ -325,6 +356,16 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
         }
       });
     const rows = await db.select().from(chatGitHubReleasePolicyApplications).where(appFilter);
+    // The earliest unsettled application is driven again when no work for it is queued, for example
+    // after it paused outside `release`.
+    const first = rows.filter(row => UNSETTLED_APPLICATION.includes(row.state)).sort((a, b) => a.epoch - b.epoch)[0];
+    if (first) {
+      const [queued] = await db.select({ id: chatActions.id }).from(chatActions).where(and(
+        eq(chatActions.endpointId, scope.endpointId), eq(chatActions.kind, RELEASE_WORK_KIND),
+        sql`${chatActions.payload}->>'applicationId' = ${first.id}`, pending)).limit(1);
+      if (!queued) await db.transaction(tx => stageGitHubReleaseWork(tx, { ...scope, pullNumber: null, applicationId: first.id },
+        `pol:${scope.repositoryId}:${first.id}:resume:${predecessor}`));
+    }
     return { epoch: Math.max(...rows.map(row => row.epoch)),
       settled: rows.every(row => row.state === "baseline" || row.state === "acknowledged") };
   }
@@ -333,7 +374,7 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     releaser: { appId: number; botUserId: number } | null };
 
   async function evaluate(scope: ReleaseScope, gh: Gh, release: GitHubReviewReleasePolicy | null, policy: Policy | null,
-    pull: ReleasePull, path: ReturnType<typeof releasePath>, appId: number, botUserId: number): Promise<Evaluation> {
+    pull: Pull, path: ReturnType<typeof releasePath>, appId: number, botUserId: number): Promise<Evaluation> {
     const none = { held: false, required: [], releaser: null, path: null };
     if (pull.state !== "open") return { ...none, issue: false, reason: "closed" };
     if (pull.headRepository?.toLowerCase() !== scope.repository.toLowerCase()) return { ...none, issue: false, reason: "fork_head" };
@@ -355,6 +396,10 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     if (await unresolvedPcrIntent(scope, pull.headSha)) return { ...common, issue: null, reason: "pcr_intent_unresolved" };
     if (newest.kind === "unknown") return { ...common, issue: null, reason: newest.reason };
     if (newest.kind === "none" || newest.run.conclusion !== "success") return { ...common, issue: false, reason: "review_not_passing" };
+    // The pass must be this PR's own result: the run's external id is bound to the PR number and head.
+    const { externalId } = githubReviewCheckTarget({ repositoryId: scope.repositoryId, endpointId: scope.endpointId,
+      number: pull.number, headSha: pull.headSha, appId: String(appId) }, pull.allowBoardMetadata, []);
+    if (newest.run.external_id !== externalId) return { ...common, issue: false, reason: "review_result_of_other_pr" };
     // The head's owner is the lowest-numbered open PR on it, from GitHub's full list.
     const open = await listOpenPulls(gh);
     const pathLabel = path.label.toLowerCase();
@@ -362,7 +407,11 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     if (open.some(other => other.headSha === pull.headSha && other.number !== pull.number
       && (other.baseRef !== pull.baseRef || other.labels.includes(pathLabel) !== mine)))
       return { ...common, issue: false, reason: "same_head_conflict" };
-    if (headOwner(open, pull.headSha) !== pull.number) return { ...common, issue: false, reason: "head_owned_by_other_pr" };
+    if (headOwner(open, pull.headSha) !== pull.number) {
+      // A PR that does not own its head gives up a claim it took for a write, once nothing of its own is in flight.
+      if (release.mode === "release") await giveUpClaims(scope, claim => claim.headSha === pull.headSha);
+      return { ...common, issue: false, reason: "head_owned_by_other_pr" };
+    }
     return { ...common, issue: true, reason: "lines_hold" };
   }
 
@@ -472,7 +521,7 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     // Never release under a superseded application: issuance pauses until every one is acknowledged.
     if (!applications?.settled || applications.epoch !== generation.policyEpoch)
       return applications?.settled ? startWithdraw(lease, generation, "policy_changed", false)
-        : { kind: "done", code: "policy_application_pending" };
+        : { kind: "done", code: "policy_application_pending", waitForPolicy: true };
     return issueStep(scope, lease, gh, client, generation, pull, intents, release!);
   }
 
@@ -489,21 +538,14 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     applications: { epoch: number }, transfer: Transfer | undefined, predecessor: string): Promise<Step> {
     const restsOn = Math.max(await maxPosition(scope), await maxPosition(scope, pull.headSha));
     return lease.commit(async (tx): Promise<Step> => {
-      // The claim is the database's write token for the head. It moves only after its PR drained.
-      const [claim] = await tx.select().from(chatGitHubReleaseHeadClaims).where(and(
-        eq(chatGitHubReleaseHeadClaims.endpointId, scope.endpointId), eq(chatGitHubReleaseHeadClaims.repositoryId, scope.repositoryId),
-        eq(chatGitHubReleaseHeadClaims.headSha, pull.headSha), isNull(chatGitHubReleaseHeadClaims.endedAt)));
-      if (claim && claim.pullNumber !== pull.number) {
-        if (await claimBusy(tx, scope, claim.pullNumber, pull.headSha)) {
-          await alarm(tx, scope, { key: `refused:${pull.number}:${pull.headSha}`, code: "same_head_refused",
-            detail: { owner: claim.pullNumber, head: pull.headSha } });
-          return { kind: "done", code: "claim_draining", detail: { owner: claim.pullNumber } };
-        }
-        await tx.update(chatGitHubReleaseHeadClaims).set({ endedAt: new Date() }).where(eq(chatGitHubReleaseHeadClaims.id, claim.id));
+      // The claim is the database's write token for the head. A PR takes it before its first write
+      // and gives it up only from its own reconcile, once nothing of its own is in flight on the head.
+      const claim = await acquireGitHubReleaseHeadClaim(tx, { ...scope, headSha: pull.headSha });
+      if (!claim.allowed) {
+        await alarm(tx, scope, { key: `refused:${pull.number}:${pull.headSha}`, code: "same_head_refused",
+          detail: { owner: claim.owner, head: pull.headSha } });
+        return { kind: "done", code: "claim_held_by_other_pr", detail: { owner: claim.owner } };
       }
-      if (!claim || claim.pullNumber !== pull.number)
-        await tx.insert(chatGitHubReleaseHeadClaims).values({ companyId: scope.companyId, endpointId: scope.endpointId,
-          repositoryId: scope.repositoryId, headSha: pull.headSha, pullNumber: pull.number });
       const [{ count }] = await tx.select({ count: sql<number>`count(*)::int` }).from(chatGitHubReleases).where(and(
         eq(chatGitHubReleases.endpointId, scope.endpointId), eq(chatGitHubReleases.repositoryId, scope.repositoryId),
         eq(chatGitHubReleases.pullNumber, pull.number), eq(chatGitHubReleases.headSha, pull.headSha)));
@@ -521,24 +563,42 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     });
   }
 
-  /** A claim is kept while its PR has a live generation, an open intent, or an unfinished PCR check on the head. */
+  /**
+   * Gives up this PR's open claims that `stale` selects, each only while the
+   * PR has nothing in flight on that head. The row lock orders this against
+   * a PCR intent, which re-checks the claim in its own transaction.
+   */
+  async function giveUpClaims(scope: ReleaseScope, stale: (claim: typeof chatGitHubReleaseHeadClaims.$inferSelect) => boolean) {
+    const held = await db.select().from(chatGitHubReleaseHeadClaims).where(and(
+      eq(chatGitHubReleaseHeadClaims.endpointId, scope.endpointId), eq(chatGitHubReleaseHeadClaims.repositoryId, scope.repositoryId),
+      eq(chatGitHubReleaseHeadClaims.pullNumber, scope.pullNumber), isNull(chatGitHubReleaseHeadClaims.endedAt)));
+    for (const claim of held.filter(stale))
+      await db.transaction(async tx => {
+        const [locked] = await tx.select().from(chatGitHubReleaseHeadClaims).where(and(
+          eq(chatGitHubReleaseHeadClaims.id, claim.id), isNull(chatGitHubReleaseHeadClaims.endedAt))).for("update");
+        if (!locked || await claimBusy(tx, scope, claim.pullNumber, claim.headSha)) return;
+        await tx.update(chatGitHubReleaseHeadClaims).set({ endedAt: new Date() }).where(eq(chatGitHubReleaseHeadClaims.id, claim.id));
+      });
+  }
+
+  /**
+   * A claim is kept while its PR has, on the head, a live generation, an open
+   * intent, or a PCR write with no outcome.
+   */
   async function claimBusy(tx: Transaction, scope: ReleaseScope, pullNumber: number, head: string) {
     const [live] = await tx.select({ id: chatGitHubReleases.id }).from(chatGitHubReleases).where(and(
       eq(chatGitHubReleases.endpointId, scope.endpointId), eq(chatGitHubReleases.repositoryId, scope.repositoryId),
-      eq(chatGitHubReleases.pullNumber, pullNumber), inArray(chatGitHubReleases.state, [...LIVE_STATES]))).limit(1);
+      eq(chatGitHubReleases.pullNumber, pullNumber), eq(chatGitHubReleases.headSha, head),
+      inArray(chatGitHubReleases.state, [...LIVE_STATES]))).limit(1);
     if (live) return true;
     const [intent] = await tx.select({ id: chatGitHubReleaseIntents.id }).from(chatGitHubReleaseIntents).where(and(
       eq(chatGitHubReleaseIntents.endpointId, scope.endpointId), eq(chatGitHubReleaseIntents.repositoryId, scope.repositoryId),
-      eq(chatGitHubReleaseIntents.pullNumber, pullNumber), inArray(chatGitHubReleaseIntents.state, [...OPEN_INTENT]))).limit(1);
+      eq(chatGitHubReleaseIntents.pullNumber, pullNumber), eq(chatGitHubReleaseIntents.headSha, head),
+      inArray(chatGitHubReleaseIntents.state, [...OPEN_INTENT]))).limit(1);
     if (intent) return true;
-    const [check] = await tx.select({ id: chatActions.id }).from(chatActions).where(and(
-      eq(chatActions.endpointId, scope.endpointId), eq(chatActions.kind, "github_review_check"),
-      sql`${chatActions.payload}->'event'->>'repositoryId' = ${scope.repositoryId}`,
-      sql`(${chatActions.payload}->'event'->>'pullNumber')::integer = ${pullNumber}`,
-      sql`${chatActions.payload}->'event'->>'headSha' = ${head}`,
-      or(eq(chatActions.status, "received"), and(eq(chatActions.status, "failed"),
-        sql`${chatActions.result}->>'retryable' = 'true'`)))).limit(1);
-    return !!check;
+    // A queued PCR check or publication is not in flight: it passes the guard, and its intent
+    // re-checks the claim in the transaction that records it.
+    return (await unresolvedGitHubReleasePcrWrites(tx, { ...scope, pullNumber, headSha: head })).length > 0;
   }
 
   /** Issuance: the release run, both labels after any other reserved label is removed, then the ready mark. Each is read back. */
@@ -609,8 +669,14 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
   }
 
   async function removeLabel(scope: ReleaseScope, lease: Lease, gh: Gh, client: Client, generation: Release, label: string) {
+    // GitHub's 404 for this DELETE means the label is not on the PR, which is what the write is for.
     return send(scope, lease, client, generation, { kind: "label_remove", target: label, headSha: generation.headSha },
-      () => gh<unknown>(`/issues/${generation.pullNumber}/labels/${encodeURIComponent(label)}`, { method: "DELETE" }),
+      () => gh<unknown>(`/issues/${generation.pullNumber}/labels/${encodeURIComponent(label)}`, { method: "DELETE" })
+        .catch(error => {
+          if (error instanceof HttpError && (error.details as { providerStatus?: number } | undefined)?.providerStatus === 404)
+            return null;
+          throw error;
+        }),
       () => true);
   }
 
@@ -622,6 +688,18 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     input: { kind: string; target: string; headSha: string; readBefore?: Record<string, unknown> },
     call: () => Promise<T>, verify: (body: T) => boolean | "rejected"): Promise<Step> {
     if ((await client.currentAuthorityRevision()) !== client.authorityRevision) return { kind: "again", code: "authority_changed" };
+    // A write GitHub did not take is sent again later, a bounded number of times.
+    const [{ notSent }] = await db.select({ notSent: sql<number>`count(*)::int` }).from(chatGitHubReleaseIntents).where(and(
+      eq(chatGitHubReleaseIntents.endpointId, scope.endpointId), eq(chatGitHubReleaseIntents.repositoryId, scope.repositoryId),
+      eq(chatGitHubReleaseIntents.pullNumber, generation?.pullNumber ?? scope.pullNumber),
+      eq(chatGitHubReleaseIntents.kind, input.kind), eq(chatGitHubReleaseIntents.target, input.target),
+      generation ? eq(chatGitHubReleaseIntents.releaseId, generation.id) : isNull(chatGitHubReleaseIntents.releaseId),
+      eq(chatGitHubReleaseIntents.state, "not_sent")));
+    if (Number(notSent) >= RETRY_LIMIT) {
+      await alarm(db, scope, { key: `not_sent:${generation?.id ?? "none"}:${input.kind}:${input.target}`,
+        code: "release_effect_not_sent", releaseId: generation?.id, detail: { kind: input.kind, target: input.target } });
+      return { kind: "done", code: "effect_not_sent_exhausted", detail: { kind: input.kind } };
+    }
     const intent = await lease.commit(async tx => {
       if (generation) {
         const [current] = await tx.select({ version: chatGitHubReleases.version }).from(chatGitHubReleases)
@@ -631,7 +709,9 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       const [row] = await tx.insert(chatGitHubReleaseIntents).values({ companyId: scope.companyId,
         endpointId: scope.endpointId, repositoryId: scope.repositoryId, pullNumber: generation?.pullNumber ?? scope.pullNumber,
         headSha: input.headSha, releaseId: generation?.id ?? null, kind: input.kind, target: input.target,
-        authorityRevision: client.authorityRevision, readBefore: input.readBefore ?? {}, state: "sending" }).returning();
+        authorityRevision: client.authorityRevision,
+        readBefore: { ...(input.readBefore ?? {}), ...(generation ? { phase: generation.state } : {}) },
+        state: "sending" }).returning();
       return row!;
     });
     if (!intent) return { kind: "again", code: "stale_generation" };
@@ -644,11 +724,11 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     } catch (error) {
       ({ outcome, detail } = classify(error));
     }
-    return finishIntent(scope, lease, intent, generation, outcome, detail);
+    return finishIntent(scope, lease, intent, generation, outcome, detail, Number(notSent));
   }
 
   async function finishIntent(scope: ReleaseScope, lease: Lease, intent: Intent, generation: Release | null,
-    outcome: Outcome, detail: Record<string, unknown>): Promise<Step> {
+    outcome: Outcome, detail: Record<string, unknown>, notSentBefore = 0): Promise<Step> {
     await lease.commit(async tx => {
       await tx.update(chatGitHubReleaseIntents).set({ state: outcome, outcome: detail,
         nextReadAt: outcome === "unknown" ? backoff(0) : null, updatedAt: new Date() })
@@ -659,11 +739,13 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
         await alarm(tx, scope, { key: `rejected:${intent.id}`, code: "release_effect_rejected", releaseId: generation?.id,
           intentId: intent.id, detail: { kind: intent.kind, ...detail } });
         if (current) {
-          const terminal = current.state === "withdrawing";
-          await tx.update(chatGitHubReleases).set({ state: terminal ? "withdrawn" : "withdrawing",
-            reason: terminal ? current.reason : "effect_rejected", blocking: 1, version: current.version + 1,
+          // A rejected cleanup write never ends the withdrawal: the generation stays `withdrawing`,
+          // live and fenced, and the rejected write is not sent again until the owner resolves it.
+          const cleanup = current.state === "withdrawing";
+          await tx.update(chatGitHubReleases).set({ state: "withdrawing",
+            reason: cleanup ? current.reason : "effect_rejected", blocking: 1, version: current.version + 1,
             updatedAt: new Date() }).where(eq(chatGitHubReleases.id, current.id));
-          await activity(tx, current, terminal ? "chat_github.release_withdrawn" : "chat_github.release_withdrawing",
+          await activity(tx, current, cleanup ? "chat_github.release_cleanup_rejected" : "chat_github.release_withdrawing",
             { releaseKey: current.releaseKey, reason: "effect_rejected", kind: intent.kind });
         }
       } else if (current) {
@@ -672,6 +754,8 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       }
     });
     if (outcome === "unknown") return { kind: "again", code: "intent_unknown", dueAt: backoff(0), detail: { kind: intent.kind } };
+    if (outcome === "not_sent")
+      return { kind: "again", code: "intent_not_sent", dueAt: notSentBackoff(notSentBefore), detail: { kind: intent.kind, ...detail } };
     return { kind: "again", code: `intent_${outcome}`, detail: { kind: intent.kind } };
   }
 
@@ -756,6 +840,9 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     const intents = await generationIntents(generation.id);
     const marker = `${generation.releaseKey}:withdraw:1`;
     const reason = generation.reason ?? "withdrawn";
+    // A cleanup write GitHub rejected keeps the withdrawal open and alarmed until the owner resolves it.
+    const rejected = intents.find(intent => intent.state === "rejected" && intent.readBefore.phase === "withdrawing");
+    if (rejected) return { kind: "done", code: "withdrawal_write_rejected", detail: { kind: rejected.kind } };
     if (landedIn(intents, "release_run") && !landedIn(intents, "failure_run"))
       return send(scope, lease, client, generation, { kind: "failure_run", target: marker, headSha: generation.headSha },
         () => gh<ReleaseCheckRun>("/check-runs", { method: "POST", body: { name: RELEASE_CHECK, head_sha: generation.headSha,
@@ -822,10 +909,24 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       eq(chatGitHubReleases.repositoryId, scope.repositoryId), eq(chatGitHubReleases.pullNumber, scope.pullNumber)))
       .orderBy(desc(chatGitHubReleases.createdAt)).limit(1);
     const marker = `handoff:${scope.pullNumber}:${transfer.epoch}`;
-    const [ack] = await db.select().from(chatGitHubReleaseIntents).where(and(
+    const sent = await db.select().from(chatGitHubReleaseIntents).where(and(
       eq(chatGitHubReleaseIntents.endpointId, scope.endpointId), eq(chatGitHubReleaseIntents.repositoryId, scope.repositoryId),
-      eq(chatGitHubReleaseIntents.kind, "handoff_run"), eq(chatGitHubReleaseIntents.target, marker),
-      eq(chatGitHubReleaseIntents.state, "landed"))).limit(1);
+      eq(chatGitHubReleaseIntents.kind, "handoff_run"), eq(chatGitHubReleaseIntents.target, marker)));
+    const ack = landedIn(sent, "handoff_run", marker);
+    // A rejected handoff is final for the send: the epoch stays open and alarmed until the owner resolves it.
+    if (!ack && sent.some(intent => intent.state === "rejected"))
+      return { kind: "done", code: "handoff_rejected", detail: { epoch: transfer.epoch } };
+    if (!ack) {
+      // Paperclip Review's own writes on the PR, on every head and attempt, are inside the drain too.
+      const unresolved = await unresolvedGitHubReleasePcrWrites(db, scope);
+      if (unresolved.length) {
+        for (const write of unresolved)
+          await alarm(db, scope, { key: `pcr:${scope.pullNumber}:${write.attemptKey}`, code: "release_drain_pcr_unresolved",
+            detail: { attemptKey: write.attemptKey, headSha: write.headSha, outcome: write.outcome, epoch: transfer.epoch } });
+        // An outcome or a resolution edge wakes this PR again.
+        return { kind: "done", code: "drain_waits_on_pcr_writes", detail: { writes: unresolved.length } };
+      }
+    }
     if (!ack)
       return send(scope, lease, client, null, { kind: "handoff_run", target: marker, headSha: pull.headSha },
         () => gh<ReleaseCheckRun>("/check-runs", { method: "POST", body: { name: HANDOFF_CHECK, head_sha: pull.headSha,
@@ -870,6 +971,8 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     // The acknowledgment of the earlier application queues this one again.
     if (earlier) return { kind: "done", code: "application_waits_for_earlier" };
     const release = await githubRepositoryRelease(db, scope.endpointId, scope.repositoryId);
+    // Only `release` applies or acknowledges; the next reconcile in `release` drives this application again.
+    if (release?.mode !== "release") return { kind: "done", code: "application_paused" };
     const client = await githubReleaseEffectClient(db, scope.companyId, scope.endpointId, scope.repositoryId, lease.fetch);
     const repoPath = `/repos/${scope.repository.split("/").map(encodeURIComponent).join("/")}`;
     const gh: Gh = (path, options) => client.request(`${repoPath}${path}`, options);
@@ -900,10 +1003,10 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       return { kind: "again", code: "application_applied" };
     }
     const marker = `policy:${application.id}`;
-    const [ack] = await db.select().from(chatGitHubReleaseIntents).where(and(
-      eq(chatGitHubReleaseIntents.endpointId, scope.endpointId), eq(chatGitHubReleaseIntents.target, marker),
-      inArray(chatGitHubReleaseIntents.state, ["landed", "sending", "unknown"]))).limit(1);
-    if (ack?.state === "landed") {
+    const sent = await db.select().from(chatGitHubReleaseIntents).where(and(
+      eq(chatGitHubReleaseIntents.endpointId, scope.endpointId), eq(chatGitHubReleaseIntents.repositoryId, scope.repositoryId),
+      eq(chatGitHubReleaseIntents.kind, "policy_ack"), eq(chatGitHubReleaseIntents.target, marker)));
+    if (landedIn(sent, "policy_ack", marker)) {
       await lease.commit(async tx => {
         await tx.update(chatGitHubReleasePolicyApplications).set({ state: "acknowledged", acknowledgedAt: new Date(),
           updatedAt: new Date() }).where(eq(chatGitHubReleasePolicyApplications.id, application.id));
@@ -913,9 +1016,13 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
           eq(chatGitHubReleasePolicyApplications.epoch, application.epoch + 1)));
         if (next) await stageGitHubReleaseWork(tx, { ...scope, pullNumber: null, applicationId: next.id },
           `pol:${scope.repositoryId}:${next.id}:after:${application.id}`);
+        await wakePolicyWaiters(tx, scope, application.id);
       });
       return { kind: "done", code: "application_acknowledged" };
     }
+    // A rejected acknowledgment is final for the send: the application stays unsettled and alarmed.
+    if (sent.some(intent => intent.state === "rejected")) return { kind: "done", code: "application_ack_rejected" };
+    const ack = sent.find(intent => intent.state === "sending" || intent.state === "unknown");
     if (ack) return (await settleIntents(pscope, lease, gh, [ack], 0)) ?? { kind: "again", code: "ack_settled" };
     return send(pscope, lease, client, null, { kind: "policy_ack", target: marker, headSha: application.commitSha },
       () => gh<ReleaseCheckRun>("/check-runs", { method: "POST", body: { name: POLICY_APPLIED_CHECK,
@@ -965,7 +1072,20 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
         return;
       }
       await lease.commit(async tx => {
-        await tx.update(chatActions).set({ status: "processed", result: { code: step.code, ...(step.detail ?? {}) },
+        // A wait for policy is recorded on this item, under a lock on the unsettled applications.
+        // If none is left by the time the lock is held, the PR is decided again instead.
+        let waits = false;
+        if (step.kind === "done" && step.waitForPolicy) {
+          const unsettled = await tx.select({ id: chatGitHubReleasePolicyApplications.id })
+            .from(chatGitHubReleasePolicyApplications).where(and(
+              eq(chatGitHubReleasePolicyApplications.endpointId, scope.endpointId),
+              eq(chatGitHubReleasePolicyApplications.repositoryId, scope.repositoryId),
+              inArray(chatGitHubReleasePolicyApplications.state, UNSETTLED_APPLICATION))).for("update");
+          waits = unsettled.length > 0;
+          if (!waits) step = { kind: "again", code: "policy_settled_meanwhile" };
+        }
+        await tx.update(chatActions).set({ status: "processed",
+          result: { code: step.code, ...(step.detail ?? {}), ...(waits ? { waitsForPolicy: true } : {}) },
           updatedAt: new Date() }).where(eq(chatActions.id, actionId));
         // Each successor is inserted in the transaction that ends its predecessor.
         if (step.kind === "again")
@@ -989,12 +1109,23 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     return rows.length;
   }
 
-  /** The owner's audited resolution of a fenced intent. */
+  /** The repository's full name, as the release work for it recorded it. */
+  async function repositoryName(tx: Transaction, endpointId: string, repositoryId: string) {
+    const [row] = await tx.select({ payload: chatActions.payload }).from(chatActions).where(and(
+      eq(chatActions.endpointId, endpointId), eq(chatActions.kind, RELEASE_WORK_KIND),
+      sql`${chatActions.payload}->>'repositoryId' = ${repositoryId}`)).orderBy(desc(chatActions.createdAt)).limit(1);
+    return typeof row?.payload.repository === "string" ? row.payload.repository : null;
+  }
+
+  /**
+   * The owner's audited resolution of a fenced intent, or of a write GitHub
+   * rejected. `landed: false` on a rejected write lets it be sent again.
+   */
   async function resolveIntent(input: { companyId: string; intentId: string; landed: boolean; actorUserId: string; note: string }) {
     return db.transaction(async tx => {
       const [intent] = await tx.select().from(chatGitHubReleaseIntents).where(and(
         eq(chatGitHubReleaseIntents.id, input.intentId), eq(chatGitHubReleaseIntents.companyId, input.companyId),
-        inArray(chatGitHubReleaseIntents.state, [...OPEN_INTENT]))).for("update");
+        inArray(chatGitHubReleaseIntents.state, [...OPEN_INTENT, "rejected"]))).for("update");
       if (!intent) return null;
       await tx.update(chatGitHubReleaseIntents).set({ state: "resolved", nextReadAt: null, updatedAt: new Date(),
         outcome: { landed: input.landed, resolvedBy: input.actorUserId, note: input.note } })
@@ -1004,12 +1135,46 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       await logActivity(tx as unknown as Db, { companyId: intent.companyId, actorType: "user", actorId: input.actorUserId,
         action: "chat_github.release_intent_resolved", entityType: "chat_github_release_intent", entityId: intent.id,
         details: { landed: input.landed, kind: intent.kind, note: input.note } });
-      const [owner] = intent.releaseId ? await tx.select({ repository: chatGitHubReleases.repository })
-        .from(chatGitHubReleases).where(eq(chatGitHubReleases.id, intent.releaseId)) : [];
-      if (owner) await stageGitHubReleaseWork(tx, { companyId: intent.companyId, endpointId: intent.endpointId,
-        repositoryId: intent.repositoryId, repository: owner.repository, pullNumber: intent.pullNumber },
-        `resolved:${intent.repositoryId}:${intent.id}`);
+      const repository = await repositoryName(tx, intent.endpointId, intent.repositoryId);
+      const base = { companyId: intent.companyId, endpointId: intent.endpointId, repositoryId: intent.repositoryId };
+      if (repository && intent.kind === "policy_ack")
+        await stageGitHubReleaseWork(tx, { ...base, repository, pullNumber: null,
+          applicationId: intent.target.replace(/^policy:/, "") }, `resolved:${intent.repositoryId}:${intent.id}`);
+      else if (repository)
+        await stageGitHubReleaseWork(tx, { ...base, repository, pullNumber: intent.pullNumber },
+          `resolved:${intent.repositoryId}:${intent.id}`);
       return intent.id;
+    });
+  }
+
+  /**
+   * The owner's audited resolution of a Paperclip Review write with no
+   * outcome. Its resolution edge settles the write for the drain and wakes
+   * the PR's reconcile.
+   */
+  async function resolvePcrWrite(input: { companyId: string; endpointId: string; repositoryId: string; pullNumber: number;
+    attemptKey: string; landed: boolean; actorUserId: string; note: string }) {
+    return db.transaction(async tx => {
+      const writes = await unresolvedGitHubReleasePcrWrites(tx, input);
+      const write = writes.find(item => item.attemptKey === input.attemptKey);
+      const [endpoint] = await tx.select({ id: chatEndpoints.id }).from(chatEndpoints)
+        .where(and(eq(chatEndpoints.id, input.endpointId), eq(chatEndpoints.companyId, input.companyId)));
+      const repository = await repositoryName(tx, input.endpointId, input.repositoryId);
+      if (!write || !endpoint || !repository) return null;
+      const scope = { companyId: input.companyId, endpointId: input.endpointId, repositoryId: input.repositoryId,
+        repository, pullNumber: input.pullNumber };
+      await appendGitHubReleaseEdge(tx, scope, { headSha: write.headSha, source: "pcr", kind: "pcr_resolved",
+        sourceKey: `${input.attemptKey}:resolved`, actorId: null,
+        detail: { landed: input.landed, resolvedBy: input.actorUserId, note: input.note } });
+      await tx.update(chatGitHubReleaseAlarms).set({ resolvedAt: new Date() }).where(and(
+        eq(chatGitHubReleaseAlarms.endpointId, input.endpointId),
+        eq(chatGitHubReleaseAlarms.alarmKey, `pcr:${input.pullNumber}:${input.attemptKey}`),
+        isNull(chatGitHubReleaseAlarms.resolvedAt)));
+      await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.actorUserId,
+        action: "chat_github.release_pcr_write_resolved", entityType: "chat_github_release_pcr_write",
+        entityId: `${input.repositoryId}:${input.pullNumber}:${input.attemptKey}`,
+        details: { landed: input.landed, headSha: write.headSha, note: input.note } });
+      return input.attemptKey;
     });
   }
 
@@ -1038,5 +1203,5 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
     }, canRun);
   }
 
-  return { dispatch, processPending, resolveIntent, register };
+  return { dispatch, processPending, resolveIntent, resolvePcrWrite, register };
 }

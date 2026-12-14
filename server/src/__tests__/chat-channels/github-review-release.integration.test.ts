@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, isNotNull } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -22,7 +22,7 @@ import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
 import { githubReleaseService } from "../../services/chat-channels/github/release-service.js";
 import { stageGitHubReleaseWork } from "../../services/chat-channels/github/release-ledger.js";
-import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
+import { type TestDb, describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
@@ -43,8 +43,9 @@ function fakeRepository(appId: number, botLogin: string) {
   const pulls = new Map<number, FakePull>();
   const events = new Map<number, Array<{ id: number; event: string; actor: { id: number }; label?: { name: string } }>>();
   const runs: Run[] = [];
-  const requests: Array<{ method: string; url: string }> = [];
-  const faults: Array<{ match: (method: string, url: string) => boolean; respond: () => Response }> = [];
+  const requests: Array<{ method: string; url: string; name?: string }> = [];
+  type Fault = { match: (method: string, url: string, body: any) => boolean; respond: () => Response; times: number };
+  const faults: Fault[] = [];
   let nextEvent = 1000, nextRun = 5000, clock = Date.parse("2026-01-01T00:00:00Z");
   const blobs = { a: sha("policy-a"), b: sha("policy-b") };
   const policy = { tip: sha("tip-1"), blob: blobs.a, history: [sha("tip-1")] };
@@ -69,12 +70,14 @@ function fakeRepository(appId: number, botLogin: string) {
   const fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response | undefined> => {
     const url = String(input);
     const method = init?.method ?? "GET";
-    const fault = faults.findIndex(item => item.match(method, url));
-    if (fault >= 0) {
-      requests.push({ method, url });
-      return faults.splice(fault, 1)[0]!.respond();
-    }
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const fault = faults.findIndex(item => item.match(method, url, body));
+    if (fault >= 0) {
+      requests.push({ method, url, name: body?.name });
+      const chosen = faults[fault]!;
+      if (--chosen.times <= 0) faults.splice(fault, 1);
+      return chosen.respond();
+    }
     if (url === `https://api.github.com/users/${encodeURIComponent(botLogin)}`)
       return json({ id: BOT_USER_ID, type: "Bot", login: botLogin });
     if (url === "https://api.github.com/graphql") {
@@ -100,7 +103,7 @@ function fakeRepository(appId: number, botLogin: string) {
       return json({ check_runs: runs.filter(run => run.head_sha === match![1] && run.name === name) });
     }
     if (path === "/check-runs" && method === "POST") {
-      requests.push({ method, url });
+      requests.push({ method, url, name: body.name });
       clock += 1000;
       const run: Run = { id: ++nextRun, name: body.name, head_sha: body.head_sha, status: body.status,
         conclusion: body.conclusion ?? null, completed_at: body.status === "completed" ? new Date(clock).toISOString() : null,
@@ -149,7 +152,10 @@ function fakeRepository(appId: number, botLogin: string) {
       pulls.set(number, pull);
       return pull;
     },
-    fail(match: (method: string, url: string) => boolean, respond: () => Response) { faults.push({ match, respond }); },
+    fail(match: (method: string, url: string, body: any) => boolean, respond: () => Response, times = 1) {
+      faults.push({ match, respond, times });
+    },
+    clearFaults() { faults.length = 0; },
     writes: () => requests.filter(item => item.method !== "GET"),
   };
 }
@@ -194,10 +200,29 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
         status: "running", runtimeMode: "native", contextSnapshot: current!.contextSnapshot }).returning();
       session = { ...session, runId: run!.id };
     };
-    const publishPass = async (commit = head, key = "pass", score = 5) => {
-      await reviews.execute(session, "begin_review", { reviewedCommit: commit });
-      return reviews.execute(session, "submit_review", assessment(commit, score), key);
+    const publishPass = async (commit = head, key = "pass", score = 5, as = session) => {
+      await reviews.execute(as, "begin_review", { reviewedCommit: commit });
+      return reviews.execute(as, "submit_review", assessment(commit, score), key);
     };
+    /** A review task for another PR in the same repository, reached through a real mention. */
+    const reviewTaskFor = async (number: number) => {
+      const thread = makeThread({ channelId: "paperclipai/paperclip", id: `github:paperclipai/paperclip:${number}` }).thread;
+      const providerMessageId = `${number}01`;
+      await h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "mention",
+        message: makeMessage({ id: providerMessageId, text: "Are you there?", userId: "42", userName: "octocat", mentioned: true }) });
+      const conversation = (await h.readChatConversationsByEndpointId(f.endpoint.id))
+        .find(row => row.issueId !== f.conversation.issueId)!;
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id,
+          issueId: conversation.issueId, provider: "github", providerMessageId }) }).returning();
+      return { companyId: f.companyId, agentId: f.assignedAgentId, issueId: conversation.issueId, runId: run!.id };
+    };
+    /** A delivery-like wake of one PR's reconcile. */
+    const wake = (pullNumber = 418) => db.transaction(tx => stageGitHubReleaseWork(tx, { companyId: f.companyId,
+      endpointId: f.endpoint.id, repositoryId: "97531", repository: "paperclipai/paperclip", pullNumber }, `wh:97531:${randomUUID()}`));
+    const claims = async () => (await db.select().from(chatGitHubReleaseHeadClaims)
+      .where(eq(chatGitHubReleaseHeadClaims.endpointId, f.endpoint.id)).orderBy(asc(chatGitHubReleaseHeadClaims.createdAt)))
+      .map(row => [row.pullNumber, row.headSha, row.endedAt === null ? "open" : "ended"]);
     /** Runs every due release work item until none is due. */
     const drain = async (limit = 60) => {
       for (let i = 0; i < limit; i++) if (!(await releases.processPending())) return i;
@@ -218,8 +243,11 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
         await db.update(chatActions).set({ result: { ...row.result, retryAt: new Date(0).toISOString() } })
           .where(eq(chatActions.id, row.id));
     };
-    return { ...f, nextRun, endpoint: endpoint!, appId, github, head, reviews, releases, publishPass, drain, live, intents, alarms,
-      elapse, assessment };
+    /** Runs the release work, making each saved backoff due, until nothing is left. */
+    const settle = async (rounds = 12) => { for (let i = 0; i < rounds; i++) { await f2.elapse(); await drain(); } };
+    const f2 = { ...f, nextRun, endpoint: endpoint!, appId, github, head, reviews, releases, publishPass, drain, live, intents, alarms,
+      elapse, assessment, reviewTaskFor, wake, claims, settle };
+    return f2;
   }
 
   describe("GitHub review release step", () => {
@@ -447,12 +475,15 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
     it("lets only the lowest-numbered open PR on a head write Paperclip Review results on it", async () => {
       const f = await releaseFixture();
       f.github.addPull(417, f.head);
-      await db.insert(chatGitHubReleaseHeadClaims).values({ companyId: f.companyId, endpointId: f.endpoint.id,
-        repositoryId: "97531", headSha: f.head, pullNumber: 417 });
+      // PR 417 publishes first through the real path, which takes the head's claim before its write.
+      await expect(f.publishPass(f.head, "pass-417", 5, await f.reviewTaskFor(417))).resolves.toMatchObject({ status: "processed" });
+      expect(await f.claims()).toEqual([[417, f.head, "open"]]);
+      const owned = f.github.runs.map(run => run.id);
+      expect(owned).toHaveLength(1);
       await expect(f.publishPass()).resolves.toMatchObject({ status: "cancelled" });
-      expect(f.github.runs).toEqual([]);
-      const [publication] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
-        eq(chatActions.kind, "github_review_publication")));
+      expect(f.github.runs.map(run => run.id)).toEqual(owned);
+      const publication = (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_publication")))).find(row => row.payload.session?.issueId === f.conversation.issueId);
       expect(publication!.result).toMatchObject({ code: "head_owned_by_other_pr", retryable: false });
       const event = githubAutomaticReviewEvent({ action: "synchronize", repository: { id: 97531, full_name: "paperclipai/paperclip" },
         sender: { id: 42, login: "octocat" }, pull_request: { number: 418, title: "Change", body: "", draft: true,
@@ -461,10 +492,170 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
       const checks = githubReviewCheckService(db, f.providerFetch);
       await checks.enqueue(f.endpoint, event, true, "authorized");
       await checks.processPending();
-      expect(f.github.runs).toEqual([]);
-      const [check] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
-        eq(chatActions.kind, "github_review_check")));
+      expect(f.github.runs.map(run => run.id)).toEqual(owned);
+      const check = (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_check")))).find(row => row.payload.event?.pullNumber === 418);
       expect(check!.result).toMatchObject({ code: "head_owned_by_other_pr", owner: 417 });
+    });
+    it("binds a release to its own PR's result: another PR's pass on the same head never releases it", async () => {
+      const f = await releaseFixture({ readyMarks: false });
+      f.github.addPull(417, f.head);
+      // PR 418 passes through the real publication path. PR 417, the head's owner, has no result of its own.
+      await f.publishPass();
+      await f.drain();
+      await f.wake(417);
+      await f.drain();
+      expect(f.github.runs.filter(run => run.name === "review/released")).toEqual([]);
+      expect(await f.live()).toEqual([]);
+      // 418 took the claim before it wrote, and gave it up once it read that it does not own the head.
+      expect(await f.claims()).toEqual([[418, f.head, "ended"]]);
+      // PR 417's own pass, bound to PR 417, then releases PR 417.
+      await f.publishPass(f.head, "pass-417", 5, await f.reviewTaskFor(417));
+      await f.drain();
+      expect((await f.live()).map(row => [row.pullNumber, row.state])).toEqual([[417, "standing"]]);
+      expect(await f.claims()).toEqual([[418, f.head, "ended"], [417, f.head, "open"]]);
+    });
+
+    it("writes nothing to GitHub in watch mode, even when the path label goes or the policy changes", async () => {
+      const f = await releaseFixture({ mode: "watch" });
+      await f.publishPass();
+      await f.drain();
+      const pull = f.github.pulls.get(418)!;
+      pull.labels = pull.labels.filter(label => label !== "Native-Review");
+      f.github.event(418, "unlabeled", 42, "Native-Review");
+      f.github.policy.history.unshift(sha("tip-2"));
+      f.github.policy.tip = sha("tip-2");
+      await f.wake();
+      await f.settle(4);
+      expect(f.github.writes().map(item => `${item.method} ${item.name ?? item.url.replace(REPO, "")}`))
+        .toEqual(["POST Paperclip Review"]);
+      for (const table of [chatGitHubReleaseTransfers, chatGitHubReleasePolicyApplications, chatGitHubReleaseHeadClaims,
+        chatGitHubReleaseIntents, chatGitHubReleases])
+        expect(await db.select().from(table).where(eq(table.endpointId, f.endpoint.id))).toEqual([]);
+    });
+
+    it("sends a rejected policy acknowledgment or handoff once, then stops and alarms", async () => {
+      const f = await releaseFixture({ readyMarks: false });
+      await f.publishPass();
+      await f.drain();
+      expect((await f.live())[0]).toMatchObject({ state: "standing" });
+      f.github.fail((method, url, body) => body?.name === "review/policy-applied",
+        () => Response.json({ message: "Validation Failed" }, { status: 422 }), Infinity);
+      f.github.fail((method, url, body) => body?.name === "review/handoff",
+        () => Response.json({ message: "Validation Failed" }, { status: 422 }), Infinity);
+      f.github.policy.history.unshift(sha("tip-2"));
+      f.github.policy.tip = sha("tip-2");
+      await f.wake();
+      await f.settle(4);
+      expect(f.github.requests.filter(item => item.name === "review/policy-applied")).toHaveLength(1);
+      expect((await db.select().from(chatGitHubReleasePolicyApplications)
+        .where(eq(chatGitHubReleasePolicyApplications.endpointId, f.endpoint.id))
+        .orderBy(asc(chatGitHubReleasePolicyApplications.epoch))).map(row => row.state)).toEqual(["baseline", "applied"]);
+      // The path label goes: the release is withdrawn, then the handoff is rejected.
+      const pull = f.github.pulls.get(418)!;
+      pull.labels = pull.labels.filter(label => label !== "Native-Review");
+      f.github.event(418, "unlabeled", 42, "Native-Review");
+      await f.wake();
+      await f.settle(4);
+      await f.wake();
+      await f.settle(2);
+      expect(f.github.requests.filter(item => item.name === "review/handoff")).toHaveLength(1);
+      expect((await f.live()).map(row => row.state)).toEqual(["withdrawn"]);
+      const transfers = await db.select().from(chatGitHubReleaseTransfers).where(eq(chatGitHubReleaseTransfers.endpointId, f.endpoint.id))
+        .orderBy(asc(chatGitHubReleaseTransfers.epoch));
+      expect(transfers.map(row => [row.epoch, row.state])).toEqual([[1, "drained"], [2, "open"]]);
+      expect((await f.alarms()).filter(alarm => alarm.code === "release_effect_rejected")
+        .map(alarm => alarm.detail.kind).sort()).toEqual(["handoff_run", "policy_ack"]);
+      expect(f.github.requests.filter(item => item.name === "review/policy-applied")).toHaveLength(1);
+    });
+
+    it("keeps a withdrawal's cleanup when GitHub rejects one of its writes", async () => {
+      const f = await releaseFixture({ readyMarks: false });
+      await f.publishPass();
+      await f.drain();
+      const [standing] = await f.live();
+      expect(standing).toMatchObject({ state: "standing" });
+      f.github.fail((method, url, body) => body?.name === "review/released" && body?.conclusion === "failure",
+        () => Response.json({ message: "Validation Failed" }, { status: 422 }), Infinity);
+      const pull = f.github.pulls.get(418)!;
+      pull.labels.push("hold");
+      f.github.event(418, "labeled", 42, "hold");
+      await f.wake();
+      await f.settle(4);
+      // The generation keeps its obligation: still withdrawing, labels still to remove, sent once, alarmed.
+      expect((await f.live()).map(row => [row.state, row.reason])).toEqual([["withdrawing", "held"]]);
+      expect(f.github.requests.filter(item => item.name === "review/released" && item.method === "POST")).toHaveLength(2);
+      expect(pull.labels).toContain(`release-${standing!.releaseKey}`);
+      const rejected = (await f.intents()).find(intent => intent.kind === "failure_run")!;
+      expect(rejected).toMatchObject({ state: "rejected" });
+      expect((await f.alarms()).map(alarm => alarm.code)).toContain("release_effect_rejected");
+      // The owner clears the cause and resolves the write as not landed; the cleanup then finishes.
+      f.github.clearFaults();
+      await f.releases.resolveIntent({ companyId: f.companyId, intentId: rejected.id, landed: false,
+        actorUserId: "owner-user", note: "the run can be written again" });
+      await f.settle(4);
+      expect((await f.live()).map(row => row.state)).toEqual(["withdrawn"]);
+      expect(pull.labels.filter(label => /^(release|reviewed)-/.test(label))).toEqual([]);
+      expect(f.github.runs.filter(run => run.name === "review/released").map(run => run.conclusion)).toEqual(["success", "failure"]);
+    });
+
+    it("wakes a passing draft that waited for a policy application once the application is acknowledged", async () => {
+      const f = await releaseFixture({ readyMarks: false });
+      await f.wake();
+      await f.drain();
+      // A policy-changing commit lands before the pass; its application is pending when the pass arrives.
+      f.github.policy.history.unshift(sha("tip-2"));
+      f.github.policy.tip = sha("tip-2");
+      await f.publishPass();
+      await f.settle(4);
+      expect((await db.select().from(chatGitHubReleasePolicyApplications)
+        .where(eq(chatGitHubReleasePolicyApplications.endpointId, f.endpoint.id))
+        .orderBy(asc(chatGitHubReleasePolicyApplications.epoch))).map(row => row.state)).toEqual(["baseline", "acknowledged"]);
+      expect((await f.live()).map(row => [row.state, row.policyEpoch])).toEqual([["standing", 2]]);
+    });
+
+    it("keeps an unresolved Paperclip Review write inside the drain before a handoff", async () => {
+      const f = await releaseFixture({ readyMarks: false });
+      await f.publishPass();
+      await f.drain();
+      expect((await f.live())[0]).toMatchObject({ state: "standing" });
+      // A later Paperclip Review write on the head may have landed: its reply is lost.
+      f.github.fail((method, url) => method !== "GET" && /\/check-runs(\/[0-9]+)?$/.test(url),
+        () => Response.json({ message: "bad gateway" }, { status: 502 }));
+      await f.nextRun();
+      await f.publishPass(f.head, "lost-reply").catch(() => null);
+      const unknown = (await db.select().from(chatGitHubReleaseEdges).where(eq(chatGitHubReleaseEdges.endpointId, f.endpoint.id)))
+        .find(edge => edge.kind === "pcr_unknown");
+      expect(unknown).toBeDefined();
+      const pull = f.github.pulls.get(418)!;
+      pull.labels = pull.labels.filter(label => label !== "Native-Review");
+      f.github.event(418, "unlabeled", 42, "Native-Review");
+      await f.wake();
+      await f.settle(4);
+      expect((await f.live()).map(row => row.state)).toEqual(["withdrawn"]);
+      expect(f.github.runs.filter(run => run.name === "review/handoff")).toEqual([]);
+      expect((await f.alarms()).map(alarm => alarm.code)).toContain("release_drain_pcr_unresolved");
+      // The owner's audited resolution of that write lets the drain finish.
+      await f.releases.resolvePcrWrite({ companyId: f.companyId, endpointId: f.endpoint.id, repositoryId: "97531",
+        pullNumber: 418, attemptKey: unknown!.sourceKey.replace(/:outcome$/, ""), landed: true, actorUserId: "owner-user",
+        note: "the check run shows the write" });
+      await f.settle(4);
+      expect(f.github.runs.filter(run => run.name === "review/handoff")).toHaveLength(1);
+    });
+
+    it("treats GitHub 408 and 429 as not sent: the send is retried later and nothing is withdrawn", async () => {
+      const f = await releaseFixture({ readyMarks: false });
+      f.github.fail((method, url, body) => body?.name === "review/released",
+        () => Response.json({ message: "secondary rate limit" }, { status: 429 }));
+      f.github.fail((method, url) => method === "POST" && url.endsWith("/labels"),
+        () => Response.json({ message: "request timeout" }, { status: 408 }));
+      await f.publishPass();
+      await f.settle(6);
+      expect((await f.live()).map(row => [row.state, row.blocking])).toEqual([["standing", 0]]);
+      expect((await f.intents()).map(intent => [intent.kind, intent.state])).toEqual([
+        ["release_run", "not_sent"], ["release_run", "landed"], ["labels_add", "not_sent"], ["labels_add", "landed"]]);
+      expect((await f.alarms()).map(alarm => alarm.code)).not.toContain("release_effect_rejected");
+      expect(f.github.runs.filter(run => run.name === "review/released").map(run => run.conclusion)).toEqual(["success"]);
     });
   });
 });
