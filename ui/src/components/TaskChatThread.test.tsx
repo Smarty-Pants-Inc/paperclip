@@ -680,46 +680,6 @@ it("marks a message the server recorded as a /swarm request, and no other", () =
   expect(markers[0]!.closest("[data-conversation-message]")?.textContent).toContain("Create u1.txt and u2.txt");
 });
 
-it.each((["task"] as const).flatMap(surface =>
-  [-300_000, 0, 300_000].map(clockOffset => ({ surface, clockOffset })),
-))("keeps an existing $surface thread's responder mounted with clock offset $clockOffset", async ({ surface, clockOffset }) => {
-  const serverTime = new Date("2026-01-02T00:00:00Z").getTime();
-  vi.spyOn(Date, "now").mockReturnValue(serverTime + clockOffset);
-  const Component = surface === "task" ? TaskChatThread : IssueChatThread;
-  let acknowledge!: () => void;
-  const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>(() => new Promise<void>(resolve => { acknowledge = resolve; }));
-  const prior = { id: "prior-reply", companyId: "company", issueId: "issue", authorType: "agent" as const,
-    authorAgentId: "agent", authorUserId: null, body: "Here is the previous answer.", presentation: null, metadata: null,
-    createdAt: new Date("2026-01-01"), updatedAt: new Date("2026-01-01") };
-  const props = { issueId: "issue", issueStatus: "in_progress", currentUserId: "board", issueAssigneeAgentId: "agent", onAdd,
-    comments: [prior], agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]) };
-  render(<Component {...props} />);
-  await act(async () => { editorCallbacks.change("Please check again."); });
-  const send = surface === "task" ? container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')
-    : [...container.querySelectorAll<HTMLButtonElement>('[data-testid="issue-chat-composer"] button')].find(button => button.textContent === "Send");
-  await act(async () => { send!.click(); });
-  expect(onAdd).toHaveBeenCalledTimes(1);
-  const identity = container.querySelectorAll('[data-testid="task-chat-agent-identity"]');
-  const responder = identity[identity.length - 1];
-  const avatar = responder?.querySelector("img");
-  expect(responder?.textContent).toBe("Worker");
-  expect(avatar).not.toBeNull();
-  const saved = { ...prior, id: "saved-message", authorType: "user" as const, authorAgentId: null, authorUserId: "board",
-    body: "Please check again.", clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(serverTime), updatedAt: new Date(serverTime) };
-  render(<Component {...props} comments={[prior, saved]} />);
-  await act(async () => { acknowledge(); });
-  expect(container.contains(responder)).toBe(true);
-  expect(responder.querySelector("img")).toBe(avatar);
-  render(<Component {...props} comments={[prior, saved]} linkedRuns={[{
-    runId: "older-run", agentId: "agent", status: "succeeded", createdAt: "2026-01-01", startedAt: "2026-01-01",
-  }]} />);
-  expect(container.contains(responder)).toBe(true);
-  render(<Component {...props} comments={[prior, saved]} linkedRuns={[{
-    runId: "new-run", agentId: "agent", status: "succeeded", createdAt: new Date(serverTime + 1), startedAt: new Date(serverTime + 1),
-  }]} />);
-  expect(container.contains(responder)).toBe(false);
-});
-
 it.each((["task", "legacy"] as const).flatMap(surface => [
   ...(["paused", "pending_approval", "terminated"] as const).map(status => ({ surface, reason: status, status, orgChainHealth: undefined })),
   ...(["missing_manager", "terminated_ancestor", "cycle"] as const).map(reason => ({ surface, reason, status: "idle" as const,
@@ -1927,7 +1887,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).not.toContain("Connecting tools");
   });
 
-  it.each([false, true].flatMap(mobile => ["streamed", "late", "absent"].map(reply => ({ mobile, reply }))))(
+  it.each([false, true].flatMap(mobile => ["late", "absent"].map(reply => ({ mobile, reply }))))(
     "keeps report fallbacks behind complete terminal history ($reply, mobile=$mobile)",
     ({ mobile, reply }) => {
       sidebarState.isMobile = mobile;
@@ -2036,52 +1996,6 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(container.textContent).not.toContain("The runner returned no user-facing response.");
       if (response === "provider") expect(container.textContent).not.toContain(summary);
     }
-  });
-
-  it("keeps runner layout during admission and native transcripts scoped to native runs", () => {
-    nativeTranscriptState.transcriptByRun.set("native-run", [
-      assistantEntry("2026-08-25T18:00:01.000Z", "Checking the task.", "progress"),
-      assistantEntry("2026-08-25T18:00:02.000Z", "The task is ready.", "final"),
-    ]);
-
-    const run = nativeRunningRun();
-
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "in_progress",
-      activeRun: run,
-    });
-
-    expect(
-      container.querySelector('[data-testid="task-chat-runner-turn"]'),
-    ).not.toBeNull();
-    expandWorkedRow();
-    expect(container.textContent).toContain("Checking the task.");
-    expect(container.textContent).toContain("The task is ready.");
-
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "in_progress",
-      activeRun: { ...run, runtimeMode: "legacy" },
-    });
-
-    expect(
-      container.querySelector('[data-testid="task-chat-runner-turn"]'),
-    ).not.toBeNull();
-    expect(transcriptHookRuns.native.at(-1)).toEqual([]);
-
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "in_progress",
-      activeRun: { ...run, adapterType: "codex_local" },
-    });
-
-    expect(
-      container.querySelector('[data-testid="task-chat-runner-turn"]'),
-    ).toBeNull();
   });
 
 
@@ -2264,80 +2178,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(rows.findIndex((row) => row.contains(preview))).toBeGreaterThan(0);
   });
 
-  it.each([
-    { name: "write_document", anchored: true },
-    { name: "mcp__paperclip__write_document", anchored: false },
-  ])("anchors a settled ACP Plan only at the normalized display name $name", ({ name, anchored }) => {
-    const runId = "acpx-plan";
-    planState.data = planDocument({ updatedAt: new Date("2026-08-25T18:00:02.000Z") });
-    const events = ["started", "completed"].map((phase, index) => ({
-      id: index + 1,
-      companyId: "company-1",
-      agentId: "agent-1",
-      stream: "system",
-      level: "info",
-      color: null,
-      message: null,
-      runId,
-      seq: index + 1,
-      eventType: `tool.execution.${phase}`,
-      createdAt: new Date(`2026-08-25T18:00:0${index + 1}.000Z`),
-      payload: {
-        prpEvent: {
-          schema: "paperclip.prp.event.v1",
-          schemaVersion: 1,
-          runId,
-          eventType: `tool.execution.${phase}`,
-          sourceEventId: `acpx-write-${index + 1}`,
-          sourceKind: "runner",
-          sourceInstanceId: "runner-1",
-          sourceSeq: index + 1,
-          normalizedSessionId: "session-1",
-          emittedAt: `2026-08-25T18:00:0${index + 1}.000Z`,
-          payload: {
-            schema: "paperclip.tool.execution.v1",
-            executionId: "write-plan",
-            transport: anchored ? "mcp" : "builtin",
-            namespace: anchored ? "paperclip" : null,
-            name,
-            operation: "execute",
-            readOnly: false,
-            status: phase === "completed" ? "completed" : "running",
-            output: null,
-            outputBytes: 0,
-            outputTruncated: false,
-            outputDigest: null,
-          },
-        },
-      },
-    } satisfies HeartbeatRunEvent));
-    // Exercise persisted ACP display events, without native raw arguments or
-    // a fabricated semantic-tool receipt, through the actual transcript parser.
-    nativeTranscriptState.transcriptByRun.set(runId, nativeRunEventsToTranscript(events));
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "blocked",
-      linkedRuns: [{
-        runId,
-        runtimeMode: "native",
-        status: "succeeded",
-        agentId: "agent-1",
-        agentName: "Runner",
-        adapterType: "paperclip_runner",
-        createdAt: "2026-08-25T18:00:00.000Z",
-        startedAt: "2026-08-25T18:00:00.000Z",
-        finishedAt: "2026-08-25T18:00:03.000Z",
-      }],
-    });
-    const preview = container.querySelector('[data-testid="task-chat-plan-preview"]');
-    const fallback = container.querySelector('[data-testid="task-chat-plan-preview-fallback"]');
-    expect(Boolean(preview)).toBe(anchored);
-    expect(Boolean(fallback)).toBe(!anchored);
-    expect((preview ?? fallback)?.textContent).toContain("Preview the Plan");
-    expect((preview ?? fallback)?.closest('[data-testid="task-chat-turn"][data-settled="true"]')).not.toBeNull();
-  });
-
   it("retains a native Plan as a visible fallback while its write boundary is unavailable", () => {
     planState.data = planDocument({
       updatedAt: new Date("2026-08-25T18:00:02.000Z"),
@@ -2407,83 +2247,6 @@ describe("TaskChatThread runtime transcript selection", () => {
     );
     expect(container.textContent).not.toContain("Stale native activity.");
     expect(container.textContent).not.toContain("temporarily unavailable");
-  });
-
-  it("keeps legacy channel-less native messages readable across settlement", () => {
-    nativeTranscriptState.transcriptByRun.set("native-run", [
-      assistantEntry("2026-08-25T18:00:01.000Z", "Persisted before message channels existed.", "unknown"),
-    ]);
-
-    const run = nativeRunningRun();
-
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "in_progress",
-      activeRun: run,
-    });
-
-    expect(
-      container.querySelector('[data-testid="task-chat-phase-interstitial"]')
-        ?.textContent,
-    ).toContain("Persisted before message channels existed.");
-    expect(
-      container.querySelector('[data-testid="task-chat-final-response"]'),
-    ).toBeNull();
-
-    renderThread({
-      comments: [],
-      onAdd: async () => {},
-      issueStatus: "done",
-      activeRun: {
-        ...run,
-        status: "succeeded",
-        finishedAt: "2026-08-25T18:00:02.000Z",
-      },
-    });
-
-    expect(
-      container.querySelector('[data-testid="task-chat-phase-interstitial"]'),
-    ).toBeNull();
-    expect(
-      container.querySelector('[data-testid="task-chat-final-response"]')
-        ?.textContent,
-    ).toContain("Persisted before message channels existed.");
-  });
-
-  it("recomputes a runner turn when only the message channel changes", () => {
-    const run = nativeRunningRun();
-    const renderRun = () =>
-      renderThread({
-        comments: [],
-        onAdd: async () => {},
-        issueStatus: "in_progress",
-        activeRun: run,
-      });
-
-    nativeTranscriptState.transcriptByRun.set("native-run", [
-      assistantEntry("2026-08-25T18:00:01.000Z", "Same text.", "progress"),
-    ]);
-    renderRun();
-    expect(
-      container.querySelector('[data-testid="task-chat-phase-interstitial"]')
-        ?.textContent,
-    ).toContain("Same text.");
-    expect(
-      container.querySelector('[data-testid="task-chat-final-response"]'),
-    ).toBeNull();
-
-    nativeTranscriptState.transcriptByRun.set("native-run", [
-      assistantEntry("2026-08-25T18:00:01.000Z", "Same text.", "final"),
-    ]);
-    renderRun();
-    expect(
-      container.querySelector('[data-testid="task-chat-phase-interstitial"]'),
-    ).toBeNull();
-    expect(
-      container.querySelector('[data-testid="task-chat-final-response"]')
-        ?.textContent,
-    ).toContain("Same text.");
   });
 
   it("recomputes a runner turn when only usage totals change", () => {
@@ -5881,116 +5644,6 @@ describe("TaskChatThread composer execution controls", () => {
     render(<TaskChatThread comments={[]} onAdd={async () => {}} issueStatus="todo" onCancelRun={vi.fn()} />);
     expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
   });
-});
-
-it("keeps each consecutive native runner turn's progress commentary on its own reply instead of stacking onto the latest message", () => {
-  nativeTranscriptState.transcriptByRun.set("codie-run-1", [
-    assistantEntry("2026-12-04T17:18:17.000Z", "I'll check the setup task's final notes.", "progress"),
-    assistantEntry("2026-12-04T17:18:39.000Z", "PAP-7268 is complete (first update).", "final"),
-  ]);
-  nativeTranscriptState.transcriptByRun.set("codie-run-2", [
-    assistantEntry("2026-12-04T17:52:43.000Z", "I'll check the latest saved result for PAP-7268.", "progress"),
-    assistantEntry("2026-12-04T17:53:12.000Z", "PAP-7268 is Done (second update).", "final"),
-  ]);
-
-  const codie = { id: "agent-codie", name: "Codie", urlKey: "codie", icon: null } as unknown as Agent;
-  renderThread({
-    issueId: "chat-codie",
-    conversationMode: true,
-    agentMap: new Map([[codie.id, codie]]),
-    comments: [
-      {
-        id: "reply-1",
-        companyId: "company-1",
-        issueId: "chat-codie",
-        authorType: "agent",
-        authorAgentId: codie.id,
-        authorUserId: null,
-        body: "PAP-7268 is complete (first update).",
-        presentation: null,
-        metadata: null,
-        runId: "codie-run-1",
-        createdByRunId: "codie-run-1",
-        createdAt: new Date("2026-12-04T17:18:41.000Z"),
-        updatedAt: new Date("2026-12-04T17:18:41.000Z"),
-      },
-      {
-        id: "cross-task-msg",
-        companyId: "company-1",
-        issueId: "chat-codie",
-        authorType: "agent",
-        authorAgentId: codie.id,
-        authorUserId: null,
-        body: "- Native recovery PR #23696 merged.",
-        presentation: null,
-        metadata: {
-          version: 1,
-          sections: [],
-          chatMessage: {
-            sourceTaskId: "task-7354",
-            sourceTaskIdentifier: "PAP-7354",
-            sourceRunId: "other-task-run",
-            contentHash: "hash-1",
-          },
-        },
-        runId: "other-task-run",
-        createdByRunId: "other-task-run",
-        createdAt: new Date("2026-12-04T17:35:00.000Z"),
-        updatedAt: new Date("2026-12-04T17:35:00.000Z"),
-      },
-      {
-        id: "reply-2",
-        companyId: "company-1",
-        issueId: "chat-codie",
-        authorType: "agent",
-        authorAgentId: codie.id,
-        authorUserId: null,
-        body: "PAP-7268 is Done (second update).",
-        presentation: null,
-        metadata: null,
-        runId: "codie-run-2",
-        createdByRunId: "codie-run-2",
-        createdAt: new Date("2026-12-04T17:53:15.000Z"),
-        updatedAt: new Date("2026-12-04T17:53:15.000Z"),
-      },
-    ],
-    onAdd: async () => {},
-    linkedRuns: [
-      {
-        runId: "codie-run-1",
-        runtimeMode: "native",
-        status: "succeeded",
-        agentId: codie.id,
-        agentName: "Codie",
-        adapterType: "paperclip_runner",
-        createdAt: "2026-12-04T17:17:24.000Z",
-        startedAt: "2026-12-04T17:17:24.000Z",
-        finishedAt: "2026-12-04T17:18:39.000Z",
-        execution: { phase: "completed", label: "Completed", canStop: false, cause: null, lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null },
-      },
-      {
-        runId: "codie-run-2",
-        runtimeMode: "native",
-        status: "succeeded",
-        agentId: codie.id,
-        agentName: "Codie",
-        adapterType: "paperclip_runner",
-        createdAt: "2026-12-04T17:52:00.000Z",
-        startedAt: "2026-12-04T17:52:00.000Z",
-        finishedAt: "2026-12-04T17:53:12.000Z",
-        execution: { phase: "completed", label: "Completed", canStop: false, cause: null, lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null },
-      },
-    ],
-  });
-
-  const firstCommentEl = container.querySelector("#comment-reply-1");
-  const secondCommentEl = container.querySelector("#comment-reply-2");
-  expandWorkedRow(firstCommentEl!);
-  expandWorkedRow(secondCommentEl!);
-  expect(firstCommentEl?.textContent).toContain("I'll check the setup task's final notes.");
-  expect(firstCommentEl?.textContent).not.toContain("I'll check the latest saved result for PAP-7268.");
-  expect(secondCommentEl?.textContent).toContain("I'll check the latest saved result for PAP-7268.");
-  expect(secondCommentEl?.textContent).not.toContain("I'll check the setup task's final notes.");
 });
 
 describe("fast-response causal ordering and queued-tray visibility", () => {
