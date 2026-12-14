@@ -291,11 +291,25 @@ export async function publicFingerprint(c: { head: string; pr: number; tr: strin
  * The instance's own idle report, read through its route. `chatActions` is the state of the check that
  * covers every chat_actions row (return rows included): `none` means no row holds the instance awake,
  * `present` means one does.
+ *
+ * The product inventories persisted work only for the caller that owns a quiet idle hold: without one the
+ * diagnostics stop at `inspection.hold: unknown` and carry no `chat_actions` check. So each read takes an
+ * idle hold through the product's route, reads the report as its owner, and releases the hold. A hold
+ * that is not quiet (an active run or a pending wake) yields no `chat_actions` check; callers poll.
  */
 export async function idleReport(): Promise<{ chatActions: string | undefined; backgroundWork: string; checks: { reason: string; state: string }[] }> {
-  const report = await api("/instance/task-drain?idleSleepSafety=1&idleSleepDiagnostics=1");
-  const checks: { reason: string; state: string }[] = report.idleSleepSafety?.diagnostics?.checks ?? [];
-  return { chatActions: checks.find((x) => x.reason === "chat_actions")?.state, backgroundWork: report.idleSleepSafety?.backgroundWork, checks };
+  const hold = await api<{ ownerId: string }>("/instance/task-drain", { purpose: "idle", ttlMs: 30_000 }, "POST");
+  const owner = encodeURIComponent(hold.ownerId);
+  try {
+    const report = await api(`/instance/task-drain?idleSleepSafety=1&idleSleepDiagnostics=1&ownerId=${owner}`);
+    const checks: { reason: string; state: string }[] = report.idleSleepSafety?.diagnostics?.checks ?? [];
+    return { chatActions: checks.find((x) => x.reason === "chat_actions")?.state, backgroundWork: report.idleSleepSafety?.backgroundWork, checks };
+  } finally {
+    await api(`/instance/task-drain?ownerId=${owner}`, undefined, "DELETE").catch(async (error) => {
+      // A hold that already expired has no owner left to release; anything else is a real failure.
+      if ((await api("/instance/task-drain")).ownerId) throw error;
+    });
+  }
 }
 
 // ---------------------------------------------------------------- a native writer without a model

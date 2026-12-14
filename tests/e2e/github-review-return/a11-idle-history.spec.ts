@@ -37,7 +37,9 @@ test.describe("A11: idle-history proof", () => {
       return rows.length === 1 && OPEN_STATES.includes(rows[0].result?.state) ? rows[0] : null;
     }, 120_000);
     expect(open.result?.final).not.toBe(true);
-    expect((await idleReport()).chatActions, "an open row holds the instance awake").toBe("present");
+    // Read under the same idle hold as the passing reads; the report is complete only while that hold is quiet.
+    await until("an open row holds the instance awake", async () => (await idleReport()).chatActions === "present", 60_000);
+    expect((await returnRows(stack, c.reviewId))[0]?.result?.final, "the row was still open when the report said present").not.toBe(true);
     // Switching the repository's opt-in off ends the open row (`disabled`); the proof then passes.
     await c.busy?.release();
     await setReturn(stack, false);
