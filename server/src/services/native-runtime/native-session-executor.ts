@@ -12284,19 +12284,25 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       });
       const wakeStages: Promise<NativeRunnerAttachmentStage>[] = [];
       let closed = false;
-      // Hindsight Pages start beside the bootstrap, on a fresh run start only (a reattach adopts its turn and publishes nothing).
-      // The first input waits only for the owner guard (a wipe when the box held another entitlement); publication runs in the
-      // background, and its receipt goes out after the first turn's dispatch admission has committed.
-      let firstTurnAdmitted!: () => void;
+      // Hindsight Pages start beside the bootstrap on every start, recoveries included: the first input waits only for the owner
+      // guard (a wipe when the box held another entitlement). Publication runs in the background once this run builds a new
+      // first input (a reattach that adopts its turn builds none and publishes nothing); its receipt goes out after the first
+      // turn's dispatch admission has committed.
+      let firstTurnAdmitted!: () => void, builtNewTurn!: (built: boolean) => void;
       const afterFirstInput = new Promise<void>(resolve => { firstTurnAdmitted = resolve; });
-      const pagesLine = input.restartRecovery ? Promise.resolve(null) : Promise.resolve().then(() => prepareHindsightPagesTurnInput({
+      const newTurn = new Promise<boolean>(resolve => { builtNewTurn = resolve; });
+      const pagesLine = Promise.resolve().then(() => prepareHindsightPagesTurnInput({
         db: input.db, gateway: () => getAssignedMcpGateway(input.db), providerKind: input.execution.provider.kind,
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
-        afterFirstInput,
+        afterFirstInput, newTurn,
       })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
-      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
+      const prepareAttachmentPrompt = async () => {
+        const prompt = [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
+        builtNewTurn(true);
+        return prompt;
+      };
       const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
@@ -12317,7 +12323,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       };
       cleanupStagedAttachments = async () => {
         closed = true;
-        firstTurnAdmitted(); // a run that never admitted a first turn still reports its publication
+        builtNewTurn(false); firstTurnAdmitted(); // a run that built no new input publishes nothing, and still reports
         const cleanupResults = await Promise.allSettled([
           chatAttachmentReadScope.close(),
           ...wakeStages.map(wake => wake.then(stage => stage.cleanup(), () => undefined)),
