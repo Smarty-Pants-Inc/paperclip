@@ -221,6 +221,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, previousSkillVersions })));
   }
+  // A Pi session saved while its Runner lifecycle keys were still hashed in the environment
+  // category: the same inputs with those keys put back (PI_REATTACH_ENVIRONMENT_CONFIG_KEYS).
+  if (piSession && storedFingerprintDiffers) {
+    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
+      .map(candidate => ({ ...candidate, retainPiEnvironmentLifecycle: true })));
+  }
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];

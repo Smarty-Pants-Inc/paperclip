@@ -8483,7 +8483,15 @@ function matchesRemoteWarmExecution(
   current: NativeExecutionInput,
   toolRefreshOnResume?: boolean,
 ): boolean {
-  return matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume);
+  if (matchesNativeSessionContinuation(previous, current, "remote", toolRefreshOnResume)) return true;
+  // A Pi session whose environment only changed its Runner lifecycle (warm or per turn,
+  // idle window) keeps its session: recover it from the settled warm Runner, then
+  // retire that Runner. canReuseProcess still compares the exact digest, so the
+  // recovery closes the old process and resumes the session cold under the new policy.
+  return previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc" &&
+    canonicalJson(previous.session.lifecyclePolicy) !== canonicalJson(current.session.lifecyclePolicy) &&
+    matchesNativeSessionContinuation({ ...previous, session: { ...previous.session, lifecyclePolicy: current.session.lifecyclePolicy } } as NativeExecutionInput,
+      current, "remote", toolRefreshOnResume);
 }
 
 /** The retained pack's hash must name a real selection of this exact predecessor.
@@ -12708,6 +12716,36 @@ async function executePaperclipNativeSessionAttempt(
       try { await detachReleasedWarmNativeSession(owingOwner); }
       finally { forgetWarmNativeSession(restartedOwnerScope, owingOwner); }
     }
+  }
+  // An idle warm Pi owner of this conversation, met by a turn whose environment now runs
+  // per turn: close it now, as its idle timer would, while its sandbox is still this
+  // run's, so its Runner suspends and saves the last turn before this turn resumes the
+  // conversation cold. Left alone, it holds the only copy of that turn until its idle
+  // timer fires after this run, and this run starts a new provider session.
+  const supersededWarmOwner = warmNativeSessions.get(restartedOwnerScope);
+  if (canRecoverWarmOwner && input.execution.session.lifecyclePolicy.mode !== "warm"
+    && input.execution.provider.kind === "pi_rpc"
+    && supersededWarmOwner && !supersededWarmOwner.released && !supersededWarmOwner.busy
+    && !supersededWarmOwner.preparingRunId && !supersededWarmOwner.instructionPreparationRunId
+    && !supersededWarmOwner.closeOnReleaseReason
+    && supersededWarmOwner.runId !== input.execution.binding.runId
+    && supersededWarmOwner.companyId === input.execution.binding.companyId) {
+    if (supersededWarmOwner.idleTimer !== null) clearTimeout(supersededWarmOwner.idleTimer);
+    supersededWarmOwner.idleTimer = null;
+    await closingWarmNativeSessions.get(restartedOwnerScope);
+    await input.onLog?.("stdout", "[paperclip-runner] This conversation's environment now runs one Runner per turn. "
+      + "Closing its idle warm Runner, which saves the last turn, before the conversation resumes.\n");
+    supersededWarmOwner.busy = true;
+    supersededWarmOwner.closeOnReleaseReason = "warm native session configuration changed";
+    try {
+      const outcome = await retireWarmPredecessor(supersededWarmOwner, supersededWarmOwner.closeOnReleaseReason,
+        { otherSandboxTarget: input.runnerExecutionTarget });
+      forgetWarmNativeSession(restartedOwnerScope, supersededWarmOwner);
+      if (outcome === "retired" && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote") {
+        await refreshRetiredWarmOwnerProjection(controllerProjectionInput(input,
+          { runId: supersededWarmOwner.runId, issueId: supersededWarmOwner.issueId }));
+      }
+    } finally { supersededWarmOwner.busy = false; }
   }
   let otherSandboxPredecessorEnded = false;
   if (canRecoverWarmOwner && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote"
