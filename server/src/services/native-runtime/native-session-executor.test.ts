@@ -20828,6 +20828,67 @@ describe("runnerd provider runtime wiring", () => {
       || request.args.includes("paperclip-runner-claim-unstarted-session"))).toBe(false);
   });
 
+  // A follow-up's Runner wrote its new state and then died binding a held ingress port, before
+  // any controller connected (the worker's state, verbatim in shape). Its reattachment starts a
+  // new Runner from that state and keeps the session; a state a controller reached is refused.
+  const neverConnected = { lifecycle: "connecting", nextSourceSeq: 1, ackedSourceSeq: 0, lastControllerCommandSeq: 0,
+    compactedThroughControllerSeq: 0, reconnectCount: 0, outbox: [], processedCommands: {}, pendingTerminalDelivery: null,
+    lastConnectionProtocolVersion: null, generation: 1, recoverableFailure: null, warmTransition: null };
+  it.each([
+    ["keeps", "a runner that died before any controller connected", neverConnected],
+    ["keeps", "the same runner after a second start died on the port", { ...neverConnected, reconnectCount: 1, generation: 2,
+      nextSourceSeq: 2, outbox: [{ sourceSeq: 1, eventType: "runner.reconciled" }] }],
+    ["refuses", "a runner a controller reached", { ...neverConnected, lastConnectionProtocolVersion: 3, lastControllerCommandSeq: 2,
+      processedCommands: { "1": {}, "2": {} } }],
+  ] as const)("%s the saved state of %s when the reattachment prepares its sandbox", async (outcome, _label, saved) => {
+    const current = scopedNativeExecution(`never-connected-relaunch-${outcome}-${saved.reconnectCount}`);
+    const identity = { runId: current.binding.runId, normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: "never-connected-runner", environmentLeaseId: "never-connected-lease",
+      turnId: `turn_attachment_${randomUUID()}`, itemId: `item_attachment_${randomUUID()}` };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+    const runnerState = { schema: "paperclip.runner.durable.state.v1", ...identity, ...saved };
+    const execute = vi.fn(async (request: { args: string[] }) => {
+      const script = request.args[1] ?? "";
+      if (request.args[2] === "paperclip-runner-recovery-check") return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+      const stdout = request.args[0] === "--build-metadata" ? JSON.stringify({
+        schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
+        packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+        durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
+      }) : request.args[0] === "--version" ? "codex-cli 0.170.0"
+        : script.includes("base64") && script.includes("runner-state.json") ? Buffer.from(JSON.stringify(runnerState)).toString("base64")
+        : script.includes("cat --") ? `nonce\n123\n2026-09-19T10:00:00.000Z\n${identity.runnerInstanceId}\nlinux:abcd-1234:100\n` : "";
+      return { exitCode: 0, timedOut: false, stderr: "", stdout };
+    });
+    const syncIn = vi.fn(async () => undefined);
+    state.createBackend.mockClear(); state.createTransport.mockClear();
+    const created = createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: identity.runnerInstanceId,
+      runnerIngressAuthorized: true,
+      controllerPersistence: { bootId: "successor", runnerArtifact: { version: "admitted-version", digest: `sha256:${"a".repeat(64)}` } },
+      runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace",
+        environmentId: "environment", leaseId: identity.environmentLeaseId, providerKey: "daytona", runner: { execute, syncIn },
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" } } as never,
+      restartRecovery: { kind: "reattach_remote_runner", runId: current.binding.runId, leaseOwner: "controller",
+        controllerGeneration: 2, providerAttempt: 2, restartKind: "hard", recoveryRequestId: null,
+        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" }, exitedBeforeSessionOpen: true },
+    });
+    await created;
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
+    expect(options).toMatchObject({ prpIdentity: identity });
+    expect((options as { adoptExistingRunner?: unknown }).adoptExistingRunner).toBeUndefined();
+    if (outcome === "refuses") {
+      await expect(options.prepareExternalRunnerState()).rejects.toThrow("resumed_not_suspended");
+      return;
+    }
+    await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+    expect(syncIn).not.toHaveBeenCalled();
+    expect(execute.mock.calls.some(([request]) => request.args.includes("paperclip-runner-claim-unstarted-session")
+      || request.args.some(argument => argument.includes(".continuity-break-") || argument.includes("rm -")))).toBe(false);
+  });
+
   it.each([
     ["keeps", "lease_expired_requires_bootstrap"],
     ["refuses", "provider_failed"],

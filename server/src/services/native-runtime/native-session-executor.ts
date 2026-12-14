@@ -12546,7 +12546,10 @@ async function executePaperclipNativeSessionAttempt(
     }
     const onSpawn = input.onSpawn;
     const binding = input.execution.binding;
-    input = { ...input, restartRecovery: { ...claim, kind: "resume_dead_runner" },
+    // A Runner that exited before session.open holds no suspended state to resume as after a
+    // reboot. Its stop is proven, so nothing can be adopted: the reattachment's own checks then
+    // start a new Runner only from the state no controller ever reached, in the same session.
+    input = { ...input, restartRecovery: claim.exitedBeforeSessionOpen === true ? claim : { ...claim, kind: "resume_dead_runner" },
       // The replacement incarnation is now bound to the run: the old retirement has done its work.
       onSpawn: async meta => {
         await onSpawn?.(meta);
@@ -17788,6 +17791,23 @@ export async function readRemoteRunnerState(input: {
   }
 }
 
+/**
+ * A Runner that exited before session.open (for example on a held ingress port)
+ * left the state it wrote for this run, and no controller ever reached it: no
+ * protocol version, no controller command, nothing processed or owed. With no
+ * command there was no provider work, so a new Runner may start from it.
+ * A start that died again only adds its own reconciled event to the outbox.
+ */
+function remoteRunnerStateNeverReachedByController(state: Record<string, unknown>): boolean {
+  const empty = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.keys(value).length === 0;
+  return state.lifecycle === "connecting" && state.lastConnectionProtocolVersion == null
+    && state.lastControllerCommandSeq === 0 && empty(state.processedCommands)
+    && state.pendingTerminalDelivery == null && state.pendingProviderCleanup == null && state.warmTransition == null
+    && state.recoverableFailure == null && Array.isArray(state.outbox)
+    && state.outbox.every(event => record(event).eventType === "runner.reconciled");
+}
+
 export function remoteRunnerStateNeverConnected(state: Record<string, unknown>): boolean {
   const empty = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value)
     && Object.keys(value).length === 0;
@@ -20528,7 +20548,10 @@ async function createRunnerdBackendWithinSessionClaim(
   const retainsFreshBootstrapRunnerState = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteStateDirectory || !durableIdentity) return false;
     const runnerState = await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory });
-    return runnerStateRequestsFreshBootstrap(runnerState)
+    const exitedBeforeSessionOpen = input.restartRecovery?.kind === "reattach_remote_runner"
+      && input.restartRecovery.exitedBeforeSessionOpen === true;
+    return (runnerStateRequestsFreshBootstrap(runnerState)
+      || (exitedBeforeSessionOpen && remoteRunnerStateNeverReachedByController(runnerState)))
       && REMOTE_RUNNER_IDENTITY_FIELDS.every(field => runnerState[field] === durableIdentity[field]);
   };
 
