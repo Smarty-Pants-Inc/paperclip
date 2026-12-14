@@ -335,6 +335,7 @@ import type {
   taskWatchdogService,
 } from "../services/task-watchdogs.js";
 import { logger } from "../middleware/logger.js";
+import { startTime as httpRequestStartTime } from "pino-http";
 import {
   badRequest,
   conflict,
@@ -21112,6 +21113,8 @@ export function issueRoutes(
     // A /swarm request without a request text gets the route's documented refusal, not a validation error.
     (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : addIssueCommentRouteSchema)(req, res, next),
     async (req, res) => {
+      // Report-only chat ingress timing (#22134): splits Send -> saved into server phases.
+      const routeEnteredAtMs = Date.now();
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
         req,
@@ -21170,6 +21173,8 @@ export function issueRoutes(
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
         const publications: ActivityPublication[] = [];
+        const checksDoneAtMs = Date.now();
+        let resend = false;
         const comment = await db.transaction(async (tx) => {
           const txDb = tx as unknown as Db;
           const [lockedSelection] = await tx.select({
@@ -21195,6 +21200,7 @@ export function issueRoutes(
             !isReset && !sendHold ? and(eq(agents.adapterType, "paperclip_runner"), isNull(issueComments.id)) : sql`false`,
           )).where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId)));
           const existing = sendState?.existing;
+          resend = Boolean(existing);
           // An accepted request keeps its receipt even if the chat is now paused or its settings changed.
           if (!existing && sendHold) return null;
           const agent = sendState?.agent;
@@ -21226,6 +21232,7 @@ export function issueRoutes(
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
         });
+        const committedAtMs = Date.now();
         if (!comment && sendHold) {
           sendPausedCommentRefusal(res, issue.id, sendHold);
           return;
@@ -21240,12 +21247,14 @@ export function issueRoutes(
           "Chat comment was saved, but post-commit work was refused");
         };
         let intent = comment.chatDeliveryIntent;
+        let deliveredAtMs: number | null = null;
         // A paused chat returns an accepted receipt only; the message stays owed in the outbox.
         if (!sendHold && intent?.submission?.status !== "stale_run" && intent?.submission?.status !== "handled") {
           let deliveryRefused = false;
           try {
             await issueReferencesSvc.syncComment(comment.id);
             await deliverConversationComments(db, issue, heartbeat.wakeup);
+            deliveredAtMs = Date.now();
           } catch (error) {
             reportRefusal(error, "delivery");
             deliveryRefused = true;
@@ -21261,7 +21270,17 @@ export function issueRoutes(
         }
         const receipt: IssueComment = { ...comment, chatDeliveryIntent: intent,
           ...(intent?.submission?.status === "stale_run" ? { chatInterrupt: { status: "not_applied", reason: "stale_run" } } : {}) };
+        const respondedAtMs = Date.now();
         res.status(201).json(receipt);
+        const receivedAtMs = (res as unknown as Record<symbol, unknown>)[httpRequestStartTime];
+        // Join keys: clientRequestId (the browser's Send) and commentId (the run's wakeCommentId).
+        // insertedAt is the comment's createdAt: the insert statement's statement_timestamp()
+        // (issues.ts addComment), so checksDone -> inserted is the lock and Pi model validation.
+        logger.info({ chatIngress: { schema: "paperclip.chat-ingress-timing.v1", companyId: issue.companyId, issueId: issue.id,
+          commentId: comment.id, clientRequestId: req.body.clientRequestId, resend,
+          receivedAtMs: typeof receivedAtMs === "number" ? receivedAtMs : null, routeEnteredAtMs, checksDoneAtMs,
+          insertedAtMs: new Date(comment.createdAt).getTime(), committedAtMs, deliveredAtMs, respondedAtMs } },
+        "chat comment ingress timing");
         return;
       }
       if (req.actor.type === "agent" && req.body.onBehalfOfUserId != null) {
