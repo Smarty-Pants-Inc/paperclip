@@ -517,7 +517,7 @@ const PREFIX_TOOL_CODE = new RegExp(`^(${TOOL_CODE}):`);
 const RETRYABLE_TOOL_TEXT = new RegExp(`\\(code: ${TOOL_CODE}, retryable\\)|"retryable"\\s*:\\s*true|"retryability"\\s*:\\s*"later"`);
 
 function explicitToolCode(code: unknown): string | undefined {
-  return typeof code === "string" && code.length <= 91 && /^[a-z][a-z0-9_.-]*$/.test(code) && !/[_.-]$/.test(code) ? code : undefined;
+  return typeof code === "string" && code.length <= 91 && /^[a-z][a-z0-9_.-]*$/.test(code) && !/[_.-]$/.test(code) && code !== "deferred_to_person" ? code : undefined;
 }
 
 /**
@@ -542,7 +542,7 @@ export function toolResultErrorDetails(result: Record<string, unknown>): { toolC
     ?? explicitToolCode(PLUGIN_TOOL_CODE.exec(text)?.[1])
     ?? [...text.matchAll(JSON_TOOL_CODE)].map((match) => explicitToolCode(match[1])).find(Boolean)
     ?? (prefixCode && /[_.-]/.test(prefixCode) ? explicitToolCode(prefixCode) : undefined);
-  const retryable = sources.some((source) => source.retryable === true || source.retryability === "later") || RETRYABLE_TOOL_TEXT.test(text);
+  const retryable = toolCode !== "deferred_to_person" && (sources.some((source) => source.retryable === true || source.retryability === "later") || RETRYABLE_TOOL_TEXT.test(text));
   return { ...(toolCode ? { toolCode } : {}), ...(retryable ? { retryable: true as const } : {}) };
 }
 
