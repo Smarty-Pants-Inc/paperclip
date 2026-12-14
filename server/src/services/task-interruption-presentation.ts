@@ -52,6 +52,7 @@ import {
   loadAdmissionWaits,
   loadAgentBlockerHandoffRunIds,
   loadBatchedRecoveryActions,
+  loadOwedAcceptedCardRunIds,
   loadDeniedProjectAccess,
   loadInterruptWaits,
   loadLatestInterruptionRuns,
@@ -157,6 +158,8 @@ type ProjectionState = {
   waitingContinuation?: { queuedAt: number; personRequested: boolean };
   recoveryHandedToPerson?: boolean;
   agentBlockerNeedsPerson?: boolean;
+  /** The stopped run's wake delivered a person's accepted card that no later run delivered. */
+  acceptedCardOwed?: boolean;
   owedInput?: { commentId: string; createdAt: Date; deliveryOwner: boolean };
   /** A model-refused run's own handed messages (its receipts, as Retry admission reads them) are still unanswered and
    * no saved wake carries them: a later message queued behind it does not change that. */
@@ -406,11 +409,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // The task's existing dependency UI owns this wait. Keep actual recovery and
   // Retry preparation failures authoritative; this does not change admission.
   if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
-  if (!wait && !action && isAcknowledgedLegacyUserStop(run)) return base;
+  // A Stop returns a message to its author's draft, but an accepted card has no
+  // draft: when the stopped run carried the card's acceptance and nothing has
+  // delivered it since, the person's Retry is the way to deliver it. Never an
+  // automatic replay of the Stop.
+  const stoppedOwedAccept: TaskInterruptionPresentation = { ...base, state: "failed", canRetry: true };
+  if (!wait && !action && isAcknowledgedLegacyUserStop(run)) return input.acceptedCardOwed ? stoppedOwedAccept : base;
   // Intentional Stop is not an unsuccessful attempt. This is presentation only;
   // physical containment and pending cleanup keep their execution-side gates.
   if (!wait && run.runtimeMode === "native" && run.companyId === issue.companyId && run.nativeIssueId === issue.id
-      && isAcknowledgedNativeStop({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId })) return base;
+      && isAcknowledgedNativeStop({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId }))
+    return input.acceptedCardOwed ? stoppedOwedAccept : base;
   // A queued-message Interrupt stops this run to deliver that exact message.
   // The stop is the user's intent and the message starts next, so show the
   // hand-off as working, not as a failed attempt.
@@ -784,6 +793,7 @@ export async function taskInterruptionPresentations(
     )),
     db.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
   ]);
+  const owedAcceptedCardRunIdsPromise = loadOwedAcceptedCardRunIds(db, companyId, runs);
   const byIssue = <T extends { issueId: string }>(rows: T[]) => new Map(rows.map(row => [row.issueId, row]));
   const runMap = byIssue(runs), waitMap = new Map<string, typeof waits[number]>();
   const runIds = runs.map(run => run.id);
@@ -994,6 +1004,7 @@ export async function taskInterruptionPresentations(
   const claudeVersionBlocks = await claudeCodeRetryBlocks(db, companyId,
     runs.map(run => ({ issueId: run.issueId, run })));
   const now = Date.now();
+  const owedAcceptedCardRunIds = await owedAcceptedCardRunIdsPromise;
   for (const issue of selected) {
     const required = requirements.get(issue.id);
     const denied = required?.projectIds.filter(projectId => currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
@@ -1007,6 +1018,7 @@ export async function taskInterruptionPresentations(
       waitingContinuation: waitingContinuationFor(facts.run),
       recoveryHandedToPerson: handedToPerson.has(issue.id),
       agentBlockerNeedsPerson: agentBlockerHandoffRunIds.has(facts.run?.id ?? ""),
+      acceptedCardOwed: owedAcceptedCardRunIds.has(facts.run?.id ?? ""),
       interruptWait: interruptWaitFor(issue.id),
       projectAccessAllowed: denied?.length === 0,
       projectAccessProjectId: denied?.includes(issue.projectId ?? "") ? issue.projectId : null,
