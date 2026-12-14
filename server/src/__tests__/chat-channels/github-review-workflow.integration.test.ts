@@ -6,6 +6,7 @@ import {
   agentWakeupRequests,
   chatActions,
   chatConversations,
+  chatDeliveries,
   chatEndpoints,
   chatGitHubReviews,
   chatIdentityLinks,
@@ -27,6 +28,7 @@ import { createSystemRecovery } from "../../services/system-recovery-state.js";
 import { remoteTerminationReceipt } from "../../services/remote-execution-termination.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
+import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { extractWakeCommentIds, heartbeatService } from "../../services/heartbeat.js";
 import { runningProcesses } from "../../adapters/index.js";
 import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime, makeThread, makeMessage } from "./providers.js";
@@ -284,6 +286,76 @@ describeEmbeddedPostgres("chat channels: github review workflow", () => {
         await expect.poll(async () => (await f.action()).status, { timeout: 5000 }).toBe("processed");
         expect(f.writes).toHaveLength(1); expect(errors).toEqual([]);
       } finally { release(); await coordinator.stop(); }
+    });
+
+    it("starts no second review when a draft is marked ready on its assessed head", async () => {
+      const f = await rev.reviewBotFixture();
+      const saved = await f.management.configuration(f.endpoint.id, "owner-user");
+      await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: saved.revision, configuration: {
+        ...saved.configuration, defaults: { ...saved.configuration.defaults, reviewDrafts: true } } }, "owner-user");
+      const assessedHead = "d".repeat(40);
+      const pull = { number: 418, title: "Review", body: "", state: "open", draft: true,
+        base: { sha: "a".repeat(40), ref: "master" }, head: { sha: assessedHead },
+        user: { id: 42, login: "octocat", type: "User" }, labels: [] };
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/pulls/418")) return Response.json(pull);
+        if (url.includes("/pulls/418/files?"))
+          return Response.json([{ filename: "src/math.ts", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new" }]);
+        if (url.includes("/check-runs?")) return Response.json({ check_runs: [] });
+        if (url.includes("/check-runs") && init?.method) return Response.json({ id: 419, html_url: "https://github.com/checks/419" });
+        return undefined;
+      });
+      const webhook = (action: string, delivery: string) => f.service.handleWebhook(f.endpoint.publicId, "github",
+        gh.signedGitHubWebhookRequest({ event: "pull_request", delivery, webhookSecret: f.webhookSecret, payload: {
+          action, installation: { id: 2468 },
+          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
+          sender: { id: 42, login: "octocat" }, pull_request: pull } }));
+      const reviews = () => db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+      const admitted = async (delivery: string) => (await db.select().from(chatDeliveries)
+        .where(eq(chatDeliveries.endpointId, f.endpoint.id)))
+        .filter(row => (row.normalizedEvent.githubAutomatic as { context?: { deliveryId?: string } } | undefined)
+          ?.context?.deliveryId === delivery);
+
+      // The draft is reviewed and its assessment is submitted through the review tools.
+      const opened = randomUUID();
+      expect((await webhook("opened", opened)).status).toBe(202);
+      await expect.poll(async () => (await reviews()).length, { timeout: 10_000 }).toBe(1);
+      const [receipt] = await reviews();
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id,
+          issueId: receipt.issueId, provider: "github", providerMessageId: `pr-event:${opened}` }) }).returning();
+      const session = { companyId: f.companyId, agentId: f.assignedAgentId, issueId: receipt.issueId, runId: run.id };
+      const tools = githubChatReviewService(db, f.providerFetch);
+      await tools.execute(session, "begin_review", { reviewedCommit: assessedHead });
+      await tools.execute(session, "submit_review", { reviewedCommit: assessedHead, score: 5, complete: true,
+        summary: "Ready", rationale: "Reviewed the file",
+        coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] }, findings: [] });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
+      expect(await reviews()).toEqual([expect.objectContaining({ id: receipt.id, headSha: assessedHead,
+        runId: run.id, assessment: expect.objectContaining({ score: 5 }) })]);
+
+      // Marking it ready changes no code: the assessed head gets no second review.
+      pull.draft = false;
+      const ready = randomUUID();
+      const response = await webhook("ready_for_review", ready);
+      expect(await admitted(ready)).toEqual([]);
+      expect(response.status).toBe(200);
+      expect((await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id)))
+        .filter(row => row.state === "filtered").map(row => row.redactedError))
+        .toEqual([expect.stringContaining("already has an assessment")]);
+      expect((await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_check"))))
+        .filter(action => (action.payload.event as { deliveryId?: string }).deliveryId === ready)).toEqual([]);
+      expect(await reviews()).toEqual([expect.objectContaining({ id: receipt.id })]);
+
+      // A ready event for a head that has no assessment still starts its review.
+      pull.head = { sha: "e".repeat(40) };
+      const unassessed = randomUUID();
+      expect((await webhook("ready_for_review", unassessed)).status).toBe(202);
+      expect(await admitted(unassessed)).toHaveLength(1);
+      await expect.poll(async () => (await reviews()).map(review => review.headSha).sort(), { timeout: 10_000 })
+        .toEqual([assessedHead, "e".repeat(40)]);
     });
   });
 });

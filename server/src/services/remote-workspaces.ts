@@ -1007,8 +1007,14 @@ export async function saveRemoteWorkspace(input: {
         ...priorRepositories, ...(expected.source.repositories ?? []), ...(input.repositories ?? []),
       ].map(repository => [repository.id, repository])).values()]
         .filter(repository => !repository.readOnly && capturedDirectories.has(repository.relativePath));
+      // A workspace's first save captures the folder its writer prepared, so at this commit
+      // the folder is that saved version. Later writes leave their own durable records.
+      const initialBaseline: UnchangedBaseline | undefined = boundary === "initial" && current.snapshotId === null
+        && current.writerRunId === input.runId
+        ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: current.epoch, runId: input.runId, snapshotId: saved.id } : undefined;
       await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority,
         remoteWorkspaceSnapshotRepositories: { snapshotId: saved.id, repositories },
+        ...(initialBaseline ? { [UNCHANGED_BASELINE_KEY]: initialBaseline } : {}),
       }, updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));
       await tx.update(workspaceOperations).set({ status: "succeeded", finishedAt: at, updatedAt: at,
         metadata: sql`coalesce(${workspaceOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ snapshotId: saved.id, sha256: saved.sha256,

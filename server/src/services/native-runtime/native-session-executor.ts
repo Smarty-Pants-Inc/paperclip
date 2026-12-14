@@ -51,7 +51,7 @@ import { nativeProviderStartedTurns, nativeProviderTurnWaitOptions } from "./nat
 import { createNativeTurnAccounting, NATIVE_LOST_TURN_USAGE_EVIDENCE, nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage, usesNativeUsageDelivery, isNativeUsageAccountingEvent, isNativeUsageDeliveryEvent } from "./native-usage-accounting.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 export { nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage } from "./native-usage-accounting.js";
-import { measureRunnerOperation, recordRunnerTimingReceipt } from "./runner-operation-timing.js";
+import { measureRunnerOperationForRun, recordRunnerTimingReceipt } from "./runner-operation-timing.js";
 import { formatNativeRunLogEvent } from "./native-run-log-export.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
@@ -328,6 +328,7 @@ import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownersh
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { dispatchToolCallback, recoverToolCallback, type SemanticInputAdmission } from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
+import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
 import {
@@ -12245,7 +12246,17 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       });
       const wakeStages: Promise<NativeRunnerAttachmentStage>[] = [];
       let closed = false;
-      const prepareAttachmentPrompt = async () => {
+      // Hindsight Pages: once per run start, before the first turn; its text joins that turn's input.
+      let pagesPrompt: Promise<string | null> | undefined;
+      const preparePagesPrompt = () => pagesPrompt ??= Promise.resolve().then(() => prepareHindsightPagesTurnInput({
+        db: input.db, gateway: () => getAssignedMcpGateway(input.db), providerKind: input.execution.provider.kind,
+        target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
+        binding: input.execution.binding, onEvent: input.onEvent, log: logger,
+        assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
+      })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
+      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await preparePagesPrompt()]
+        .filter(Boolean).join("\n\n");
+      const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
           db: input.db,
@@ -12592,6 +12603,28 @@ async function executePaperclipNativeSessionAttempt(
     await closingWarmNativeSessions.get(restartedOwnerScope);
     try { await detachReleasedWarmNativeSession(restartedOwner); }
     finally { forgetWarmNativeSession(restartedOwnerScope, restartedOwner); }
+  }
+  // A sandbox stopped outside this server keeps its allocation (and, for a while, its processes), but
+  // the idle owner's transport lost its Runner and closed itself: the close it queued reached no
+  // Runner, and the durable journal still owes it. The cached session no longer speaks for the Runner.
+  // Detach it locally, as a restart would, so the warm recovery below proves the Runner (alive and
+  // adopted, or gone) and completes the owed close before the conversation resumes. Never suspend here.
+  const owingOwner = warmNativeSessions.get(restartedOwnerScope);
+  if (canRecoverWarmOwner && input.useRunnerd && restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox"
+    && input.execution.session.lifecyclePolicy.mode === "warm"
+    && owingOwner && !owingOwner.released && !owingOwner.busy && !owingOwner.preparingRunId
+    && !owingOwner.instructionPreparationRunId && !owingOwner.closeOnReleaseReason
+    && owingOwner.runId !== input.execution.binding.runId
+    && owingOwner.companyId === input.execution.binding.companyId
+    && owingOwner.environmentId === restartedTarget.environmentId
+    && owingOwner.providerLeaseId === restartedTarget.sandboxLeaseAcquisition?.providerLeaseId
+    && nativeSessionDiagnostics(owingOwner.session)?.transportClosedItself() === true) {
+    if (owingOwner.idleTimer !== null) clearTimeout(owingOwner.idleTimer);
+    await closingWarmNativeSessions.get(restartedOwnerScope);
+    await input.onLog?.("stdout", "[paperclip-runner] This conversation's sandbox stopped while its warm Runner was idle, "
+      + "before the Runner received its close. Verifying that Runner before the conversation resumes.\n");
+    try { await detachReleasedWarmNativeSession(owingOwner); }
+    finally { forgetWarmNativeSession(restartedOwnerScope, owingOwner); }
   }
   let otherSandboxPredecessorEnded = false;
   if (canRecoverWarmOwner && input.useRunnerd && input.runnerExecutionTarget?.kind === "remote"
@@ -19613,7 +19646,7 @@ async function createRunnerdBackendWithinSessionClaim(
         ...accountingTransportOptions,
         ...reattachTransportOptions,
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
-        measureOperation: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? measureRunnerOperation : undefined,
+        measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         ...owner.driver, get authorityRunId() { return owner.driver.authorityRunId; }, runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
         onCredentialsUpdated: event => owner.credentialsUpdated(event),
@@ -21766,7 +21799,7 @@ async function createRunnerdBackendWithinSessionClaim(
     codexTransportFactory: (recoveryContext) => {
       const bundle = createRunnerdCodexTransport({
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
-        measureOperation: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? measureRunnerOperation : undefined,
+        measureOperation: measureRunnerOperationForRun,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         // Remote launchers record their own stage and launch spans.
         onStartupStep: (step: Parameters<typeof recordNativeRunnerStartupStep>[1]) =>
@@ -22053,6 +22086,8 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveExternalRunnerState,
             runnerProcessLauncher: remoteProcessLauncher,
             adoptExistingRunner: adoptedProcess,
+            // #24487 part (1): the gone predecessor is relaunched only to be suspended and saved.
+            withdrawOwedRunnerClose: exitedIdlePredecessor !== null,
           },
           target,
           controllerPersistence: input.controllerPersistence ? nativeRunnerCheckpointPersistence(

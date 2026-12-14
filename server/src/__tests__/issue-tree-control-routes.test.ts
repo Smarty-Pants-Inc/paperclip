@@ -16,6 +16,7 @@ const mockTreeControlService = vi.hoisted(() => ({
   getHold: vi.fn(),
   listTreeIssues: vi.fn(),
   getActivePauseHoldGate: vi.fn(),
+  findOwedPauseResume: vi.fn(),
   releaseHold: vi.fn(),
   listPauseInterruptedResumeTargets: vi.fn(),
   cancelUnclaimedWakeupsForTree: vi.fn(),
@@ -78,6 +79,7 @@ describe("issue tree control routes", () => {
     mockTreeControlService.getHold.mockResolvedValue(null);
     mockTreeControlService.listTreeIssues.mockResolvedValue([]);
     mockTreeControlService.getActivePauseHoldGate.mockResolvedValue(null);
+    mockTreeControlService.findOwedPauseResume.mockResolvedValue(null);
     mockIssueService.getById.mockResolvedValue({
       id: "11111111-1111-4111-8111-111111111111",
       companyId: "company-2",

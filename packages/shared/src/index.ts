@@ -2218,6 +2218,8 @@ export {
   retryWorkspaceExportSchema,
   recoverWorkspaceSchema,
   taskRetrySchema,
+  taskRetryModelCorrectionSchema,
+  type TaskRetryModelCorrection,
   reconstructWorkspaceSchema,
   resumeWorkspaceFinalizationSchema,
   confirmNativeControllerStoppedSchema,
