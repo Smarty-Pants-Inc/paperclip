@@ -3953,8 +3953,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               && pending?.payload?.mutation === "annotation_reaction"
               && readNonEmptyString(pending.payload.annotationCommentId) === readNonEmptyString(enrichedContextSnapshot.annotationCommentId);
             if (!pending || (!opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
-                !(opts.queuedCommentInterruptId && await readQueuedInteractionResponse(tx as unknown as Db,
-                  agent.companyId, issueId, pending.payload)))) {
+                // An answer's own saved receipt (a Pause saves it for the Resume) is its authority, as its interrupt's is.
+                !((opts.queuedCommentInterruptId || isInteractionResolutionWakePayload(pending.payload ?? {})) &&
+                  await readQueuedInteractionResponse(tx as unknown as Db, agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
             }
             incomingRequestedAt = pending.requestedAt;

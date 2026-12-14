@@ -553,6 +553,60 @@ describe("Stop-held question answers", () => {
     expect(resume?.wake).toMatchObject({ requestedByActorType: "user", requestedByActorId: userId });
   });
 
+  it("a Pause gives a directly steered answer back to its own wake, which the Resume sends", async () => {
+    const companyId = id(), issueId = id(), agentId = id(), userId = id(), runId = id(), turnId = id(), sourceInstanceId = id();
+    const earlier = new Date(Date.now() - 30_000);
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+    await db.insert(companies).values({ id: companyId, name: "Direct pause", issuePrefix: "DPAUSE", defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "idle", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
+    const [asking] = await db.insert(runs).values({ companyId, agentId, issueId, status: "succeeded", createdAt: earlier, finishedAt: earlier }).returning();
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "answered", sourceRunId: asking.id, resolvedByUserId: userId, resolvedAt: earlier,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
+      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: "YAUPON" }], summaryMarkdown: "Which word? YAUPON" } }).returning();
+    await db.insert(deliveries).values({ ...questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction),
+      status: "fallback_queued", deliveryMode: "wake_fallback" });
+    // The answer's fallback wake waits behind a live run, which takes the answer directly.
+    const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    const [wake] = await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+      idempotencyKey: `question-response:${card.id}`, payload: { issueId, interactionId: card.id, mutation: "interaction",
+        interactionKind: "ask_user_questions", interactionStatus: "answered",
+        _paperclipWakeContext: { issueId, interactionId: card.id, source: "issue.interaction.respond", wakeReason: "issue_commented" } } }).returning();
+    let seq = 0;
+    async function append(eventType: string, payload: Record<string, unknown>, itemId?: string) {
+      const prpEvent = { turnId, itemId, payload };
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType, payload: { prpEvent },
+        nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: ++seq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    }
+    await append("turn.accepted", {});
+    const actor = { actorType: "user" as const, actorId: userId, agentId: null, agentApiKeyId: null, runId: null };
+    const board = await readBoardQueuedComments({ executor: db, issue: task, activeRun: run, actor, queueState: { wake, state: "deferred", queueRun: null } });
+    const input = { issue: task, actor, queueId: wake.id, revision: board.revision, targetRunId: runId, commentId: card.id };
+    const adapter = createQueuedCommentSteeringAdapter(db, { noSessionRead: true });
+    await append("item.completed", { kind: "steering_acknowledgement" }, `${turnId}:steer:${card.id}`);
+    expect(await adapter.withLockedTarget(input, locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: [] }))).not.toBeNull();
+    const delivery = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id)))[0];
+    expect(await delivery()).toMatchObject({ status: "reserved", deliveryMode: "steered", targetRunId: runId });
+    // A manual Pause interrupts the turn before the agent reads it; Pi hands the answer back.
+    const [paused] = await db.update(runs).set({ resultJson: { ...run.resultJson, pauseTurnStop: { requestedAt: new Date().toISOString() } } })
+      .where(eq(runs.id, runId)).returning();
+    await append("provider.notice.recorded", { category: "pi_stop_returned_input", details: [{ name: "returnedCommentIds", value: card.id }] });
+    await settleProviderReturnedStopInput(db, paused, [card.id]);
+    await append("turn.completed", {});
+    // Not a Stop hold: the answer is its own wake's again, saved for the Resume.
+    expect(await delivery()).toMatchObject({ status: "fallback_queued", heldAt: null });
+    await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, runId));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    const resume = await resumed(companyId, `question-response:${card.id}`);
+    expect(resume?.runId).toBeTruthy();
+    expect(resume?.runId).not.toBe(runId);
+  });
+
   it("13: a fresh handoff does not disclose an unadopted answer", async () => {
     const f = await stopped("MAPLE");
     const packet = await buildNativeSessionHandoff({ db, ...f, before: new Date(Date.now() + 1_000) });

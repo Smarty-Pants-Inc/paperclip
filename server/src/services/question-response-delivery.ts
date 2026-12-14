@@ -533,13 +533,18 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
 }
 
 /** A Pause is not a Stop: what it hands back keeps the authority it had. An answer that rode the person's message
- * stays held under its original hold, so the Resume of that same message carries it. */
+ * stays held under its original hold, so the Resume of that same message carries it. An answer steered on its own
+ * goes back to its fallback wake, which the Pause's hand-back saves for the Resume. */
 async function pauseHandBack(tx: Store, target: Target, returned: string[], agentId: string | null) {
   for (const row of await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null,
     authorizingReceiptId: null, acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date() })
     .where(and(scoped(target), sql`${delivery.heldAt} is not null`, inArray(delivery.status, ["reserved", "delivered"]),
       eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)))
     .returning()) await project(tx, row, agentId);
+  await tx.update(delivery).set({ status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: null, targetTurnId: null,
+    acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date() })
+    .where(and(scoped(target), isNull(delivery.heldAt), inArray(delivery.status, ["reserved", "delivered"]),
+      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.interactionId, returned)));
 }
 
 async function reproject(tx: Store, scope: Scope, agentId: string | null) {
