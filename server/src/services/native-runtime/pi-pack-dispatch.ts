@@ -1,5 +1,5 @@
 import { nativeSha256 } from "./canonical.js";
-import { assertNoPendingPiPack, piPackBlocker, piPackHasRoom, piPackModelSupported, piPackSelected } from "./pi-pack-readmission.js";
+import { assertNoPendingPiPack, piPackBlocker, piPackHasRoom, piPackModelSupported, piPackSelected, waitForEndedPiPack } from "./pi-pack-readmission.js";
 import type { ProviderPackIdentity } from "./provider-pack-compatibility.js";
 import { providerPackWorkspaceId, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import {
@@ -9,7 +9,7 @@ import {
 
 type Dispatch = Pick<Parameters<typeof executePaperclipNativeSession>[0],
   "db" | "execution" | "runnerExecutionTarget" | "runnerRemoteProviderPackPath" | "onLog" | "useRunnerd" |
-  "refreshTools" | "restartRecovery" | "instructionWorkingCopy" | "onExecutionLeaseAcquired"> & { protocol?: string };
+  "refreshTools" | "restartRecovery" | "instructionWorkingCopy"> & { protocol?: string; signal?: AbortSignal };
 
 /** Read-only selection hint. Request the existing process refresh, not a new
  * session. Only the executor owns reuse, reservation, close and suspension.
@@ -55,14 +55,12 @@ export async function preparePiPackDispatch(input: Dispatch) {
   const { execution, runnerExecutionTarget: target, runnerRemoteProviderPackPath: path } = input;
   if (!input.useRunnerd || execution.provider.kind !== "pi_rpc" || target?.kind !== "remote" ||
       target.transport !== "sandbox" || !path || !piPackSelected(path)) {
-    return { refreshTools: input.refreshTools, onExecutionLeaseAcquired: input.onExecutionLeaseAcquired };
+    return { refreshTools: input.refreshTools };
   }
   const session = execution.session.normalizedSessionId ?? `session-${execution.binding.runId}`;
+  if (!input.restartRecovery) await waitForEndedPiPack(input.db, execution.binding, session, input.signal);
   return {
     refreshTools: input.refreshTools || await needsPackRefresh(input, path.trim()),
-    onExecutionLeaseAcquired: async () => {
-      await input.onExecutionLeaseAcquired?.();
-      await assertNoPendingPiPack(input.db, execution.binding, session);
-    },
+    checkPiPack: () => assertNoPendingPiPack(input.db, execution.binding, session),
   };
 }

@@ -11966,6 +11966,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   restartRecovery?: NativeRestartRecoveryClaim;
   /** Release recovery preparation's renewal after execution owns its reference. */
   onExecutionLeaseAcquired?: () => Promise<void>;
+  checkPiPack?: () => Promise<void>;
   onSpawn?: (meta: {
     pid: number;
     processGroupId: number | null;
@@ -14160,6 +14161,9 @@ async function executePaperclipNativeSessionAttempt(
         }
       : input.execution;
   try {
+    // A held pack is a typed refusal, not an error acquiring the execution
+    // lease: generic startup recovery can discard the very session we fenced.
+    await input.checkPiPack?.();
     const usesPluginTask = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox" && !!input.runnerExecutionTarget.runnerTask;
     const prepareRunnerEnvironment = async () => {
       if (needsCoreGitHubAccess(input) && input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8") {

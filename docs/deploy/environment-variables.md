@@ -200,8 +200,10 @@ To switch a settled Pi session in a remote sandbox, configure the controller:
 Leave the list unset or blank to keep ordinary resume. A missing pack path or
 one that normalizes to the Docker default `/opt/paperclip-runner/provider-pack`
 has the same effect. Paperclip prefers the saved pack. If its record is missing,
-ordinary resume can fall back to checking the configured pack. An explicit
-switch requires the saved record. Disabling changes does not undo a switch.
+ordinary resume can fall back to checking the configured pack. With a nonblank
+exclusion list and an explicit non-default selection, a cold resume of a retained
+Pi session requires the saved authority record **even if the pack digest has not
+changed**. Disabling changes does not undo a switch.
 
 **Confirm the switch.** Check the follow-up run's `pi_pack_admitted` log for
 `source=configured`, the selected manifest digest and `receipt=true`. In the

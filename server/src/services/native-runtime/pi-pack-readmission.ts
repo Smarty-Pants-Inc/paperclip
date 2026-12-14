@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
 import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { and, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { isTransientLockContention } from "../transient-lock-contention.js";
@@ -126,26 +128,49 @@ export async function piPackOwner(db: Db, binding: Binding, bootId: string, epoc
   return { ...row, bootId, leaseOwner: row.leaseOwner };
 }
 
+function pendingPiPack(binding: Binding, session: string) {
+  return and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+    eq(heartbeatRuns.nativeSessionId, session),
+    sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,state}' = 'pending'`);
+}
+
+function endedPiPack(binding: Binding, session: string) {
+  return and(pendingPiPack(binding, session), ne(heartbeatRuns.id, binding.runId),
+    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(nativeRunFinalizations.companyId, binding.companyId),
+    eq(nativeRunFinalizations.issueId, binding.issueId), eq(nativeRunFinalizations.phase, "terminal_failure"),
+    isNull(nativeRunFinalizations.resultId), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'firstTurnDispatchCommitted')`,
+    inArray(heartbeatRuns.status, ["cancelled", "failed", "interrupted", "timed_out"]), isNotNull(heartbeatRuns.finishedAt),
+    sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,schema}' = 'paperclip.pi-pack-successor.v1'`,
+    sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,targetRun}' = ${heartbeatRuns.id}::text`,
+    sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,source,normalizedSessionId}' = ${session}`);
+}
+
+/** A terminal attempt can still own the last part of its lease. Keep this
+ * input at preparation until that deadline, outside any transaction or native
+ * claim. Never poll or extend the wait. A fresh locked read still decides. */
+export async function waitForEndedPiPack(db: Db, binding: Binding, session: string, signal?: AbortSignal) {
+  const [row] = await db.select({ ms: sql<number>`ceil(extract(epoch from
+    (${nativeRunFinalizations.leaseExpiresAt} - clock_timestamp())) * 1000)` })
+    .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+    .where(and(endedPiPack(binding, session), isNotNull(nativeRunFinalizations.leaseOwner),
+      gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`))).limit(1);
+  const ms = Number(row?.ms);
+  if (ms > 0 && ms <= REMOTE_CONTROLLER_LEASE_MS) await delay(ms, undefined, { signal });
+}
+
 /** A reservation is single-run, not a second session lease. Once that run
  * failed and relinquished ownership its verification fence cannot commit.
  * Preserve the decision as interrupted; never infer success, replay its grant,
  * change the saved authority or bypass ordinary checkpoint/command checks. */
 export async function assertNoPendingPiPack(db: Db, binding: Binding, session: string) {
-  const pending = and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
-    eq(heartbeatRuns.nativeSessionId, session),
-    sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,state}' = 'pending'`);
+  const pending = pendingPiPack(binding, session);
   const [candidate] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(pending).limit(1);
   if (!candidate) return;
   await db.transaction(async tx => {
     const stale = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
       .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(and(
-        pending, ne(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
-        eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId),
-        inArray(heartbeatRuns.status, ["cancelled", "failed", "interrupted", "timed_out"]), isNotNull(heartbeatRuns.finishedAt),
+        endedPiPack(binding, session),
         or(isNull(nativeRunFinalizations.leaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} <= clock_timestamp()`),
-        sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,schema}' = 'paperclip.pi-pack-successor.v1'`,
-        sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,targetRun}' = ${heartbeatRuns.id}::text`,
-        sql`${heartbeatRuns.runnerProfileJson} #>> '{nativePiPackReadmission,source,normalizedSessionId}' = ${session}`,
       )).for("update", { noWait: true });
     if (stale.length) await tx.update(heartbeatRuns).set({
       runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativePiPackReadmission,state}', '"interrupted"')`,

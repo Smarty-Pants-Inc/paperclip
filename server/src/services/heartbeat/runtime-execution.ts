@@ -723,7 +723,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         instructionWorkingCopy, onLog, protocol: adapterEnv.PAPERCLIP_AI_PROVIDER_PROTOCOL,
         useRunnerd: agent.adapterType === "paperclip_runner" && !stopCleanup && !options.nativeSessionBackendFactory,
         restartRecovery: runOptions.nativeRestartRecovery, refreshTools: context.refreshTools === true,
-        onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
+        signal: executionControl.controller.signal,
       });
       const guardedDispatch =
         await dispatchWithTiming(
@@ -745,7 +745,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               pluginTaskDescription: input.runtime.pluginTaskDescription,
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
-              onExecutionLeaseAcquired: packDispatch.onExecutionLeaseAcquired,
+              onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
+              checkPiPack: packDispatch.checkPiPack,
               // A provider crash on a resume keeps the session; the box may sit on a faulty machine, so it is stopped and kept, not kept warm or destroyed.
               onProviderCrashSandboxStop: () => input.effects.onProviderResourceDisposition("stop_and_retain"),
               backend:
