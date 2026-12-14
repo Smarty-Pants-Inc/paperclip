@@ -62,7 +62,7 @@ const taskRetryIntentSchema = z.object({
   chatActionId: z.string().uuid().optional(), canonicalIntentId: z.string().uuid().optional(),
   queuedChatRequestId: z.string().uuid().optional(),
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
-  initiatedBy: z.enum(["restart_recovery", "provider_limit_reset"]).optional(),
+  initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
 });
 export type TaskRetryIntent = z.infer<typeof taskRetryIntentSchema>;
@@ -252,8 +252,9 @@ type TaskRetryRequest = {
   retryAction?: "move_forward";
   modelCorrection?: TaskRetryModelCorrection;
   /** Paperclip requests the user's Retry itself: after a restart lost an
-   * unstarted turn, or once a provider usage limit it waited on has reset. */
-  initiatedBy?: "restart_recovery" | "provider_limit_reset";
+   * unstarted turn, once a provider usage limit it waited on has reset, or
+   * when a person's comment meets a hold that only a Retry clears. */
+  initiatedBy?: "restart_recovery" | "provider_limit_reset" | "person_comment";
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
     failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
 };
@@ -262,7 +263,31 @@ type TaskRetryRequest = {
 function automaticRetryActor(input: Pick<TaskRetryRequest, "initiatedBy" | "actorId">) {
   if (!input.initiatedBy) return { actorType: "user" as const, actorId: input.actorId };
   return { actorType: "system" as const,
-    actorId: input.initiatedBy === "restart_recovery" ? "restart-recovery" : "provider-limit-reset" };
+    actorId: input.initiatedBy === "restart_recovery" ? "restart-recovery"
+      : input.initiatedBy === "person_comment" ? "person-comment-retry" : "provider-limit-reset" };
+}
+
+/** Waits a person's message clears by the same Retry a click sends: a save the
+ * workspace's Git state refuses, where Retry continues from the last saved state. */
+export const PERSON_COMMENT_RETRY_WAITS: ReadonlySet<string> = new Set(["saved_work_user_action_required"]);
+
+/** R53: a person's comment held by such a wait asks for the Retry that clears
+ * it, for that person, under the same task-change authority a Retry click
+ * needs. Without that authority the comment keeps its saved wait. The Retry's
+ * own admission still decides; the comment itself is the continuation's input. */
+export async function requestPersonCommentRetry(input: {
+  db: Db; companyId: string; issueId: string; userId: string; commentId: string; holdRunId: string;
+  resume: (companyId: string, requestId: string) => Promise<unknown>;
+}) {
+  if (!await taskRetryMutationAllowed(input.db, { companyId: input.companyId, issueId: input.issueId,
+    actorId: input.userId, actorSource: "session" })) return { requested: false as const, reason: "retry_authority_denied" };
+  const receipt = await requestTaskRetry({ db: input.db, companyId: input.companyId, issueId: input.issueId,
+    actorId: input.userId, actorSource: "session", idempotencyKey: `person-comment:${input.commentId}`,
+    observedRunId: input.holdRunId, initiatedBy: "person_comment" });
+  if (!receipt.accepted || !receipt.requestId) return { requested: false as const, reason: "retry_stale" };
+  if (!("finalizeRunId" in receipt && receipt.finalizeRunId) && !receipt.chatActionId)
+    await input.resume(input.companyId, receipt.requestId);
+  return { requested: true as const, requestId: receipt.requestId };
 }
 
 const TASK_RETRY_CONTENTION_ATTEMPTS = 10;

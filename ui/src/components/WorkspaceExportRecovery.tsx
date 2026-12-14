@@ -125,6 +125,10 @@ function isRetainedExport(action: IssueRecoveryAction, issueId: string, companyI
     && typeof action.evidence.runId === "string" && action.evidence.runId.length > 0;
 }
 
+/** What Retry or a new message does after a save the workspace's Git state refuses (the server's wait text says the same). */
+const CONTINUE_FROM_SAVED_STATE = "You can use Retry to save them once more, or send a message; if that save is refused again, "
+  + "the task continues from its last saved files. The files that run did not save are kept aside for recovery, not applied.";
+
 /** Saved-work recovery ended on a deterministic workspace state requiring user action before Retry. */
 function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | "unsupported_git_setting" | null {
   const system = asObject(action.evidence.systemRecovery);
@@ -358,10 +362,10 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   const waiting = !failedReceipt && !saved && (restoring || acknowledged || serverAcknowledged);
   const unconfirmed = Boolean(pending && !acknowledged && !serverAcknowledged);
   const sourceLoading = sourceView.kind === "loading" || sourceView.kind === "reconnecting";
-  // A save that rested on a deterministic workspace state (such as a full
-  // sandbox disk or an in-progress Git operation) is resumed by the task's
-  // Retry, which saves the files again and then applies the saved result. Its
-  // note names Retry, so this panel offers no separate control for it.
+  // A save that rested on a deterministic workspace state is handled by the
+  // task's Retry: a full sandbox disk saves again after reclaiming caches; a
+  // Git state the save refuses again continues from the last saved state.
+  // Its note names Retry, so this panel offers no separate control for it.
   const userActionSaveRest = userActionWorkspaceSaveRestCause(current ?? action);
   // A verified source makes this panel the governed recovery path. Otherwise the
   // task's own Retry (renewed, re-verified recovery) remains the next action.
@@ -375,11 +379,12 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       : userActionSaveRest === "sandbox_disk_full" && !waiting
         ? "The sandbox disk filled up while Paperclip was saving the files. Use Retry to reclaim caches and save them without repeating the agent’s work."
       : userActionSaveRest === "git_operation_in_progress" && !waiting
-        ? "A Git operation was still in progress when Paperclip saved the files. Finish or abort it, then use Retry to save them and finish the task."
+        ? "A Git operation (such as a merge or rebase) was still in progress when Paperclip saved the files, so the save cannot finish. "
+          + CONTINUE_FROM_SAVED_STATE
       : userActionSaveRest === "unsupported_git_setting" && !waiting
         ? "A Git repository in the workspace has a setting or file that Paperclip does not save"
           + (refusedGitSetting(current ?? action) ? ` (${refusedGitSetting(current ?? action)})` : "")
-          + ". Correct or remove it, then use Retry to save the files and finish the task."
+          + ", so the save cannot finish. " + CONTINUE_FROM_SAVED_STATE
       : failedReceipt ? "File recovery has not finished. The saved source remains protected."
       : restoring ? "Recovering saved files. Work remains paused until recovery is verified."
         : waiting ? "File recovery is queued. Waiting for verified saved files."

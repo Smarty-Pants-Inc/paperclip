@@ -208,16 +208,7 @@ export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, eviden
     return "Saving the agent's files stopped because the sandbox disk is full. Paperclip automatically reclaims safe tool "
       + "and dependency caches, and that did not free enough space. Automatic recovery does not repeat a save that fails the same way. "
       + "Retry saves the files again. The agent's result is kept, and the agent will not repeat its work.";
-  if (state.failure?.cause?.label === "git_operation_in_progress")
-    return "Saving the agent's files stopped because a Git operation (such as a merge or rebase) is still in progress in the workspace. "
-      + "Automatic recovery does not repeat a save that fails the same way. "
-      + "Finish or abort the Git operation, then use Retry to save the files again. The agent's result is kept, and the agent will not repeat its work.";
-  if (state.failure?.cause?.label === "unsupported_git_setting")
-    return "Saving the agent's files stopped because a Git repository in the workspace has a setting or file that the save does not carry"
-      + (state.failure.refusal ? `: ${state.failure.refusal}. ` : ". ")
-      + "Automatic recovery does not repeat a save that fails the same way. "
-      + "Correct or remove that setting, or remove the repository if it is not needed, then use Retry to save the files again. "
-      + "The agent's result is kept, and the agent will not repeat its work.";
+  if (gitStateSaveRest(state)) return `${gitStateSaveRestCauseText(state)} ${CONTINUE_FROM_SAVED_STATE_TEXT}`;
   const lostFiles = unrecoverableSavedFilesFailure(state);
   if (lostFiles)
     return `Paperclip cannot recover the unsaved files from the previous run: ${unrecoverableSavedFilesReason(lostFiles)}. `
@@ -265,6 +256,34 @@ export function unrecoverableSavedFilesNotice(failure: RecoveryFailure) {
   return `${UNRECOVERED_FILES_NOTICE_PREFIX} ${unrecoverableSavedFilesReason(failure)}. `
     + "Retry continued this task in a new workspace from its recorded work: comments, documents, attachments and pushed commits. "
     + "Files that run did not save or push are not included. Its completed actions stay recorded and are not repeated.";
+}
+
+/** A save refused by the workspace's own Git state on every try. A person cannot repair that state inside the
+ * sandbox, so a person's Retry (or the Retry their message asks for) saves once more and, refused again,
+ * continues from the last saved state (R53). */
+export function gitStateSaveRest(state: SystemRecoveryState | null | undefined): "git_operation_in_progress" | "unsupported_git_setting" | null {
+  const label = state?.failure?.cause?.label;
+  return state?.state === "exhausted" && state.failure?.retryClass === "user_action_required" && !state.freshAttemptRunId
+    && (label === "git_operation_in_progress" || label === "unsupported_git_setting") ? label : null;
+}
+
+/** The exact cause of a Git-state save refusal, in plain words. */
+export function gitStateSaveRestCauseText(state: SystemRecoveryState) {
+  return gitStateSaveRest(state) === "git_operation_in_progress"
+    ? "Saving the agent's files stopped because a Git operation (such as a merge or rebase) was still in progress in the workspace."
+    : "Saving the agent's files stopped because a Git repository in the workspace has a setting or file that the save does not carry"
+      + (state.failure?.refusal ? `: ${state.failure.refusal}.` : ".");
+}
+
+export const CONTINUE_FROM_SAVED_STATE_TEXT = "Automatic recovery does not repeat a save that fails the same way. "
+  + "Retry, or your next message, tries the save once more; if it is refused again, the task continues from its last saved files. "
+  + "The files that run did not save are kept aside for recovery, not applied, and the agent will not repeat its completed actions.";
+
+/** The task note posted when Retry or a message continued past a Git-state save refusal. */
+export function gitStateContinuationNotice(state: SystemRecoveryState) {
+  return `${gitStateSaveRestCauseText(state)} This task continued from its last saved files. `
+    + "The files that run did not save are kept aside for recovery, not applied. "
+    + "Its completed actions stay recorded and are not repeated.";
 }
 
 export function isDeterministicRecoveryRefusal(state: Pick<SystemRecoveryState, "state" | "failure"> | null | undefined) {

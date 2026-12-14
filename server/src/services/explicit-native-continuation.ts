@@ -14,7 +14,8 @@ import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
-import { readSystemRecovery, savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
+import { CONTINUE_FROM_SAVED_STATE_TEXT, gitStateContinuationNotice, gitStateSaveRest, gitStateSaveRestCauseText, readSystemRecovery,
+  savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
@@ -494,6 +495,7 @@ export async function admitExplicitNativeContinuation(input: {
         // unverified. The run's live retained recovery records that hold; name
         // its board action instead of an endless finalizing wait (RC-50).
         const live = await db.select({
+          id: issueRecoveryActions.id,
           ownerHold: sql<boolean>`${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' = 'operator_required'
             and ${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`,
           recoveryState: sql<string | null>`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}'`,
@@ -511,6 +513,56 @@ export async function admitExplicitNativeContinuation(input: {
         // instead of an endless finalizing wait (RC-50b, s14).
         if (!live.length || !live.every(row => row.recoveryState === "exhausted"))
           return blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
+        // A save the workspace's Git state refuses cannot succeed again, and a
+        // person cannot repair that state inside the sandbox (R53). Only a
+        // person's authorized Retry clears it: its own recovery generation saves
+        // once more, and when that save is refused the same way, the task
+        // continues from its last committed snapshot in the same workspace at a
+        // new epoch (the fresh-continuation fallback; the dirty root is kept).
+        // A message asks for that Retry for its author (queue); it never admits
+        // a turn by itself.
+        const gitRests = live.map(row => readSystemRecovery(row.evidence)).filter(state => gitStateSaveRest(state));
+        if (gitRests.length === live.length) {
+          const waitText = `${gitStateSaveRestCauseText(gitRests[0]!)} ${CONTINUE_FROM_SAVED_STATE_TEXT} Your message is saved.`;
+          const retryRefusedAgain = Boolean(taskRetry && input.taskRetryRequestId && taskRetry.sourceRunId === run.id
+            && gitRests.every(state => state!.intentId === input.taskRetryRequestId && state!.attempts >= 1));
+          const ownRetry = Boolean(taskRetry && input.taskRetryRequestId && taskRetry.sourceRunId === run.id);
+          if (ownRetry && !retryRefusedAgain && !input.dryRun) {
+            // This Retry arrived before the rest's recovery generation was recorded, so it
+            // has no save of its own yet: give it one now, as the Retry itself would have.
+            const { createSystemRecovery } = await import("./system-recovery-state.js");
+            const { updateSystemRecovery } = await import("./system-recovery.js");
+            const { DELIVERY_QUEUES, notifyDeliveryWork } = await import("./delivery-work-notifications.js");
+            for (const row of live) {
+              const previous = readSystemRecovery(row.evidence);
+              if (!previous || !gitStateSaveRest(previous) || previous.intentId === input.taskRetryRequestId) continue;
+              const next = { ...createSystemRecovery(previous.sourceRunId, input.taskRetryRequestId!), revision: previous.revision + 1,
+                preservationOperationIds: previous.preservationOperationIds,
+                providerCooldownAt: previous.providerCooldownAt, nextAttemptAt: previous.providerCooldownAt };
+              await persistActivity(db, { companyId, actorType: "system", actorId: "task-retry", entityType: "issue", entityId: issueId,
+                action: "issue.recovery_generation_replaced", runId: run.id,
+                details: { recoveryActionId: row.id, previousGeneration: previous, nextGenerationId: next.generationId } });
+              await updateSystemRecovery(db, { companyId, issueId, runId: previous.sourceRunId, actionId: row.id }, previous, next);
+            }
+            await notifyDeliveryWork(db, DELIVERY_QUEUES.workspaceRecovery);
+            return blocked("finalizing_saved_result", "Paperclip is saving the files once more. Your Retry is saved.");
+          }
+          if (!retryRefusedAgain) return blocked("saved_work_user_action_required", waitText);
+          if (input.dryRun) return blocked("finalizing_saved_result", "Paperclip is continuing from the last saved state.");
+          const { continueFreshInTransaction } = await import("./fresh-continuation-fallback.js");
+          const fresh = await continueFreshInTransaction(db, { companyId, runId: run.id, trigger: "recovery_refused",
+            personRequested: true });
+          if (fresh.kind !== "continued" && fresh.kind !== "already_continued") return blocked("saved_work_user_action_required", waitText);
+          if (fresh.kind === "continued") {
+            const { issueService } = await import("./issues.js");
+            await issueService(db).addComment(issueId, gitStateContinuationNotice(gitRests[0]!), {}, {
+              authorType: "system",
+              presentation: { ...systemNoticePresentation({ tone: "warning", title: "Continued from the last saved state" }),
+                detailsDefaultOpen: true },
+            });
+          }
+          return blocked("finalizing_saved_result", "Paperclip is continuing from the last saved state. Your Retry is saved.");
+        }
         if (!freshIntent || !live.every(row => savedFilesUnrecoverable(readSystemRecovery(row.evidence))))
           return live.some(row => row.retryClass === "service_required")
             ? blocked("saved_work_recovery_refused", "Paperclip refused to recover the saved files because a safety check on them cannot pass. Your Retry is saved.")

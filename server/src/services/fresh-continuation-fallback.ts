@@ -139,6 +139,8 @@ type Input = {
    */
   delivery?: "record" | "caller_owns";
   assignedWorkClaim?: true;
+  /** A person's authorized Retry asks for this continuation now (explicit-native-continuation). */
+  personRequested?: true;
 };
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -492,14 +494,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`,
     eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.startedAt), eq(heartbeatRuns.errorCode, "execution_reconciliation_required")))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  let personAsked = false;
-  if (refused) {
-    if (!holds.length) return { kind: "successor_exists" };
-    const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`, sourceRunId: sql`${run.id}` });
-    const [decision] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
-    personAsked = decision?.person === true;
-    if (!personAsked && decision?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
-  }
+  if (refused && !holds.length) return { kind: "successor_exists" };
+  // A person's saved Retry or message asks for this continuation whatever the
+  // source run's age: it ends the bounded wait, and the backlog age window
+  // below never turns it back into a wait for another Retry.
+  const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`, sourceRunId: sql`${run.id}` });
+  const [eligibility] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
+  const personAsked = input.personRequested === true || eligibility?.person === true;
+  if (refused && !personAsked && eligibility?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
 
   // Every wait is bounded in time: about 10 minutes from the first pending
   // check, or 15 while the exact-recovery owner shows progress (a new run
@@ -518,6 +520,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const savedWorkSignature = savedWork.map(recovery => `${recovery!.generationId}:${recovery!.revision}:${recovery!.attempts}:${recovery!.state}`)
     .sort().join("|");
   const sourceAgeMs = now.getTime() - run.finishedAt.getTime();
+  // A person's request ends the wait only once nothing still owns the run:
+  // no live finalizer or controller lease, and no execution on this host.
+  const personEndsWait = personAsked && !coordinator?.leaseOwner && !adapterExecutionControls.has(run.id)
+    && !(run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > now);
   const waitedMs = pendingMarker ? now.getTime() - Number(pendingMarker.firstPendingAt)
     : sourceAgeMs <= BACKLOG_CONTINUATION_MAX_AGE_MS ? sourceAgeMs : 0;
   const progressing = Boolean(pendingMarker && ((typeof pendingMarker.progressAt === "number" && progressAt > pendingMarker.progressAt)
@@ -527,15 +533,20 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const savedWorkAdvancing = progressing && savedWork.some(recovery => recovery!.state === "running");
   const boundedAfter = (waited: number) => savedWorkAdvancing ? waited >= FRESH_CONTINUATION_SAVED_WORK_BOUND_MS
     : waited >= FRESH_CONTINUATION_PROGRESS_BOUND_MS || (waited >= FRESH_CONTINUATION_PENDING_BOUND_MS && !progressing)
-      || (personAsked && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state)));
+      || (Boolean(refused) && personAsked && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state)));
   const waitBounded = boundedAfter(waitedMs);
   const markerBounded = boundedAfter(pendingMarker ? waitedMs : 0);
   // Rechecks back off 1, 2, 3, 4 minutes, so the bound is reached on time.
   const step = Math.min(4, (typeof pendingMarker?.checks === "number" ? pendingMarker.checks : 0) + 1) * EXACT_RECOVERY_RECHECK_MS;
   let waitSkipped = false;
   const pastBound = () => markerBounded || waitSkipped;
-  const pending = (reason: string, retryAt: Date): FreshContinuationResult | null => waitBounded ? (waitSkipped = true, null)
-    : !pendingMarker && sourceAgeMs > BACKLOG_CONTINUATION_MAX_AGE_MS ? { kind: "person_owned", reason: "retry_needed" }
+  // A person's request skips the wait itself (never a local process still running); it does not count as
+  // an expired bound, so it never changes the isolation chosen below.
+  const personSkipsWait = personEndsWait && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state));
+  const pending = (reason: string, retryAt: Date): FreshContinuationResult | null =>
+    personSkipsWait && reason !== "previous_process_running" ? null
+    : waitBounded ? (waitSkipped = true, null)
+    : !pendingMarker && !personAsked && sourceAgeMs > BACKLOG_CONTINUATION_MAX_AGE_MS ? { kind: "person_owned", reason: "retry_needed" }
     : { kind: "exact_recovery_pending", reason, progressAt, savedWorkSignature,
       retryAt: new Date(Math.min(retryAt.getTime(), now.getTime() + step)) };
 
