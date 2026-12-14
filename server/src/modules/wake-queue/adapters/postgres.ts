@@ -28,6 +28,7 @@ import type { WakeRecoveryAdmissionStore } from "../application/recovery-admissi
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { REVIEW_RETURN_TRACE_SETTING } from "../../../services/chat-channels/github/review-writer-return.js";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
@@ -118,6 +119,8 @@ export type IssueAdmissionTarget = {
   companyId: string;
   issueId: string;
   durableChatRequest?: DurableChatWakeupRequest;
+  /** A review-writer return's trace tag ('<returnId>/<phase>'): the admission transaction's first statement. */
+  reviewReturnTrace?: string;
 };
 
 function normalizeAgentNameKey(value: string | null | undefined): string | null {
@@ -1475,7 +1478,7 @@ export class FreshIssueAdmissionRollbackError extends Error {
 
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
-    { companyId, issueId, durableChatRequest }: IssueAdmissionTarget,
+    { companyId, issueId, durableChatRequest, reviewReturnTrace }: IssueAdmissionTarget,
     evaluate: (tx: IssueAdmissionDbTransaction, stores: {
       lockedIssue: IssueAdmissionRow | null;
       lockIssue: () => Promise<IssueAdmissionRow | null>;
@@ -1488,6 +1491,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
   ): Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow> | null> {
     try {
       return await db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
+        if (reviewReturnTrace) await tx.execute(sql`select set_config(${REVIEW_RETURN_TRACE_SETTING}, ${reviewReturnTrace}, true)`);
         // Mentions may target another agent, but every admission must share the issue lock.
         let lockedIssue: IssueAdmissionRow | null = null;
         const lockIssue = async () => {

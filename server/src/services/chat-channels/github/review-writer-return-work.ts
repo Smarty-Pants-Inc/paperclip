@@ -12,7 +12,7 @@ import { revalidateReturn } from "./review-writer-return-revalidate.js";
 import {
   REVIEW_RETURN_CONTEXT_KEY, REVIEW_RETURN_MAX_ATTEMPTS, REVIEW_RETURN_WAKE_REASON, REVIEW_WRITER_RETURN_KIND,
   annotateReviewReturn, isReviewReturnDelivered, isReviewReturnOpen, openReviewReturnAttempt, readReviewReturnAdmissionError, reviewReturnWakeKey,
-  settleReviewReturn, throwReviewReturnDecision,
+  inReviewReturnPhase, reviewReturnTraceValue, settleReviewReturn, throwReviewReturnDecision,
   type ReviewReturnResult, type ReviewReturnRow, type ReviewReturnTerminalReason,
 } from "./review-writer-return.js";
 
@@ -33,16 +33,22 @@ const later = (ms: number) => new Date(Date.now() + ms).toISOString();
  * transactions. A row ends in exactly one end state.
  */
 export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbeat; fetchImpl?: typeof fetch }) {
-  async function park(row: ReviewReturnRow, reason: string, extra: Partial<ReviewReturnResult> = {}, delayMs = PARK_MS) {
-    await settleReviewReturn(db, row, { state: "parked", reason, nextAttemptAt: later(delayMs), ...extra });
+  /** A ledger write: in the caller's tagged transaction, or in its own transaction tagged "settle". */
+  const ledger = <T>(row: ReviewReturnRow, q: Db | undefined, work: (tx: Db) => Promise<T>) =>
+    q ? work(q) : inReviewReturnPhase(db, row.id, "settle", work);
+  async function park(row: ReviewReturnRow, reason: string, extra: Partial<ReviewReturnResult> = {}, delayMs = PARK_MS, q?: Db) {
+    await ledger(row, q, tx => settleReviewReturn(tx, row, { state: "parked", reason, nextAttemptAt: later(delayMs), ...extra }));
   }
-  async function end(row: ReviewReturnRow, state: ReviewReturnTerminalReason, reason?: string, extra: Partial<ReviewReturnResult> = {}) {
-    await settleReviewReturn(db, row, { state, reason: reason ?? state, ...extra });
+  async function end(row: ReviewReturnRow, state: ReviewReturnTerminalReason, reason?: string, extra: Partial<ReviewReturnResult> = {}, q?: Db) {
+    await ledger(row, q, tx => settleReviewReturn(tx, row, { state, reason: reason ?? state, ...extra }));
     logger.info({ returnId: row.id, state, reason }, "review return ended");
   }
 
   /** Admitted and sealed attempts: delivery is the sealed receipt plus an accepted turn after it. */
-  async function reconcileRun(row: ReviewReturnRow) {
+  function reconcileRun(row: ReviewReturnRow) {
+    return inReviewReturnPhase(db, row.id, "recovery", tx => reconcileRunIn(tx, row));
+  }
+  async function reconcileRunIn(db: Db, row: ReviewReturnRow) {
     const result = row.result!;
     let runId = result.runId ?? null;
     if (!runId && result.wakeId) {
@@ -52,7 +58,7 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
     }
     const [run] = runId ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, row.companyId))).limit(1) : [];
-    if (!run) return readmit(row, "run_missing");
+    if (!run) return readmit(row, "run_missing", {}, true, db);
     if (result.state === "sealed" && result.sealedAt) {
       const [accepted] = await db.select({ createdAt: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents).where(and(
         eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.companyId, row.companyId),
@@ -76,8 +82,8 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
     }
     // The run ended before an accepted turn.
     if (run.errorCode === NATIVE_RUN_PAYLOAD_TOO_LARGE && !result.halfBudget)
-      return readmit(row, "payload_too_large", { halfBudget: true }, false);
-    return readmit(row, `run_${run.status}`);
+      return readmit(row, "payload_too_large", { halfBudget: true }, false, db);
+    return readmit(row, `run_${run.status}`, {}, true, db);
   }
 
   /**
@@ -89,53 +95,60 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
    */
   async function followUp(row: ReviewReturnRow) {
     const result = row.result!;
-    const runIds = [result.runId, result.continuationRunId].filter((id): id is string => typeof id === "string");
-    const runs = runIds.length ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, row.companyId), inArray(heartbeatRuns.id, runIds))) : [];
-    if (runs.some(run => !isHeartbeatRunTerminalStatus(run.status)))
-      return annotateReviewReturn(db, row, { nextAttemptAt: later(POLL_ADMITTED_MS) });
-    const [cited] = runIds.length ? await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.companyId, row.companyId), inArray(heartbeatRunEvents.runId, runIds),
-      eq(heartbeatRunEvents.eventType, "run.result.accepted"),
-      sql`(jsonb_path_exists(${heartbeatRunEvents.payload}, '$.prpEvent.payload.result.evidence[*].ref ? (@ starts with $ref)',
-            jsonb_build_object('ref', ${`review-return:${row.id}`}::text))
-        or jsonb_path_exists(${heartbeatRunEvents.payload}, '$.prpEvent.payload.result.completionClaim.criteria[*].evidenceRefs[*] ? (@ starts with $ref)',
-            jsonb_build_object('ref', ${`review-return:${row.id}`}::text)))`,
-    )).limit(1) : [];
-    const delivering = runs.find(run => run.id === result.runId);
-    const failed = delivering && delivering.status !== "succeeded";
-    if (cited || !failed || result.continuationRunId || !result.owner)
-      return annotateReviewReturn(db, row, { acknowledged: cited ? "yes" : "unknown", followUp: "done",
-        ...(failed && result.continuationRunId ? { continuation: "attempted" } : {}), nextAttemptAt: null });
-    // One continuation, unless the task already continues in a successor run.
-    const [successor] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, row.companyId),
-      sql`(${heartbeatRuns.nativeIssueId} = ${result.owner.issueId} or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${result.owner.issueId})`,
-      sql`${heartbeatRuns.createdAt} > ${delivering!.createdAt}`,
-    )).limit(1);
-    if (successor) return annotateReviewReturn(db, row, { acknowledged: "unknown", followUp: "done", continuation: "task_successor",
-      continuationRunId: successor.id, nextAttemptAt: null });
-    const readiness = await issueExecutionReadiness(db, { companyId: row.companyId, issueId: result.owner.issueId, agentId: result.owner.agentId });
-    if (!readiness.ready) return annotateReviewReturn(db, row, { nextAttemptAt: later(PARK_MS) });
-    const run = await options.heartbeat.wakeup(result.owner.agentId, {
+    // The reads and any final note, in one transaction tagged "recovery".
+    const owner = await inReviewReturnPhase(db, row.id, "recovery", async (tx) => {
+      const runIds = [result.runId, result.continuationRunId].filter((id): id is string => typeof id === "string");
+      const runs = runIds.length ? await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, row.companyId), inArray(heartbeatRuns.id, runIds))) : [];
+      if (runs.some(run => !isHeartbeatRunTerminalStatus(run.status)))
+        return void await annotateReviewReturn(tx, row, { nextAttemptAt: later(POLL_ADMITTED_MS) });
+      const [cited] = runIds.length ? await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, row.companyId), inArray(heartbeatRunEvents.runId, runIds),
+        eq(heartbeatRunEvents.eventType, "run.result.accepted"),
+        sql`(jsonb_path_exists(${heartbeatRunEvents.payload}, '$.prpEvent.payload.result.evidence[*].ref ? (@ starts with $ref)',
+              jsonb_build_object('ref', ${`review-return:${row.id}`}::text))
+          or jsonb_path_exists(${heartbeatRunEvents.payload}, '$.prpEvent.payload.result.completionClaim.criteria[*].evidenceRefs[*] ? (@ starts with $ref)',
+              jsonb_build_object('ref', ${`review-return:${row.id}`}::text)))`,
+      )).limit(1) : [];
+      const delivering = runs.find(run => run.id === result.runId);
+      const failed = delivering && delivering.status !== "succeeded";
+      if (cited || !failed || result.continuationRunId || !result.owner)
+        return void await annotateReviewReturn(tx, row, { acknowledged: cited ? "yes" : "unknown", followUp: "done",
+          ...(failed && result.continuationRunId ? { continuation: "attempted" } : {}), nextAttemptAt: null });
+      // One continuation, unless the task already continues in a successor run.
+      const [successor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, row.companyId),
+        sql`(${heartbeatRuns.nativeIssueId} = ${result.owner.issueId} or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${result.owner.issueId})`,
+        sql`${heartbeatRuns.createdAt} > ${delivering!.createdAt}`,
+      )).limit(1);
+      if (successor) return void await annotateReviewReturn(tx, row, { acknowledged: "unknown", followUp: "done",
+        continuation: "task_successor", continuationRunId: successor.id, nextAttemptAt: null });
+      const readiness = await issueExecutionReadiness(tx, { companyId: row.companyId, issueId: result.owner.issueId, agentId: result.owner.agentId });
+      if (!readiness.ready) return void await annotateReviewReturn(tx, row, { nextAttemptAt: later(PARK_MS) });
+      return result.owner;
+    });
+    if (!owner) return;
+    // The continuation's own admission transaction carries the same tag.
+    const run = await options.heartbeat.wakeup(owner.agentId, {
       source: "automation", triggerDetail: "system", reason: "github_review_return_continuation",
       idempotencyKey: `github-review-return-continuation:${row.id}`,
       requestedByActorType: "system", requestedByActorId: "github-review-return",
-      payload: { issueId: result.owner.issueId, returnId: row.id },
-      contextSnapshot: { issueId: result.owner.issueId, taskKey: result.owner.issueId, wakeReason: "github_review_return_continuation",
+      payload: { issueId: owner.issueId, returnId: row.id },
+      contextSnapshot: { issueId: owner.issueId, taskKey: owner.issueId, wakeReason: "github_review_return_continuation",
         reviewReturnContinuation: { returnId: row.id, previousRunId: result.runId } },
-      issueStateGuard: { assigneeAgentId: result.owner.agentId, statuses: ["todo", "in_progress", "in_review"] },
+      issueStateGuard: { assigneeAgentId: owner.agentId, statuses: ["todo", "in_progress", "in_review"] },
+      reviewReturnTrace: reviewReturnTraceValue(row.id, "recovery"),
     }).catch((error: unknown) => { logger.warn({ err: error, returnId: row.id }, "review return continuation not admitted"); return null; });
     const continuationRunId = (run as { id?: string } | null)?.id ?? null;
-    return annotateReviewReturn(db, row, continuationRunId
+    return inReviewReturnPhase(db, row.id, "recovery", tx => annotateReviewReturn(tx, row, continuationRunId
       ? { continuationRunId, continuation: "admitted", nextAttemptAt: later(POLL_ADMITTED_MS) }
-      : { acknowledged: "unknown", followUp: "done", continuation: "not_admitted", nextAttemptAt: null });
+      : { acknowledged: "unknown", followUp: "done", continuation: "not_admitted", nextAttemptAt: null }));
   }
 
-  async function readmit(row: ReviewReturnRow, reason: string, extra: Partial<ReviewReturnResult> = {}, counts = true) {
+  async function readmit(row: ReviewReturnRow, reason: string, extra: Partial<ReviewReturnResult> = {}, counts = true, q?: Db) {
     const failedRuns = Number(row.result?.failedRuns ?? 0) + (counts ? 1 : 0);
-    if (failedRuns >= REVIEW_RETURN_MAX_ATTEMPTS) return end(row, "delivery_failed", reason, { failedRuns });
-    await settleReviewReturn(db, row, { state: "parked", reason, failedRuns, nextAttemptAt: later(0), runId: null, ...extra });
+    if (failedRuns >= REVIEW_RETURN_MAX_ATTEMPTS) return end(row, "delivery_failed", reason, { failedRuns }, q);
+    await ledger(row, q, tx => settleReviewReturn(tx, row, { state: "parked", reason, failedRuns, nextAttemptAt: later(0), runId: null, ...extra }));
   }
 
   function readOutcome(outcome: GitHubReviewReturnReadResult, row: ReviewReturnRow):
@@ -168,10 +181,10 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
 
   async function drain(row: ReviewReturnRow) {
     // 1. Database gates: source, order, authority, owner, recipient.
-    const preflight = await db.transaction(async tx => {
-      const decision = await revalidateReturn(tx as unknown as Db, { companyId: row.companyId, returnId: row.id, gate: "preflight" });
+    const preflight = await inReviewReturnPhase(db, row.id, "source", async tx => {
+      const decision = await revalidateReturn(tx, { companyId: row.companyId, returnId: row.id, gate: "preflight" });
       if (decision.kind === "ok" && !row.result?.owner)
-        await annotateReviewReturn(tx as unknown as Db, row, { owner: decision.value.owner });
+        await annotateReviewReturn(tx, row, { owner: decision.value.owner });
       return decision;
     });
     if (preflight.kind === "wait") return park(row, preflight.reason, { waitingOnRunId: preflight.waitingOnRunId ?? null });
@@ -179,10 +192,13 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
     const { owner, issueStatusVersion } = preflight.value;
 
     // 2. Readiness, before any GitHub request.
-    const readiness = await issueExecutionReadiness(db, { companyId: row.companyId, issueId: owner.issueId, agentId: owner.agentId });
-    // A hold left by this return's own failed attempt is the ledger's to settle, in its admission.
-    const ownPredecessor = !readiness.ready && readiness.waitingOnRunId
-      && await openReviewReturnAttempt(db, { companyId: row.companyId, runId: readiness.waitingOnRunId, returnId: row.id });
+    const { readiness, ownPredecessor } = await inReviewReturnPhase(db, row.id, "readiness", async tx => {
+      const readiness = await issueExecutionReadiness(tx, { companyId: row.companyId, issueId: owner.issueId, agentId: owner.agentId });
+      // A hold left by this return's own failed attempt is the ledger's to settle, in its admission.
+      const ownPredecessor = !readiness.ready && readiness.waitingOnRunId
+        && await openReviewReturnAttempt(tx, { companyId: row.companyId, runId: readiness.waitingOnRunId, returnId: row.id });
+      return { readiness, ownPredecessor };
+    });
     if (!readiness.ready && !ownPredecessor) return park(row, readiness.reason, { waitingOnRunId: readiness.waitingOnRunId, owner });
 
     // 3. Freshness: the read-only token, the check run, then the pull last.
@@ -192,10 +208,12 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
       repository: row.payload.repository, pullNumber: row.payload.pullNumber, checkRunId: row.payload.checkId,
       bound: row.payload.authority!, returnId: row.id,
       recheck: async (tx) => {
-        const decision = await revalidateReturn(tx as unknown as Db, { companyId: row.companyId, returnId: row.id, gate: "preflight" });
+        // Inside the read's own tagged transaction.
+        const decision = await revalidateReturn(tx as unknown as Db, { companyId: row.companyId, returnId: row.id, gate: "preflight",
+          trace: false });
         return decision.kind === "ok" ? null : `${decision.kind}:${decision.reason}`;
       },
-    });
+    }, options.fetchImpl ?? fetch);
     const attempt = Number(row.result?.attempt ?? 0) + 1;
     const requests = [...(row.result?.requests ?? []), ...read.requests.map(request => ({ attempt, ...request }))];
     const verdict = readOutcome(read, row);
@@ -206,7 +224,8 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
     const wakeId = randomUUID();
     let predecessorSettled = false;
     const requestedAt = new Date();
-    await settleReviewReturn(db, row, { state: row.result!.state, attempt, wakeId, runId: null, requests, owner, issueStatusVersion });
+    await inReviewReturnPhase(db, row.id, "settle", tx =>
+      settleReviewReturn(tx, row, { state: row.result!.state, attempt, wakeId, runId: null, requests, owner, issueStatusVersion }));
     crashPoint("review_return.worker.after_wake_id_before_admission");
     try {
       await options.heartbeat.wakeup(owner.agentId, {
@@ -247,7 +266,8 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
       logger.warn({ err: error, returnId: row.id }, "review return admission failed");
       return park(row, "admission_error", {}, ERROR_BACKOFF_MS);
     }
-    const [after] = await db.select({ result: chatActions.result }).from(chatActions).where(eq(chatActions.id, row.id)).limit(1);
+    const [after] = await inReviewReturnPhase(db, row.id, "settle", tx =>
+      tx.select({ result: chatActions.result }).from(chatActions).where(eq(chatActions.id, row.id)).limit(1));
     if ((after?.result as ReviewReturnResult | null)?.state !== "admitted")
       return predecessorSettled ? park(row, "predecessor_settled", {}, 0) : park(row, "not_admitted");
   }
@@ -280,23 +300,23 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
       for (const candidate of candidates) {
         if (signal?.aborted) break;
         // Claim a short lease so competing drains never process one row twice.
-        const [claimed] = await db.update(chatActions).set({
+        const [claimed] = await inReviewReturnPhase(db, candidate.id, "settle", tx => tx.update(chatActions).set({
           result: sql`${chatActions.result} || ${JSON.stringify({ leaseExpiresAt: later(LEASE_MS) })}::jsonb`,
         }).where(and(eq(chatActions.id, candidate.id), openRows,
           sql`coalesce((${chatActions.result}->>'leaseExpiresAt')::timestamptz, now() - interval '1 second') < now()`,
-        )).returning();
+        )).returning());
         if (!claimed) continue;
         examined++;
         try { await processOne(claimed as ReviewReturnRow); }
         catch (error) {
           logger.warn({ err: error, returnId: claimed.id }, "review return pass failed");
-          await settleReviewReturn(db, claimed as ReviewReturnRow, {
+          await inReviewReturnPhase(db, claimed.id, "settle", tx => settleReviewReturn(tx, claimed as ReviewReturnRow, {
             state: ((claimed.result as ReviewReturnResult | null)?.state ?? "received") as ReviewReturnResult["state"],
             nextAttemptAt: later(ERROR_BACKOFF_MS),
-          }).catch(() => undefined);
+          })).catch(() => undefined);
         } finally {
-          await db.update(chatActions).set({ result: sql`${chatActions.result} - 'leaseExpiresAt'` })
-            .where(eq(chatActions.id, claimed.id)).catch(() => undefined);
+          await inReviewReturnPhase(db, claimed.id, "settle", tx => tx.update(chatActions)
+            .set({ result: sql`${chatActions.result} - 'leaseExpiresAt'` }).where(eq(chatActions.id, claimed.id))).catch(() => undefined);
         }
       }
       return { examined };

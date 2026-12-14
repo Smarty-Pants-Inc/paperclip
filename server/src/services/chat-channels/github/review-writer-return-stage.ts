@@ -1,10 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { chatGitHubConfigurations, chatGitHubReviews, type Db } from "@paperclipai/db";
 import type { GitHubReviewAssessment } from "@paperclipai/shared";
 import { githubReviewReturnAuthority } from "../../chat-github-client.js";
 import { effectiveGitHubReviewPolicy } from "../../chat-github-review-policy.js";
 import {
-  REVIEW_RETURN_EXPIRY_MS, reviewAssessmentDigest, reviewReturnDisposition, stageReviewWriterReturn,
+  REVIEW_RETURN_EXPIRY_MS, reviewAssessmentDigest, reviewReturnDisposition, stageReviewWriterReturn, tagReviewReturn,
   type ReviewReturnPayload,
 } from "./review-writer-return.js";
 
@@ -39,6 +40,9 @@ export async function stageGitHubReviewWriterReturn(
   if (!config || effectiveGitHubReviewPolicy(config.configuration, input.review.repositoryId).returnFailuresToRegisteredTask !== true)
     return null;
   const disposition = reviewReturnDisposition(input.assessment, input.conclusion);
+  // The row's id is chosen here so the commit's remaining statements carry its tag.
+  const returnId = randomUUID();
+  await tagReviewReturn(tx, returnId, "enqueue");
   // A failed read must not leave the publication commit's transaction aborted:
   // read inside a savepoint, and bind no authority (the gates then end the row).
   const authority = disposition === "deliver"
@@ -72,6 +76,6 @@ export async function stageGitHubReviewWriterReturn(
     expiresAt: new Date(now.getTime() + REVIEW_RETURN_EXPIRY_MS).toISOString(),
   };
   return stageReviewWriterReturn(tx, {
-    companyId: input.companyId, endpointId: input.endpointId, conversationId: input.conversationId, payload,
+    id: returnId, companyId: input.companyId, endpointId: input.endpointId, conversationId: input.conversationId, payload,
   });
 }

@@ -29,6 +29,29 @@ export const REVIEW_RETURN_RECEIPT_SCHEMA = "paperclip.first-turn-review-return.
 /** The writer's task statuses on which a return may be admitted. */
 export const REVIEW_RETURN_TASK_STATUSES = ["todo", "in_progress", "in_review"];
 
+/**
+ * Request-correlated trace: each return-path transaction carries
+ * `paperclip.review_return = '<returnId>/<phase>'` (transaction-local), set as its
+ * first statement, or at the gate's start inside a transaction another component
+ * owns. Every statement after the tag belongs to that phase.
+ */
+export const REVIEW_RETURN_TRACE_SETTING = "paperclip.review_return";
+export const REVIEW_RETURN_PHASES = [
+  "enqueue", "source", "owner", "recipient", "readiness", "admission", "claim", "seal", "settle", "recovery",
+] as const;
+export type ReviewReturnPhase = typeof REVIEW_RETURN_PHASES[number];
+export const reviewReturnTraceValue = (returnId: string, phase: ReviewReturnPhase) => `${returnId}/${phase}`;
+export async function tagReviewReturn(tx: Pick<Db, "execute">, returnId: string, phase: ReviewReturnPhase) {
+  await tx.execute(sql`select set_config(${REVIEW_RETURN_TRACE_SETTING}, ${reviewReturnTraceValue(returnId, phase)}, true)`);
+}
+/** One ledger transaction, tagged with its phase first. */
+export function inReviewReturnPhase<T>(db: Db, returnId: string, phase: ReviewReturnPhase, work: (tx: Db) => Promise<T>) {
+  return db.transaction(async (tx) => {
+    await tagReviewReturn(tx as unknown as Db, returnId, phase);
+    return work(tx as unknown as Db);
+  });
+}
+
 export const reviewReturnProviderActionId = (assessmentActionId: string) =>
   `${REVIEW_WRITER_RETURN_KIND}:${assessmentActionId}`;
 export const reviewReturnWakeKey = (returnId: string, attempt: number) =>
@@ -250,10 +273,11 @@ export async function readReviewReturn(db: Pick<Db, "select">, returnId: string)
  */
 export async function stageReviewWriterReturn(
   tx: Pick<Db, "insert">,
-  input: { companyId: string; endpointId: string; conversationId: string | null; payload: ReviewReturnPayload },
+  input: { id?: string; companyId: string; endpointId: string; conversationId: string | null; payload: ReviewReturnPayload },
 ) {
   const retire = input.payload.disposition === "retire";
   const [row] = await tx.insert(chatActions).values({
+    ...(input.id ? { id: input.id } : {}),
     companyId: input.companyId,
     endpointId: input.endpointId,
     conversationId: input.conversationId,
@@ -272,7 +296,7 @@ export async function stageReviewWriterReturn(
  * attempt key) for a return that is still open. Optionally for one return only.
  */
 export async function openReviewReturnAttempt(
-  tx: Pick<Db, "select">,
+  tx: Pick<Db, "select" | "execute">,
   input: { companyId: string; runId: string; returnId?: string },
 ): Promise<{ returnId: string; attempt: number } | null> {
   const [attemptRun] = await tx.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot,
@@ -282,6 +306,8 @@ export async function openReviewReturnAttempt(
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
   const ref = attemptRun ? reviewReturnOwnsRun(attemptRun, attemptRun.idempotencyKey) : null;
   if (!ref || (input.returnId && ref.returnId !== input.returnId)) return null;
+  // Reading the return's own row is part of its recovery.
+  await tagReviewReturn(tx, ref.returnId, "recovery");
   const row = await readReviewReturn(tx, ref.returnId);
   return row && row.companyId === input.companyId && isReviewReturnOpen(row.result?.state) && row.result?.final !== true ? ref : null;
 }

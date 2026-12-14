@@ -802,6 +802,8 @@ export interface WakeupOptions {
   durableCaseHandoffRequest?: { handoffId: string; wakeupRequestId: string; issueId: string; expectedIssueStatusVersion: number };
   /** Internal review-writer return attempt. Never accepted from public wake payloads. */
   durableReviewReturnRequest?: ReviewReturnWakeRequest;
+  /** Internal: a review-writer return's trace tag for this wake's admission transaction ('<returnId>/<phase>'). */
+  reviewReturnTrace?: string;
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */

@@ -12,7 +12,8 @@ import { failureOwnsBlock } from "../../fresh-continuation-eligibility.js";
 import { personOwnedRunFailure } from "../../fresh-continuation-fallback.js";
 import { resolveRegisteredPullRequestWriter, type RegisteredWriter } from "./review-writer-owner.js";
 import {
-  REVIEW_RETURN_MAX_ATTEMPTS, REVIEW_RETURN_TASK_STATUSES, isReviewReturnOpen, lockReviewReturn, reviewReturnWakeKey,
+  REVIEW_RETURN_MAX_ATTEMPTS, REVIEW_RETURN_TASK_STATUSES, isReviewReturnOpen, lockReviewReturn, reviewReturnWakeKey, tagReviewReturn,
+  type ReviewReturnPhase,
   type ReviewReturnDecision, type ReviewReturnRow,
 } from "./review-writer-return.js";
 
@@ -62,6 +63,8 @@ export async function revalidateReturn(
     attempt?: number;
     /** Admission: the writer task status version the request was built with. */
     expectedIssueStatusVersion?: number | null;
+    /** False inside a transaction that already carries this return's tag (the read's freshness recheck). */
+    trace?: boolean;
   },
 ): Promise<ReviewReturnDecision<RevalidatedReturn>> {
   const db = tx as unknown as Db;
@@ -82,9 +85,15 @@ export async function revalidateReturn(
 
 async function revalidateLocked(
   tx: Db,
-  input: { companyId: string; returnId: string; gate: ReviewReturnGate; attempt?: number; expectedIssueStatusVersion?: number | null },
+  input: { companyId: string; returnId: string; gate: ReviewReturnGate; attempt?: number; expectedIssueStatusVersion?: number | null;
+    trace?: boolean },
 ): Promise<ReviewReturnDecision<RevalidatedReturn>> {
   const { companyId, returnId, gate } = input;
+  // The preflight's steps are source, owner and recipient; every other gate is its own phase.
+  const phase = async (preflightStep: ReviewReturnPhase) => {
+    if (input.trace !== false) await tagReviewReturn(tx, returnId, gate === "preflight" ? preflightStep : gate);
+  };
+  await phase("source");
   // Read the immutable binding first (no lock), so the task and agent rows
   // can be locked before the return row, in the gates' common order.
   const [peek] = await tx.select({ result: chatActions.result }).from(chatActions)
@@ -155,6 +164,7 @@ async function revalidateLocked(
   if (order.decision === "void") return { kind: "terminal", reason: "superseded", detail: { order: "void", why: order.reason } };
 
   // 5. Owner, last: the non-blocking registration lock, then a fresh recount.
+  if (gate === "preflight") await phase("owner");
   // Always inside the gate's savepoint (revalidateReturn), so this is a transaction.
   const resolved = await resolveRegisteredPullRequestWriter(tx as unknown as Parameters<typeof resolveRegisteredPullRequestWriter>[0], {
     companyId, canonicalUrl: row.payload.canonicalUrl, bound: boundOwner,
@@ -194,6 +204,7 @@ async function revalidateLocked(
     return { kind: "wait", reason: "task_changed" };
 
   // Recipient: the writer agent can read the reviewer's task.
+  if (gate === "preflight") await phase("recipient");
   const [writer] = await tx.select({ adapterType: agents.adapterType, status: agents.status }).from(agents)
     .where(and(eq(agents.id, owner.agentId), eq(agents.companyId, companyId))).limit(1);
   if (!writer) return { kind: "terminal", reason: "owner_missing", detail: { why: "agent_missing" } };

@@ -255,6 +255,7 @@ import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recover
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 import {
   REVIEW_RETURN_TASK_STATUSES, REVIEW_RETURN_WAKE_REASON, openReviewReturnAttempt, readReviewReturnRunRef, reviewReturnAdmissionTerminal,
+  reviewReturnTraceValue,
   reviewReturnAdmissionWait, reviewReturnOwnsRun, reviewReturnWakeKey, settleReviewReturn, throwReviewReturnDecision,
 } from "../chat-channels/github/review-writer-return.js";
 import { revalidateReturn } from "../chat-channels/github/review-writer-return-revalidate.js";
@@ -4257,7 +4258,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let oldestPersonWake: typeof agentWakeupRequests.$inferSelect | undefined;
 
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
-        { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
+        { companyId: agent.companyId, issueId, durableChatRequest: durableRequest,
+          reviewReturnTrace: reviewReturnRequest ? reviewReturnTraceValue(reviewReturnRequest.returnId, "admission") : opts.reviewReturnTrace },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           let modelCorrection: PiChatModelRetrySelection | undefined;
           let restartCommentIds: string[] = [];
