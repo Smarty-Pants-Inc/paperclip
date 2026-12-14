@@ -64,7 +64,7 @@ queue_rules:
       - &review_first
         or:
           - label = full-check
-          - files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$|^ui/src/(components/(TaskChat[^/]*|IssueChat[^/]*|IssueThreadInteractionCard|ResumeReviewAction|ExecutionBlockerNotice|chat/[^/]*)|pages/IssueDetail[^/]*|lib/(wait-for-stopped-runs|issue-chat-history[^/]*|task-status-presentation|answer-clock)|context/LiveUpdatesProvider)\.tsx?$|^server/src/(services/(heartbeat(\.ts|/)|native-runtime/|environment-(runtime|run-orchestrator|task-runtime)\.ts|environments\.ts|remote-workspace[^/]*|case-handoffs\.ts|person-stop[^/]*|tool-access/|recovery/|budget-enforcement[^/]*|run-cost-accounting\.ts|issue-review-attention\.ts|hiring-manager\.ts)|routes/(agents|issues|activity)\.ts$|realtime/)|^packages/(paperclip-runner|adapter-utils|adapters)/|^packages/db/src/migrations/|^ui/src/components/(new-agent|transcript|task-chat)/|^server/src/services/(ai-auth-failure|connection-intents|task-interruption[^/]*|cross-process-work|fresh-workspace-continuation|activity)\.ts$|^server/src/routes/connection-intents\.ts$|^packages/db/src/work-signals\.ts$
+          - files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$|^ui/src/(components/(TaskChat[^/]*|IssueChat[^/]*|IssueThreadInteractionCard|ResumeReviewAction|ExecutionBlockerNotice|chat/[^/]*)|pages/IssueDetail[^/]*|lib/(wait-for-stopped-runs|issue-chat-history[^/]*|task-status-presentation|answer-clock)|context/LiveUpdatesProvider)\.tsx?$|^server/src/(services/(heartbeat(\.ts|/)|native-runtime/|environment-(runtime|run-orchestrator|task-runtime)\.ts|environments\.ts|remote-workspace[^/]*|case-handoffs\.ts|person-stop[^/]*|tool-access/|recovery/|budget-enforcement[^/]*|run-cost-accounting\.ts|issue-review-attention\.ts|hiring-manager\.ts)|routes/(agents|issues|activity)\.ts$|realtime/)|^packages/(paperclip-runner|adapter-utils|adapters)/|^packages/db/src/migrations/|^ui/src/components/(new-agent|transcript|task-chat)/|^server/src/services/(ai-auth-failure|connection-intents|task-interruption[^/]*|cross-process-work|fresh-workspace-continuation|activity)\.ts$|^server/src/routes/connection-intents\.ts$|^packages/db/src/work-signals\.ts$|^ui/src/(hooks|components|lib)/[^/]*[Rr]etry[^/]*\.tsx?$
       - check-success = boat-image
       - check-success = size
       - check-success = boat-real-run
@@ -99,13 +99,16 @@ queue_rules:
       # Every unlabelled landing needs the review gate's final verdict on its exact head, not just no
       # failure: one PR merged 6 minutes before its verdict. A PR labelled v2-review may land on the
       # Paperclip Review check alone, but a review gate failure posted before it lands still holds it.
-      # This rule excludes the review-first paths above; those, solo and reverts still need both.
+      # This rule excludes the review-first paths above (Retry initiators in the UI included). A labelled
+      # solo or revert PR never lands here early: those still need both.
       - or:
           - and:
               - -label = v2-review
               - check-success = review
           - and:
               - label = v2-review
+              - -label = solo
+              - -label = revert
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
     merge_conditions: []
