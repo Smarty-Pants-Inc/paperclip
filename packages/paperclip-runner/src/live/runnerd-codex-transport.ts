@@ -5570,7 +5570,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       this.#assertStartupOpen();
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
-      if (!staged && (this.options.provider ?? "codex") === "codex" && !this.options.prepareLaunch && this.options.onStagedRunAttachment) {
+      const stagesNow = !staged && (this.options.provider ?? "codex") === "codex" && !this.options.prepareLaunch && !!this.options.onStagedRunAttachment;
+      if (stagesNow) {
         // Registration already installed the target writer. Stage and queue
         // share the existing attachment checkpoint; no duplicate owner reads.
         core.stageRunAttachment(desired, runAttachTemplate);
@@ -5578,8 +5579,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const payload = {
         ...runAttachTemplate,
         // A staged attach reads the Runner's pending receipt before activation; an in-band activation would already have erased it.
+        // Decided from this attach's own staging: the published state may not show a new stage until its flush.
         paperclipNextAuthority: { identity: desired, connection,
-          ...(registration?.retainConnection && !(core.store.state.stagedRunAttachment && this.options.readRunnerState) ? { retainConnection: true } : {}),
+          ...(registration?.retainConnection && !((staged || stagesNow) && this.options.readRunnerState) ? { retainConnection: true } : {}),
           ...(this.options.acpxCandidateAdmission?.agent === "kimi"
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },
