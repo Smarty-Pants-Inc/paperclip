@@ -3,10 +3,19 @@ name: Docker fix-line
 on:
   push:
     branches: [fix-line]
+  # Build a CI image for a branch before it merges. Dispatch only works for a
+  # workflow file on the default branch, so this file lives there too. The push
+  # trigger above is read from the pushed branch's own copy and is unchanged.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or full commit SHA to build; the image is tagged with the full SHA it resolves to
+        type: string
+        required: true
 
 jobs:
   build-and-push:
-    if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.ref == 'refs/heads/fix-line'
+    if: github.repository == 'Smarty-Pants-Inc/paperclip' && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/fix-line')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -16,9 +25,19 @@ jobs:
       - name: Checkout event commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           fetch-depth: 2
           persist-credentials: false
+
+      # The full SHA of what was checked out: the pushed commit on a push, the
+      # resolved dispatch ref otherwise. Everything below tags and labels with it.
+      - name: Resolve source commit
+        id: source
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve a full commit SHA."; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Compute tool cache epoch
         id: tools-epoch
@@ -92,6 +111,7 @@ jobs:
       # only selects the extra export; BuildKit checks all inputs on every build.
       - name: Check native Runner inputs
         id: native
+        if: github.event_name == 'push'
         env:
           BASE: ${{ github.event.before }}
         run: |
@@ -133,13 +153,13 @@ jobs:
           target: &build-target production
           platforms: *build-platforms
           build-args: &build-args |
-            PAPERCLIP_BUILD_COMMIT=${{ github.sha }}
+            PAPERCLIP_BUILD_COMMIT=${{ steps.source.outputs.sha }}
             CLI_TOOLS_CACHE_EPOCH=${{ steps.tools-epoch.outputs.epoch }}
           push: true
-          tags: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:${{ github.sha }}
+          tags: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:${{ steps.source.outputs.sha }}
           labels: &build-labels |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
           cache-from: *cache-import
 
       - name: Verify and report published image
@@ -147,6 +167,7 @@ jobs:
         env:
           IMAGE: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2
           DIGEST: ${{ steps.build.outputs.digest }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
 
@@ -156,14 +177,16 @@ jobs:
           }
 
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Build digest is missing or invalid.'
-          published_digest="$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$IMAGE:$GITHUB_SHA")" || fail 'Could not inspect the full-SHA tag.'
+          published_digest="$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$IMAGE:$SOURCE_SHA")" || fail 'Could not inspect the full-SHA tag.'
           [[ "$published_digest" == "$DIGEST" ]] || fail 'Full-SHA tag does not match the build digest.'
 
-          printf 'Commit: `%s`\n\nVerified image: `%s@%s`\n' "$GITHUB_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
-          printf '::notice title=Fix-line image verified::%s %s\n' "$GITHUB_SHA" "$DIGEST"
+          printf 'Commit: `%s`\n\nVerified image: `%s@%s`\n' "$SOURCE_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          printf '::notice title=Fix-line image verified::%s %s\n' "$SOURCE_SHA" "$DIGEST"
 
       # Reuse the same builder and inputs after verification; export no release image.
+      # Push builds only: a dispatched branch never writes the shared cache.
       - name: Export build cache
+        if: github.event_name == 'push'
         uses: *build-action
         continue-on-error: true
         env: *cache-env
