@@ -1108,7 +1108,6 @@ export function rebindNativeSessionCheckpoint(input: {
       agentId: current.binding.agentId,
     },
     cursor: null,
-    ...("runStartCursor" in rawCheckpoint && { runStartCursor: null }),
     semanticResult: null,
     terminal: null,
     activeTurnId: null,
