@@ -60,27 +60,31 @@ function rowAtLine(scope: Element, line: number) {
   return null;
 }
 
-/** Marks an element drawn over the thread (a docked composer, a sticky header). */
+/**
+ * Marks an element drawn over the thread, with the edge it covers: `top` (a
+ * pinned task header) or `bottom` (a docked composer).
+ */
 export const THREAD_OVERLAY_ATTRIBUTE = "data-thread-overlay";
 
 /**
- * The part of the scroller the reader can see, without overlays drawn over
- * it (a docked composer, a pinned task header), and the reading line a third
- * of the way down that part. An overlay can cover at most half of the
- * scroller, so an oversized one still leaves a part to read.
+ * The part of the scroller the reader can see, without the overlays drawn
+ * over it, and the reading line a third of the way down that part. A top
+ * overlay hides the scroller down to its bottom edge, a bottom overlay from
+ * its top edge, wherever the overlay sits. If overlays hide everything, the
+ * whole scroller is used.
  */
 export function threadReadingLine(scroller: Element) {
   const rect = scroller.getBoundingClientRect();
-  const maxCover = rect.height / 2;
   let top = rect.top;
   let bottom = rect.bottom;
   for (const overlay of scroller.ownerDocument.querySelectorAll(`[${THREAD_OVERLAY_ATTRIBUTE}]`)) {
     const box = overlay.getBoundingClientRect();
     if (box.height <= 0 || box.right <= rect.left || box.left >= rect.right || box.bottom <= rect.top || box.top >= rect.bottom) continue;
-    if (box.top <= rect.top) top = Math.max(top, Math.min(box.bottom, rect.top + maxCover));
-    else bottom = Math.min(bottom, Math.max(box.top, rect.bottom - maxCover));
+    if (overlay.getAttribute(THREAD_OVERLAY_ATTRIBUTE) === "top") top = Math.max(top, Math.min(box.bottom, rect.bottom));
+    else bottom = Math.min(bottom, Math.max(box.top, rect.top));
   }
-  return { top, bottom, line: top + Math.max(0, bottom - top) / 3 };
+  if (bottom <= top) ({ top, bottom } = rect);
+  return { top, bottom, line: top + (bottom - top) / 3 };
 }
 
 /** The visible part of the scroller and its reading line (see `threadReadingLine`). */

@@ -657,7 +657,7 @@ export function TaskChatThreadView({
           data-testid="task-chat-thread-header"
           data-pinned-thread-header={stickyHeader ? "" : undefined}
           // Pinned over the messages: the reading line is below it.
-          data-thread-overlay={stickyHeader ? "" : undefined}
+          data-thread-overlay={stickyHeader ? "top" : undefined}
         >
           {header}
         </div>
