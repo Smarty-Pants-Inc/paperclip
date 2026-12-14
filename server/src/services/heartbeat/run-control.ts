@@ -427,16 +427,21 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     let leaseOwnerRun = await getRunCleanupState(input.runId);
     if (leaseOwnerRun && isNativeRunnerOwnershipHeld(leaseOwnerRun)) return;
     const cancelledRun = leaseOwnerRun?.status === "cancelled" ? await getRun(input.runId) : null;
-    if (cancelledRun) leaseOwnerRun = { ...cancelledRun, pauseStopped: Boolean(cancelledRun.resultJson?.pauseStop) };
+    if (cancelledRun) leaseOwnerRun = cancelledRun;
     if (leaseOwnerRun && isNativeRunnerOwnershipHeld(leaseOwnerRun)) return;
     // Recovery can finish workspace copy-back outside the executor's finally.
     // Successful copy-back does not earn warm retention for a failed turn.
     const status = leaseOwnerRun?.status ?? input.status;
+    // Only a warm retention for a succeeded run can change on a pause: read the
+    // pause's marker for that case alone, without loading the run's result.
+    const pauseStopped = input.providerResourceDisposition === "keep_running" && status === "succeeded"
+      && (await db.select({ marked: sql<boolean>`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'pauseStop'` })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)))[0]?.marked === true;
     let providerResourceDisposition = providerResourceDispositionForTerminalRun(
       input.providerResourceDisposition,
       status,
       leaseOwnerRun?.errorCode,
-      leaseOwnerRun?.pauseStopped === true,
+      pauseStopped,
     );
     // The preparation owner proved the dispatch gate never opened. Do not
     // close the prior warm owner: runtime returns only reusable leases untouched.

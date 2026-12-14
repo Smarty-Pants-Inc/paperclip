@@ -348,7 +348,7 @@ describePostgres("heartbeat run state database wiring", () => {
     installDatabaseResponseCapture(db, { heartbeatRuns }, capture);
     expect(await state.getRunCleanupState(run.id)).toEqual({
       id: run.id, companyId, agentId: agent.id, runtimeMode: run.runtimeMode,
-      status: run.status, errorCode: run.errorCode, nativePhase: run.nativePhase, pauseStopped: false,
+      status: run.status, errorCode: run.errorCode, nativePhase: run.nativePhase,
     });
     expect(await state.getRunWorkspaceSettlement(run.id)).toEqual({
       id: run.id, status: run.status, error: run.error,
