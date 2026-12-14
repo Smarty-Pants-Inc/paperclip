@@ -276,8 +276,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   }
   const sessionResetReason = sessionResetReasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
-  // Recorded on the run and in its log, so a kept session after a skill edit is never silent.
-  const skillVersionsUpdated = !resetTaskSession && keptBySkillVersionReplay ? skillVersionChanges ?? [] : [];
+  // Only a candidate here: runtime selection records it once the native checkpoint
+  // proves the saved session itself resumed, so a new thread is never reported as kept.
+  const skillVersionsReplayed = !resetTaskSession && keptBySkillVersionReplay ? skillVersionChanges ?? [] : [];
   const taskSessionCredentialCompatible = !managedAiRuntime || managedAiSessionIdentityCompatible(
     taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
     managedAiRuntime.sessionIdentity,
@@ -319,7 +320,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
-    skillVersionsUpdated, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
+    skillVersionsReplayed, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
 export interface HeartbeatAdapterSessionInput {
@@ -454,7 +455,6 @@ export async function resolveHeartbeatAdapterSession(input: HeartbeatAdapterSess
       credentialIdentityResetRunId: prepared.credentialIdentityResetRunId,
       resetReasons: prepared.sessionResetReasons,
       changedCategories: sessionConfigFreshness.changedCategories,
-      ...(prepared.skillVersionsUpdated.length > 0 ? { skillVersionsUpdated: prepared.skillVersionsUpdated } : {}),
       taskSessionAvailable: taskSession != null,
       taskSessionReused: taskSessionForRun != null,
       storedFingerprintPresent: Boolean(

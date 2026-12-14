@@ -127,6 +127,8 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
     configFreshness?: Record<string, unknown>;
+    /** Skill versions whose replay kept the saved session at the fingerprint (smarty-dev#25608). */
+    skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   };
@@ -176,6 +178,8 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   toolRefreshOnResume?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
+  /** Updated skills, only when the native checkpoint actually resumed the saved session. */
+  skillVersionsKept?: ReadonlyArray<{ key: string; from: string; to: string }>;
 };
 
 export interface NativeSandboxLifecycle {
@@ -331,6 +335,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   const { runtimeConfig, runtimeSkillEntries, runScopedMentionedSkillKeys, instructionCopy, agentIdentity, issueAssigneeOverrides, resolvedConfig, managedAiRuntime } = input.config;
   const runOptions = input.recovery;
   const { providerTraceRequested, providerTraceCapture } = input.trace;
+  let skillVersionsKept: ReadonlyArray<{ key: string; from: string; to: string }> = [];
   const sshAuthority = readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata);
   if (!isDotRun) assertEphemeralNativeRuntime(nativeRuntimeResolution.kind === "native", {
     adapterType: agent.adapterType,
@@ -970,6 +975,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       });
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
+      // Never report a kept session on a new provider thread: the record needs the
+      // resumed checkpoint of the saved task session itself.
+      const replayed = input.session.skillVersionsReplayed ?? [];
+      if (replayed.length > 0 && nativeResumeCheckpoint && resumableTaskSessionId
+        && nativeExecutionWithCheckpoint.normalizedSessionId === resumableTaskSessionId) {
+        skillVersionsKept = replayed;
+        const freshnessSession = input.session.configFreshness?.session;
+        if (freshnessSession && typeof freshnessSession === "object" && !Array.isArray(freshnessSession)) {
+          (freshnessSession as Record<string, unknown>).skillVersionsUpdated = replayed;
+        }
+      }
       if (
         nativeSessionId !==
         nativeExecutionWithCheckpoint.normalizedSessionId
@@ -1286,5 +1302,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, getNativeFreshSessionHandoff, nativeWorkspaceSync,
+    ...(skillVersionsKept.length > 0 ? { skillVersionsKept } : {}) };
 }

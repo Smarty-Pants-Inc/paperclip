@@ -3614,9 +3614,6 @@ export function heartbeatService(
                 : `Skipping saved session resume because ${sessionResetReason}.`,
             ]
           : []),
-        ...(preparedSession.skillVersionsUpdated.length > 0
-          ? [`Kept the saved session; updated skills load their new files this turn: ${preparedSession.skillVersionsUpdated.map(change => change.key).join(", ")}.`]
-          : []),
       ];
       context.paperclipWorkspace = {
         cwd: executionWorkspace.cwd,
@@ -3893,6 +3890,7 @@ export function heartbeatService(
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
             configFreshness: configFreshnessResultMetadata,
+            skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             isFailedChatRunRetry,
             getFreshSessionHandoff,
           },
@@ -3953,6 +3951,10 @@ export function heartbeatService(
           },
         });
         if (!runtimeSelection.selected) return;
+        if (runtimeSelection.skillVersionsKept?.length) {
+          const logEntry = formatRuntimeWorkspaceWarningLog(`Kept the saved session; updated skills load their new files this turn: ${runtimeSelection.skillVersionsKept.map(change => change.key).join(", ")}.`);
+          await onLog(logEntry.stream, logEntry.chunk);
+        }
         const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
         const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {

@@ -127,7 +127,7 @@ describePostgres("company skill edit and a saved task session", () => {
     const delivered = edited.configured.runtimeSkillEntries.find(entry => entry.key === f.skill.key)!;
     expect(delivered.versionId).not.toBe(before.versionId);
     expect(await readFile(path.join(delivered.source, "SKILL.md"), "utf8")).toContain("Version two.");
-    // The kept session is recorded on the run with the one changed skill.
-    expect(edited.session.skillVersionsUpdated).toEqual([{ key: f.skill.key, from: before.versionId, to: delivered.versionId }]);
+    // The one changed skill is handed to runtime selection, which records it once the checkpoint resumes.
+    expect(edited.session.skillVersionsReplayed).toEqual([{ key: f.skill.key, from: before.versionId, to: delivered.versionId }]);
   }, 60_000);
 });
