@@ -180,7 +180,7 @@ export async function readNativeBoardResponseWaitSource(
   db: Db,
   binding: Binding,
   locked = false,
-): Promise<{ source: NativeBoardResponseWaitSource; summary: string; replyText: string } | null> {
+): Promise<{ source: NativeBoardResponseWaitSource; summary: string; replyText: string; replySourceEventId: string | null } | null> {
   const runQuery = db
     .select()
     .from(heartbeatRuns)
@@ -360,7 +360,7 @@ export async function readNativeBoardResponseWaitSource(
   )
     return null;
   // Presentation only: completed prose never changes the receipt or its authority.
-  const rows = accepted.result.turnId ? await db.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })
+  const rows = accepted.result.turnId ? await db.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload, sourceEventId: heartbeatRunEvents.sourceEventId })
     .from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, binding.companyId),
       eq(heartbeatRunEvents.runId, binding.runId),
@@ -381,7 +381,8 @@ export async function readNativeBoardResponseWaitSource(
   const finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
     candidates: rows.flatMap(row => {
       const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
-      return candidate && !candidate.bounded ? [candidate] : [];
+      // The stored row's own event id names the native message, not its payload alone.
+      return candidate && !candidate.bounded ? [{ ...candidate, sourceEventId: candidate.sourceEventId === row.sourceEventId ? candidate.sourceEventId : null }] : [];
     }),
   });
   return {
@@ -405,6 +406,8 @@ export async function readNativeBoardResponseWaitSource(
       contractSha256: accepted.contract.canonicalSha256,
     },
     summary: result.summary.trim(),
+    // The native message the saved reply starts with, so the page can tell it from earlier ones.
+    replySourceEventId: finalAgentMessage?.sourceEventId ?? null,
     // The final carries the answer; a question asked only in the summary must not be lost.
     replyText: !finalAgentMessage ? result.summary.trim() : flat(finalAgentMessage.text).includes(flat(result.summary))
       ? finalAgentMessage.text : `${finalAgentMessage.text}\n\n${result.summary.trim()}`,

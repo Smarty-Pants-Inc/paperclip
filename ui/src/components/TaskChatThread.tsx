@@ -500,9 +500,9 @@ function nativeReplyKey(comment: TaskChatThreadProps["comments"][number], knownI
 /**
  * Native final answers of a run that the server's own records prove are not
  * the source of any of its visible saved replies. A reply's source comes only
- * from the recorded presentation source, the stop receipt, a native reply key or a
- * reply receipt, never from text. A visible reply of unknown source proves
- * nothing: no answer is returned.
+ * from the recorded presentation source, the stop receipt, the Board reply
+ * record, a native reply key or a reply receipt, never from text. A visible
+ * reply of unknown source proves nothing: no answer is returned.
  */
 function unsavedNativeFinalIds(
   runId: string,
@@ -514,6 +514,7 @@ function unsavedNativeFinalIds(
 ): string[] {
   const presentationSource = resultJson?.presentationSource as { commentId?: unknown; sourceEventId?: unknown } | undefined;
   const stoppedFinalReceipt = resultJson?.stoppedFinalReceipt as { commentId?: unknown; sourceEventId?: unknown } | undefined;
+  const boardResponseReply = resultJson?.boardResponseReply as { commentId?: unknown; sourceEventId?: unknown } | undefined;
   const continuousReplies = resultJson?.continuousReplies as Record<string, { commentId?: unknown } | null> | undefined;
   const sources = replies.map(comment => {
     const itemIds: string[] = [];
@@ -524,7 +525,9 @@ function unsavedNativeFinalIds(
     const sourceEventId = presentationSource?.commentId === comment.id && typeof presentationSource.sourceEventId === "string"
       ? presentationSource.sourceEventId
       : stoppedFinalReceipt?.commentId === comment.id && typeof stoppedFinalReceipt.sourceEventId === "string"
-      ? stoppedFinalReceipt.sourceEventId : undefined;
+      ? stoppedFinalReceipt.sourceEventId
+      : boardResponseReply?.commentId === comment.id && typeof boardResponseReply.sourceEventId === "string"
+      ? boardResponseReply.sourceEventId : undefined;
     return sourceEventId || itemIds.length > 0 ? { sourceEventId, itemIds } : null;
   });
   if (!sources.every(Boolean)) return [];
