@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, nativeRunResults, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { readProviderFailure } from "@paperclipai/shared";
 import { FAILED_BEFORE_PROVIDER_TURN_KEY, FAILED_BEFORE_PROVIDER_TURN_SCHEMA, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE,
   readFailedBeforeProviderTurnRecord, STARTUP_REFUSED_SESSION_CAUSE, type FailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
@@ -7,6 +7,8 @@ import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
+/** The run's native coordinator row; it records the terminal attempt's own failure. */
+type TerminalAttempt = Pick<typeof nativeRunFinalizations.$inferSelect, "phase" | "failureCode" | "failureDetail">;
 
 export { STARTUP_REFUSED_SESSION_CAUSE };
 
@@ -40,12 +42,25 @@ async function journalShowsRefusedSessionOpen(db: Pick<Db, "select">, run: Run):
     && work.every(command => command.type === "session.open" || (command.type === "run.prepare" && command.status === "completed"));
 }
 
-/** Every proof except the record itself: a failed native run whose provider failure is a startup refusal, with no
- * recorded provider session, no result, no provider-work event, no turn in its checkpoint, and its own journal
- * showing the refused session.open and no other work (journalShowsRefusedSessionOpen). */
-async function startupRefusalEvidence(db: Pick<Db, "select">, run: Run): Promise<boolean> {
+/** The terminal attempt's typed refusal. The coordinator keeps the terminal attempt's providerFailure, or, for a
+ * refusal met while a saved session was reopened, only its recoveryProviderFailure, which counts only when that
+ * attempt recorded no provider work (providerEventsExist false). Without a coordinator record, the run row's. */
+function terminalAttemptRefusal(run: Run, terminal: TerminalAttempt | null | undefined) {
+  const detail = terminal?.phase === "terminal_failure" && terminal.failureCode === run.errorCode
+    ? object(terminal.failureDetail) : null;
+  const direct = readProviderFailure(detail?.providerFailure);
+  if (direct) return direct;
+  if (detail && Object.hasOwn(detail, "recoveryProviderFailure"))
+    return detail.providerEventsExist === false ? readProviderFailure(detail.recoveryProviderFailure) : null;
+  return readProviderFailure(run.resultJson?.providerFailure);
+}
+
+/** Every proof except the record itself: a failed native run whose terminal attempt's provider failure is a startup
+ * refusal, with no recorded provider session, no result, no provider-work event, no turn in its checkpoint, and its
+ * own journal showing the refused session.open and no other work (journalShowsRefusedSessionOpen). */
+async function startupRefusalEvidence(db: Pick<Db, "select">, run: Run, terminal?: TerminalAttempt | null): Promise<boolean> {
   if (run.status !== "failed" || run.runtimeMode !== "native" || !run.nativeIssueId || run.sessionIdAfter !== null) return false;
-  if (readProviderFailure(run.resultJson?.providerFailure)?.phase !== "startup") return false;
+  if (terminalAttemptRefusal(run, terminal)?.phase !== "startup") return false;
   const checkpoint = object(object(run.runnerProfileJson).sessionCheckpoint);
   if (checkpoint.activeTurnId != null || checkpoint.semanticResult != null || checkpoint.terminal != null
     || (Array.isArray(checkpoint.terminalTurns) && checkpoint.terminalTurns.length > 0)) return false;
@@ -64,8 +79,9 @@ async function startupRefusalEvidence(db: Pick<Db, "select">, run: Run): Promise
  * records the same before-provider-turn proof a failed setup records (failed-before-provider-turn.ts), with this
  * technical cause. The run keeps its own failure and remedy. Anything missing or contrary records nothing.
  */
-export async function recordStartupRefusalBeforeProviderTurn(tx: Pick<Db, "select" | "update">, run: Run): Promise<Run> {
-  if (readFailedBeforeProviderTurnRecord(run.runnerProfileJson) !== null || !await startupRefusalEvidence(tx, run)) return run;
+export async function recordStartupRefusalBeforeProviderTurn(tx: Pick<Db, "select" | "update">, run: Run,
+  terminal?: TerminalAttempt | null): Promise<Run> {
+  if (readFailedBeforeProviderTurnRecord(run.runnerProfileJson) !== null || !await startupRefusalEvidence(tx, run, terminal)) return run;
   const record: FailedBeforeProviderTurnRecord = { schema: FAILED_BEFORE_PROVIDER_TURN_SCHEMA,
     cause: NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, technicalCause: STARTUP_REFUSED_SESSION_CAUSE,
     proof: { source: "runner_ledger", noProviderTurn: true, provenAt: new Date().toISOString() } };

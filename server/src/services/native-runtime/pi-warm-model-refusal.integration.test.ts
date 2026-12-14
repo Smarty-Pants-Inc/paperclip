@@ -9,6 +9,10 @@ import { executePaperclipNativeSession } from "./native-session-executor.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { environmentLeases, issueRecoveryActions } from "@paperclipai/db";
+import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { decodeDurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 
 // A Pi chat's next message resumes the chat's saved provider session. The provider
 // refuses the newly chosen model while the session is reopened (set_model), before
@@ -90,5 +94,50 @@ describeEmbeddedPostgres("Pi model refused while a chat's saved session resumes"
     await expect(taskInterruptionPresentation(db, issue)).resolves.toMatchObject({ userAction: "choose_model" });
     await expect(taskInterruptionPresentation(db, issue)).resolves.not.toHaveProperty("canRetryWithModel");
     await expect(requestTaskRetry(retry)).rejects.toMatchObject({ status: 409 });
+  }, 120_000);
+
+  // The refused run's prepared host-synced sandbox workspace and its own Runner ledger for a per-turn resume
+  // (run.prepare, then the refused session.open); then the run's workspace is finalized.
+  async function finalizeOnSandboxWorkspace(db: ReturnType<typeof createDb>, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+    const leaseId = randomUUID(), providerLeaseId = `sandbox-${randomUUID()}`;
+    await db.insert(environmentLeases).values({ id: leaseId, companyId: run.companyId, issueId, heartbeatRunId: run.id,
+      provider: "fake-plugin", providerLeaseId, status: "active", leasePolicy: "ephemeral",
+      metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } });
+    const [withSync] = await db.update(heartbeatRuns).set({ runnerProfileJson: { ...run.runnerProfileJson,
+      nativeWorkspaceSync: { schema: "paperclip.native-workspace-sync/v3", state: "prepared", descriptorSha256: "d".repeat(64),
+        baselineSha256: "b".repeat(64), finalHostSha256: null, workspaceId: randomUUID(), leaseId, providerLeaseId,
+        remoteCwd: "/work", resourceDisposition: "destroy" } } }).where(eq(heartbeatRuns.id, run.id)).returning();
+    const identity = { runId: run.id, runnerInstanceId: "runner-1", environmentLeaseId: "environment-lease-1",
+      normalizedSessionId: "session-1", turnId: `turn-${run.id}`, itemId: `item-${run.id}` };
+    const commands = [["run.prepare", "completed"], ["session.open", "failed"], ["runner.drain", "failed"]]
+      .map(([type, status], index) => ({ schema: "paperclip.prp.command.v1", commandId: `command_prp_${index + 1}`,
+        controllerSeq: index + 1, type, issuedAt: new Date().toISOString(), payload: {}, status, result: null }));
+    const state = { schema: "paperclip.runner.durable.control-plane-state.v2", identity, tickets: {}, leases: {},
+      connectionCount: 1, commandDeliveryCounts: {}, duplicateCommandResults: 0, freshBootstraps: 0, malformedFrames: 0,
+      lastLeaseId: null, lastLeaseExpiresAt: null, checkpointEventPolicy: "control-v1" };
+    const records = new Map<string, string>([
+      ["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", runnerVersion: "0.1.0",
+        runnerDigest: `sha256:${"a".repeat(64)}`, state })],
+      ["cursor", JSON.stringify({ ackedSourceSeq: 0, replayDeliveries: 0, commandCount: commands.length, eventCount: 0 })],
+      ...commands.map(command => [`command:${command.controllerSeq}`, JSON.stringify(command)] as [string, string]),
+    ]);
+    if (!await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId, runId: run.id }).catch(() => null))
+      await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId: run.companyId, issueId, runId: run.id },
+        decodeDurablePrpCheckpoint(records)));
+    const retained = await preserveNativeFailedWorkspace(db, withSync!);
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    const holds = (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
+      .filter(action => action.evidence.runId === run.id && action.cause === "native_continuation_requires_reconciliation");
+    return { retained, after: after!, holds };
+  }
+
+  it("control: a model refusal on resume after a provider turn of this run keeps its sandbox workspace held", async () => {
+    const { db, run, issue } = await refuseWarmResume("PI-WARM-FILES", { providerTurnInThisRun: true });
+    const { retained, after, holds } = await finalizeOnSandboxWorkspace(db, run, issue.id);
+    expect(retained).toBeTruthy();
+    expect(after.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed" });
+    expect(after.runnerProfileJson).not.toHaveProperty("failedBeforeProviderTurn");
+    expect(after.runnerProfileJson?.nativeWorkspaceSync).toMatchObject({ state: "prepared" });
+    expect(holds).toHaveLength(1);
   }, 120_000);
 });

@@ -151,7 +151,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     // follow-up whose turn the controller refused unsent first records that proof,
     // and so does a run whose provider refused to open its session (#23884).
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure")
-      run = await recordStartupRefusalBeforeProviderTurn(tx, run);
+      run = await recordStartupRefusalBeforeProviderTurn(tx, run, coordinator);
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
       && run.runnerProfileJson?.nativeWorkspaceSync == null) run = await recordRefusedTurnBeforeProviderTurn(tx, run);
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
