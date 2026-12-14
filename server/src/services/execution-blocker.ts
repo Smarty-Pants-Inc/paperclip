@@ -6,7 +6,7 @@ import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-
 import { and, desc, eq, gt, inArray, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
 import { z } from "zod";
-import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
 import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
 import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
@@ -150,11 +150,39 @@ export async function pendingRunCleanupRunIds(
         OR EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
           WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
             AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
-              OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure')))
+              OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure'))
+            ${options?.ignoreHeldReusableLease ? sql`AND NOT ${recordedFinalizationErrorOnlyCondition()}` : sql``})
       )`,
     ));
   for (const row of rows) pending.add(row.id);
   return pending;
+}
+
+/**
+ * A finished run's finalization that only waits for a new action path: its
+ * status decision is applied and records the finalization error the row
+ * carries, its workspace finalize succeeded, and no finalizer holds it. The
+ * continuation of that run is the action path it waits for, so holding the
+ * continuation on this row strands both (each waits for the other).
+ */
+function recordedFinalizationErrorOnlyCondition(): SQL {
+  return sql`(${nativeRunFinalizations.phase} = 'retryable_failure'
+    AND ${nativeRunFinalizations.leaseOwner} IS NULL
+    AND ${nativeRunFinalizations.failureCode} IS NOT NULL
+    AND ${nativeRunFinalizations.failureCode} <> 'workspace_finalization_failed'
+    AND EXISTS (SELECT 1 FROM ${statusDecisions}
+      WHERE ${statusDecisions.id} = ${nativeRunFinalizations.decisionId}
+        AND ${statusDecisions.companyId} = ${nativeRunFinalizations.companyId}
+        AND ${statusDecisions.issueId} = ${nativeRunFinalizations.issueId}
+        AND ${statusDecisions.runId} = ${nativeRunFinalizations.runId}
+        AND ${statusDecisions.applicationState} = 'applied'
+        AND ${statusDecisions.decisionJson}->'effects' @> jsonb_build_array(jsonb_build_object(
+          'kind', 'record_finalization_error', 'cause', ${nativeRunFinalizations.failureCode}::text)))
+    AND EXISTS (SELECT 1 FROM ${workspaceOperations}
+      WHERE ${workspaceOperations.companyId} = ${nativeRunFinalizations.companyId}
+        AND ${workspaceOperations.issueId} = ${nativeRunFinalizations.issueId}
+        AND ${workspaceOperations.heartbeatRunId} = ${nativeRunFinalizations.runId}
+        AND ${workspaceOperations.phase} = 'workspace_finalize' AND ${workspaceOperations.status} = 'succeeded'))`;
 }
 
 /**
@@ -166,8 +194,9 @@ export async function pendingRunCleanupRunIds(
  * still holds: the next run never takes over another run's active lease, and
  * the run's own settlement releases it. Every other hold stays: the
  * manual-admission hold, the finalization owner, an owned or open finalization
- * row, and any lease in `pending_cleanup`, with a pending or failed cleanup, or
- * with a cleanup in flight.
+ * row (except one that only records a finalization error and waits for this
+ * continuation, see recordedFinalizationErrorOnlyCondition), and any lease in
+ * `pending_cleanup`, with a pending or failed cleanup, or with a cleanup in flight.
  */
 export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string, options?: {
   ignoreHeldReusableLease?: boolean;
