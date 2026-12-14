@@ -37,6 +37,11 @@ import { ensureShared, expect, test, until } from "./harness";
 // the delivery seal, and handed to W's process, which echoes it. With the delivery seal in
 // place the same crawl runs on real return rows.
 //
+// Short echo (`sealed_short`): as the return path, and W then echoes the finding's short key and
+// path alone, outside the block. They are below the redactor's floor, so they stay readable. That is
+// W's own output under the writer task's rules: the case reports exactly what a viewer of only the
+// writer task reads (values, surfaces, the text around each), and does not fail on it.
+//
 // Detector control (`wake text`): the text rides a generic board wake. Today readers of the
 // task see that text; this is existing behaviour outside the return path. The crawl must find it.
 
@@ -44,10 +49,11 @@ const tok = (n: number) => randomBytes(n).toString("base64url").replace(/[-_]/g,
 type Canaries = Record<"bodyStart" | "bodyMid" | "bodyEnd" | "key" | "path", string>;
 const SHORT = new Set(["key", "path"]);
 const OUTPUT_KEYS = new Set(["stdoutExcerpt", "stderrExcerpt", "resultJson"]);
+const OUTPUT_COLUMNS = new Set(["heartbeat_runs.stdout_excerpt", "heartbeat_runs.stderr_excerpt", "heartbeat_runs.result_json"]);
 const REDACTED = "***REDACTED***";
 
 function canaries(): Canaries {
-  return { bodyStart: "CNRYs" + tok(9), bodyMid: "CNRYm" + tok(9), bodyEnd: "CNRYe" + tok(9), key: "k" + tok(4), path: "q" + tok(3) + ".ts" };
+  return { bodyStart: "CNRYs" + tok(9), bodyMid: "CNRYm" + tok(9), bodyEnd: "CNRYe" + tok(9), key: "k" + tok(3), path: "q" + tok(2) + ".ts" }; // 5 and 7 characters
 }
 function canariesIn(c: Canaries, value: unknown): string[] {
   const s = typeof value === "string" ? value : JSON.stringify(value ?? null);
@@ -84,13 +90,15 @@ console.log('[viewer-writer] my wake context:',JSON.stringify({wakeReason:info.c
 if(sealDir){const fs=await import('node:fs');const own=sealDir+'/sealed-'+run+'.txt';const end=Date.now()+60000;
   while(!fs.existsSync(own)&&!fs.existsSync(sealDir+'/seal-issued')){if(Date.now()>end) throw Error('no seal');await new Promise(r=>setTimeout(r,100));}
   if(fs.existsSync(own)) console.log('[viewer-writer] the finding I was given:',fs.readFileSync(own,'utf8'));
+  const short=sealDir+'/short-'+run+'.json';
+  if(fs.existsSync(short)){const x=JSON.parse(fs.readFileSync(short,'utf8'));console.log('[viewer-writer] fixing',x.path,'for',x.key);}
   else console.log('[viewer-writer] later run; no sealed block');}
 `;
 
 type Viewer = { name: string; token: string | null; kind: "agent_key" | "board_key" | "local_board" };
 type Leak = { viewer: string; surface: string; status: unknown; canaries: string[]; inRows: string[]; inOutput: string[] };
 
-async function crawlCase(mode: "sealed" | "wake_text") {
+async function crawlCase(mode: "sealed" | "sealed_short" | "wake_text") {
   const s: any = await ensureShared();
   const sql = s.sql;
   const origin: string = s.origin;
@@ -117,7 +125,7 @@ async function crawlCase(mode: "sealed" | "wake_text") {
   const companyId: string = company.id;
   const addAgent = async (name: string, script?: string) => (await sql`insert into agents (company_id,name,adapter_type,adapter_config,runtime_config)
     values (${companyId},${name},'process',${sql.json({ command: process.execPath, args: ["--input-type=module", "-e", script ?? "console.log('idle')"],
-      ...(mode === "sealed" && script ? { env: { VIEWER_SEAL_DIR: sealDir } } : {}) })},
+      ...(mode !== "wake_text" && script ? { env: { VIEWER_SEAL_DIR: sealDir } } : {}) })},
     ${sql.json({ heartbeat: { enabled: false, wakeOnDemand: true } })}) returning id`)[0].id as string;
   const writer = await addAgent("Writer W", writerScript);
   const reviewer = await addAgent("Reviewer R");
@@ -174,13 +182,14 @@ async function crawlCase(mode: "sealed" | "wake_text") {
   const runId: string = wake.id;
   let registryPresent: boolean | null = null;
   expect(runId, "the wake queued a run").toBeTruthy();
-  if (mode === "sealed") {
+  if (mode !== "wake_text") {
     // The server's own module instance: the same file the redactor sites import. On a build
     // without the registry the block is handed over unregistered, and the crawl shows the leak.
     const registry = path.join(s.serverDir, "src/services/run-protected-text.ts");
     registryPresent = existsSync(registry);
     if (registryPresent) (await import(pathToFileURL(registry).href)).registerRunProtectedText(runId, [BLOCK, BODY]);
     writeFileSync(`${sealDir}/sealed-${runId}.txt`, BLOCK);
+    if (mode === "sealed_short") writeFileSync(`${sealDir}/short-${runId}.json`, JSON.stringify({ key: C.key, path: C.path }));
     writeFileSync(`${sealDir}/seal-issued`, runId);
   }
   await until("W's run finished", async () => {
@@ -211,7 +220,14 @@ async function crawlCase(mode: "sealed" | "wake_text") {
   ];
   const leaks: Leak[] = [];
   const detector: Leak[] = [];
-  const echoedShort: { viewer: string; surface: string; canaries: string[] }[] = [];
+  const echoedShort: { viewer: string; surface: string; canaries: string[]; values: Record<string, string>; context: string[] }[] = [];
+  // The text a viewer reads around each occurrence (JSON escapes kept as served).
+  const around = (text: string, value: string) => {
+    const out: string[] = [];
+    for (let at = text.indexOf(value); at !== -1 && out.length < 3; at = text.indexOf(value, at + value.length))
+      out.push(text.slice(Math.max(0, at - 60), at + value.length + 30));
+    return out;
+  };
   const crawl: unknown[] = [];
   const sawRun: Record<string, boolean> = {};
   const liveSawRun: Record<string, boolean> = {};
@@ -219,7 +235,9 @@ async function crawlCase(mode: "sealed" | "wake_text") {
     const c = classify(C, surface, text);
     crawl.push({ viewer: v.name, surface, status, bytes: text.length, ...c });
     if (c.failing.length) (v.token ? leaks : detector).push({ viewer: v.name, surface, status, canaries: c.failing, inRows: c.inRows, inOutput: c.inOutput });
-    if (c.echoedShort.length && v.token) echoedShort.push({ viewer: v.name, surface, canaries: c.echoedShort });
+    if (c.echoedShort.length && v.token) echoedShort.push({ viewer: v.name, surface, canaries: c.echoedShort,
+      values: Object.fromEntries(c.echoedShort.map((n) => [n, C[n as keyof Canaries]])),
+      context: c.echoedShort.flatMap((n) => around(text, C[n as keyof Canaries])) });
   };
   for (const v of viewers) {
     for (const surface of surfaces) {
@@ -243,22 +261,28 @@ async function crawlCase(mode: "sealed" | "wake_text") {
   const columns = await sql`select table_name, column_name from information_schema.columns
     where table_schema='public' and data_type in ('text','character varying','jsonb','json','ARRAY')`;
   const holders: { table: string; column: string; canaries: string[] }[] = [];
+  // W's own stored output: a short key or path here is reported, like the same echo on a route.
+  const reportedHolders: { table: string; column: string; canaries: string[] }[] = [];
   const names = Object.keys(C) as (keyof Canaries)[];
   for (const { table_name: table, column_name: column } of columns) {
     const [row] = await sql.unsafe(`select ${names.map((n, i) => `count(*) filter (where "${column}"::text like $${i + 1}) as "${n}"`).join(",")} from "${table}"`,
       names.map((n) => `%${C[n]}%`));
     const found = names.filter((n) => Number(row[n]) > 0);
-    if (found.length) holders.push({ table, column, canaries: found });
+    if (!found.length) continue;
+    const output = OUTPUT_COLUMNS.has(`${table}.${column}`);
+    const failing = found.filter((n) => !output || !SHORT.has(n));
+    if (failing.length) holders.push({ table, column, canaries: failing });
+    else reportedHolders.push({ table, column, canaries: found });
   }
 
   const writerLog = await http(`/heartbeat-runs/${runId}/log`);
-  const report = { mode, runId, registryPresent, refusals, sawRun, liveSawRun, leaks, detector, echoedShort, holders,
+  const report = { mode, runId, registryPresent, refusals, sawRun, liveSawRun, leaks, detector, echoedShort, holders, reportedHolders,
     writerEchoed: writerLog.text.includes("the finding I was given"), masked: writerLog.text.includes(REDACTED) };
   writeFileSync(path.join(s.home, `viewer-privacy-${mode}-${runId}.json`), JSON.stringify({ ...report, crawl }, null, 1));
   return report;
 }
 
-test.describe.configure({ mode: "serial" });
+// Each case seeds its own company, so the cases are independent: a failing case does not skip the others.
 
 test("negative viewer: a return's text reaches no writer-task-only viewer, on any surface", async () => {
   const r = await crawlCase("sealed");
@@ -275,6 +299,24 @@ test("negative viewer: a return's text reaches no writer-task-only viewer, on an
   expect(r.holders, "no column holds a canary").toEqual([]);
   expect(r.masked, "W's stored log shows the masked block").toBe(true);
   test.info().annotations.push({ type: "echoed-short", description: JSON.stringify(r.echoedShort) });
+});
+
+test("short echo: a key or path that W echoes alone is reported, not failed", async () => {
+  const r = await crawlCase("sealed_short");
+  expect(r.sawRun, "every viewer saw W's run").toEqual({ V_a: true, V_h: true, board_admin_control: true });
+  expect(r.writerEchoed && r.masked, "W echoed the block and it was masked").toBe(true);
+  for (const [viewer, refusal] of Object.entries(r.refusals)) expect([403, 404], `${viewer} is refused T_r`).toContain(refusal.status);
+  // Nothing fails: no body form anywhere, and no canary in writer-side rows or columns.
+  expect(r.leaks, "no failing canary on any surface").toEqual([]);
+  expect(r.holders, "no failing canary in any column").toEqual([]);
+  // The short echo is visible, and reported for each viewer that reads W's output.
+  for (const viewer of ["V_a", "V_h"]) {
+    const seen = new Set(r.echoedShort.filter((e) => e.viewer === viewer).flatMap((e) => e.canaries));
+    expect([...seen].sort(), `${viewer} reads the short key and path W echoed`).toEqual(["key", "path"]);
+  }
+  expect(r.reportedHolders.map((h) => `${h.table}.${h.column}`), "W's stored output holds the short echo")
+    .toEqual(expect.arrayContaining(["heartbeat_runs.stdout_excerpt"]));
+  test.info().annotations.push({ type: "echoed-short", description: JSON.stringify(r.echoedShort.map(({ viewer, surface, values }) => ({ viewer, surface, values }))) });
 });
 
 test("detector control: text placed in a generic wake is found by the same crawl", async () => {
