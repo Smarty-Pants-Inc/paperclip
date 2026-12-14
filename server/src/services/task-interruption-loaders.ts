@@ -6,6 +6,7 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issues,
+  issueThreadInteractions,
   nativeRunFinalizations,
   statusDecisions,
   type Db,
@@ -201,6 +202,44 @@ export async function loadLatestInterruptionRuns(
       piChatModelRetrySource: sql<boolean>`coalesce(${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
         and ${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}' = 'pi_rpc'
         and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${reqIssue.conversationSessionGeneration}::text, false)`,
+      // A person-accepted confirmation card whose follow-up run (or Retry) was stopped
+      // before any later run succeeded to apply it. Only evaluated on cancelled runs.
+      strandedAcceptedConfirmation: sql<boolean>`case when ${heartbeatRuns.status} = 'cancelled'
+        and ${requestedUuid} is not null
+        and ${reqIssue.status} not in ('done', 'cancelled')
+        then exists (
+          select 1 from ${issueThreadInteractions} accepted_card
+          where accepted_card.company_id = ${heartbeatRuns.companyId}
+            and accepted_card.issue_id = ${requestedUuid}
+            and accepted_card.kind in ('request_confirmation', 'request_checkbox_confirmation')
+            and accepted_card.status = 'accepted'
+            and accepted_card.resolved_by_user_id is not null
+            and accepted_card.resolved_by_agent_id is null
+            and accepted_card.resolved_at is not null
+            and accepted_card.continuation_policy in ('wake_assignee', 'wake_assignee_on_accept')
+            and (
+              ${heartbeatRuns.contextSnapshot}->>'interactionId' = accepted_card.id::text
+              or ${heartbeatRuns.createdAt} >= accepted_card.resolved_at
+            )
+            and not exists (
+              select 1 from ${heartbeatRuns} applied_run
+              where applied_run.company_id = ${heartbeatRuns.companyId}
+                and applied_run.status = 'succeeded'
+                and applied_run.id is distinct from accepted_card.source_run_id
+                and applied_run.finished_at is not null
+                and applied_run.finished_at >= accepted_card.resolved_at
+                and (
+                  applied_run.created_at >= accepted_card.resolved_at
+                  or applied_run.context_snapshot->>'interactionId' = accepted_card.id::text
+                )
+                and (
+                  applied_run.native_issue_id = ${requestedUuid}
+                  or (applied_run.native_issue_id is null and applied_run.issue_id = ${requestedUuid})
+                  or (applied_run.native_issue_id is null and applied_run.issue_id is null
+                    and applied_run.context_snapshot->>'issueId' = ${requestedIssueId})
+                )
+            )
+        ) else false end`,
       // The terminal attempt's own typed refusal (pi-chat-model-retry.ts); the run row keeps the first attempt's.
       piChatTerminalAttempt: sql<PiChatTerminalAttempt | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
         and ${nrf.runId} is not null then jsonb_build_object('phase', ${nrf.phase}, 'failureCode', ${nrf.failureCode},

@@ -29,7 +29,7 @@ import { hasNativeLocalProcessStop, hasHistoricalSuspendedNativeSession, nativeG
 import { completeTerminatedLocalNativeSessionCleanup, completeTerminatedRemoteNativeSessionCleanup, nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, remoteLeaseCleanupScope } from "./remote-execution-termination.js";
 import { z } from "zod";
-import { and, desc, eq, gt, inArray, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
 import {
   agents, agentWakeupRequests, approvals, issueApprovals, issueThreadInteractions,
   environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions,
@@ -540,14 +540,47 @@ export async function admitExplicitNativeContinuation(input: {
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
         !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
-    const cancelledConversationTurn = run.runtimeMode === "native" && run.status === "cancelled"
-      && task.conversationAgentId === agentId && task.conversationUserId === actorId
-      && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id
-        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt))
+    const committedCancelledNativeRun = run.runtimeMode === "native" && run.status === "cancelled"
       && coordinator?.phase === "committed" && Boolean(coordinator.resultId)
       && !coordinator.leaseOwner && !coordinator.failureDetail?.successorRunId
       && (!coordinator.leaseExpiresAt || coordinator.leaseExpiresAt <= new Date())
       && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt <= new Date());
+    const cancelledConversationTurn = committedCancelledNativeRun
+      && task.conversationAgentId === agentId && task.conversationUserId === actorId
+      && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id
+        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
+    const cancelledAcceptedConfirmationRetry = committedCancelledNativeRun && taskRetry?.sourceRunId === run.id
+      && Boolean((await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
+        inArray(issueThreadInteractions.kind, ["request_confirmation", "request_checkbox_confirmation"]),
+        eq(issueThreadInteractions.status, "accepted"),
+        sql`${issueThreadInteractions.resolvedByUserId} is not null`,
+        isNull(issueThreadInteractions.resolvedByAgentId),
+        sql`${issueThreadInteractions.resolvedAt} is not null`,
+        inArray(issueThreadInteractions.continuationPolicy, ["wake_assignee", "wake_assignee_on_accept"]),
+        or(
+          sql`${issueThreadInteractions.id}::text = ${typeof run.contextSnapshot?.interactionId === "string" ? run.contextSnapshot.interactionId : ""}`,
+          lte(issueThreadInteractions.resolvedAt, run.createdAt),
+        ),
+        sql`not exists (
+          select 1 from ${heartbeatRuns} applied_run
+          where applied_run.company_id = ${companyId}
+            and applied_run.status = 'succeeded'
+            and applied_run.id is distinct from ${issueThreadInteractions.sourceRunId}
+            and applied_run.finished_at is not null
+            and applied_run.finished_at >= ${issueThreadInteractions.resolvedAt}
+            and (
+              applied_run.created_at >= ${issueThreadInteractions.resolvedAt}
+              or applied_run.context_snapshot->>'interactionId' = ${issueThreadInteractions.id}::text
+            )
+            and (
+              applied_run.native_issue_id = ${issueId}
+              or (applied_run.native_issue_id is null and applied_run.issue_id = ${issueId})
+              or (applied_run.native_issue_id is null and applied_run.issue_id is null
+                and applied_run.context_snapshot->>'issueId' = ${issueId})
+            )
+        )`,
+      )).limit(1)).length);
     if (retry && run.status === "cancelled" && !canContinueCancelledRun(run) && !cancelledStartup && !cancelledConversationTurn)
       return blocked("cancelled_by_operator", "Inspect the stopped run and send a new message to continue.");
     if (cancelledStartup) cancelledStartupIds.add(run.id);
@@ -557,7 +590,7 @@ export async function admitExplicitNativeContinuation(input: {
     // Only a new user turn may pass this gate; the process/lease stop proofs
     // below remain mandatory and no previous action is automatically replayed.
     const [committedTerminal] = coordinator?.phase === "committed" && coordinator.resultId
-      && (run.status === "failed" || cancelledConversationTurn)
+      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry)
       ? await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
           eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId),
           eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId),
