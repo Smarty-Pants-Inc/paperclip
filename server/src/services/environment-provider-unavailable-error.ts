@@ -74,6 +74,11 @@ export function readTransientEnvironmentProviderFailure(error: unknown): Transie
       return { ...(httpStatus !== undefined ? { httpStatus } : {}), ...(errorCode !== undefined ? { errorCode } : {}),
         ...(unavailableUntil ? { unavailableUntil } : {}) };
     }
+    // A provider that named when it starts sandboxes again, with no status
+    // (for example a start it held back without sending), is unavailable
+    // until then.
+    const namedUntil = statusValue === undefined ? boundedProviderUnavailableUntil(envelope?.unavailableUntil) : null;
+    if (namedUntil) return { unavailableUntil: namedUntil };
     // A definite non-transient status is authoritative for this layer.
     if (typeof statusValue === "number" && statusValue >= 400) return null;
   }
@@ -212,7 +217,9 @@ export class EnvironmentProviderUnavailableError extends Error {
       : input.evidence.errorCode ?? (input.evidence.reason ? REASON_LABELS[input.evidence.reason] : undefined);
     super(status
       ? `Environment provider for "${input.environmentName}" was temporarily unavailable (${status}).`
-      : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`, { cause: input.cause });
+      : input.evidence.unavailableUntil
+        ? `Environment provider for "${input.environmentName}" starts no sandbox before ${input.evidence.unavailableUntil}.`
+        : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`, { cause: input.cause });
     this.name = "EnvironmentProviderUnavailableError";
     this.#input = input;
     this.httpStatus = input.evidence.httpStatus ?? null;

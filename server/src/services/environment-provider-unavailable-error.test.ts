@@ -295,6 +295,19 @@ describe("a provider that names when it starts sandboxes again", () => {
     expect(readTransientEnvironmentProviderFailure(create)).toEqual({ httpStatus: 429, unavailableUntil: ahead });
   });
 
+  it("treats a refused create that names a time but no status as unavailable until then", () => {
+    const ahead = new Date(Date.now() + 20 * 60_000).toISOString();
+    const held = (fields: Record<string, unknown>) => new JsonRpcCallError({ code: -32000, message: "create refused",
+      data: environmentAcquireErrorData(Object.assign(new Error("private"), fields)) });
+    expect(readTransientEnvironmentProviderFailure(held({ code: "start_held", unavailableUntil: ahead }))).toEqual({ unavailableUntil: ahead });
+    // A definite refusal keeps its classification, and a time that has passed is no evidence.
+    expect(readTransientEnvironmentProviderFailure(held({ status: 403, unavailableUntil: ahead }))).toBeNull();
+    expect(readTransientEnvironmentProviderFailure(held({ unavailableUntil: new Date(Date.now() - 1000).toISOString() }))).toBeNull();
+    expect(new EnvironmentProviderUnavailableError({ environmentId: "env-1", environmentName: "Boat", driver: "sandbox",
+      evidence: { unavailableUntil: ahead }, cause: new Error("x") }).message)
+      .toBe(`Environment provider for "Boat" starts no sandbox before ${ahead}.`);
+  });
+
   it("tells the person when the task continues, and never names the 30-minute Retry", () => {
     const error = new EnvironmentProviderUnavailableError({ environmentId: "env-1", environmentName: "Boat", driver: "sandbox",
       evidence: { httpStatus: 429, unavailableUntil: until }, cause: new Error("x") });

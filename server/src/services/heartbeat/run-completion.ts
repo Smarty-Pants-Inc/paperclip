@@ -2058,12 +2058,19 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const workspaceStorageRetryCode = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null
       ? findRetryableWorkspaceStorageSetupCode(outerErr) : null;
+    // The durable record that a native run started no provider work, read once
+    // for the classification below and for the stored result.
+    const nativePreDispatchRecord = !providerDispatchStarted && !signal.aborted
+      ? await nativePreDispatchFailureResult(runId, nativeDispatchMayHaveStarted) : null;
     // The environment provider refused lease acquisition with a transient
-    // status (HTTP 5xx/429/timeout) before dispatch. Each retry is a new,
-    // separately owned creation attempt; an unconfirmed provisional allocation
-    // stays with its creation record and the cleanup reconciler.
-    const thrownEnvironmentProviderUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
-      && run.nativeSessionId === null && run.runnerInstanceId === null ? findEnvironmentProviderUnavailableError(outerErr) : null;
+    // status (HTTP 5xx/429/timeout) or named when it starts sandboxes again,
+    // before dispatch. Each retry is a new, separately owned creation attempt;
+    // an unconfirmed provisional allocation stays with its creation record and
+    // the cleanup reconciler. A native run qualifies only with the record that
+    // no provider work could have started.
+    const thrownEnvironmentProviderUnavailable = !providerDispatchStarted && (run.runtimeMode === "legacy"
+      && run.nativeSessionId === null && run.runnerInstanceId === null || nativePreDispatchRecord !== null)
+      ? findEnvironmentProviderUnavailableError(outerErr) : null;
     // A provider that names a new time at every attempt is waited for up to a
     // total bound. Past it the time is not honoured: the run records an
     // ordinary temporary refusal (no time, the ordinary message), and the
@@ -2195,8 +2202,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(!providerDispatchStarted
         ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
         : {}),
-      ...(!providerDispatchStarted && !signal.aborted
-        ? await nativePreDispatchFailureResult(runId, nativeDispatchMayHaveStarted) : null),
+      ...nativePreDispatchRecord,
     };
     const setupFailureWrite = await setRunStatusIfRunning(runId, "failed", {
       error: message,
@@ -2243,6 +2249,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
     const failedRun = await getRun(runId).catch(() => null);
     let updateWaitScheduled = false;
+    // A transient provider refusal whose retry or provider wait is scheduled.
+    let providerWaitScheduled = false;
     if (setupFailureWrite.updated && failedRun) {
       // Emit a run-log event so the failure is visible in the run timeline,
       // consistent with what the inner catch block does for adapter failures.
@@ -2326,7 +2334,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
                 ? scheduleBoundedRetryForRun(livenessRun, failedAgent, STORAGE_UNAVAILABLE_RETRY)
                 : livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
                   ? scheduleBoundedRetryForRun(livenessRun, failedAgent, WORKSPACE_RUNTIME_UPDATING_RETRY)
-                  : scheduleBoundedRetryForRun(livenessRun, failedAgent)
+                  : livenessRun.runtimeMode === "native" && livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+                    // Close the unclaimed native coordinator first: it would hold the successor.
+                    ? settleUnclaimedNativeCoordinator(livenessRun).then(() => scheduleBoundedRetryForRun(livenessRun, failedAgent))
+                    : scheduleBoundedRetryForRun(livenessRun, failedAgent)
             : scheduleNativePreDispatchRetry(livenessRun, failedAgent).then(nativeRetry => nativeRetry
               ?? scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent))
           ).catch((retryError) => {
@@ -2343,7 +2354,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           storageWait = retry;
           storageWaitScheduled = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
             && (retry?.outcome === "scheduled" || retry?.outcome === "retry_exhausted");
-          nativePreDispatchRetryScheduled = retry?.outcome === "scheduled" && isNativePreDispatchTransientFailure(livenessRun);
+          providerWaitScheduled = setupRetryScheduled && livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
+          nativePreDispatchRetryScheduled = retry?.outcome === "scheduled" && (isNativePreDispatchTransientFailure(livenessRun)
+            || livenessRun.runtimeMode === "native" && providerWaitScheduled);
         }
       }
       await settleStorageWaitMessage(livenessRun, storageWait, outerErr);
@@ -2393,7 +2406,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || updateWaitScheduled,
+        // A provider refusal with a scheduled retry or wait is not the agent's
+        // fault either: it continues automatically.
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || updateWaitScheduled || providerWaitScheduled,
       }).catch(() => undefined);
     }
   }

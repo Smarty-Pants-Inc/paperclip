@@ -34,7 +34,7 @@ import { EnvironmentRunError, environmentRunOrchestrator } from "../environment-
 import { ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
 import { ReviewedChatBindingDeniedError, ReviewedChatBindingNotReadyError } from "../reviewed-chat-binding-diagnostics.js";
-import { environmentTaskErrorCodeData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginEnvironmentTaskError, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
+import { environmentAcquireErrorData, environmentTaskErrorCodeData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginEnvironmentTaskError, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
 import { RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { STORAGE_CREDENTIALS_REJECTED_HELD_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_HELD_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY } from "../../storage/storage-unavailable.js";
 import { withS3FailureDiagnostics } from "../../storage/s3-failure.js";
@@ -1983,6 +1983,51 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect((await read(f.run.id)).resultJson).toMatchObject({ nativePreDispatchFailure: { version: 1, providerWorkStarted: false } });
       expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledOnce();
     });
+
+    // A sandbox provider worker refused the lease with a rate limit: the provider's
+    // 429, or a start the worker held back without sending until the provider's
+    // window ends (no HTTP status). The refusal crosses the worker boundary as
+    // the SDK's acquisition envelope and reaches setup through the orchestrator.
+    it.each([
+      ["a provider 429", { status: 429, code: "rate_limited" }, "rate_limit"],
+      ["a start held until the provider's window ends", { code: "start_held", sent: 0 }, "overloaded"],
+    ] as const)("waits out %s on lease acquisition: a scheduled retry after unavailableUntil, and the agent stays idle", async (_label, fields, category) => {
+      const f = await nativeFixture();
+      const heartbeat = heartbeatService(db);
+      f.deps.scheduleBoundedRetryForRun.mockImplementation((run, _agent, opts) => heartbeat.scheduleBoundedRetry(run.id, opts) as never);
+      f.deps.finalizeAgentStatus.mockImplementation(createHeartbeatAgentStatus(db).finalizeAgentStatus);
+      await db.update(agents).set({ status: "running" }).where(eq(agents.id, f.agent.id));
+      // Runtime selection created the native coordinator; no executor claimed it.
+      const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Rate-limited native run" }).returning();
+      await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, responsibleUserId: "local-board" }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(nativeRunFinalizations).values({ runId: f.run.id, companyId: f.run.companyId, issueId: issue.id, phase: "observed" });
+      const unavailableUntil = new Date(Date.now() + 41_000).toISOString();
+      const thrown = Object.assign(new Error("start refused"), fields, { unavailableUntil });
+      const refusal = new JsonRpcCallError({ code: -32000, message: thrown.message, data: environmentAcquireErrorData(thrown) });
+      const error = await acquireThroughOrchestrator(refusal);
+
+      await f.completion.failRunSetup({ ...f.setup(error), nativeDispatchMayHaveStarted: false });
+
+      // One view of the outcome first, so a failure shows every part of it.
+      const failed = await read(f.run.id);
+      const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.run.id));
+      const [agent] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+      expect({ errorCode: failed.errorCode, retries: retries.map(retry => [retry.status, retry.scheduledRetryReason]),
+        agent: [agent!.status, agent!.errorReason] }).toEqual({ errorCode: "environment_provider_unavailable",
+        retries: [["scheduled_retry", "environment_provider_wait"]], agent: ["idle", null] });
+      expect(failed).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
+          environmentProvider: { unavailableUntil },
+          providerFailure: { phase: "startup", category, retryAt: unavailableUntil, retryability: "transient" } } });
+      expect(retries).toHaveLength(1);
+      expect(retries[0]).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "environment_provider_wait" });
+      expect(retries[0]!.scheduledRetryAt!.getTime()).toBeGreaterThanOrEqual(Date.parse(unavailableUntil));
+      // The coordinator no provider work ran under is closed, so it cannot hold the retry.
+      expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id)))[0])
+        .toMatchObject({ phase: "terminal_failure", failureCode: "native_pre_dispatch_failure" });
+      expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0]).toMatchObject({ status: "idle", errorReason: null });
+    }, 30_000);
 
     it("records the proof but does not re-queue a failure that is not a transient database fault", async () => {
       const f = await nativeFixture();
