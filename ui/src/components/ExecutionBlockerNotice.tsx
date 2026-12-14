@@ -398,17 +398,23 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const failureText = retryInstructionText(hourlyBackoff && retryTime && !takingLonger
       && blocker?.nextAction === failure && failure.endsWith(personRetrySuffix)
       ? failure.slice(0, -personRetrySuffix.length) : failure, retryEnabled);
-    // The specific server instruction owns Retry; retain all other base facts.
+    // A queued message already supplies the input requested by the older workspace receipt.
+    const savedWait = recovering && decisive && !stoppedRecovery && !presentation.userAction
+      && queuedMessageWait?.reason === "execution_recovery" ? queuedMessageWait.message.trim() : "";
     const failureCopy = recovering || hasRetryInstruction(specificReason)
-      ? statusSentences(failureText).filter(sentence => sentence !== "Press Retry to continue.").join(" ") : failureText;
-    const reasonCopy = unshownStatusText(retryInstructionText([...new Set(statusSentences(specificReason))].join(" "), retryEnabled), failureCopy);
+      ? statusSentences(failureText).filter(sentence => sentence !== "Press Retry to continue."
+        && !(savedWait && sentence === "Send a message to continue.")).join(" ") : failureText;
+    // A separate named hold keeps this line; the queue still shows its own wait.
+    const reasons = [...new Set(statusSentences(specificReason || savedWait))].join(" ");
+    const reasonCopy = unshownStatusText(retryInstructionText(reasons, retryEnabled), failureCopy);
     // Preserve server facts and /new wording. If the newly revealed reason
     // offers a different route, explicitly name it as an alternative.
     const addedReason = hasOtherContinuation(failureCopy) && hasRetryInstruction(reasonCopy)
       ? `Alternatively, ${reasonCopy}` : reasonCopy;
     const shownCopy = recovering && !decisive ? calmText : failureCopy;
-    const countdown = recovering && decisive && (retryTime || !isWaitingCopy(specificReason)) ? calmText : "";
-    const alternative = /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""
+    const countdown = recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason))) ? calmText : "";
+    const alternative = (savedWait && hasRetryInstruction(addedReason))
+      || /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""
       : retryEnabled && (recovering || hasOtherContinuation(failureCopy)) ? retryAlternative
         : recovering && decisive && (hasOtherContinuation(failureCopy) || hasRetryInstruction(`${failureCopy} ${addedReason}`))
           ? "Or wait for recovery to finish." : "";
