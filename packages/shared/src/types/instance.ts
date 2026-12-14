@@ -92,8 +92,6 @@ export interface InstanceExperimentalSettings {
   /** Show and allow the AWS connector (minted per-connection AWS credentials). */
   enableAwsConnector: boolean;
   enableCases: boolean;
-  /** Return published GitHub review failures to the PR's registered writer; per-repository opt-in also required. */
-  enableGitHubReviewReturn: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;

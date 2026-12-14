@@ -17,8 +17,7 @@ export interface GitHubReviewPolicy {
   issueOpenedInstructions?: string;
   /**
    * Opt-in: return this repository's published review failures to the
-   * pull request's registered writer task, as untrusted data. Absent means off,
-   * and the instance switch `enableGitHubReviewReturn` must also be on.
+   * pull request's registered writer task, as untrusted data. Absent means off.
    */
   returnFailuresToRegisteredTask?: boolean;
   reviewDrafts: boolean;

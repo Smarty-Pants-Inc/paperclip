@@ -1,4 +1,3 @@
-import { sql } from "drizzle-orm";
 import {
   boolean,
   index,
@@ -16,19 +15,8 @@ import { issues } from "./issues.js";
 import { projects } from "./projects.js";
 import { workspaceRuntimeServices } from "./workspace_runtime_services.js";
 
-/**
- * Who registered a pull request, signed. Server-only: no API reads or
- * accepts it. The registration trigger keeps it only on an insert by the
- * service whose fields match the row and an issue-scope run of the same issue
- * and agent, and clears it when the row's identity changes.
- */
-export interface WorkProductRegistrationProvenance {
-  source: "agent_jwt";
-  runId: string;
-  agentId: string;
-  issueId: string;
-  canonicalUrl: string;
-}
+/** Server-only signature of a pull-request registration; the registration trigger keeps or clears it. */
+export interface WorkProductRegistrationProvenance { source: "agent_jwt"; runId: string; agentId: string; issueId: string; canonicalUrl: string }
 
 export const issueWorkProducts = pgTable(
   "issue_work_products",

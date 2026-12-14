@@ -228,11 +228,7 @@ export const chatEndpointResources = pgTable(
       .$type<Record<string, unknown>>()
       .notNull()
       .default({}),
-    /**
-     * Monotonic authority revision of this resource. Bumped by a
-     * database trigger whenever the resource's authority changes, so work
-     * bound to an older revision can tell it is stale.
-     */
+    /** Monotonic; a database trigger bumps it when the resource's authority changes. */
     authorityRevision: bigint("authority_revision", { mode: "number" }).notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
