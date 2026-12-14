@@ -12527,8 +12527,7 @@ async function executePaperclipNativeSessionAttempt(
     : null;
   // A retired incarnation is never adopted, not even by a Stop cleanup. Under
   // the restart claim's lease the exact process is stopped and its exit
-  // recorded first; the dead-Runner path below then resumes as after a reboot,
-  // except for a Runner that exited before session.open, which stays a reattachment.
+  // recorded first; the dead-Runner path below then resumes as after a reboot.
   // Staging rebuilds the input from the claim, so this is applied again after it.
   let retiredRunnerExitProven = false;
   const leaveRetiredRunner = async () => {
@@ -12547,10 +12546,7 @@ async function executePaperclipNativeSessionAttempt(
     }
     const onSpawn = input.onSpawn;
     const binding = input.execution.binding;
-    // A Runner that exited before session.open holds no suspended state to resume as after a
-    // reboot. Its stop is proven, so nothing can be adopted: the reattachment's own checks then
-    // start a new Runner only from the state no controller ever reached, in the same session.
-    input = { ...input, restartRecovery: claim.exitedBeforeSessionOpen === true ? claim : { ...claim, kind: "resume_dead_runner" },
+    input = { ...input, restartRecovery: { ...claim, kind: "resume_dead_runner" },
       // The replacement incarnation is now bound to the run: the old retirement has done its work.
       onSpawn: async meta => {
         await onSpawn?.(meta);
