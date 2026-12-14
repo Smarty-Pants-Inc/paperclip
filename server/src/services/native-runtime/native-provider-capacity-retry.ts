@@ -34,6 +34,10 @@ type NativeRetryLane = {
   exhaustedError: string;
   context?: (run: typeof heartbeatRuns.$inferSelect) => Record<string, unknown>;
   refuseStopped?: boolean;
+  /** Continue the same task session: no forceFreshSession, so session preparation reuses the saved task session
+   * when nothing else resets it. Since the continuous-session option was removed (04b7909ae2), forceFreshSession
+   * alone resets the task session, so a blocker continuation lost the task's conversation. */
+  keepTaskSession?: boolean;
 };
 
 /** Called under the finalizer's issue/coordinator locks, in the status-effect transaction. */
@@ -74,6 +78,7 @@ export async function materializeNativeEnvironmentBlockerRetry(input: NativeRetr
     idempotencyPrefix: "native-environment-blocker",
     exhaustedError: "native_environment_blocker_retry_exhausted",
     refuseStopped: true,
+    keepTaskSession: true,
     context: run => ({
       livenessContinuationSourceRunId: run.id,
       livenessContinuationReason: NATIVE_ENVIRONMENT_BLOCKER_CODE,
@@ -91,6 +96,7 @@ export async function materializeNativeAgentBlockerContinuation(input: NativeRet
     idempotencyPrefix: "native-agent-blocker",
     exhaustedError: "native_agent_blocker_continuation_exhausted",
     refuseStopped: true,
+    keepTaskSession: true,
     context: run => ({
       livenessContinuationSourceRunId: run.id,
       livenessContinuationReason: NATIVE_AGENT_BLOCKER_CONTINUATION_CODE,
@@ -153,11 +159,13 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
   const now = new Date();
   const dueAt = new Date(now.getTime() + lane.delayMs(attempt));
   const retryId = randomUUID();
+  const predecessorContext = freshSessionRetryContext(run.contextSnapshot);
+  if (lane.keepTaskSession) delete predecessorContext.forceFreshSession;
   const contextSnapshot = {
-    ...freshSessionRetryContext(run.contextSnapshot),
+    ...predecessorContext,
     issueId: input.issueId,
     taskId: input.issueId,
-    forceFreshSession: true,
+    ...(lane.keepTaskSession ? {} : { forceFreshSession: true }),
     retryOfRunId: run.id,
     retryReason: lane.reason,
     wakeReason: lane.reason,
