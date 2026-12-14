@@ -1,4 +1,4 @@
-import { createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
+import { $createImageNode, $isImageNode, createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
 import { $createLinkNode, $isLinkNode } from "@lexical/link";
 import {
   $createLineBreakNode,
@@ -23,28 +23,32 @@ import { parseMentionChipHref } from "./mention-chips";
  * Plain-text mode for a field whose text is sent as typed (a chat message is
  * an agent's prompt). The editor content is the text itself: nothing is
  * imported or exported as Markdown, so nothing is escaped or unescaped. Only
- * mention chips have a stored syntax, `[label](href)`, written and read here.
+ * mention chips, `[label](href)`, and images, `![alt](src)`, have a stored
+ * syntax, written and read here.
  */
 
 /** Update tag of a load, which is not an edit by the person. */
 export const PLAIN_TEXT_LOAD_TAG = "paperclip-plain-text-load";
 
-const CHIP_SYNTAX = /\[([^\]\n]+)\]\(([^()\s]+)\)/g;
+const NODE_SYNTAX = /(!?)\[([^\]\n]*)\]\(([^()\s]+)(?: "([^"\n]*)")?\)/g;
 
 function appendLine(paragraph: ElementNode, line: string) {
   let last = 0;
-  for (const match of line.matchAll(CHIP_SYNTAX)) {
-    const [whole, label, href] = match;
-    if (!parseMentionChipHref(href)) continue;
+  for (const match of line.matchAll(NODE_SYNTAX)) {
+    const [whole, bang, label, href, title] = match;
+    const image = bang === "!";
+    if (!image && (!label || title !== undefined || !parseMentionChipHref(href))) continue;
     const start = match.index ?? 0;
     if (start > last) paragraph.append($createTextNode(line.slice(last, start)));
-    paragraph.append($createLinkNode(href).append($createTextNode(label)));
+    paragraph.append(image
+      ? $createImageNode({ src: href, altText: label, title })
+      : $createLinkNode(href).append($createTextNode(label)));
     last = start + whole.length;
   }
   if (last < line.length) paragraph.append($createTextNode(line.slice(last)));
 }
 
-/** Replace the editor content with `text`: one paragraph, a line break per newline, chips for mention syntax. */
+/** Replace the editor content with `text`: one paragraph, a line break per newline, chips and images for their syntax. */
 export function $loadPlainText(text: string) {
   const root = $getRoot();
   root.clear();
@@ -62,6 +66,10 @@ function inlineText(node: LexicalNode): string {
     const label = node.getTextContent();
     const url = node.getURL();
     return parseMentionChipHref(url) ? `[${label}](${url})` : label;
+  }
+  if ($isImageNode(node)) {
+    const title = node.getTitle();
+    return `![${node.getAltText()}](${node.getSrc()}${title ? ` "${title}"` : ""})`;
   }
   if ($isElementNode(node)) return node.getChildren().map(inlineText).join("");
   return node.getTextContent();
