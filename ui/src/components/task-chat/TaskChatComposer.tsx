@@ -1007,17 +1007,46 @@ export function TaskChatComposer({
     const key = [row.clientWidth, ...controls.map(group => `${group.querySelectorAll("*").length}:${group.textContent}`)].join("|");
     if (!force && key === phoneRowFit.current) return;
     phoneRowFit.current = key;
-    // The one-line trial must not shorten the row even for this measure: a
+    // The trial layouts must not shorten the row even for this measure: a
     // shorter composer moves the thread a reader is following.
-    const own = row.getAttribute("data-input-line") === "own";
+    const stacked = row.hasAttribute("data-input-line");
     const minHeight = row.style.minHeight;
-    if (own) row.style.minHeight = `${row.offsetHeight}px`;
+    if (stacked) row.style.minHeight = `${row.offsetHeight}px`;
+    const overflows = () => row.scrollWidth > row.clientWidth;
     row.removeAttribute("data-input-line");
-    if (row.scrollWidth > row.clientWidth) row.setAttribute("data-input-line", "own");
-    if (own) row.style.minHeight = minHeight;
+    if (overflows()) {
+      // The text takes its own line; the add group and the controls share the next.
+      row.setAttribute("data-input-line", "own");
+      const [addGroup, input, controlGroup] = Array.from(row.children) as HTMLElement[];
+      const bottom = (element: HTMLElement) => element.offsetTop + element.offsetHeight;
+      if (addGroup && input && controlGroup && controlGroup.offsetTop >= bottom(addGroup) - 1) {
+        // They do not fit on one line: the add group joins the text line instead
+        // of the controls taking a third line, unless the text would be too narrow.
+        row.setAttribute("data-input-line", "own-add");
+        if (Math.abs(bottom(input) - bottom(addGroup)) > 1 || overflows()) row.setAttribute("data-input-line", "own");
+      }
+    }
+    if (stacked) row.style.minHeight = minHeight;
+  }, [phoneRowElement]);
+  // The text's line cap follows the visible height left for the composer (one
+  // line at least, then it scrolls), so Stop and Send stay above the keyboard.
+  const fitPhoneHeight = useCallback(() => {
+    const row = phoneRowElement;
+    const surface = row?.closest<HTMLElement>('[data-composer-layout="phone-row"]');
+    const editor = row?.querySelector<HTMLElement>(".task-chat-phone-editor");
+    if (!surface || !editor) return;
+    const viewport = window.visualViewport;
+    const visibleBottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+    // The text can grow into the thread above it (the thread shrinks first) and
+    // into any visible space below the composer.
+    const thread = surface.closest('[data-testid="task-chat-thread"]')?.querySelector<HTMLElement>('[data-testid="task-chat-scroller"]');
+    const threadHeight = thread ? thread.getBoundingClientRect().height : 0;
+    const room = Math.floor(editor.getBoundingClientRect().height + threadHeight + visibleBottom - surface.getBoundingClientRect().bottom);
+    const value = `${room}px`;
+    if (surface.style.getPropertyValue("--tc-phone-row-editor-room") !== value) surface.style.setProperty("--tc-phone-row-editor-room", value);
   }, [phoneRowElement]);
   // A render can add or remove a control (Stop, delivery menu, mode chip).
-  useLayoutEffect(() => fitPhoneRow());
+  useLayoutEffect(() => { fitPhoneRow(); fitPhoneHeight(); });
   useLayoutEffect(() => {
     const row = phoneRowElement;
     if (!row) return;
@@ -1026,15 +1055,22 @@ export function TaskChatComposer({
     const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => fitPhoneRow());
     for (const group of controls) mutations?.observe(group, { childList: true, characterData: true, subtree: true });
     // The row width, and a control group's size (label fonts), can change without a mutation.
-    const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(entries => fitPhoneRow(entries.some(entry => entry.target !== row)));
+    const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(entries => { fitPhoneRow(entries.some(entry => entry.target !== row)); fitPhoneHeight(); });
     sizes?.observe(row);
     for (const group of controls) sizes?.observe(group);
     // A web font that loads can narrow a label inside a fixed-size chip.
     const fonts = typeof document !== "undefined" ? document.fonts : undefined;
     const refit = () => fitPhoneRow(true);
     fonts?.addEventListener?.("loadingdone", refit);
-    return () => { mutations?.disconnect(); sizes?.disconnect(); fonts?.removeEventListener?.("loadingdone", refit); };
-  }, [phoneRowElement, fitPhoneRow]);
+    // The on-screen keyboard changes the visible height.
+    const viewport = window.visualViewport;
+    viewport?.addEventListener("resize", fitPhoneHeight);
+    return () => {
+      mutations?.disconnect(); sizes?.disconnect(); fonts?.removeEventListener?.("loadingdone", refit);
+      viewport?.removeEventListener("resize", fitPhoneHeight);
+      row.closest<HTMLElement>('[data-composer-layout="phone-row"]')?.style.removeProperty("--tc-phone-row-editor-room");
+    };
+  }, [phoneRowElement, fitPhoneRow, fitPhoneHeight]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
   useEffect(() => {
     if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit) {

@@ -2436,9 +2436,18 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    controls. If that control line is still short of room, the model chip
    truncates first; only when the controls at their smallest still do not
    fit beside the add group (a very narrow row or enlarged text) do they
-   take a third line, never overlapping. */
-[data-composer-layout="phone-row"] .task-chat-composer-row[data-input-line="own"] {
+   take a third line, never overlapping. TaskChatComposer tries own-add
+   (below) before that third line. */
+[data-composer-layout="phone-row"] .task-chat-composer-row:is([data-input-line="own"], [data-input-line="own-add"]) {
   flex-wrap: wrap;
+}
+/* own-add: the add group and the controls cannot share a line, so the add
+   group stays beside the text (which keeps its readable minimum) and the
+   controls take the next line, filled from the end. */
+[data-composer-layout="phone-row"] .task-chat-composer-row[data-input-line="own-add"] > .task-chat-phone-controls {
+  flex: 1 1 100%;
+  min-width: min-content;
+  justify-content: flex-end;
 }
 [data-composer-layout="phone-row"] [data-input-line="own"] > [data-testid="task-chat-composer-input"] {
   order: -1;
@@ -2457,13 +2466,16 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 /* There the model chip keeps its usual 112px when the line has room and
    narrows, button and all, to a 44px target at least when it does not, so
    it never reaches under Stop or Send. */
-[data-composer-layout="phone-row"] [data-input-line="own"] [data-testid="task-chat-composer-selection"] {
-  flex: 0 1 calc(var(--spacing) * 28);
+[data-composer-layout="phone-row"] :is([data-input-line="own"], [data-input-line="own-add"]) [data-testid="task-chat-composer-selection"] {
+  /* A zero basis that grows to 112px: its preferred size never counts toward
+     the controls' smallest width. */
+  flex: 1 1 0;
+  max-width: calc(var(--spacing) * 28);
   min-width: var(--sz-44px);
   /* Its smallest size is the 44px target, not its label's longest word. */
   contain: inline-size;
 }
-[data-composer-layout="phone-row"] [data-input-line="own"] .composer-run-settings-stacked-trigger {
+[data-composer-layout="phone-row"] :is([data-input-line="own"], [data-input-line="own-add"]) .composer-run-settings-stacked-trigger {
   width: 100%;
   min-width: var(--sz-44px);
   max-width: 100%;
@@ -2488,7 +2500,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 [data-composer-layout="phone-row"] .task-chat-phone-editor {
   min-height: var(--sz-44px);
-  max-height: var(--tc-composer-editor-max-height);
+  /* Five lines, or the visible room TaskChatComposer measures (one line at least). */
+  max-height: max(var(--sz-44px), min(var(--tc-composer-editor-max-height), var(--tc-phone-row-editor-room, var(--tc-composer-editor-max-height))));
   overflow-y: auto;
   line-height: var(--tc-phone-row-line-height);
   /* Borders reserve the inset outside the scrollport; padding would let a
