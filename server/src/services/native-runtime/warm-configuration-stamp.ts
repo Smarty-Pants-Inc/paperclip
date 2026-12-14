@@ -35,7 +35,7 @@ export type NativeConfigurationStampScope = {
   companyId: string;
   agentId: string;
   issueId: string;
-  /** The environment lease a live reply would reuse; when given, it must still be active and unexpired. */
+  /** The environment lease a live reply would reuse; when given, it must still be held (active or retained) and unexpired. */
   leaseId?: string;
   /** The run that last used the warm entry; when given, the saved task session must name it as its last run. */
   priorRunId?: string;
@@ -162,7 +162,10 @@ function partsQuery(scope: NativeConfigurationStampScope) {
       exists(select 1 from agents a where a.id = ${agentId} and a.company_id = ${companyId}
         and a.status in (${sql.join(INVOKABLE_STATUSES.map(status => sql`${status}`), sql`, `)})) as "agentInvokable",
       ${scope.leaseId === undefined ? sql`true` : sql`exists(select 1 from environment_leases l
-        where l.id = ${scope.leaseId} and l.company_id = ${companyId} and l.status = 'active' and l.released_at is null
+        where l.id = ${scope.leaseId} and l.company_id = ${companyId}
+          -- Between runs a warm lease is retained (environments.ts:1816-1818), not released.
+          and l.status in ('active', 'retained') and l.released_at is null and l.cleanup_status is null
+          -- The stored deadline: a renewal that is not written back fails this gate (full path).
           and (l.expires_at is null or l.expires_at > now()))`} as "leaseLive",
       -- No other run has published this conversation's session since the warm entry's run.
       ${scope.priorRunId === undefined ? sql`true` : sql`exists(select 1 from agent_task_sessions t

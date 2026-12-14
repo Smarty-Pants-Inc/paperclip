@@ -173,7 +173,7 @@ describeDatabase("warm conversation configuration stamp", () => {
     expect(await readNativeConfigurationStampParts(db, f.scope)).toMatchObject({ stamp: null, failedGates: ["conversationOpen"] });
   });
 
-  it("gates: the reused lease must be active and unexpired", async () => {
+  it("gates: the reused lease must be held (active or retained), unreleased and unexpired", async () => {
     const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, environmentId: f.environment.id,
       issueId: f.issue.id, status: "active", expiresAt: new Date(Date.now() + 600_000) }).returning();
     const withLease = { ...f.scope, leaseId: lease.id };
@@ -181,6 +181,12 @@ describeDatabase("warm conversation configuration stamp", () => {
     expect(live).toEqual(expect.any(String));
     // The lease gates; it is not part of the stamp, so the stored entry stamp still matches.
     expect(live).toBe(await stamp());
+    // Between runs the warm lease is retained, which still counts.
+    await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, lease.id));
+    expect(await readNativeConfigurationStamp(db, withLease)).toBe(live);
+    await db.update(environmentLeases).set({ cleanupStatus: "failed" }).where(eq(environmentLeases.id, lease.id));
+    expect(await readNativeConfigurationStamp(db, withLease)).toBeNull();
+    await db.update(environmentLeases).set({ cleanupStatus: null }).where(eq(environmentLeases.id, lease.id));
     await db.update(environmentLeases).set({ expiresAt: new Date(Date.now() - 1_000) }).where(eq(environmentLeases.id, lease.id));
     expect(await readNativeConfigurationStampParts(db, withLease)).toMatchObject({ stamp: null, failedGates: ["leaseLive"] });
     await db.update(environmentLeases).set({ expiresAt: new Date(Date.now() + 600_000), status: "released", releasedAt: new Date() })
