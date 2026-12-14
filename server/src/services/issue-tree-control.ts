@@ -1337,7 +1337,7 @@ export function issueTreeControlService(db: Db) {
     }
     if (!hold) return null;
     if (await getActivePauseHoldGate(companyId, issueId)) return null;
-    return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt };
+    return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt, turnStopped };
   }
 
   async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string) {
