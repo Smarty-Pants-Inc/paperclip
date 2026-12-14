@@ -10,7 +10,7 @@
 //   wait, an ordinary edit refused, a root tamper detected and repaired only from the next run, an owner boundary).
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdtemp, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -102,11 +102,13 @@ describe("Hindsight Pages controller", () => {
   const rootOptIn = typeof PROGRAM !== "string" && process.env.PAPERCLIP_TEST_HINDSIGHT_PAGES_ROOT === "1" && spawnSync("sudo", ["-n", "true"]).status === 0;
   it.skipIf(!rootOptIn)("offers, refuses edits, detects a root tamper and repairs it only from the next run (real root)", async () => {
     const scratch = await mkdtemp(path.join(process.env.TMPDIR ?? tmpdir(), "hindsight-pages-root-"));
-    const opt = path.join(scratch, "opt");
+    const opt = path.join(scratch, "opt"), home = path.join(scratch, "home");
     expect(spawnSync("sudo", ["-n", "install", "-d", "-m", "755", "-o", "root", "-g", "root", opt]).status).toBe(0);
+    expect(spawnSync("sudo", ["-n", "install", "-d", "-m", "755", path.join(home, "user")]).status).toBe(0);
     // Own pid namespace and /proc: a retire here can neither see nor kill a publisher elsewhere on a shared host.
+    // /opt and /home are this test's own directories inside that namespace.
     const runner = processRunner(["sudo", "-n", "unshare", "--mount", "--pid", "--fork", "--mount-proc", "sh", "-c",
-      'mount --bind "$0" /opt && exec "$@"', opt]);
+      'mount --bind "$0" /opt && mount --bind "$1" /home && shift && exec "$@"', opt, home]);
     try {
       const box = `bx_${randomUUID().slice(0, 8)}`, leaseId = await lease(box), lease8 = leaseId.replace(/-/g, "").slice(0, 8);
       // Run 1, cold: the first turn names generation 1 and the digest of every page.
@@ -119,6 +121,9 @@ describe("Hindsight Pages controller", () => {
       const digestLine = one.turnInput.split("\n").find(line => line.endsWith(`  ${PAGE}`))!;
       expect(digestLine.split("  ")[0]).toBe((await import("node:crypto")).createHash("sha256").update(await readFile(pagePath)).digest("hex"));
       await one.background;
+      // The box user's ~/hindsight-pages is the publisher's root-owned link to the selector.
+      expect((await lstat(path.join(home, "user", "hindsight-pages"))).uid).toBe(0);
+      expect(await readlink(path.join(home, "user", "hindsight-pages"))).toBe("/opt/hindsight-pages/current");
       // An ordinary (non-root) edit is refused by the file modes.
       expect(((await stat(pagePath)).mode & 0o777)).toBe(0o444);
       await expect(appendFile(pagePath, "edited\n")).rejects.toMatchObject({ code: "EACCES" });
@@ -137,15 +142,19 @@ describe("Hindsight Pages controller", () => {
       const four = await run(runner, box, leaseId, "agent-1", async () => source("first"));
       expect(four.receipt).toMatchObject({ offered: `gen-${lease8}-2`, counts_as_7b_success: true });
       await four.background;
+      const listed = spawnSync("sudo", ["-n", "ls", path.join(opt, "hindsight-pages")], { encoding: "utf8" }).stdout.split("\n").filter(n => n.startsWith("gen-"));
+      expect(listed.sort()).toEqual([`gen-${lease8}-1`, `gen-${lease8}-2`]); // current and previous only
       // A boundary (another lease on the same box) takes a new epoch and wipes every earlier generation first.
       const otherLease = await lease(box), other8 = otherLease.replace(/-/g, "").slice(0, 8);
       const five = await run(runner, box, otherLease, "agent-2", async () => source("other"));
       expect(five.receipt).toMatchObject({ offered: `gen-${other8}-1`, counts_as_7b_success: true });
       expect(five.receipt.epoch).toBeGreaterThan(four.receipt.epoch!);
       await expect(stat(path.join(opt, "hindsight-pages", `gen-${lease8}-2`))).rejects.toMatchObject({ code: "ENOENT" });
+      // Retention after final acceptance on run 4: the current and the previous generation only.
+      expect(four.receipt.cleanup).toBeUndefined();
       await five.background;
     } finally {
-      spawnSync("sudo", ["-n", "rm", "-rf", "--one-file-system", opt]);
+      spawnSync("sudo", ["-n", "rm", "-rf", "--one-file-system", opt, home]);
       await rm(scratch, { recursive: true, force: true });
     }
   }, 120_000);

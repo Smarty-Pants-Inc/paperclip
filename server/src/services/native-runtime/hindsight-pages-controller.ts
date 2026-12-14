@@ -55,7 +55,7 @@ export type PagesReceipt = {
   start_wait_ms: number; publish_ms: number | null; readback_ms: number | null; accept_ms: number;
   offered: string | null; unavailable: string | null; counts_as_7b_success: boolean;
   generation_id: string | null; generation_digest: string | null;
-  refresh_stamps?: Record<string, string>; epoch?: number; box?: string;
+  refresh_stamps?: Record<string, string>; epoch?: number; box?: string; cleanup?: string;
 };
 
 export type PagesRunStart = { turnInput: string; receipt: PagesReceipt; background: Promise<unknown> };
@@ -72,7 +72,7 @@ export function hindsightPagesGenerationDigest(digests: Record<string, string>):
 type Readback = {
   base: { mode: string; uid: number; gid: number } | null; epoch?: number; selector?: string | null;
   selector_token?: string; tree?: Record<string, { type: string; mode: string; uid: number; gid: number; nlink: number; sha256?: string }>;
-  reader_state_complete?: boolean;
+  reader_state_complete?: boolean; home_link?: string; home_link_ok?: boolean;
 };
 
 class Guest {
@@ -101,6 +101,8 @@ class Guest {
 function treeMismatch(rb: Readback | null, record: PagesBoxRecord, gen: Generation, state: "staged" | "selected"): string | null {
   if (!rb?.base || rb.base.mode !== "0o711" || rb.base.uid !== 0 || rb.base.gid !== 0) return "base";
   if (rb.epoch !== record.epoch) return "epoch";
+  // The box user's ~/hindsight-pages must be the root-owned link to the selector (the publisher keeps it).
+  if (rb.home_link_ok !== true) return `home_link:${rb.home_link ?? "unknown"}`;
   const g = gen.gen;
   const live = state === "staged" ? record.accepted?.gen ?? null : null;
   if (state === "selected" && rb.selector !== g) return "selector";
@@ -203,8 +205,9 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     const retired = await guest.call("retire", [previousEpoch, epoch]);
     const fresh: PagesBoxRecord = { schema: 1, box: input.box, epoch, owner, accepted: null, previous: null, pending: null,
       nextN: 1, isolated: null, unconfirmedRuns: [] };
+    if (retired.error === "home_link_blocked") return "home_link_blocked"; // refused before any change
     if (!retired.ok) {
-      // The old epoch, kill or wipe could not be verified: never reuse this box for Pages.
+      // The old epoch, kill, readers or wipe could not be verified: never reuse this box for Pages.
       await isolate({ ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0) }, `retire:${retired.error ?? "unverified"}`);
       return `retire_unverified:${retired.error ?? "unverified"}`;
     }
@@ -289,6 +292,9 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     rec.accepted = gen;
     rec.pending = null;
     await input.store.save(rec);
+    // Only after final acceptance: prune generations older than the current one, keeping the previous one.
+    const cleaned = await guest.call("cleanup", [E, gen.gen, ...(rec.previous && GEN.test(rec.previous) ? [rec.previous] : [])]);
+    if (!cleaned.ok) receipt.cleanup = cleaned.error ?? "failed";
     return null;
   };
 
@@ -489,8 +495,6 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
     mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now() };
 }
 
-const HOME_LINK_SCRIPT = `h="\${HOME:-/home/user}/hindsight-pages"; [ -e "$h" ] || [ -L "$h" ] || ln -s ${HINDSIGHT_PAGES_BASE}/current "$h"`;
-
 /** Deployment switch (Core holds no provider policy): the sandbox provider keys whose boxes carry the add-on. */
 export function hindsightPagesProviders(env: NodeJS.ProcessEnv = process.env): Set<string> {
   return new Set((env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS ?? "").split(",").map(key => key.trim()).filter(Boolean));
@@ -524,10 +528,6 @@ export async function prepareHindsightPagesTurnInput(input: {
   if (tools && tools.toolSets.length === 0) return null; // no Hindsight page tools are assigned to this agent
   const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
-  // Discovery only: the box user's ~/hindsight-pages -> the selector; the Pi driver links it into the agent's own
-  // session HOME, which the session save leaves out. An existing entry of that name is never replaced.
-  const homeLink = target.runner.execute({ command: "sh", args: ["-c", HOME_LINK_SCRIPT], timeoutMs: 30_000, bypassSession: true })
-    .then(result => result.exitCode === 0, () => false);
   let start: PagesRunStart;
   if (!tools || typeof program === "string") {
     const receipt: PagesReceipt = { start_wait_ms: 0, publish_ms: null, readback_ms: null, accept_ms: 0, offered: null,
@@ -543,7 +543,7 @@ export async function prepareHindsightPagesTurnInput(input: {
         unavailable: `controller_error:${reason(error)}`, counts_as_7b_success: false, generation_id: null, generation_digest: null, box },
     }));
   }
-  const fields = { runId: input.binding.runId, agentId: input.binding.agentId, leaseId, ...start.receipt, home_link: await homeLink };
+  const fields = { runId: input.binding.runId, agentId: input.binding.agentId, leaseId, ...start.receipt };
   input.log.info({ hindsightPages: fields }, "hindsight_pages.receipt");
   const recorded = await (input.onEvent?.({ eventType: "hindsight_pages.receipt", level: start.receipt.offered ? "info" : "warn",
     message: start.receipt.offered ? `Hindsight Pages offered: ${start.receipt.offered}` : `${HINDSIGHT_PAGES_UNAVAILABLE_LINE} (${start.receipt.unavailable})`,
