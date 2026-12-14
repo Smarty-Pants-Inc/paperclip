@@ -20508,9 +20508,9 @@ async function createRunnerdBackendWithinSessionClaim(
       command: "sh",
       args: [
         "-c",
-        `${requirements.join(" && ")} && test -f '${escapedProviderState}' && ` + (accept === "idle_ready"
-          ? `(base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`
-          : `base64 < '${escapedRunnerState}'`),
+        // One exec reads both files; a suspended read takes the provider state inline only up to 32 KiB (else the fenced sync-out).
+        `${requirements.join(" && ")} && test -f '${escapedProviderState}' && (base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; `
+          + `${accept === "idle_ready" ? "" : `[ "$(wc -c < '${escapedProviderState}')" -le 32768 ] && `}base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`,
       ],
       bypassSession: true,
       timeoutMs: 10_000,
@@ -20559,8 +20559,8 @@ async function createRunnerdBackendWithinSessionClaim(
         incompleteReason: "unavailable",
       };
     }
-    const warmBytes = accept === "idle_ready" ? inspected.stdout.trim().split("\n") : undefined;
-    const runnerBytes = Buffer.from((warmBytes?.[0] ?? inspected.stdout).replace(/\s+/g, ""), "base64").toString("utf8");
+    const warmBytes = inspected.stdout.trim().split("\n");
+    const runnerBytes = Buffer.from((warmBytes[0] ?? "").replace(/\s+/g, ""), "base64").toString("utf8");
     let runnerState: Record<string, unknown>;
     try {
       runnerState = record(
@@ -20592,8 +20592,8 @@ async function createRunnerdBackendWithinSessionClaim(
     }
     let providerState: Record<string, unknown>;
     let transientReadRefused = false;
-    const providerBytes = warmBytes ? Buffer.from(warmBytes[1] ?? "", "base64").toString("utf8") : undefined;
-    const readProviderState = async () => providerBytes !== undefined ? record(JSON.parse(providerBytes)) : readRemoteRunnerProviderState({
+    const providerBytes = accept === "idle_ready" || warmBytes[1] ? Buffer.from(warmBytes[1] ?? "", "base64").toString("utf8") : undefined;
+    const readProviderState = async () => providerBytes !== undefined && (accept === "idle_ready" || (() => { try { return JSON.parse(providerBytes), true; } catch { return false; } })()) ? record(JSON.parse(providerBytes)) : readRemoteRunnerProviderState({
       runner: remoteCommandRunner,
       stateDirectory: remoteStateDirectory,
       execution: input.execution,
