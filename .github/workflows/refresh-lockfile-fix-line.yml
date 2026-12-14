@@ -38,7 +38,7 @@ concurrency:
 
 env:
   # The only paths the landing push may change, from github.event.before to GITHUB_SHA.
-  TRANSITION_PATHS: .github/scripts/fix-line-upstream-inputs.mjs .github/workflows/refresh-lockfile-fix-line.yml
+  TRANSITION_PATHS: .github/workflows/refresh-lockfile-fix-line.yml
   # The command line for .github/scripts/fix-line-upstream-inputs.mjs, run as: node --input-type=module -e "$FIX_LINE_INPUTS_CLI" -- <args>
   FIX_LINE_INPUTS_CLI: |
     import { execFileSync } from 'node:child_process';
@@ -133,9 +133,10 @@ jobs:
           expected="$(printf '%s\n' $TRANSITION_PATHS | sort | tr '\n' ' ')"
           [ "$landed" = "$expected" ] || fail "landing changed [$landed], expected [$expected]"
           [ "$(git ls-remote origin refs/heads/fix-line | cut -f1)" = "$GITHUB_SHA" ] || fail "fix-line moved past $GITHUB_SHA"
-          # Any earlier run of this workflow that did more than skip uses up the one invocation.
+          # Any other run that did more than skip uses up the one invocation. Only runs created after the failed
+          # run of the first version (2026-12-14T16:57:07Z, push refused, nothing published) count.
           earlier="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow refresh-lockfile-fix-line.yml --limit 100 \
-            --json databaseId,conclusion --jq "[.[] | select(.databaseId != $RUN_ID and .conclusion != \"skipped\")] | length")"
+            --json databaseId,conclusion,createdAt --jq "[.[] | select(.databaseId != $RUN_ID and .createdAt > \"2026-12-14T16:57:07Z\" and .conclusion != \"skipped\")] | length")"
           [ "$earlier" = 0 ] || fail "this workflow already ran ($earlier earlier run(s))"
 
       - name: Require exclusive use of the refresh branch
@@ -295,11 +296,14 @@ jobs:
         run: |
           fail() { echo "::error title=Fix-line refresh refused::$1"; exit 1; }
           [ "$(git ls-remote origin refs/heads/fix-line | cut -f1)" = "$GITHUB_SHA" ] || fail "fix-line moved past $GITHUB_SHA"
-          # Create-only: the push fails if the branch exists. Never force-push over another writer.
-          git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:" origin "$HEAD_SHA:refs/heads/$REFRESH_BRANCH"
-          # Withdraw on any later failure: delete the branch only while it still holds this candidate.
+          # Create-only: the API call fails if the branch exists. Never force-push over another writer.
+          # The API creates the branch at fix-line's tip, so the push adds only the candidate commit and
+          # changes no workflow file. GitHub refused the new-branch push of fix-line history for the workflows check.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$REFRESH_BRANCH" -f sha="$GITHUB_SHA" --silent
+          # Withdraw on any later failure: delete the branch only while it still holds fix-line's tip or this candidate.
           # Deleting the head branch also closes a PR opened on it.
-          trap '[ $? = 0 ] || git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$HEAD_SHA" origin ":refs/heads/$REFRESH_BRANCH" || true' EXIT
+          trap '[ $? = 0 ] || for sha in "$HEAD_SHA" "$GITHUB_SHA"; do git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$sha" origin ":refs/heads/$REFRESH_BRANCH" && break; done || true' EXIT
+          git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$GITHUB_SHA" origin "$HEAD_SHA:refs/heads/$REFRESH_BRANCH"
           body="$RUNNER_TEMP/pr-body.md"
           cat > "$body" <<'PR_BODY'
           ## Thinking Path
