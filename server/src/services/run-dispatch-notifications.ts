@@ -18,8 +18,16 @@ export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDi
     scope && unlimited ? JSON.stringify({ companyId: scope.companyId }) : "*");
 }
 
+/**
+ * A newly saved queued run names its agent so a controller claims it at once.
+ * Saving a run frees no server run slot, so this holds under a server run
+ * limit too: the claim still checks the limit, and a run that does not fit
+ * waits for the broad wake that a freed slot sends.
+ */
 export async function notifyQueuedRunCommitted(transaction: object, scope: { companyId: string; agentId: string }) {
-  if (crossProcessWorkEnabled() && serverRunLimit() === null) await notifyQueuedRunDispatch(transaction, scope);
+  if (!crossProcessWorkEnabled()) return;
+  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch,
+    JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId }));
 }
 
 export async function notifyRunDispatch(transaction: object, scope?: RunDispatchScope) {
