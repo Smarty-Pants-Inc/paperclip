@@ -483,7 +483,7 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
       await expect(f.publishPass()).resolves.toMatchObject({ status: "cancelled" });
       expect(f.github.runs.map(run => run.id)).toEqual(owned);
       const publication = (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
-        eq(chatActions.kind, "github_review_publication")))).find(row => row.payload.session?.issueId === f.conversation.issueId);
+        eq(chatActions.kind, "github_review_publication")))).find(row => (row.payload as { session?: { issueId?: string } }).session?.issueId === f.conversation.issueId);
       expect(publication!.result).toMatchObject({ code: "head_owned_by_other_pr", retryable: false });
       const event = githubAutomaticReviewEvent({ action: "synchronize", repository: { id: 97531, full_name: "paperclipai/paperclip" },
         sender: { id: 42, login: "octocat" }, pull_request: { number: 418, title: "Change", body: "", draft: true,
@@ -494,7 +494,7 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
       await checks.processPending();
       expect(f.github.runs.map(run => run.id)).toEqual(owned);
       const check = (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
-        eq(chatActions.kind, "github_review_check")))).find(row => row.payload.event?.pullNumber === 418);
+        eq(chatActions.kind, "github_review_check")))).find(row => (row.payload as { event?: { pullNumber?: number } }).event?.pullNumber === 418);
       expect(check!.result).toMatchObject({ code: "head_owned_by_other_pr", owner: 417 });
     });
     it("binds a release to its own PR's result: another PR's pass on the same head never releases it", async () => {
