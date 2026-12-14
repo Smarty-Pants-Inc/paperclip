@@ -17,8 +17,9 @@ import { parseObject } from "../adapters/utils.js";
  * and the values never join the secret sources that run preparation persists.
  * After a restart, the caller registers the text again from its receipt.
  *
- * Masking is by exact value. Whole texts of 8 characters or more are masked,
- * and single lines of 24 or more; shorter forms are not. A short key or path
+ * Masking is by exact whole value, 8 characters or more; prose is not split
+ * into lines, and a partial quote is not masked. The caller registers each unit
+ * it hands over (the rendered block and each finding body). A short key or path
  * that the run echoes itself counts as the run's own output.
  */
 

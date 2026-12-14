@@ -43,15 +43,11 @@ function resumedSuffixLength(text: string, candidates: readonly string[]): numbe
 
 /** Content-bearing references can repeat free text, so protected text is masked in them. */
 const CONTENT_REF_KEY = /^(?:ref|refs)$|(?:Ref|Refs)$/;
-/** Protected text: whole values, and single lines only when they are long enough to be specific. */
-const MIN_PROTECTED_LINE_LENGTH = 24;
-
+/** Protected text is masked as whole values only: prose is never split into lines, so ordinary lines are not masks. */
 export function protectedOutputForms(texts: readonly string[]): string[] {
   const forms = new Set<string>();
   for (const text of texts) {
-    const lines = /[\r\n]/.test(text) ? text.split(/\r?\n|\r/).map((line) => line.trim())
-      .filter((line) => line.length >= MIN_PROTECTED_LINE_LENGTH) : [];
-    for (const form of [text, text.trim(), ...lines]) {
+    for (const form of [text, text.trim()]) {
       if (form.trim().length < MIN_SECRET_OUTPUT_VALUE_LENGTH) continue;
       forms.add(form);
       forms.add(JSON.stringify(form).slice(1, -1));
