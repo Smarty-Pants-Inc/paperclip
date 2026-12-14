@@ -48,12 +48,14 @@ async function conversationTurnHoldsReport(db: Connection, input: { companyId: s
   const [agent] = await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig }).from(agents)
     .where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
   if (agent?.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc") return false;
-  const [latest] = await db.select({ run: heartbeatRuns, person: sql<boolean>`${heartbeatRuns.contextSnapshot}->'chatCompletionDeliveryIds' is null
-      and (${heartbeatRuns.contextSnapshot} ? 'wakeCommentId' or exists (select 1 from agent_wakeup_requests asked
-        where asked.company_id = ${heartbeatRuns.companyId} and asked.id = ${heartbeatRuns.wakeupRequestId}
+  // Select-level SQL renders Drizzle columns unqualified, which a correlated subquery would bind to its own table:
+  // the outer run is named explicitly.
+  const [latest] = await db.select({ run: heartbeatRuns, person: sql<boolean>`"heartbeat_runs"."context_snapshot"->'chatCompletionDeliveryIds' is null
+      and ("heartbeat_runs"."context_snapshot" ? 'wakeCommentId' or exists (select 1 from agent_wakeup_requests asked
+        where asked.company_id = "heartbeat_runs"."company_id" and asked.id = "heartbeat_runs"."wakeup_request_id"
           and asked.requested_by_actor_type = 'user'))`,
-    providerWork: sql<boolean>`exists (select 1 from heartbeat_run_events work where work.company_id = ${heartbeatRuns.companyId}
-      and work.run_id = ${heartbeatRuns.id} and work.event_type in (${sql.join(PROVIDER_WORK_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}))`,
+    providerWork: sql<boolean>`exists (select 1 from heartbeat_run_events work where work.company_id = "heartbeat_runs"."company_id"
+      and work.run_id = "heartbeat_runs"."id" and work.event_type in (${sql.join(PROVIDER_WORK_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}))`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId), taskAttemptCondition(),
     sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
@@ -72,11 +74,14 @@ const HELD_FOR_TURN = "chat_completion_held";
 /** The conversation's turn ended (any outcome). A report held for it goes now, as a deferred wake would be promoted at
  * run end, instead of after its claim lease. Only deliveries this hold marked are released; backoff stays. */
 export async function releaseHeldChatCompletionReports(db: Db, input: { companyId: string; conversationId: string }) {
-  const released = await db.update(deliveries).set({ nextAttemptAt: new Date(), error: null }).where(and(
-    eq(deliveries.companyId, input.companyId), inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId),
-    eq(deliveries.error, HELD_FOR_TURN), sql`${deliveries.taskId} in (select ${handoffs.taskId} from ${handoffs}
-      where ${handoffs.conversationId} = ${input.conversationId})`)).returning({ id: deliveries.id });
-  if (released.length) await notifyDeliveryWork(db, DELIVERY_QUEUES.chatCompletion);
+  await db.transaction(async tx => {
+    const released = await tx.update(deliveries).set({ nextAttemptAt: new Date(), error: null }).where(and(
+      eq(deliveries.companyId, input.companyId), inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId),
+      eq(deliveries.error, HELD_FOR_TURN), sql`"chat_completion_deliveries"."task_id" in (select held.task_id from chat_task_handoffs held
+        where held.conversation_id = ${input.conversationId})`)).returning({ id: deliveries.id });
+    // The delivery worker is signalled only from inside the transaction that made the work due.
+    if (released.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
+  });
 }
 
 /** Human-confirmed suggestions use the same durable audience as native create_task.
