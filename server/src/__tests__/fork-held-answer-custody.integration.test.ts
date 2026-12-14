@@ -24,7 +24,8 @@ import { materializeNativeProviderCapacityRetry } from "../services/native-runti
 import { invalidateNativeReplacementDiscovery, NATIVE_PRE_CLAIM_FAILURE_CODE, reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
 import { returnQueuedStopInput, returnWakeComments, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
-import { answerCustody, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
+import { answerCustody, questionResponseDeliveryService, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
+import type { deliverNativeQuestionResponse } from "../services/native-runtime/native-question-bridge.js";
 import { recordInteractionResponseRead } from "../services/queued-interaction-response.js";
 
 let database: EmbeddedPostgresTestDatabase;
