@@ -344,6 +344,10 @@ import {
   resolveCurrentWakeCommentsBinding,
 } from "./current-wake-comments.js";
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { ReviewReturnSealRefusedError, reviewReturnRunRef, sealFirstTurnReviewReturn } from "./first-turn-review-return.js";
+
+/** Rolls back a review-return seal whose turn reservation did not commit. */
+class ReviewReturnSealRolledBack extends Error {}
 import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import {
@@ -14782,7 +14786,7 @@ async function executePaperclipNativeSessionAttempt(
             // A swarm turn's instruction is only the user's recorded request:
             // no wake attachments, queued messages or handoff text join it (upstream).
             prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : input.prepareAttachmentPrompt,
-            getFirstTurnQueuedInput: async () => {
+            getFirstTurnQueuedInput: async (sizing) => {
               // Stop and dispatch share issue -> run ownership. This reservation
               // commit, NOT turn.submitted, is the delivery boundary: after it,
               // Stop interrupts the reserved turn. claimFirstTurnQueuedInput seals
@@ -14803,6 +14807,15 @@ async function executePaperclipNativeSessionAttempt(
                   });
                   return null;
                 }
+                // A review return seals its block in this same reservation, after
+                // its gate re-checks authority, order, owner and recipient.
+                // A refusal commits on the ledger and starts no turn.
+                const reviewReturnRef = run ? await reviewReturnRunRef(tx as unknown as Db, run) : null;
+                const reviewReturnSeal = run && reviewReturnRef
+                  ? await sealFirstTurnReviewReturn(tx as unknown as Db, { run, ref: reviewReturnRef, measure: sizing?.measure })
+                  : null;
+                if (reviewReturnSeal?.kind === "refused")
+                  return { refused: { returnId: reviewReturnRef!.returnId, reason: reviewReturnSeal.reason } } as const;
                 const [reserved] = await tx.update(heartbeatRuns).set({
                   resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
                 }).where(and(
@@ -14814,10 +14827,21 @@ async function executePaperclipNativeSessionAttempt(
                   sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
                     and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
                 )).returning({ id: heartbeatRuns.id });
-                return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
+                // A seal whose turn cannot be reserved must not survive as a receipt.
+                if (!reserved && reviewReturnSeal) throw new ReviewReturnSealRolledBack();
+                return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false,
+                  reviewReturnText: reviewReturnSeal?.kind === "sealed" ? reviewReturnSeal.text : null };
+              }).catch((error: unknown) => {
+                if (error instanceof ReviewReturnSealRolledBack) return null;
+                throw error;
               }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
                 error => { input.afterFirstTurnAdmitted?.(false); throw error; });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
+              if ("refused" in admitted && admitted.refused) throw new ReviewReturnSealRefusedError(admitted.refused.returnId, admitted.refused.reason);
+              if (!("id" in admitted)) throw new NativeCancellationPendingRecoveryError();
+              // A review return's first turn takes no queued comments; a later
+              // message gets its own run.
+              if (admitted.reviewReturnText !== null) return admitted.reviewReturnText;
               if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
                 if (admitted.parkedOpening) throw new ParkedOpeningNotSealedError(input.execution.binding.runId, error);
