@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: fork-only caught RED (paperclip#1584); the owning suites (task-cold-open.test.ts, heartbeat/run-state.test.ts) are upstream files that fork cases may not extend
 // Fork-only: Task Chat reopens older native runs through view=conversation. A final turn error
 // (the runner's codex_error_notice: category and severity "error", turn scope, not recoverable) must survive that
 // projection, so a run that stopped still says why after a reload. Retries, recoverable errors and session-scoped
