@@ -508,6 +508,10 @@ class HarnessNativeSession implements NativeSession {
     };
   }
 
+  warmRunnerConnected(): boolean {
+    return this.#protocolIntegrityFailure === null && this.#session.warmRunnerConnected?.() === true;
+  }
+
   beginRunAttachment(input: { identity: OpenNativeSessionInput["identity"] }): boolean {
     const currentIdentity = this.#input.identity;
     if (this.#protocolIntegrityFailure !== null || this.#session.beginRunAttachment === undefined
