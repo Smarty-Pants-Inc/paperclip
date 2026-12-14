@@ -8,6 +8,38 @@ function completedIngress(a: string): string {
       AND ${a}.result->>'code' IN ('github_webhook_ingress_runtime_superseded', 'github_webhook_recovery_source_changed'))`;
 }
 
+/**
+ * End states of the review-writer return ledger . A row is
+ * complete only when its settling code marked it `final` with one of these
+ * states; `received`, `parked`, `admitted` and `sealed` are open and block idle.
+ * A `retire` row is born final (`recorded`). Delivery rows never settle on
+ * their own say-so: the review they cite must still hold its assessment.
+ */
+export const GITHUB_REVIEW_WRITER_RETURN_DELIVERED_STATES = [
+  "delivered_full", "delivered_partial", "notice_only",
+] as const;
+export const GITHUB_REVIEW_WRITER_RETURN_UNDELIVERED_STATES = [
+  "superseded", "stale_head", "owner_missing", "owner_ambiguous", "owner_unsigned", "owner_changed",
+  "recipient_unauthorized", "runtime_unsupported", "connection_changed", "disabled", "expired", "delivery_failed",
+] as const;
+const sqlList = (values: readonly string[]) => values.map(value => `'${value}'`).join(", ");
+
+function completedWriterReturn(a: string): string {
+  return `${a}.kind = 'github_review_writer_return'
+    AND ${a}.payload->>'version' = '1'
+    AND ${a}.provider_action_id LIKE 'github_review_writer_return:%'
+    AND ${a}.result->>'final' = 'true'
+    AND (
+      (${a}.payload->>'disposition' = 'retire' AND ${a}.status = 'processed' AND ${a}.result->>'state' = 'recorded')
+      OR (${a}.payload->>'disposition' = 'deliver' AND (
+        (${a}.status = 'processed' AND ${a}.result->>'state' IN (${sqlList(GITHUB_REVIEW_WRITER_RETURN_DELIVERED_STATES)}))
+        OR (${a}.status IN ('cancelled', 'failed') AND ${a}.result->>'retryable' = 'false'
+          AND ${a}.result->>'state' IN (${sqlList(GITHUB_REVIEW_WRITER_RETURN_UNDELIVERED_STATES)}))))
+    )
+    AND EXISTS (SELECT 1 FROM chat_github_reviews review WHERE review.id::text = ${a}.payload->>'reviewId'
+      AND review.company_id = ${a}.company_id AND review.endpoint_id = ${a}.endpoint_id AND review.assessment IS NOT NULL)`;
+}
+
 export function completedGithubAction(a: string): string {
   return `(${a}.kind = 'github_omission_navigation' AND ${a}.status = 'processed' AND ${a}.result IS NULL
       AND ${a}.payload->>'version' = '1' AND ${a}.payload->>'preparedTextSha256' ~ '^[a-f0-9]{64}$'
@@ -66,5 +98,6 @@ export function completedGithubAction(a: string): string {
       OR (${a}.status = 'processed' AND EXISTS (SELECT 1 FROM chat_actions ingress
         WHERE ingress.kind = 'github_webhook_ingress' AND ingress.company_id = ${a}.company_id
           AND ingress.endpoint_id = ${a}.endpoint_id AND ingress.payload->>'deliveryId' = ${a}.payload->'original'->>'guid'
-          AND (${completedIngress('ingress')})))))`;
+          AND (${completedIngress('ingress')})))))
+    OR (${completedWriterReturn(a)})`;
 }
