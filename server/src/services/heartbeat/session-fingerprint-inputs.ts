@@ -18,6 +18,9 @@ const LIVE_AGENT_IDENTITY =
 const NATIVE_LIFECYCLE =
   "Becomes part of session.lifecyclePolicy. The native session digest compares that policy before a follow-up turn attaches to its warm Runner, so a change needs a new session.";
 
+const PI_REATTACH =
+  "Not for a Pi session: there it only re-attaches the saved session through a new Runner (PI_REATTACH_ENVIRONMENT_CONFIG_KEYS).";
+
 export const AGENT_REVISION_FIELD_SESSION_INPUTS = {
   adapterType: kept("Hashed as adapter.adapterType."),
   adapterConfig: kept("Hashed by content as adapterConfig."),
@@ -77,9 +80,9 @@ export const ENVIRONMENT_CONFIG_SESSION_INPUTS = {
   pluginKey: kept("Environment plugin."),
   driverKey: kept("Environment plugin driver."),
   driverConfig: kept("Plugin-owned driver configuration; every key under it is kept."),
-  runnerLifecycleMode: kept(`${NATIVE_LIFECYCLE} An explicit switch to warm also deliberately starts a new session.`),
-  runnerIdleTimeoutMs: kept(NATIVE_LIFECYCLE),
-  reuseLease: kept(`Decides whether a remote sandbox run defaults to warm. ${NATIVE_LIFECYCLE}`),
+  runnerLifecycleMode: kept(`${NATIVE_LIFECYCLE} An explicit switch to warm also deliberately starts a new session. ${PI_REATTACH}`),
+  runnerIdleTimeoutMs: kept(`${NATIVE_LIFECYCLE} ${PI_REATTACH}`),
+  reuseLease: kept(`Decides whether a remote sandbox run defaults to warm. ${NATIVE_LIFECYCLE} ${PI_REATTACH}`),
   useHostAuth: kept("SSH authentication."),
   tailscaleConnectionId: kept("SSH network path."),
   tailscaleDeviceId: kept("SSH target machine."),
@@ -318,11 +321,28 @@ export function sessionAgentRuntimeConfig(runtimeConfig: unknown): unknown {
   return isRecord(runtimeConfig) ? omitKeys(runtimeConfig, RUNTIME_CONFIG_EXCLUDED_KEYS) : runtimeConfig;
 }
 
-export function sessionEnvironment(environment: unknown): unknown {
+/**
+ * Environment keys that only decide how a Pi session's Runner lives on the same
+ * machine: warm or per turn, its idle window, and whether the sandbox lease is
+ * reused. None of them reaches the Pi conversation. A change makes the next turn
+ * re-attach the saved session through a new Runner process instead of the warm
+ * one: the native session digest still compares session.lifecyclePolicy, so the
+ * old warm process is never reused under another policy (remote warm recovery
+ * closes it and restores the session; a local warm entry is retired and the
+ * session resumes from its checkpoint). The environment id stays hashed: a move
+ * to another environment is another machine and still starts a fresh session.
+ */
+export const PI_REATTACH_ENVIRONMENT_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease"] as const;
+
+export function sessionEnvironment(environment: unknown, options: { piReattach?: boolean } = {}): unknown {
   if (!isRecord(environment)) return environment;
   const result = omitKeys(environment, ENVIRONMENT_SELECTION_EXCLUDED_KEYS);
   if (!isRecord(result.selectedEnvironment)) return result;
   const selected = omitKeys(result.selectedEnvironment, SELECTED_ENVIRONMENT_EXCLUDED_KEYS);
-  if (isRecord(selected.config)) selected.config = omitKeys(selected.config, ENVIRONMENT_CONFIG_EXCLUDED_KEYS);
+  if (isRecord(selected.config)) {
+    selected.config = omitKeys(selected.config, options.piReattach
+      ? [...ENVIRONMENT_CONFIG_EXCLUDED_KEYS, ...PI_REATTACH_ENVIRONMENT_CONFIG_KEYS]
+      : ENVIRONMENT_CONFIG_EXCLUDED_KEYS);
+  }
   return { ...result, selectedEnvironment: selected };
 }
