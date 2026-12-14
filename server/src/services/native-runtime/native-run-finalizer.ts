@@ -30,7 +30,7 @@ import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.j
 import { assertNativeCaseHandoffResult } from "./native-case-handoff.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
-import { readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
+import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
@@ -1849,6 +1849,12 @@ export async function finalizeNativeRun(input: {
       executionState: record(authoritativeIssue.executionState),
       ignoredInteractionIds: supersededReviews.map(({ interaction }) => interaction.id),
     });
+    const clearedMonitorWaitCandidate = resultRow.schemaStatus === "accepted" && terminalState === "succeeded" &&
+      input.workspaceFinalizeStatus === "succeeded" && assessment.reportedDisposition === "yielded" &&
+      assessment.continuation?.kind === "monitor" && !governanceGate &&
+      hasClearedNativeMonitorWait(authoritativeIssue, {
+        id: run.id, agentId: run.agentId, resultJson: savedStop,
+      }, resultRow.createdAt);
     const boardResponseWaitOrigin =
       externalChatResponseWaitAuthorization === "not_applicable" &&
       assessment.reportedDisposition === "yielded" &&
@@ -1881,7 +1887,7 @@ export async function finalizeNativeRun(input: {
       (terminalState === "failed" || (terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") ||
       (assessment.reportedDisposition === "yielded" &&
       assessment.continuation?.kind === "response_wake" &&
-      assessment.hasBlockingRemainingWork))
+      assessment.hasBlockingRemainingWork) || clearedMonitorWaitCandidate)
         ? issueTreeControlService(input.db).getActivePauseHoldGate(
             run.companyId, authoritativeIssue.id,
           )
@@ -1940,6 +1946,7 @@ export async function finalizeNativeRun(input: {
       monitorWaitDispatched: monitorDelivery !== null,
       monitorWaitPreserved: preservedMonitorWait !== null,
       monitorWaitSuperseded: supersededMonitorWait !== null,
+      monitorWaitCleared: clearedMonitorWaitCandidate && pauseHold === null,
       monitorWaitAuthorized: authoritativeIssue.workMode === "standard" && authoritativeIssue.executionRunId === run.id && monitorWaitAt !== null,
       planWaitAuthorized: planWait !== null,
       planNotProduced: planReview?.kind === "no_plan" || planReview?.kind === "reviewed",
@@ -2112,6 +2119,7 @@ export async function finalizeNativeRun(input: {
       workspaceFinalizeStatus: input.workspaceFinalizeStatus,
       monitorDelivery,
       monitorWaitAt: assessment.continuation?.kind === "monitor" ? monitorWaitAt : null,
+      monitorWaitCleared: statusInput.monitorWaitCleared && proposedDecision.reasonCode === "scheduled_monitor_cleared",
       preservedMonitorWait,
       supersededMonitorWait,
     });
