@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { companies } from "@paperclipai/db";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { companies, heartbeatRuns as heartbeatRunsTable, issues as issuesTable } from "@paperclipai/db";
 import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
 import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
@@ -55,6 +55,25 @@ export interface HeartbeatTaskContextInput {
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+/** Tasks that another live run of the same agent holds while this run starts.
+ * That run may change them meanwhile, so this run re-reads before reporting. */
+async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId: string; runId: string; issueId: string | null }) {
+  const rows = await db.select({ identifier: issuesTable.identifier, id: issuesTable.id, runId: heartbeatRunsTable.id })
+    .from(issuesTable)
+    .innerJoin(heartbeatRunsTable, or(eq(heartbeatRunsTable.id, issuesTable.executionRunId), eq(heartbeatRunsTable.id, issuesTable.checkoutRunId)))
+    .where(and(eq(issuesTable.companyId, input.companyId), eq(heartbeatRunsTable.companyId, input.companyId),
+      eq(heartbeatRunsTable.agentId, input.agentId), ne(heartbeatRunsTable.id, input.runId),
+      inArray(heartbeatRunsTable.status, ["queued", "running"]),
+      input.issueId ? ne(issuesTable.id, input.issueId) : sql`true`))
+    .orderBy(issuesTable.id).limit(5);
+  if (!rows.length) return null;
+  return [
+    "Tasks another run of yours holds (server-generated):",
+    ...rows.map(row => `- ${row.identifier ?? row.id}: run ${row.runId} holds it and may change it while you work.`),
+    "Your own change to such a task can be refused, and that run may take the same step itself. Before you tell anyone what was or was not done on one of these tasks, read the task again and report what it shows now.",
+  ].join("\n");
 }
 
 /** Rebuilds task prompt fields on the run's context; acquires no execution resources. */
@@ -453,11 +472,12 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     && readNonEmptyString(context.wakeReason) === "heartbeat_timer"
     ? await loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
     : null;
+  const heldElsewhere = await tasksHeldByOtherRuns(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef?.id ?? null });
   // A wake with no task builds no task markdown; never let that read as "null".
   const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
   const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>
     assignmentPrefix
-      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), standingChecks].filter(Boolean).join("\n\n")
+      + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), heldElsewhere, standingChecks].filter(Boolean).join("\n\n")
       + chatCompletionInstruction(context);
   let taskMarkdown = markdown({});
   let taskMarkdownAssignment = markdown({ includeWakeComments: false });
