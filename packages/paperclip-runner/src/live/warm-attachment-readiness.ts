@@ -25,7 +25,9 @@ export async function waitForWarmAttachmentReadiness(input: {
     lastBlockers = snapshot.warmAttachBlockers;
     if (snapshot.warmAttachReady === true) {
       consecutiveReadyProbes += 1;
-      if (consecutiveReadyProbes >= 2) return;
+      // A session that is settled at the first look (an idle warm return) attaches at once. After
+      // any blocked observation, readiness must hold for two probes in a row before attaching.
+      if (consecutiveReadyProbes >= (probes === 1 ? 1 : 2)) return;
     } else {
       consecutiveReadyProbes = 0;
     }

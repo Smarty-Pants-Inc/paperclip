@@ -20,12 +20,12 @@ it("preserves the command journal while a remote provider takes a minute to sett
 
 it("keeps the fast path and requires two consecutive ready snapshots", async () => {
   vi.useFakeTimers();
-  const sequence = [true, false, true, true];
+  const sequence = [false, true, false, true, true];
   const snapshot = vi.fn(async () => ({ warmAttachReady: sequence.shift(), warmAttachBlockers: [] }));
   const waiting = waitForWarmAttachmentReadiness({ graceMs: 5_000, waitForConnection: async () => {}, snapshot });
   await vi.advanceTimersByTimeAsync(200);
   await waiting;
-  expect(snapshot).toHaveBeenCalledTimes(4);
+  expect(snapshot).toHaveBeenCalledTimes(5);
 });
 
 it("fails closed with the actual blocker when quiescence never arrives", async () => {
