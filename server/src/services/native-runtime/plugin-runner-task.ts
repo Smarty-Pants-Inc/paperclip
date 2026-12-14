@@ -1,4 +1,5 @@
 import { measureRunPhase } from "../execution-preparation-timing.js";
+import { measureCallingRunOperation } from "./runner-operation-timing.js";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { environmentTaskOperationSchema, environmentTaskResultSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult, type PluginEnvironmentTaskCredential } from "@paperclipai/plugin-sdk";
@@ -182,8 +183,11 @@ export function createPluginRunnerTaskOwner(input: {
   const call = async (operation: PluginEnvironmentTaskOperation) => {
     const phase = ({ prepare: "execution.plugin_prepare", check_project_auth: "execution.plugin_project_auth",
       submit: "execution.plugin_submit", connection: "execution.plugin_connection" } as const)[operation.kind as "prepare" | "check_project_auth" | "submit" | "connection"];
-    return parseEnvironmentTaskResult(operation, taskId, await (phase
-      ? measureRunPhase(phase, () => input.task(operation, { expectedTaskId: taskId })) : input.task(operation, { expectedTaskId: taskId })));
+    const dispatch = () => phase
+      ? measureRunPhase(phase, () => input.task(operation, { expectedTaskId: taskId })) : input.task(operation, { expectedTaskId: taskId });
+    // A warm attach prepares the held Runner's next launch inside the calling run.
+    const runRow = ({ prepare: "runner.environment.prepare", check_project_auth: "runner.environment.project_auth" } as const)[operation.kind as "prepare" | "check_project_auth"];
+    return parseEnvironmentTaskResult(operation, taskId, await (runRow ? measureCallingRunOperation(runRow, dispatch) : dispatch()));
   };
   const sendStopOnce = (): Promise<void> => {
     if (stopSent) return Promise.resolve();
