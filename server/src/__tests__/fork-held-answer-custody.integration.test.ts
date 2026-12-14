@@ -754,6 +754,105 @@ describe("Stop-held question answers", () => {
   });
 
   it.each([
+    { word: "SYCAMORE", mode: "bootstrap" as const },
+    { word: "BUCKEYE", mode: "compact_resume_without_answer" as const },
+  ])("an unrelated run's accepted opening settles a deferred answer only when the submitted opening carried it ($mode)", async ({ word, mode }) => {
+    const [{ issueThreadInteractionService }, { buildNativeExecutionInput }, { nativeRuntimeContextFixture }] = await Promise.all([
+      import("../services/issue-thread-interactions.js"),
+      import("../services/native-runtime/native-execution-input.js"),
+      import("../services/native-runtime/runtime-context.test-fixture.js"),
+    ]);
+    const companyId = id(), issueId = id(), agentId = id(), userId = id(), unrelatedRunId = id(), turnId = id(), sourceInstanceId = id();
+    const earlier = new Date(Date.now() - 30_000);
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+    await db.insert(companies).values({ id: companyId, name: word, issuePrefix: word, defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "idle", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
+    const [asking] = await db.insert(runs).values({ companyId, agentId, issueId, status: "succeeded", createdAt: earlier, finishedAt: earlier,
+      contextSnapshot: { issueId } }).returning();
+    const cards = issueThreadInteractionService(db);
+    const card = await cards.create({ id: issueId, companyId }, { kind: "ask_user_questions", continuationPolicy: "wake_assignee",
+      sourceRunId: asking.id, payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", required: true,
+        options: [{ id: "custom", label: "Write an answer", freeText: true }] }] } } as never, { agentId, runId: asking.id });
+    // An unrelated run is queued on the task when the person answers the question.
+    const [otherWake] = await db.insert(wakes).values({ companyId, agentId, source: "issue", reason: "issue_commented", status: "queued",
+      requestedByActorType: "user", requestedByActorId: userId, payload: { issueId } }).returning();
+    await db.insert(runs).values({ companyId, agentId, issueId, id: unrelatedRunId, status: "queued", wakeupRequestId: otherWake.id,
+      responsibleUserId: userId, contextSnapshot: { issueId } });
+    await db.update(wakes).set({ runId: unrelatedRunId }).where(eq(wakes.id, otherWake.id));
+    await db.update(issues).set({ executionRunId: unrelatedRunId, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+    await cards.answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id,
+      { answers: [{ questionId: "q", optionIds: [], otherText: word }] } as never, { userId });
+    await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(card.id);
+    const delivery = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id)))[0];
+    expect(await delivery()).toMatchObject({ status: "fallback_queued", targetRunId: null });
+    // The unrelated run starts and builds its fresh execution continuation + native execution input.
+    const continuation = await buildExecutionContinuation({ db, companyId, issueId, agentId, runId: unrelatedRunId,
+      context: { issueId }, summary: null, exposeLowTrustRaw: false });
+    expect(JSON.stringify(continuation.humanResponses)).toContain(word);
+    let openingResponses: Record<"bootstrap" | "resume", Record<string, string>> | null = null;
+    const executionInput = buildNativeExecutionInput({
+      onOpeningHumanResponses: (_prompt, responses) => { openingResponses = responses; },
+      companyId, runId: unrelatedRunId, agentId,
+      issue: { id: issueId, identifier: `${word}-1`, title: "Question", description: null, workMode: "standard" },
+      taskPrompt: "# Question",
+      wakePayload: { reason: "issue_commented", issue: { id: issueId }, executionContinuation: continuation },
+      workspace: { id: id(), cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: id(), provider: "pi_rpc", resumedSession: false, model: "gpt-5.6-sol",
+      completionContract: { id: id(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Question", criteria: [{ id: "objective", requirement: "Respond" }] } },
+      runtimeContext: nativeRuntimeContextFixture(),
+    });
+    expect(openingResponses?.bootstrap[card.id]).toBeTruthy();
+    await db.update(runs).set({
+      status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date(),
+      contextSnapshot: { issueId, executionContinuation: continuation },
+      runnerProfileJson: { nativeExecutionInput: executionInput, nativeOpeningHumanResponses: openingResponses },
+    }).where(eq(runs.id, unrelatedRunId));
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: unrelatedRunId, phase: "running", attempt: 1 });
+    // Runner submits either the fresh bootstrap (carrying the answer) or a compact resume (without it), and the provider accepts.
+    const submittedEnvelope = mode === "bootstrap"
+      ? { schema: "paperclip.native-model-envelope.v3", task: { prompt: executionInput.task.prompt } }
+      : { schema: "paperclip.native-continuation.v1", events: JSON.stringify({ messages: [{ body: "unrelated delta" }] }) };
+    const append = (eventType: string, sourceSeq: number, payload: Record<string, unknown>) => appendHeartbeatRunEvent(db, {
+      companyId, agentId, runId: unrelatedRunId, eventType, payload: { prpEvent: { turnId, payload } },
+      nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq, protocolSchemaVersion: 1, canonicalPayload: { turnId, payload } },
+    });
+    await append("turn.submitted", 1, { text: JSON.stringify(submittedEnvelope) });
+    await append("turn.accepted", 2, { providerTurnId: turnId });
+    // Now the person presses Stop on the running unrelated turn, then sends a plain follow-up message.
+    const pressedAt = new Date().toISOString();
+    await db.transaction(tx => returnQueuedStopInput(tx, { companyId, issueId, agentId, id: unrelatedRunId }, { userId, pressedAt }));
+    await heartbeatService(db).cancelRun(unrelatedRunId, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId, personStop: { userId, requestedAt: pressedAt } } });
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    const [followUpComment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Plain follow-up" }).returning();
+    const [followUpWake] = await db.insert(wakes).values({ companyId, agentId, source: "issue", reason: "issue_commented", status: "queued",
+      requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: followUpComment.id } }).returning();
+    const admitted = await db.transaction(async tx => {
+      await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+      const store = createFreshIssueRunStore(tx, companyId);
+      const nextRun = await store.insertQueuedRun({ agentId, scopeKind: "issue", issueId, invocationSource: "issue", triggerDetail: "comment",
+        responsibleUserId: userId, wakeupRequestId: followUpWake.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
+        contextSnapshot: { issueId, wakeCommentId: followUpComment.id } }, { userId, commentId: followUpComment.id });
+      await store.bindReceipts({ wakeId: followUpWake.id, runId: nextRun.id });
+      return nextRun;
+    });
+    await db.update(issues).set({ executionRunId: admitted.id }).where(eq(issues.id, issueId));
+    await db.update(runs).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId }).where(eq(runs.id, admitted.id));
+    const nextInput = await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: admitted.id, agentId });
+    const [answerWake] = await db.select().from(wakes).where(eq(wakes.idempotencyKey, `question-response:${card.id}`));
+    if (mode === "bootstrap") {
+      expect(await delivery()).toMatchObject({ status: "delivered", targetRunId: unrelatedRunId, heldAt: null });
+      expect(answerWake).toMatchObject({ status: "coalesced", runId: unrelatedRunId });
+      expect(nextInput ?? "").not.toContain(word);
+    } else {
+      expect(await delivery()).toMatchObject({ status: "reserved", targetRunId: admitted.id });
+      expect(nextInput ?? "").toContain(word);
+    }
+  });
+
+  it.each([
     { word: "JOJOBA", next: "stop" }, { word: "MANZANITA", next: "accept" },
   ])("an answer coalesced into a queued run is owed until that run's provider accepts it ($next)", async ({ word, next }) => {
     const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");

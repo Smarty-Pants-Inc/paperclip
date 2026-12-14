@@ -16,9 +16,10 @@ import {
   issues,
   issueThreadInteractions,
 } from "@paperclipai/db";
-import type {
-  AskUserQuestionsInteraction,
-  PaperclipQuestionSetPayload,
+import {
+  isUuidLike,
+  type AskUserQuestionsInteraction,
+  type PaperclipQuestionSetPayload,
 } from "@paperclipai/shared";
 import { unreadSteeredMessageIds, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -467,6 +468,8 @@ const scoped = (scope: Scope) => and(eq(delivery.companyId, scope.companyId), eq
 const cardScope = and(eq(delivery.companyId, issueThreadInteractions.companyId), eq(delivery.issueId, issueThreadInteractions.issueId),
   eq(delivery.interactionId, issueThreadInteractions.id));
 export const heldAndNotSettled = sql<boolean>`exists (select 1 from ${delivery} where ${cardScope} and ${owed})`;
+export const pendingAnswerDelivery = sql<boolean>`exists (select 1 from ${delivery}
+  where ${cardScope} and ${isNull(delivery.heldAt)} and ${inArray(delivery.status, ["pending", "delivering", "fallback_queued"])})`;
 /** The same test for an answer's wake (its key is the delivery's correlation id): while the answer is held and not
  * settled, that wake is the answer's saved hold. Only this custody closes it, never a run that once started from it. */
 export const wakeHoldsUnsettledAnswer = sql<boolean>`exists (select 1 from ${delivery}
@@ -744,6 +747,24 @@ async function settle(tx: Store, run: { companyId: string; runId: string }, turn
 type Evidence = Pick<typeof heartbeatRunEvents.$inferSelect,
   "companyId" | "runId" | "eventType" | "payload" | "sourceEventId" | "sourceInstanceId" | "seq">;
 
+function openingAnswerRevision(card: QuestionInteractionRow, bootstrap: boolean): string | null {
+  if (!card.resolvedByUserId || card.resolvedByAgentId || card.resolvedByRunId || !card.resolvedAt) return null;
+  const result = record(card.result);
+  if (card.kind !== "ask_user_questions" || card.status !== "answered" || !Array.isArray(result.answers)) return null;
+  const projected = {
+    id: card.id, kind: card.kind, status: card.status, resolvedByUserId: card.resolvedByUserId,
+    resolvedAt: card.resolvedAt.toISOString(),
+    result: { answers: result.answers.map(value => {
+      const answer = record(value);
+      return { questionId: answer.questionId, optionIds: answer.optionIds, otherText: answer.otherText };
+    }) },
+  };
+  return nativeSha256(bootstrap
+    ? JSON.parse(JSON.stringify(projected, (_key, value) =>
+        typeof value === "string" ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : value))
+    : projected);
+}
+
 /** A receipt cannot prove a different turn took the supplement. Some drivers
  * assign the turn id only after submission; in that case bind by the same
  * source's immediately preceding submission, not an earlier run or session. */
@@ -760,8 +781,10 @@ async function submittedOpening(tx: Store, event: Evidence, turnId: string) {
   if (typeof text !== "string") return null;
   try {
     const envelope = record(JSON.parse(text));
+    const branch = envelope.schema === "paperclip.native-model-envelope.v3" ? "bootstrap" as const
+      : envelope.schema === "paperclip.native-continuation.v1" ? "resume" as const : null;
     const prompt = record(envelope.task).prompt ?? envelope.events;
-    return typeof prompt === "string" ? prompt : null;
+    return typeof prompt === "string" ? { branch, prompt } : null;
   } catch { return null; }
 }
 
@@ -813,14 +836,50 @@ async function accept(tx: Store, event: Evidence) {
         from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${event.companyId}
         and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${delivery.interactionId}::text
         and ${agentWakeupRequests.runId} = ${event.runId})`));
-    const [run] = await tx.select({ input: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'` })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, event.companyId), eq(heartbeatRuns.id, event.runId)));
-    const receipt = record(run?.input);
-    if (receipt.runId !== event.runId || !Array.isArray(receipt.answers)) return;
+    const [run] = await tx.select({
+      issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
+      input: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'`,
+      openingResponses: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeOpeningHumanResponses'`,
+      preparedPrompt: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,task,prompt}'`,
+      preparedContinuation: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,continuationPrompt}'`,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, event.companyId), eq(heartbeatRuns.id, event.runId)));
     const opening = await submittedOpening(tx, event, turnId);
     if (!opening) return;
+    // An unrelated run's accepted opening (fresh bootstrap or resume) may already carry an unheld answer.
+    // Settle it on that accepted evidence so a later Stop does not re-hold it and the next Send does not replay it.
+    const witness = opening.branch ? record(record(run?.openingResponses)[opening.branch]) : {};
+    const witnessIds = Object.keys(witness).filter(isUuidLike);
+    const preparedMatches = opening.branch === "bootstrap"
+      ? (typeof run?.preparedPrompt !== "string" || opening.prompt.includes(run.preparedPrompt))
+      : opening.branch === "resume"
+        ? (typeof run?.preparedContinuation !== "string" || opening.prompt.startsWith(run.preparedContinuation))
+        : false;
+    if (witnessIds.length && run?.issueId && isUuidLike(run.issueId) && preparedMatches) {
+      const carried = await tx.select({ row: delivery, card: issueThreadInteractions }).from(delivery)
+        .innerJoin(issueThreadInteractions, cardScope).where(and(
+          eq(delivery.companyId, event.companyId), eq(delivery.issueId, run.issueId),
+          isNull(delivery.heldAt), inArray(delivery.status, ["pending", "delivering", "fallback_queued"]),
+          inArray(delivery.interactionId, witnessIds),
+          eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered")))
+        .orderBy(delivery.id).for("update", { of: delivery });
+      for (const { row, card } of carried) {
+        if (witness[card.id] !== openingAnswerRevision(card, opening.branch === "bootstrap")) continue;
+        const [settled] = await tx.update(delivery).set({
+          status: "delivered", deliveryMode: "coalesced", targetRunId: event.runId, targetTurnId: turnId,
+          acknowledgedAt: now, attemptCount: nextGeneration, updatedAt: now,
+        }).where(and(eq(delivery.id, row.id), isNull(delivery.heldAt),
+          inArray(delivery.status, ["pending", "delivering", "fallback_queued"]))).returning();
+        if (settled) {
+          await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: event.runId, finishedAt: now, updatedAt: now })
+            .where(and(projection(settled), isNull(agentWakeupRequests.runId),
+              inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])));
+        }
+      }
+    }
+    const receipt = record(run?.input);
+    if (receipt.runId !== event.runId || !Array.isArray(receipt.answers)) return;
     for (const answer of receipt.answers as SealedAnswer[]) {
-      if (answer.text && opening.includes(answer.text)) await settle(tx, event, turnId, answer.interactionId, answer.generation);
+      if (answer.text && opening.prompt.includes(answer.text)) await settle(tx, event, turnId, answer.interactionId, answer.generation);
     }
   } else if (event.eventType === "runtime_request.resolved") {
     const request = compactLine(body.requestId) ?? compactLine(record(body.request).requestId);
@@ -953,7 +1012,20 @@ export function questionResponseDeliveryService(
         )
         .returning()
         .then((rows) => rows[0] ?? null);
-      if (!row) return null;
+      if (!row) {
+        if (input.status === "fallback_queued") {
+          const [current] = await tx.select({
+            status: delivery.status, targetRunId: delivery.targetRunId,
+            companyId: delivery.companyId, issueId: delivery.issueId, interactionId: delivery.interactionId,
+          }).from(delivery).where(eq(delivery.id, input.delivery.id)).limit(1);
+          if (current?.status === "delivered" && current.targetRunId) {
+            await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: current.targetRunId, finishedAt: at, updatedAt: at })
+              .where(and(projection(current as DeliveryRow), isNull(agentWakeupRequests.runId),
+                inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])));
+          }
+        }
+        return null;
+      }
       // A local request.resolve may commit its event before queueCommand
       // returns. Check the same evidence under the delivery fence on that side
       // of the race too, without ever treating queue success as acceptance.
