@@ -259,6 +259,23 @@ export function formatDurableQuestionResponseSummary(
   );
 }
 
+/** A held answer as the agent receives it: the person's own words are kept exactly, line breaks and
+ * whitespace included (code, lists, indentation), as the typed answer keeps them. */
+function formatHeldAnswer(envelope: QuestionResponseDeliveryEnvelope): string {
+  const lines = ["Answered questions", ""];
+  for (const question of envelope.questionSet.questions) {
+    const answer = envelope.response.answers[question.id];
+    if (!answer) continue;
+    const labels = new Map((question.options ?? []).map(option => [option.id, option.label]));
+    const header = compactLine(question.header), prompt = compactLine(question.prompt);
+    const label = header && prompt && header !== prompt ? `${header} — ${prompt}` : (header ?? prompt ?? question.id);
+    const chosen = (answer.selectedOptionIds ?? []).map(id => labels.get(id) ?? id);
+    const written = [answer.text, answer.customText].filter((text): text is string => typeof text === "string" && text.trim() !== "");
+    lines.push(`- ${label}: ${chosen.join(", ") || (written.length ? "" : "No answer")}`.trimEnd(), ...written);
+  }
+  return lines.join("\n");
+}
+
 export function formatQuestionResponseSteeringMessage(
   envelope: QuestionResponseDeliveryEnvelope,
 ): string {
@@ -645,7 +662,7 @@ async function seal(tx: Store, target: Target, steer?: { turnId: string; comment
     const envelope = buildQuestionResponseDeliveryEnvelope(hydrateQuestionInteraction(card));
     if (row.answeringUserId !== card.resolvedByUserId || nativeSha256(envelope) !== row.payloadSha256)
       throw new Error("question_response_revision_changed");
-    return { interactionId: card.id, generation: row.attemptCount, text: formatQuestionResponseSteeringMessage(envelope) };
+    return { interactionId: card.id, generation: row.attemptCount, text: formatHeldAnswer(envelope) };
   });
 }
 

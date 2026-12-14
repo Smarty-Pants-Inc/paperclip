@@ -36,7 +36,7 @@ afterAll(async () => {
   await database?.cleanup();
 });
 
-async function stopped(word: string, options: { chat?: boolean; unsteered?: boolean } = {}) {
+async function stopped(word: string, options: { chat?: boolean; unsteered?: boolean; text?: string } = {}) {
   const companyId = id(), issueId = id(), agentId = id(), userId = id(), interactionId = id(), runId = id();
   const earlier = new Date(Date.now() - 30_000);
   const scope = { companyId, issueId };
@@ -51,7 +51,7 @@ async function stopped(word: string, options: { chat?: boolean; unsteered?: bool
   const [card] = await db.insert(issueThreadInteractions).values({ ...scope, id: interactionId, createdByAgentId: agentId,
     kind: "ask_user_questions", status: "answered", sourceRunId: source.id, resolvedByUserId: userId, resolvedAt: earlier,
     payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [] }] },
-    result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: word }], summaryMarkdown: `Which word? ${word}` } }).returning();
+    result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: options.text ?? word }], summaryMarkdown: `Which word? ${word}` } }).returning();
   const [answer] = await db.insert(wakes).values({ companyId, agentId, source: "automation", reason: "issue_commented",
     requestedByActorType: "user", requestedByActorId: userId, requestedAt: earlier,
     status: options.unsteered ? "deferred_issue_execution" : "cancelled", idempotencyKey: `question-response:${interactionId}`,
@@ -396,6 +396,12 @@ describe("Stop-held question answers", () => {
       { userId, pressedAt: new Date().toISOString() }));
     const [delivery] = await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id));
     expect(delivery.status).toBe(accepted ? "fallback_queued" : "held");
+  });
+
+  it("a held answer reaches the next run with the person's exact text", async () => {
+    const text = "Use TAMARACK:\n\n    const kept = 1;\n  two  spaces stay\n";
+    const f = await stopped("TAMARACK", { text });
+    expect(await f.start((await f.send()).id)).toContain(text.trimEnd());
   });
 
   it("13: a fresh handoff does not disclose an unadopted answer", async () => {
