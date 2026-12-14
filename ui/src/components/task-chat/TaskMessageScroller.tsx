@@ -188,6 +188,9 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   // first correction uses the anchor held before the change; after it, the
   // reading line of the new height is held.
   const resizedSinceReconcile = useRef(false);
+  // The anchor held before a width change (a rotation), with that width: a
+  // change back to it returns to the same text.
+  const widthBookmark = useRef<{ width: number; anchor: ThreadScrollAnchor | null } | null>(null);
 
   const followViewportResize = useCallback(() => {
     const el = ref.current;
@@ -199,13 +202,22 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     clientWidthRef.current = el.clientWidth;
     if (previousClientHeight != null && previousClientHeight !== nextClientHeight) resizedSinceReconcile.current = true;
     if (previousClientWidth != null && previousClientWidth !== el.clientWidth && !pinnedRef.current) {
+      // A new width rewraps every row. Correct it with the anchor held before
+      // it, or, back at a width seen before, with the anchor held at that width,
+      // so a rotation there and back returns to the same text. Then hold the
+      // reading line of the new layout, so later growth is measured from what
+      // is visible now.
+      const back = widthBookmark.current?.width === el.clientWidth ? widthBookmark.current : null;
+      const held = back ? back.anchor : anchorRef.current;
       const top = el.getBoundingClientRect().top;
-      const delta = threadScrollAnchorDelta(el, anchorRef.current, top);
+      const delta = threadScrollAnchorDelta(el, held, top);
       if (delta) el.scrollTop += delta;
-      refreshThreadScrollAnchor(el, anchorRef.current, top);
-      // A new width rewraps every row: keep the anchor through it, so a
-      // rotation there and back returns to the same text.
+      // Our own correction: its scroll event is not the reader moving.
+      previousScrollTop.current = el.scrollTop;
+      refreshThreadScrollAnchor(el, held, top);
+      widthBookmark.current = back ? null : { width: previousClientWidth, anchor: held };
       resizedSinceReconcile.current = false;
+      releaseHeldControl();
       return true;
     }
     if (
@@ -228,6 +240,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       anchorRef.current = null;
     } else if (capture) {
       const rect = el.getBoundingClientRect();
+      widthBookmark.current = null;
       anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, threadReadingLine(el));
     }
     if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, pinnedRef.current);
