@@ -5781,6 +5781,7 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
       "comment-ab-reply",
       "comment-cheer-reply",
     ]);
+    expandWorkedRow();
     const text = container.textContent ?? "";
     expect(text.indexOf("what's that spell??")).toBeLessThan(
       text.indexOf("Got it—I'll check what the letters spell."),
