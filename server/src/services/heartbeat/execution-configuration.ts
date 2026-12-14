@@ -486,15 +486,15 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     skillsPreparation,
     assignmentsPreparation,
     assignmentsPreparation.then(() => time("configuration_connection_instructions", async () => {
-      // Tell the run about a permitted connection the left-out rule drops for its health. Optional
-      // context: a failed read leaves the notice out and never stops the run.
-      const leftOutForHealth = preconfiguredHome || !hasAssignedMcpGateway(db) ? [] : await connectionsLeftOutForHealth({ db, agent, runId: run.id })
-        .catch((error) => {
+      // Tell the run about a permitted connection the left-out rule drops for its health (optional: a failed read leaves the
+      // notice out). The two reads are independent, so they run together, each in its own span; both settle before an error.
+      const binding = { companyId: agent.companyId, agentId: agent.id, runId: run.id }, gateway = hasAssignedMcpGateway(db);
+      const [leftOutForHealth, snapshot] = await Promise.allSettled([preconfiguredHome || !gateway ? [] : time("configuration_connection_health",
+        () => connectionsLeftOutForHealth({ db, agent, runId: run.id })).catch((error) => {
           logger.warn({ err: error, runId: run.id }, "Connections left out for their health could not be read; the run continues without the notice");
-          return [];
-        });
-      const binding = { companyId: agent.companyId, agentId: agent.id, runId: run.id };
-      return { snapshot: await resolveAssignedConnectionInstructionsForRun(db, binding), leftOutForHealth };
+          return []; }), gateway ? time("configuration_connection_instruction_read", () => resolveAssignedConnectionInstructionsForRun(db, binding)) : resolveAssignedConnectionInstructionsForRun(db, binding)]);
+      if (snapshot.status === "rejected") throw snapshot.reason;
+      return { snapshot: snapshot.value, leftOutForHealth: leftOutForHealth.status === "fulfilled" ? leftOutForHealth.value : [] };
     })),
   ]);
   if (preparedSkills.status === "rejected") throw preparedSkills.reason;
