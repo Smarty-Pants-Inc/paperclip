@@ -1,0 +1,176 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { eq, sql } from "drizzle-orm";
+import {
+  agentTaskSessions, agents, closeFileStorageDb, companies, companySecretBindings, companySecrets, companySkills, createDb, environments,
+  heartbeatRuns, instanceSettings, issueConnectionContentDeletions, issues, projects, type Db,
+} from "@paperclipai/db";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { agentService } from "../services/agents.js";
+import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
+import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+import { secretService } from "../services/secrets.js";
+import {
+  changedNativeConfigurationStampParts, readNativeConfigurationStamp, readNativeConfigurationStampParts,
+  type NativeConfigurationStampPart,
+} from "../services/native-runtime/warm-configuration-stamp.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const describeDatabase = support.supported ? describe : describe.skip;
+
+// #22134: a live reply reuses the open Pi only while nothing its run
+// prepared from has changed. Every change below happens while the conversation
+// is idle (no running run), between two messages, through the real writer.
+describeDatabase("warm conversation configuration stamp", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: Db;
+  let home: string;
+  let f: Awaited<ReturnType<typeof fixture>>;
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-warm-stamp-");
+    db = createDb(database.connectionString, { maxConnections: 4 });
+    home = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-warm-stamp-home-"));
+  }, 90_000);
+  afterAll(async () => {
+    try { if (db) await closeFileStorageDb(db, 1); }
+    finally {
+      try { await db?.$client.end({ timeout: 1 }); }
+      finally {
+        try { await database?.cleanup(); }
+        finally { if (home) await fs.rm(home, { recursive: true, force: true }); }
+      }
+    }
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+  beforeEach(async () => {
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "warm-stamp-fixture");
+    f = await fixture();
+  });
+
+  async function fixture() {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Stamp fixture", issuePrefix: `S${companyId.slice(0, 6)}` });
+    const [environment] = await db.insert(environments).values({ name: `Stamp sandbox ${companyId}`, driver: "sandbox",
+      config: {}, envVars: { REGION: "east" } }).returning();
+    const secret = await secretService(db).create(companyId, { name: "Model key", provider: "local_encrypted", value: "first-key" });
+    const root = resolveManagedInstructionsRoot({ id: agentId, companyId, name: "Stamp agent", adapterConfig: {} });
+    await fs.mkdir(root, { recursive: true });
+    await fs.writeFile(path.join(root, "AGENTS.md"), "Original instructions");
+    const config = { provider: "pi_rpc", model: "openai/gpt-5", lifecycleMode: "warm",
+      env: { OPENAI_API_KEY: { type: "secret_ref", secretId: secret.id, version: "latest" } },
+      paperclipSkillSync: { desiredSkills: ["stamp-skill"] },
+      instructionsBundleMode: "managed", instructionsRootPath: root, instructionsEntryFile: "AGENTS.md", instructionsFilePath: `${root}/AGENTS.md` };
+    await db.insert(agents).values({ id: agentId, companyId, name: "Stamp agent", adapterType: "paperclip_runner",
+      adapterConfig: config, defaultEnvironmentId: environment.id });
+    const [skill] = await db.insert(companySkills).values({ companyId, key: "stamp-skill", slug: "stamp-skill", name: "Stamp skill",
+      markdown: "# Stamp skill v1" }).returning();
+    const [project] = await db.insert(projects).values({ companyId, name: "Stamp project", env: { STAGE: "one" } }).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Chat", assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: "local-board", conversationState: "active",
+      projectId: project.id, status: "in_progress" }).returning();
+    const scope = { companyId, agentId, issueId: issue.id };
+    await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issue.id,
+      sessionParamsJson: { sessionId: "first" } });
+    return { companyId, agentId, environment, secret, config, skill, project, issue, scope };
+  }
+
+  const stamp = () => readNativeConfigurationStamp(db, f.scope);
+  const actor = { type: "board" as const, userId: "local-board", source: "local_implicit" as const };
+
+  const changes: Array<[string, NativeConfigurationStampPart, () => Promise<unknown>]> = [
+    ["model (agent configuration writer)", "agentRuntime",
+      () => agentService(db).update(f.agentId, { adapterConfig: { ...f.config, model: "openai/gpt-5-mini" } })],
+    ["chat model override on this conversation", "issue",
+      () => db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { model: "anthropic/claude-sonnet-5" } } })
+        .where(eq(issues.id, f.issue.id))],
+    ["conversation reset (new session generation)", "issue",
+      () => db.update(issues).set({ conversationSessionGeneration: sql`${issues.conversationSessionGeneration} + 1` })
+        .where(eq(issues.id, f.issue.id))],
+    ["selected skill content", "agentRuntime",
+      () => db.update(companySkills).set({ markdown: "# Stamp skill v2" }).where(eq(companySkills.id, f.skill.id))],
+    ["secret rotation (secret service)", "secrets",
+      () => secretService(db).rotate(f.secret.id, { value: "second-key" }, { userId: "local-board" })],
+    ["secret binding added", "secrets",
+      () => db.insert(companySecretBindings).values({ companyId: f.companyId, secretId: f.secret.id, targetType: "agent",
+        targetId: f.agentId, configPath: "env.SECOND_KEY" })],
+    ["instructions (instruction revision writer)", "agentRuntime", async () => {
+      const instructions = agentInstructionRevisionService(db);
+      const initial = (await instructions.readCurrent({ companyId: f.companyId, agentId: f.agentId }, actor))!;
+      const committed = await instructions.commit({ companyId: f.companyId, agentId: f.agentId, entryFile: "AGENTS.md",
+        content: "Changed instructions", baseRevisionId: initial.revision.id, source: "api" }, actor);
+      expect(committed.changed).toBe(true);
+    }],
+    ["environment env vars", "environments",
+      () => db.update(environments).set({ envVars: { REGION: "west" } }).where(eq(environments.id, f.environment.id))],
+    ["project env", "project",
+      () => db.update(projects).set({ env: { STAGE: "two" } }).where(eq(projects.id, f.project.id))],
+    ["instance execution mode", "instanceSettings", async () => {
+      await db.insert(instanceSettings).values({ general: { executionMode: "any" } }).onConflictDoNothing();
+      await db.update(instanceSettings).set({ general: { executionMode: "kubernetes" } });
+    }],
+    ["run content deletion requested", "contentDeletions",
+      () => db.insert(issueConnectionContentDeletions).values({ companyId: f.companyId, issueId: f.issue.id,
+        scope: { runIds: [], invocationIds: [] }, requestedByActorType: "user" })],
+    ["run content deletion completed", "contentDeletions", async () => {
+      const [request] = await db.insert(issueConnectionContentDeletions).values({ companyId: f.companyId, issueId: f.issue.id,
+        scope: { runIds: [], invocationIds: [] }, requestedByActorType: "user" }).returning();
+      const requested = await stamp();
+      await db.update(issueConnectionContentDeletions).set({ status: "completed", completedAt: new Date() })
+        .where(eq(issueConnectionContentDeletions.id, request.id));
+      expect(await stamp()).not.toBe(requested);
+    }],
+    ["saved task session reset", "taskSession",
+      () => db.delete(agentTaskSessions).where(eq(agentTaskSessions.taskKey, f.issue.id))],
+  ];
+
+  it.each(changes)("an idle-time change is seen by the next message: %s", async (_name, part, change) => {
+    const before = await stamp();
+    expect(await stamp()).toBe(before);
+    await change();
+    const after = await stamp();
+    expect(after).not.toBe(before);
+    expect(changedNativeConfigurationStampParts(before, after)).toContain(part);
+    expect(await stamp()).toBe(after);
+  });
+
+  it("per-message activity leaves the stamp unchanged, so live replies stay possible", async () => {
+    await db.insert(instanceSettings).values({ general: {} }).onConflictDoNothing();
+    const before = await stamp();
+    // A comment and its run: the issue and agent rows move on every message.
+    await db.update(issues).set({ updatedAt: new Date(), status: "in_review" }).where(eq(issues.id, f.issue.id));
+    await db.update(agents).set({ status: "running", lastHeartbeatAt: new Date(), updatedAt: new Date() }).where(eq(agents.id, f.agentId));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded",
+      runtimeMode: "native", nativeIssueId: f.issue.id }).returning();
+    await db.update(agents).set({ status: "idle", lastHeartbeatAt: new Date(), updatedAt: new Date() }).where(eq(agents.id, f.agentId));
+    await db.update(agentTaskSessions).set({ sessionParamsJson: { sessionId: "first", turn: 2 }, lastRunId: run.id,
+      updatedAt: new Date() }).where(eq(agentTaskSessions.taskKey, f.issue.id));
+    // Resolving the secret for that run.
+    await db.update(companySecrets).set({ lastResolvedAt: new Date(), updatedAt: new Date() }).where(eq(companySecrets.id, f.secret.id));
+    await db.update(environments).set({ updatedAt: new Date() }).where(eq(environments.id, f.environment.id));
+    expect(await stamp()).toBe(before);
+  });
+
+  it("a company whose secret values live outside Paperclip never matches", async () => {
+    await db.update(companySecrets).set({ managedMode: "external_reference" }).where(eq(companySecrets.id, f.secret.id));
+    const first = await readNativeConfigurationStampParts(db, f.scope);
+    expect(await stamp()).not.toBe(first.stamp);
+    expect(first.parts.externalSecrets).toMatch(/^unverifiable:/);
+  });
+
+  it("another company's change does not stale this conversation", async () => {
+    const before = await stamp();
+    const other = await fixture();
+    await secretService(db).rotate(other.secret.id, { value: "other-second-key" }, { userId: "local-board" });
+    await db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { model: "other" } } }).where(eq(issues.id, other.issue.id));
+    await agentService(db).update(other.agentId, { adapterConfig: { ...other.config, model: "other" } });
+    // The fixture's new environment is instance-wide, so it does move this stamp; compare after it exists.
+    const settled = await stamp();
+    expect(changedNativeConfigurationStampParts(before, settled)).toEqual(["environments"]);
+    await db.update(projects).set({ env: { STAGE: "other" } }).where(eq(projects.id, other.project.id));
+    expect(await stamp()).toBe(settled);
+  });
+});
