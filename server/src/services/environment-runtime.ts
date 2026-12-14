@@ -2378,10 +2378,7 @@ function createSandboxEnvironmentDriver(
                 nativeWorkspaceSync: reusableLease.metadata.nativeWorkspaceSync,
               }
             : {}),
-          // The box's Hindsight Pages record (hindsight-pages-controller.ts) belongs to the box, not the lease row.
-          ...(providerLease && reusableLease?.metadata?.hindsightPages
-            ? { hindsightPages: reusableLease.metadata.hindsightPages }
-            : {}),
+          ...(providerLease && reusableLease?.metadata?.hindsightPages ? { hindsightPages: reusableLease.metadata.hindsightPages } : {}),
           ...(reusableScope ? { reusableSandboxLease: reusableScope } : {}),
           ...warmSandboxWindowMetadata(input.warmRunnerIdleTimeoutMs),
         };
@@ -2631,11 +2628,8 @@ function createSandboxEnvironmentDriver(
               nativeWorkspaceSync: reusableLease.metadata.nativeWorkspaceSync,
             }
           : {}),
-        ...(reusableLease &&
-        providerLease.providerLeaseId === reusableLease.providerLeaseId &&
-        reusableLease.metadata?.hindsightPages
-          ? { hindsightPages: reusableLease.metadata.hindsightPages }
-          : {}),
+        ...(reusableLease?.metadata?.hindsightPages && providerLease.providerLeaseId === reusableLease.providerLeaseId
+          ? { hindsightPages: reusableLease.metadata.hindsightPages } : {}), // the box's Pages record, not the row's
         ...(reusableScope ? { reusableSandboxLease: reusableScope } : {}),
         ...warmSandboxWindowMetadata(input.warmRunnerIdleTimeoutMs),
       };
