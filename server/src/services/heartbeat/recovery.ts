@@ -3,7 +3,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./run-terminal-statuses.js";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
-import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
+import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral, wakeStoppingAgentLifecycle } from "../environment-lease-release-deferral.js";
 import { readNativeStartupCleanup, readNativeStartupContext } from "../native-runtime/native-startup-cleanup.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
@@ -1721,6 +1721,19 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   // The defer never writes the attempt count, so a long provider outage never
   // consumes a finite retry. The status guard keeps the write on a lease that is
   // still pending_cleanup.
+  /** A pausing or terminating agent waits for its runs' sandboxes. Once the sweep
+   * settled the last lease of a run, wake that agent's stop to look again now,
+   * as the run's own release does, not after its retry backoff. */
+  async function wakeStoppingAgentAfterSweep(runId: string, companyId: string) {
+    const [run] = await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+    if (!run) return;
+    const [unsettled] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId),
+      inArray(environmentLeases.status, ["active", "pending_cleanup"]))).limit(1);
+    if (!unsettled) await db.transaction(tx => wakeStoppingAgentLifecycle(tx as unknown as Db, run.agentId));
+  }
+
   async function deferPendingCleanupLease(leaseId: string): Promise<void> {
     const now = new Date();
     await db
@@ -2218,6 +2231,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           const run = await getRun(lease.heartbeatRunId!);
           if (run) await resumeRemoteStopComments(run);
         })().catch(() => logger.warn({ leaseId: lease.id }, "could not reconsider messages after cleanup retry"));
+        await wakeStoppingAgentAfterSweep(lease.heartbeatRunId, lease.companyId).catch(() =>
+          logger.warn({ leaseId: lease.id }, "could not wake the agent's stop after its sandbox cleanup"));
       }
       claimedAny = true;
     };
