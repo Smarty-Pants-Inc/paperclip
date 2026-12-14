@@ -1737,6 +1737,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
 
     const failedRun = failedRunWrite.run;
+    // A native run whose coordinator waits for its own same-run retry still
+    // owns its task: that retry finishes this run under the same id and
+    // settles the task. When the executor recorded the failure first, the
+    // write above misses and this returns before release; a failure that
+    // reached here first (e.g. after the result was accepted) must do the
+    // same, or the release treats the run as terminal while its retry is
+    // pending (#25238).
+    if (failedRun?.runtimeMode === "native" && nativeCoordinator?.phase === "retryable_failure") {
+      logger.info({ runId: run.id }, "native run keeps its task for its pending same-run retry");
+      return;
+    }
     // The terminal write deferred this report: send it once, with the wait decision.
     // The native projection can commit a pre-turn Runner mismatch's failed status
     // first; it leaves that report to this decision too (`reportRunFailure`).
