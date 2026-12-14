@@ -328,6 +328,7 @@ import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownersh
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { dispatchToolCallback, recoverToolCallback, type SemanticInputAdmission } from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
+import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
 import {
@@ -12245,7 +12246,17 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       });
       const wakeStages: Promise<NativeRunnerAttachmentStage>[] = [];
       let closed = false;
-      const prepareAttachmentPrompt = async () => {
+      // Hindsight Pages: once per run start, before the first turn; its text joins that turn's input.
+      let pagesPrompt: Promise<string | null> | undefined;
+      const preparePagesPrompt = () => pagesPrompt ??= Promise.resolve().then(() => prepareHindsightPagesTurnInput({
+        db: input.db, gateway: () => getAssignedMcpGateway(input.db), providerKind: input.execution.provider.kind,
+        target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
+        binding: input.execution.binding, onEvent: input.onEvent, log: logger,
+        assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
+      })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
+      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await preparePagesPrompt()]
+        .filter(Boolean).join("\n\n");
+      const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
           db: input.db,
