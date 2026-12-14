@@ -3500,15 +3500,14 @@ async function custodyCopyOverOwedClose(root: string, identity: RunnerdDurableId
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>): Promise<boolean> {
   if (portableSourceTaskId || target.kind !== "remote" || target.transport !== "sandbox" || !target.runner || target.runnerTask
     || target.sandboxLeaseAcquisition?.outcome !== "resumed" || runnerdAuthorityLifecycle(root, identity) !== "absent") return false;
-  let control: Record<string, unknown>;
   try {
-    control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
+    const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
       NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
+    // One parsed object: the helper returns that same object unless it stripped exactly the owed close.
+    if (withoutOwedRunnerClose(control) === control) return false;
   } catch {
     return false;
   }
-  // One parsed object: the helper returns that same object unless it stripped exactly the owed close.
-  if (withoutOwedRunnerClose(control) === control) return false;
   try {
     await onLog?.("stdout", "[paperclip-runner] The saved copy of this conversation's idle turn reads as suspended, but its "
       + "warm Runner never received its close. Verifying that Runner before the conversation resumes.\n");
