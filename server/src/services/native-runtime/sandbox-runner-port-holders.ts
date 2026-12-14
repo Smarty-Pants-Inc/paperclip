@@ -125,6 +125,8 @@ export const SANDBOX_RUNNER_HOLDER_BATCH_CHECK_SCRIPT = [
 
 async function probeHolders(runner: CommandManagedRuntimeRunner, holders: SandboxRunnerHolder[]) {
   if (!holders.length) return [];
+  // One holder is one command either way.
+  if (holders.length === 1) return [await probeHolder(runner, holders[0]!)];
   const result = await runner.execute({
     command: "sh",
     args: ["-c", SANDBOX_RUNNER_HOLDER_BATCH_CHECK_SCRIPT, "paperclip-runner-port-holder-batch", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
