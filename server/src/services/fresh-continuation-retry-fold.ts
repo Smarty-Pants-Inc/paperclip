@@ -20,6 +20,7 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean;
 }): Promise<string[] | null> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, sessionId: heartbeatRuns.nativeSessionId,
+    status: heartbeatRuns.status,
     result: sql<Record<string, unknown> | null>`jsonb_build_object('queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements', 'continuedSessionInput', ${heartbeatRuns.resultJson}->'continuedSessionInput')`,
     context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration', 'carriedQuestionCommentIds', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds')`,
     generation: issues.conversationSessionGeneration, held: sql<string[]>`array(select w.idempotency_key from agent_wakeup_requests w where w.company_id = heartbeat_runs.company_id and w.run_id = heartbeat_runs.id
@@ -29,7 +30,12 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     eq(issues.assigneeAgentId, input.agentId), eq(issues.conversationUserId, input.userId))).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
-    input.unstopped ? sql`${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)` : undefined,
+    // A run the system cut (an agent termination, a lifecycle stop) owes the input it took like a failed run
+    // does; a person's Stop, Pause or cancel settles its own input.
+    input.unstopped ? sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false)
+      and (${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ? 'cancellation', false)
+        or ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
+          and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system')` : undefined,
   )).limit(1);
   if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return null;
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");
@@ -51,6 +57,13 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
     sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
   ))).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))) : new Set<string>();
+  // A system-cut run's input still waiting on its own saved wake (a pause keeps it) is that wake's to send.
+  if (source.status === "cancelled" && owed.length) for (const wake of await tx.select({ payload: agentWakeupRequests.payload })
+    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), isNull(agentWakeupRequests.runId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`))) {
+    for (const id of queuedCommentIdsFromWakePayload(wake.payload)) parked.add(id);
+  }
   return owed.filter(id => !parked.has(id));
 }
 
