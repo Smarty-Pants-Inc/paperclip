@@ -1862,7 +1862,9 @@ export function TaskChatComposer({
             className={phoneRow ? undefined : cn("mt-2 flex items-center gap-x-2 gap-y-3", mobile && !queuedEdit ? "flex-nowrap" : "flex-wrap")}
             data-testid="task-chat-composer-actions"
           >
-            <div className={phoneRow ? "task-chat-composer-row" : "contents"} data-testid={phoneRow ? "task-chat-composer-row" : undefined}>
+            <div className={phoneRow ? "task-chat-composer-row" : "contents"} data-testid={phoneRow ? "task-chat-composer-row" : undefined}
+              // Mid-reply Stop and delivery menu leave no room for text beside them on a phone.
+              data-input-line={phoneRow && (showSecondaryStop || offerDelivery) ? "own" : undefined}>
             <div className="flex min-w-0 max-w-full items-center gap-2">
             {canAcceptFiles ? (
               <input ref={fileInputRef} type="file" className="hidden" multiple onChange={handleFileInputChange} />
