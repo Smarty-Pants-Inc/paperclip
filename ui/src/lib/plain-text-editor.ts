@@ -1,5 +1,4 @@
 import { $createImageNode, $isImageNode, createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
-import { $generateNodesFromSerializedNodes } from "@lexical/clipboard";
 import { $createLinkNode, $isLinkNode } from "@lexical/link";
 import {
   $createRangeSelectionFromDom,
@@ -27,6 +26,7 @@ import {
   type LexicalNode,
   type RangeSelection,
 } from "lexical";
+import { copyTextToClipboard } from "./clipboard";
 import { parseMentionChipHref } from "./mention-chips";
 
 /**
@@ -181,11 +181,15 @@ function copySelection(editor: LexicalEditor, event: ClipboardEvent | KeyboardEv
       return true;
     }
     // Ctrl+C or Ctrl+X on a node selection arrives as the key event itself.
+    // Copied: a cut removes the node. Refused: the node stays, which is how
+    // the reader sees that the cut did not happen.
     event?.preventDefault();
     const keys = nodes.map((node) => node.getKey());
-    void navigator.clipboard?.writeText(text).then(() => {
+    const removeCutNodes = () => {
       if (cut) editor.update(() => { for (const key of keys) $getNodeByKey(key)?.remove(); });
-    }, () => undefined);
+    };
+    const keepNodes = (error: unknown) => console.warn("Copy to the clipboard failed; the selection is kept.", error);
+    void copyTextToClipboard(text).then(removeCutNodes, keepNodes);
     return true;
   }
   if (!(event instanceof ClipboardEvent) || !event.clipboardData) return false;
@@ -207,14 +211,78 @@ function $lexicalClipboardText(data: DataTransfer): string | null {
   try {
     const payload = JSON.parse(json) as { nodes?: unknown };
     if (!Array.isArray(payload.nodes)) return null;
-    const nodes = $generateNodesFromSerializedNodes(payload.nodes);
-    return nodes.map((node, index) => {
-      const block = $isElementNode(node) && !node.isInline();
-      return (block && index > 0 ? "\n" : "") + inlineText(node);
-    }).join("");
+    return serializedBlocksText(payload.nodes as SerializedNodeJson[]);
   } catch {
     return null;
   }
+}
+
+/**
+ * A copied node from another editor (for example the New task description),
+ * read as it is drawn there: its Markdown text. Code blocks, headings, lists
+ * and quotes keep their content and markers, so nothing is dropped; the
+ * nodes need not exist in this editor.
+ */
+interface SerializedNodeJson {
+  type?: string;
+  text?: string;
+  format?: number;
+  children?: SerializedNodeJson[];
+  code?: string;
+  language?: string;
+  meta?: string;
+  tag?: string;
+  listType?: string;
+  checked?: boolean;
+  url?: string;
+  src?: string;
+  altText?: string;
+  title?: string;
+}
+
+const INLINE_TYPES = new Set(["text", "tab", "linebreak", "link", "autolink", "image"]);
+
+function serializedInlineText(node: SerializedNodeJson): string {
+  switch (node.type) {
+    case "linebreak": return "\n";
+    case "tab": return "\t";
+    case "text": {
+      const text = node.text ?? "";
+      const format = node.format ?? 0;
+      // Bold 1, italic 2, code 16: written as their Markdown markers.
+      if (format & 16) return `\`${text}\``;
+      const marker = `${format & 1 ? "**" : ""}${format & 2 ? "*" : ""}`;
+      return marker ? `${marker}${text}${[...marker].reverse().join("")}` : text;
+    }
+    case "link":
+    case "autolink": return `[${(node.children ?? []).map(serializedInlineText).join("")}](${node.url ?? ""})`;
+    case "image": return imageSyntax(node.altText ?? "", node.src ?? "", node.title);
+    default: return node.text ?? (node.children ?? []).map(serializedInlineText).join("");
+  }
+}
+
+function serializedBlockText(node: SerializedNodeJson): string {
+  const inline = () => (node.children ?? []).map(serializedInlineText).join("");
+  switch (node.type) {
+    case "codeblock": return `\`\`\`${node.language ?? ""}${node.meta ? ` ${node.meta}` : ""}\n${node.code ?? ""}\n\`\`\``;
+    case "heading": return `${"#".repeat(Number(node.tag?.slice(1)) || 1)} ${inline()}`;
+    case "quote": return inline().split("\n").map((line) => `> ${line}`).join("\n");
+    case "list": return (node.children ?? []).map((item, index) => {
+      const marker = node.listType === "number" ? `${index + 1}. ` : node.listType === "check" ? `- [${item.checked ? "x" : " "}] ` : "- ";
+      return (item.children ?? []).map((child) => child.type === "list" ? serializedBlockText(child).replace(/^/gm, "  ") : serializedInlineText(child))
+        .join("").replace(/^/, marker);
+    }).join("\n");
+    default: return INLINE_TYPES.has(node.type ?? "") ? serializedInlineText(node) : inline();
+  }
+}
+
+function serializedBlocksText(nodes: SerializedNodeJson[]): string {
+  let text = "";
+  nodes.forEach((node, index) => {
+    const block = !INLINE_TYPES.has(node.type ?? "");
+    text += (block && index > 0 ? "\n\n" : "") + serializedBlockText(node);
+  });
+  return text;
 }
 
 /** Markdown markers that Ctrl+B and Ctrl+I type around the selection. */
