@@ -10892,7 +10892,11 @@ export function issueRoutes(
     const { requestTaskRetry } = await import("../services/task-retry.js");
     const receipt = await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
       ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source,
-      prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry });
+      prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry,
+      // A model Retry offers the same choices as Send: the pinned catalog's models and their own levels.
+      validateModelCorrection: (tx, agent, overrides) => validatePiGatewayModelSelection(tx, agent,
+        req.actor.userId ?? issue.responsibleUserId ?? null, overrides,
+        { id: issue.id, environmentId: () => managedPiSelectionEnvironment(issue, agent, undefined, tx), send: true }) });
     const actor = getActorInfo(req);
     const scheduledRetryRunId = "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
     const scheduledRetry = scheduledRetryRunId
