@@ -9560,6 +9560,19 @@ function harnessBackupRoot(root: string): string {
   return resolve(root, "failover-backups");
 }
 
+/** Fork: cancellation for a bootstrap waiting for a tool-discovery slot. Every bootstrap
+ * (fresh start, reattach, replacement backend) runs inside its run's startup, whose
+ * provider-pack source abort Stop and lease loss always fire. A warm-recovery execution
+ * context, when present, still cancels it too. A completed startup's signal is not reused. */
+function nativeBootstrapDiscoverySignal(runId: string, executionContext?: NativeExecutionContext) {
+  const startupSignal = nativeSessionStartups.get(runId)?.providerPackSourceAbort.signal;
+  const completed = startupSignal?.aborted && startupSignal.reason instanceof Error
+    && startupSignal.reason.message === "native_execution_startup_completed";
+  const signals = [completed ? undefined : startupSignal, executionContext?.signal]
+    .filter((signal): signal is AbortSignal => signal !== undefined);
+  return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+}
+
 async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecutionInput, root: string) {
   const storage = durableNativeHarnessStorage();
   if (!storage) return;
@@ -12302,6 +12315,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
         afterFirstInput, newTurn,
+        // Bootstrap-time listing: waits for a discovery slot like the assigned-tool bootstrap, and leaves the queue on Stop.
+        discovery: { admission: { wait: true }, signal: nativeBootstrapDiscoverySignal(runId) },
       })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
       const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
       const prepareWakeAttachmentPrompt = async () => {
@@ -19480,6 +19495,7 @@ async function createRunnerdBackendWithinSessionClaim(
     && input.execution.schema !== "paperclip.native-execution-input.v6"
     && input.execution.schema !== "paperclip.native-execution-input.v8"
     && ["codex", "opencode", "pi_rpc"].includes(input.execution.provider.kind);
+  const discoverySignal = nativeBootstrapDiscoverySignal(input.execution.binding.runId, input.executionContext);
   const [preparedAssignedMcp, preparedPluginTaskOwner] = await Promise.allSettled([
     Promise.resolve().then(() => !nativeReview && !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
       ? timeController("assigned_mcp", () => createAssignedMcpTools({
@@ -19491,8 +19507,9 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
         // Bootstraps, including reattaches after a controller restart, wait for
         // a discovery slot; the 503 busy cap is for external listing requests.
+        // Stop and lease loss remove a waiting bootstrap from the queue on every path.
         discoveryAdmission: { wait: true },
-        ...(input.executionContext ? { signal: input.executionContext.signal } : {}),
+        ...(discoverySignal ? { signal: discoverySignal } : {}),
       }))
       : undefined),
     earlyPluginTaskOwner,

@@ -13,8 +13,9 @@ discovery; a disconnected tool invocation is not automatically cancelled.
 Native session bootstraps list their assigned tools in-process. They wait in the
 same first-in, first-out queue instead of receiving `tool_discovery_busy`, so a
 restart that resumes many runs delays their bootstraps rather than failing them.
-A cancelled run leaves the queue. Waiting bootstraps count toward the queue
-limit, so HTTP listing requests behind them still receive the 503.
+A run that is stopped or loses its lease leaves the queue without taking a
+slot. Waiting bootstraps count toward the queue limit, so HTTP listing requests
+behind them still receive the 503.
 The server settings `PAPERCLIP_TOOL_DISCOVERY_CONCURRENCY` (default 2, minimum
 1) and `PAPERCLIP_TOOL_DISCOVERY_QUEUE_LIMIT` (default 32, minimum 0) set these
 limits at startup; an unset or empty value keeps the default, and any other

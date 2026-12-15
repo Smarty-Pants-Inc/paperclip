@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
+import type { ToolDiscoveryAdmission } from "../tool-discovery-scheduler.js";
 import { hindsightPagesPublisherInvocation, loadHindsightPagesProgram, type HindsightPagesMode, type HindsightPagesProgram } from "./hindsight-pages-publisher-program.js";
 
 /** The one first-input line of every run with Pages: constant (cache-friendly), no digests, no claim of success. */
@@ -382,8 +383,12 @@ export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; env
   };
 }
 
+/** Fork: how the bootstrap-time listing is admitted to tool discovery (see tool-discovery-scheduler.ts). */
+type PagesDiscovery = { admission?: ToolDiscoveryAdmission; signal?: AbortSignal };
+
 type GatewayLike = {
-  listToolsForNamedGateway(input: { gatewayPublicId: string; bearerToken: string }):
+  listToolsForNamedGateway(input: { gatewayPublicId: string; bearerToken: string; discoveryAdmission?: ToolDiscoveryAdmission;
+    signal?: AbortSignal }):
     Promise<Array<{ name: string; connectionId?: string | null; upstreamToolName?: string | null }>>;
   executeTool(input: { gatewayPublicId: string; sessionToken: string; tool: string; parameters: unknown }): Promise<{ status: string; result?: unknown }>;
 };
@@ -392,10 +397,13 @@ const TREE_TOOLS = ["get_knowledge_base_tree", "get_page_tree"] as const;
 const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 
 /** The page tools this agent's assigned gateway offers; their names are the entitlement scope. */
-export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string }) {
+export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string },
+  discovery?: PagesDiscovery) {
   // Match by connection + upstream name: a gateway name "<namespace>:<slug>" turns "_" into "-" and may carry a suffix.
   const byConnection = new Map<string, { tree?: string; page?: string }>(), pageLike: string[] = [];
-  for (const tool of await gateway.listToolsForNamedGateway(binding)) {
+  for (const tool of await gateway.listToolsForNamedGateway({ ...binding,
+    ...(discovery?.admission ? { discoveryAdmission: discovery.admission } : {}),
+    ...(discovery?.signal ? { signal: discovery.signal } : {}) })) {
     const upstream = tool.upstreamToolName ?? tool.name.slice(tool.name.lastIndexOf(":") + 1).replace(/-/g, "_"); // exact when known
     if (/page|base_tree/i.test(upstream)) pageLike.push(tool.name);
     const kind = (TREE_TOOLS as readonly string[]).includes(upstream) ? "tree" : (PAGE_TOOLS as readonly string[]).includes(upstream) ? "page" : null;
@@ -489,6 +497,9 @@ export async function prepareHindsightPagesTurnInput(input: {
   /** True once this run builds a new first input; false when it does not (a reattach that adopts its turn). Publication,
    * which can switch generations, waits for it; the guard does not. */
   newTurn?: Promise<boolean>;
+  /** Fork: the executor passes `{ wait: true }` and the run's startup signal, like the assigned-tool bootstrap, so a
+   * discovery burst delays this listing instead of making it look unavailable (scope "unknown"). */
+  discovery?: PagesDiscovery;
 }): Promise<string | null> {
   const skip = (skipped: string, detail: Record<string, unknown> = {}) => // Every return without Pages says why, in one controller line (no token, no page data).
     (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
@@ -504,7 +515,10 @@ export async function prepareHindsightPagesTurnInput(input: {
   // No assigned gateway at all (the agent's last connection removed) is no page tools: the box is still guarded below.
   const binding = gatewayPublicId && input.assignedMcp.token ? { gatewayPublicId, bearerToken: input.assignedMcp.token } : null;
   const gateway = binding ? input.gateway() : null, runner = target.runner, agentId = input.binding.agentId;
-  const tools = binding && gateway ? await hindsightPagesTools(gateway, binding).catch(() => null) : { toolSets: [], pageLike: [], scope: "none" };
+  const tools = binding && gateway ? await hindsightPagesTools(gateway, binding, input.discovery).catch(() => null) : { toolSets: [], pageLike: [], scope: "none" };
+  // Fork: the run's startup was stopped, lost or ended while the listing waited. This run admits no new input, so it neither
+  // guards nor publishes (a successor's own start guards the box); an unknown scope here must not retire a generation.
+  if (input.discovery?.signal?.aborted) return skip("startup_cancelled");
   const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
   // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped
