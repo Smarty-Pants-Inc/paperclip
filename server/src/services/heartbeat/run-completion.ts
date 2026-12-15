@@ -494,35 +494,6 @@ function reuseExistingReplyInsteadOfStopMarker(decision: RunPresentationDecision
   return { ...decision, chosenSource: "existing_issue_comment", sourceEventId: null, commentAction: "reuse", commentId };
 }
 
-/** A terminal run does not end its wake while this execution can still hand the work to a retry.
- * Keep the durable claim through release's post-commit effects and any retry deferred to cleanup.
- * No transaction spans execution. A crash leaves the ordinary claimed-wake recovery path intact. */
-export async function withRunCompletionHandoff(
-  db: Db,
-  deps: HeartbeatRunCompletionDependencies,
-  execute: (completion: ReturnType<typeof createHeartbeatRunCompletion>) => Promise<void>,
-) {
-  let failure: Parameters<typeof deps.setWakeupStatus> | undefined;
-  const completion = createHeartbeatRunCompletion(db, {
-    ...deps,
-    setWakeupStatus: async (...args) => {
-      const [id, status] = args;
-      if (id && (status === "failed" || status === "timed_out")) failure = args;
-      else await deps.setWakeupStatus(...args);
-    },
-  });
-  try {
-    await execute(completion);
-  } finally {
-    if (failure) {
-      const [wakeupRequestId] = failure;
-      await deps.setWakeupStatus(...failure).catch(err => {
-        logger.warn({ err, wakeupRequestId }, "failed wake left to claimed-wake recovery after run completion");
-      });
-    }
-  }
-}
-
 export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunCompletionDependencies) {
   const {
     getRun,
@@ -1750,10 +1721,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       error: message,
       errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
       finishedAt: new Date(),
-      // A pre-turn terminal coordinator has no result for native projection to apply later.
-      // Publish its phase with this failure so recovery can close a claim lost before handoff.
-      ...(!stoppedDuringFailure && nativeTerminalFailureCode
-        ? { nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() } : {}),
       resultJson: mergeRunStopMetadataForAgent(agent, failureOutcome, {
         errorCode: failureErrorCode,
         errorMessage: thrownMessage,
