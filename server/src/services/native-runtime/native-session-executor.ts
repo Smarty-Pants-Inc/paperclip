@@ -11434,6 +11434,8 @@ export function cancelNativeSession(
     localExecutorExitedBeforeDispatch?: boolean;
     /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
     retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
+    /** How long to wait for another controller's acknowledgement (default 20 s; 0 reads it once). */
+    ackWaitMs?: number;
   },
 ): Promise<{
   dispatched: boolean;
@@ -11456,6 +11458,8 @@ export async function cancelNativeSession(
     localExecutorExitedBeforeDispatch?: boolean;
     /** Internal: this claim recorded the exit of the run's retired Runner; that receipt is the dispatch. */
     retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
+    /** How long to wait for another controller's acknowledgement (default 20 s; 0 reads it once). */
+    ackWaitMs?: number;
   },
 ): Promise<
   | boolean
@@ -11482,7 +11486,8 @@ async function performNativeCancellation(
   runId: string,
   reason: string,
   options?: { db: Db; scope?: "turn" | "run" | "issue"; replacementAccepted?: boolean; cancellationRequestId?: string;
-    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean; retiredRunnerExit?: NativeRetiredRunnerExitReceipt },
+    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean; retiredRunnerExit?: NativeRetiredRunnerExitReceipt;
+    ackWaitMs?: number },
 ) {
   const runStop = (options?.scope ?? "run") === "run";
   const retiredRunnerExit = runStop ? options?.retiredRunnerExit : undefined;
@@ -11787,7 +11792,7 @@ async function performNativeCancellation(
       && await nativeCancellationHasUnsettledOwner(options.db, runId)) {
       const acknowledged = await waitForNativeCancellation(options.db, {
         companyId: cancellationContext.companyId, runId, intentId: intent.intentId,
-      });
+      }, options.ackWaitMs);
       return { ...acknowledged, decision };
     }
     if (intent.acknowledged && (!runStop || intent.dispatched ||
