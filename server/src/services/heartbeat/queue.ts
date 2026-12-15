@@ -2492,6 +2492,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const key = `${hinted.companyId}:${issueId}:${hinted.agentId}`;
       if (resolvedPersonQueues.has(key)) continue;
       resolvedPersonQueues.add(key);
+      // A cancelled task never revives: its parked requests are closed out before any pick, even while the owner is paused.
+      if (await closeParkedInputOnCancelledTask(hinted.companyId, issueId)) continue;
       const pick = await resolvedHoldPersonPick(hinted, action);
       if (!pick) continue;
       const { wake, predatesStop, source } = pick;
@@ -2635,6 +2637,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     for (const { wake } of strandedQueues) {
       if (!wake.idempotencyKey?.startsWith("chat-inbound:") &&
           resolvedPersonQueues.has(`${wake.companyId}:${String(wake.payload?.issueId)}:${wake.agentId}`)) continue;
+      // A linked chat's parked message on a cancelled task is closed out before its reauthorization, which would
+      // otherwise reopen the task.
+      if (wake.idempotencyKey?.startsWith("chat-inbound:") && wake.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY]
+        && await closeParkedInputOnCancelledTask(wake.companyId, String(wake.payload?.issueId))) continue;
       const ownerWake = isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
         || wake.payload?.mutation === "annotation_reaction";
       if (!ownerWake && !queuedCommentIdsFromWakePayload(wake.payload).length &&
@@ -2776,6 +2782,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const outcome = await db.transaction(tx => settleSavedInputOnClosedTaskLocked(tx as unknown as Db, companyId, issueId, receipt.id));
     if (outcome.kind === "reopened") publishActivity(outcome.publication);
     return outcome.kind;
+  }
+
+  /**
+   * A cancelled task withdraws every person's request the gate parked on it: under the task lock they are closed out,
+   * whatever the receiving agent's state (paused included) and whichever path (the resumer, or a linked chat's own
+   * reauthorization) would otherwise take them. Returns how many were closed.
+   */
+  async function closeParkedInputOnCancelledTask(companyId: string, issueId: string) {
+    return db.transaction(async tx => {
+      const [task] = await tx.select({ status: issues.status }).from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+      if (task?.status !== "cancelled") return 0;
+      const now = new Date();
+      const closed = await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
+        error: TERMINAL_TASK_DEFERRED_WAKE_REASON }).where(and(eq(agentWakeupRequests.companyId, companyId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.requestedByActorType, "user"),
+        sql`${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}`)).returning({ id: agentWakeupRequests.id });
+      return closed.length;
+    });
   }
 
   /**
