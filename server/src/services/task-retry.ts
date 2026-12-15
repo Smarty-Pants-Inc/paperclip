@@ -449,7 +449,10 @@ function admitTaskRetry(input: TaskRetryRequest) {
       : [];
     const observedRunRetryPending = !claim?.stopping && (claim?.status === "scheduled_retry" ||
       Boolean(claim?.owner && ["queued", "running"].includes(claim.status)));
-    if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
+    // A click on the scheduled run itself coalesces into it. Stop commits its fence before it settles the run.
+    const stoppingScheduled = latest?.status === "scheduled_retry" && ["startupCancellation", "cancellation", "executionCancellation"]
+      .some(key => Object.hasOwn(latest.resultJson ?? {}, key));
+    if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
         latest.agentId !== issue.assigneeAgentId || (input.observedRunId !== latest.id && !observedRunRetryPending)) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
