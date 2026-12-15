@@ -1249,6 +1249,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           if (!presentationDecisionRecorded) {
             await persistValidFencedSchemaBlocksOnComment(db, scope.companyId, comment.id, body);
             presentationDecision = materialized(comment.id);
+            // Save the decision before announcing the reply: a chat reads the reply's answer clock from it, and the
+            // reply's comment_added event is the last one that refreshes the chat's runs.
+            await recordRunPresentationDecision(db, { ...scope, decision: presentationDecision });
+            presentationDecisionRecorded = true;
           }
           if (presentationDecision.commentAction === "create") await measureRunPhase("response.activity", () => logActivity(db, {
             companyId: livenessRun.companyId,
