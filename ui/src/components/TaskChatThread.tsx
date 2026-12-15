@@ -4010,7 +4010,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // A completion reply is saved after its run ends, seconds after
               // its final was drawn: keep it where the final was authored, not
               // below a question sent in that gap.
-              savedFinal && !replyPlacementByCommentId.has(finalResponse.id)
+              // A Stop ends the turn where it already stands: its reply never moves the turn below later items.
+              savedFinal && !personStopped && !replyPlacementByCommentId.has(finalResponse.id)
                 ? Math.min(toMs(finalResponse.createdAtIso), finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown
                   ? toMs(finalEntry.firstSeenAt ?? finalEntry.ts) || Infinity : Infinity) : 0)
             : segment.startMs,
