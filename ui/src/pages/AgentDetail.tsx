@@ -193,6 +193,13 @@ import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytic
 
 const AgentAdvancedTab = lazy(() => import("./AgentAdvancedTab").then(module => ({ default: module.AgentAdvancedTab })));
 
+/** The page's own route for an agent. A terminated agent keeps its ID: shortname
+ * lookups resolve only current agents, so its short URL would read as not found
+ * and its historical runs would become unreachable. */
+function agentPageRef(agent: { id: string; status?: string | null; urlKey?: string | null; name?: string | null }): string {
+  return agent.status === "terminated" ? agent.id : agentRouteRef(agent);
+}
+
 const runStatusIcons: Record<string, { icon: typeof CheckCircle2; color: string }> = {
   succeeded: { icon: CheckCircle2, color: "text-green-600 dark:text-green-400" },
   failed: { icon: XCircle, color: "text-red-600 dark:text-red-400" },
@@ -414,7 +421,7 @@ export function AgentDetail() {
   const agentView = useQueryView(agentQuery);
   const lifecycle = useAgentLifecycleStatus(agent);
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;
-  const canonicalAgentRef = agent ? agentRouteRef(agent) : routeAgentRef;
+  const canonicalAgentRef = agent ? agentPageRef(agent) : routeAgentRef;
   const handleLegacyTabChange = useCallback((next: string) => {
     if (!prepareAgentNavigation()) return;
     navigate(`/agents/${canonicalAgentRef || routeAgentRef}/${next}`);
@@ -1430,7 +1437,7 @@ export function AgentOverview({
   skillNames: string[];
   agentRouteId: string;
 }) {
-  const agentRef = agentRouteRef(agent);
+  const agentRef = agentPageRef(agent);
   const { openNewIssue } = useDialogActions();
   const taskSuggestions = [
     "Research a topic and summarize the key findings",
