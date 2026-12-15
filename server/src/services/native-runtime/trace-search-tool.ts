@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { companies, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   SEARCH_TRACES,
   SEARCH_TRACES_DEFINITION,
@@ -48,6 +48,23 @@ export function runLinkResolver(db: Db, companyId: string) {
   };
 }
 
+/** The agent's current name, or null when the agent is not in the bound company. */
+export function agentNameResolver(db: Db, companyId: string) {
+  const names = new Map<string, Promise<string | null>>();
+  return (agentId: string): Promise<string | null> => {
+    if (!UUID.test(agentId)) return Promise.resolve(null);
+    let name = names.get(agentId);
+    if (!name) {
+      name = db.select({ name: agents.name }).from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)))
+        .limit(1)
+        .then(([row]) => row?.name ?? null);
+      names.set(agentId, name);
+    }
+    return name;
+  };
+}
+
 /**
  * Runs search_traces for the company bound to the calling run. The agent's
  * arguments cannot name a company. Argument and search-service errors come
@@ -57,7 +74,8 @@ export function runLinkResolver(db: Db, companyId: string) {
 export async function callSearchTraces(db: Db, binding: { companyId: string; runId: string }, input: unknown) {
   try {
     return await executeSearchTraces({ companyId: binding.companyId }, input,
-      { ...defaultSearchTracesDeps(), resolveLink: runLinkResolver(db, binding.companyId) });
+      { ...defaultSearchTracesDeps(), resolveLink: runLinkResolver(db, binding.companyId),
+        resolveAgentName: agentNameResolver(db, binding.companyId) });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (/^(search_traces|trace_search)_/.test(message)) {
