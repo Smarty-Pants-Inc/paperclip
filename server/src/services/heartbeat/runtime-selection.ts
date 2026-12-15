@@ -1,4 +1,10 @@
 import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import {
+  PI_HISTORY_BRANCH_BINDING_KEY,
+  buildPiHistoryBranchBinding,
+  formatMidTurnAgentNotice,
+  type ResumeAfterLossDecision,
+} from "../native-runtime/native-midturn-loss.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
@@ -129,6 +135,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    resumeAfterLoss?: ResumeAfterLossDecision;
     configFreshness?: Record<string, unknown>;
     /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
@@ -333,7 +340,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
   const { issueRef, issueContext, context, executionContinuation, safeWakeComments, safeWakeCommentContext,
     paperclipWakePayload, acceptedPlanContinuationWake } = input.task;
-  const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
+  const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, resumeAfterLoss, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
   const { persistedExecutionWorkspace, executionWorkspace, executionTarget, activeEnvironmentLease, isDotRun, projectRepositoryPaths } = input.workspace;
   const { runtimeConfig, runtimeSkillEntries, runScopedMentionedSkillKeys, instructionCopy, agentIdentity, issueAssigneeOverrides, resolvedConfig, managedAiRuntime } = input.config;
   const runOptions = input.recovery;
@@ -563,8 +570,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             .limit(1)
             .then((rows) => rows.length > 0))
         : false;
+    const lossDecision = resumeAfterLoss ?? { kind: "ordinary" as const };
+    const lossExactOrRewind =
+      (lossDecision.kind === "exact" || lossDecision.kind === "rewind")
+      && (lossDecision.outcome.kind === "exact" || lossDecision.outcome.kind === "rewind")
+        ? lossDecision
+        : null;
+    const lossExplicitStart = lossDecision.kind === "history" || lossDecision.kind === "first";
     const compatibleLegacyRetrySource =
-      !managedAiRuntime && !isConversation(issueContext) && context.forceFreshSession !== true && isUnusedLegacyNativeRetryReplacement({
+      !lossExplicitStart && !lossExactOrRewind
+      && !managedAiRuntime && !isConversation(issueContext) && context.forceFreshSession !== true && isUnusedLegacyNativeRetryReplacement({
         replacement: run,
         source: legacyRetrySource,
         hasProviderEvents: nativeBootstrapHasProviderEvidence,
@@ -573,41 +588,65 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         : null;
     const legacyRetrySessionId =
       compatibleLegacyRetrySource?.nativeSessionId;
-    const resumableTaskSessionId = reseedPortableSession || isDotRun ? null : taskResumeSessionId ?? legacyRetrySessionId ?? null;
-    const requestedNativeSessionId =
-      run.nativeSessionId ?? resumableTaskSessionId;
+    const resumableTaskSessionId = lossExplicitStart
+      ? null
+      : lossExactOrRewind
+        ? (lossExactOrRewind.outcome as Extract<typeof lossExactOrRewind.outcome, { kind: "exact" | "rewind" }>).sessionId
+        : reseedPortableSession || isDotRun ? null : taskResumeSessionId ?? legacyRetrySessionId ?? null;
+    const requestedNativeSessionId = lossExplicitStart
+      ? null
+      : run.nativeSessionId ?? resumableTaskSessionId;
     // A task-session lastRunId can lag a failed turn or point at an older
     // normalized session. Find the newest exact-session authority instead.
     // Rows that already acquired provider authority are progress barriers,
     // even when they do not contain a usable checkpoint.
-    // Ours: a refused conversation resumes only a checkpoint of the refused provider session, never another provider identity
-    // under the same normalized id (selection reads requiredProviderSessionId; null = owner unknown or conflicting, which selects nothing; a spread so this compiles before that parameter).
-    const resumeRefusal = requestedNativeSessionId
+    // Ours (#1745 + N1a): when a loss fact selects exact/rewind R, its bound providerSessionId P_R
+    // governs selection; recorded history/first lifts #1745's fence for this claim only.
+    const resumeRefusal = !lossExplicitStart && requestedNativeSessionId
       ? await readNativeSessionResumeRefusal(db, agent.companyId, requestedNativeSessionId) : null;
-    const previousNativeRun =
-      requestedNativeSessionId &&
-      isUnusedNativeSessionBootstrap(
-        run,
-        nativeBootstrapHasProviderEvidence,
-      )
-        ? await measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
-            companyId: agent.companyId,
-            agentId: agent.id,
-            issueId: issueRef.id,
-            normalizedSessionId: requestedNativeSessionId,
-            currentRunId: run.id,
-            beforeCreatedAt: run.createdAt,
-            ...(resumeRefusal ? { requiredProviderSessionId: resumeRefusal.providerSessionId } : {}),
-          }))
-        : null;
-    nativeRunnerInstanceId =
-      previousNativeRun?.runnerInstanceId &&
-      previousNativeRun.nativeSessionId ===
-        (run.nativeSessionId ?? resumableTaskSessionId)
+    const lossNominatedRun = lossExactOrRewind && isUnusedNativeSessionBootstrap(run, nativeBootstrapHasProviderEvidence)
+      ? await db
+          .select()
+          .from(heartbeatRuns)
+          .where(and(
+            eq(heartbeatRuns.id, (lossExactOrRewind.outcome as Extract<typeof lossExactOrRewind.outcome, { kind: "exact" | "rewind" }>).targetRunId),
+            eq(heartbeatRuns.companyId, agent.companyId),
+          ))
+          .limit(1)
+          .then(rows => rows[0] ?? null)
+      : null;
+    const requiredProviderSessionId = lossExactOrRewind
+      ? (lossExactOrRewind.outcome as Extract<typeof lossExactOrRewind.outcome, { kind: "exact" | "rewind" }>).providerSessionId
+      : resumeRefusal?.providerSessionId;
+    const previousNativeRun = lossExplicitStart
+      ? null
+      : lossNominatedRun ?? (
+        requestedNativeSessionId &&
+        isUnusedNativeSessionBootstrap(
+          run,
+          nativeBootstrapHasProviderEvidence,
+        )
+          ? await measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
+              companyId: agent.companyId,
+              agentId: agent.id,
+              issueId: issueRef.id,
+              normalizedSessionId: requestedNativeSessionId,
+              currentRunId: run.id,
+              beforeCreatedAt: run.createdAt,
+              ...(resumeRefusal || lossExactOrRewind ? { requiredProviderSessionId } : {}),
+            }))
+          : null
+      );
+    nativeRunnerInstanceId = lossExplicitStart
+      ? (run.runnerInstanceId ?? randomUUID())
+      : previousNativeRun?.runnerInstanceId &&
+        previousNativeRun.nativeSessionId ===
+          (run.nativeSessionId ?? resumableTaskSessionId)
         ? previousNativeRun.runnerInstanceId
         : (run.runnerInstanceId ?? randomUUID());
-    let nativeSessionId =
-      run.nativeSessionId ?? resumableTaskSessionId ?? randomUUID();
+    let nativeSessionId = lossExplicitStart
+      ? randomUUID()
+      : run.nativeSessionId ?? resumableTaskSessionId ?? randomUUID();
     let nativeResumeCheckpoint: ReturnType<
       typeof rebindNativeSessionCheckpoint
     > = null;
@@ -996,6 +1035,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
         : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
+      if (lossDecision.kind === "exact" || lossDecision.kind === "rewind" || lossDecision.kind === "history" || lossDecision.kind === "first") {
+        context.paperclipWake = {
+          ...parseObject(context.paperclipWake),
+          midTurnBoxLossNotice: formatMidTurnAgentNotice(lossDecision.disposition),
+        };
+      }
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         allowPiSkillVersionChange,
         allowPiInstructionChange,
@@ -1037,12 +1082,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         nativeExecution = selectedNativeExecution.execution;
         nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
       }
-      // Ours: selection may rotate a refused conversation to a new id when it rejects the saved checkpoint. Keep the refused id with
-      // no checkpoint instead: the runtime then has nothing to resume and its admission stops by name (a refused conversation never
-      // opens a fresh session); a rotated id would start a new conversation unseen.
-      if (taskResumeSessionId !== null && nativeSessionId === taskResumeSessionId
+      // Ours (#1745 + N1a): selection may rotate a refused or loss-pinned conversation to a new id when it rejects the saved checkpoint.
+      // Keep the bound id with no checkpoint instead so the runtime stops by name under resumeRequirement (never opening a fresh session);
+      // recorded history/first lifts this rotation hold for this claim only.
+      if (!lossExplicitStart && taskResumeSessionId !== null && nativeSessionId === taskResumeSessionId
           && selectedNativeExecution.normalizedSessionId !== nativeSessionId
-          && await readNativeSessionResumeRefusal(db, agent.companyId, nativeSessionId)) {
+          && (lossExactOrRewind || await readNativeSessionResumeRefusal(db, agent.companyId, nativeSessionId))) {
         selectedNativeExecution = { execution: buildExecution({ normalizedSessionId: nativeSessionId, resumedSession: false }),
           checkpoint: null, normalizedSessionId: nativeSessionId };
         nativeExecution = selectedNativeExecution.execution;
@@ -1059,11 +1104,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
     }
-    // Ours: a refused conversation resumes the SAME provider session or stops by name; the Runner never replaces it after a
-    // failed resume (same_session_only turns off its replacement routes; the executor's confirmed-state-loss route must
-    // honour the policy too, providerSessionReplaceableAfterStateLoss).
+    // Ours (#1745 + N1a/N5): a refused or loss-pinned exact/rewind conversation resumes the SAME provider session or stops by name.
     if (nativeResumeCheckpoint && nativeResumeCheckpoint.providerRecoveryPolicy !== "same_session_only" && nativeSessionId
-        && await readNativeSessionResumeRefusal(db, agent.companyId, nativeSessionId)) {
+        && (lossExactOrRewind || (!lossExplicitStart && await readNativeSessionResumeRefusal(db, agent.companyId, nativeSessionId)))) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
     }
     const nativeSandboxLifecycle = resolveNativeSandboxLifecycle({
@@ -1196,6 +1239,15 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           runnerProfileJson: {
             ...nativeRuntimeResolution.profile,
             ...lockedProfile,
+            ...(lossExactOrRewind && !(PI_HISTORY_BRANCH_BINDING_KEY in lockedProfile)
+              ? (() => {
+                  const branchBinding = buildPiHistoryBranchBinding({
+                    disposition: lossExactOrRewind.disposition,
+                    successorRunId: lockedRun.id,
+                  });
+                  return branchBinding ? { [PI_HISTORY_BRANCH_BINDING_KEY]: branchBinding } : {};
+                })()
+              : {}),
             ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
             ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
             nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId

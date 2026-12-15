@@ -1,6 +1,8 @@
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure } from "@paperclipai/shared";
 
+import { NATIVE_LOSS_CANDIDATE_UNUSABLE } from "./native-midturn-loss.js";
+
 /** The runner driver's provider code for a model Google refused for the connection. */
 const ANTIGRAVITY_MODEL_UNAVAILABLE_CODE = "antigravity_model_unavailable";
 
@@ -85,6 +87,16 @@ const NATIVE_TURN_FAILURE_RUNNER_CODES: ReadonlySet<string> = new Set([
   "conflicting_semantic_result", "conflicting_turn_terminal", "invalid_spawn_lineage",
   "provider_descendant_capacity_exhausted", "provider_terminal_error_missing", "provider_turn_lost_on_restore",
 ]);
+
+export { NATIVE_LOSS_CANDIDATE_UNUSABLE };
+
+/**
+ * N1(b) ruling: classifies the dedicated mid-turn loss candidate-rejection code separately
+ * from terminal/restart/fresh/retry classes and never maps it into NATIVE_CHECKPOINT_RESUME_REFUSED.
+ */
+export function isNativeLossCandidateUnusableProviderFailure(value: unknown): boolean {
+  return readProviderFailure(value)?.providerCode === NATIVE_LOSS_CANDIDATE_UNUSABLE;
+}
 
 /**
  * Closed vocabulary for a failed Codex turn that no classifier above claims.

@@ -175,6 +175,11 @@ import {
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
+import {
+  readConversationGeneration,
+  resolveResumeAfterLoss,
+} from "../native-runtime/native-midturn-loss.js";
+import { settleUnsettledMidTurnBoxLossForScope } from "../native-runtime/native-midturn-settlement.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -5629,6 +5634,42 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
+          let midTurnLossAtQueue = await resolveResumeAfterLoss(tx as unknown as Db, {
+            companyId: issue.companyId,
+            issueId: issue.id,
+            agentId,
+            conversationSessionGeneration: readConversationGeneration(enrichedContextSnapshot),
+          });
+          // K1(a) + M4: if a destroyed mid-turn box hasn't been settled by cleanup yet, settle it on admission
+          // inside a Postgres savepoint so any SQL error rolls back only the savepoint and never aborts Send admission.
+          if (midTurnLossAtQueue.kind === "ordinary") {
+            const newlySettled = await tx
+              .transaction(async (sp) =>
+                settleUnsettledMidTurnBoxLossForScope(sp as unknown as Db, {
+                  companyId: issue.companyId,
+                  issueId: issue.id,
+                  agentId,
+                }),
+              )
+              .catch(() => null);
+            if (newlySettled?.settled) {
+              midTurnLossAtQueue = await resolveResumeAfterLoss(tx as unknown as Db, {
+                companyId: issue.companyId,
+                issueId: issue.id,
+                agentId,
+                conversationSessionGeneration: readConversationGeneration(enrichedContextSnapshot),
+              });
+            }
+          }
+          // G1: while a mid-turn loss resolution is still pending (another RUNNING owner or B's live finalizer),
+          // defer C cleanly through the existing hold path instead of letting it fall through to ordinary.
+          if (midTurnLossAtQueue.kind === "pending") {
+            continuationWait = {
+              reason: "execution_recovery",
+              message: "Waiting for the previous interrupted turn to settle. Your message is saved.",
+            };
+            return deferBlockedExecution(continuationHold());
+          }
           const freshRecovery = await busyRecovery.checkFreshAdmission();
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
@@ -5636,7 +5677,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (explicitContinuation) {
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
-            if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+            // Mid-turn sandbox loss recovery §3 (Gate 7): an unconsumed mid-turn loss
+            // resolving to exact/rewind keeps the last completed session instead of forcing fresh.
+            const lossResumesEarlierTurn =
+              midTurnLossAtQueue.kind === "exact" || midTurnLossAtQueue.kind === "rewind";
+            if (!lossResumesEarlierTurn && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;

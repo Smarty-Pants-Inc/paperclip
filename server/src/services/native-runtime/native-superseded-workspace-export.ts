@@ -5,6 +5,7 @@ import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type R
 import { SUPERSEDED_WORKSPACE_EXPORT_KEY, SUPERSEDED_WORKSPACE_EXPORT_SCHEMA } from "../workspace-recovery-fallback-discovery.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "../remote-workspace-epoch-abandonment.js";
+import { settleMidTurnBoxLoss } from "./native-midturn-settlement.js";
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { hasConfirmedSandboxStopAndRetain, hasStopOnlyCleanup, prepareUnconfirmedSourceSandboxStop,
   SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
@@ -147,6 +148,18 @@ async function continueFromLastSaveWhenSandboxGone(db: Db, run: typeof heartbeat
       action: SUPERSEDED_EXPORT_FILES_GONE, entityType: "issue", entityId: issueId, agentId: run.agentId, runId: run.id,
       details: { runId: run.id, reason: "sandbox_destroyed" } });
     return true;
+  }).then(async abandoned => {
+    // K1(a): when a destroyed sandbox ends a failed native pi_rpc turn mid-flight, also record the
+    // server-owned mid-turn loss disposition so both person notice and subsequent C admission see it.
+    if (abandoned && run.runtimeMode === "native" && run.driverKind === "pi_rpc") {
+      await settleMidTurnBoxLoss(db, {
+        companyId: run.companyId,
+        issueId,
+        lostRunId: run.id,
+        workspaceId: reference.workspaceId,
+      }).catch(() => undefined);
+    }
+    return abandoned;
   });
 }
 

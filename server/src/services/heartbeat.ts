@@ -78,6 +78,7 @@ import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-r
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
 import { handBackFailedReattachPreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS } from "./native-runtime/native-execution-lease.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
+import { NativeControllerRecoveryWaitingError } from "./native-runtime/native-controller-recovery.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
@@ -3160,7 +3161,19 @@ export function heartbeatService(
         environment: workspaceSelection,
         getLatestAgentConfigRevision,
       }));
-      let preparedSession = await prepareSession();
+      let preparedSession: Awaited<ReturnType<typeof prepareSession>>;
+      try {
+        preparedSession = await prepareSession();
+      } catch (sessionPrepErr) {
+        // M3 (K2): prepareHeartbeatSession runs outside executeHeartbeatRuntime, so convert
+        // NativeControllerRecoveryWaitingError here into NativeSessionResumeScheduledError
+        // (handled at :4236) instead of falling through to generic run failure.
+        if (sessionPrepErr instanceof NativeControllerRecoveryWaitingError) {
+          nativeSessionResumeScheduled = true;
+          throw new NativeSessionResumeScheduledError(sessionPrepErr);
+        }
+        throw sessionPrepErr;
+      }
       const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
         task: {
@@ -3193,6 +3206,14 @@ export function heartbeatService(
           secretManifest,
           managedAiCredentialIdentity: managedAiRuntime?.identity,
           runnerTaskResumeSessionId: run.nativeSessionId ?? preparedSession.taskResumeSessionId,
+          ...(preparedSession.resumeAfterLoss.kind === "exact" || preparedSession.resumeAfterLoss.kind === "rewind"
+            ? {
+                midTurnLossRestore: {
+                  canonicalRemoteRoot: (preparedSession.resumeAfterLoss.outcome as Extract<typeof preparedSession.resumeAfterLoss.outcome, { kind: "exact" | "rewind" }>).canonicalCwd,
+                  targetSnapshotId: (preparedSession.resumeAfterLoss.outcome as Extract<typeof preparedSession.resumeAfterLoss.outcome, { kind: "exact" | "rewind" }>).workspaceSnapshotId,
+                },
+              }
+            : {}),
         },
         reuse: {
           ...workspaceSelection,
@@ -3903,6 +3924,7 @@ export function heartbeatService(
             persistedNativeExecutionInput,
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
+            resumeAfterLoss: preparedSession.resumeAfterLoss,
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,
@@ -4018,6 +4040,40 @@ export function heartbeatService(
             configuredModel,
             sessionConfigMetadata,
             goalCheckpointSession,
+            resumeRequirement: preparedSession.resumeRequirement,
+            ...(preparedSession.resumeAfterLoss.kind === "exact"
+              || preparedSession.resumeAfterLoss.kind === "rewind"
+              || preparedSession.resumeAfterLoss.kind === "history"
+              || preparedSession.resumeAfterLoss.kind === "first"
+              ? {
+                  midTurnLoss: {
+                    lostRunId: preparedSession.resumeAfterLoss.disposition.lostRunId,
+                    ...(preparedSession.resumeAfterLoss.outcome.kind === "exact"
+                      || preparedSession.resumeAfterLoss.outcome.kind === "rewind"
+                      ? { targetRunId: preparedSession.resumeAfterLoss.outcome.targetRunId }
+                      : {}),
+                    excludedRunIds: [
+                      ...new Set([
+                        ...preparedSession.resumeAfterLoss.disposition.excludedLostRunIds,
+                        ...preparedSession.resumeAfterLoss.disposition.excludedNoWorkRunIds,
+                        ...(preparedSession.resumeAfterLoss.outcome.kind === "rewind"
+                          ? preparedSession.resumeAfterLoss.outcome.skippedCompletedRunIds
+                          : []),
+                      ]),
+                    ],
+                    ...(preparedSession.resumeAfterLoss.outcome.kind === "rewind"
+                      ? {
+                          pinnedBackup: {
+                            backupId: preparedSession.resumeAfterLoss.outcome.backupId,
+                            runId: preparedSession.resumeAfterLoss.outcome.targetRunId,
+                            scopeDigest: preparedSession.resumeAfterLoss.outcome.scopeDigest,
+                            manifestSha256: preparedSession.resumeAfterLoss.outcome.manifestSha256,
+                          },
+                        }
+                      : {}),
+                  },
+                }
+              : {}),
           },
           instructions: {
             nativeInstructionWorkingCopy: preparedInstructions.nativeInstructionWorkingCopy,

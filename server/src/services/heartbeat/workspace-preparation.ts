@@ -162,6 +162,8 @@ export interface HeartbeatWorkspacePreparationInput {
     secretManifest: WorkspaceMetadataInput["secretManifest"];
     managedAiCredentialIdentity?: string;
     runnerTaskResumeSessionId?: string | null;
+    /** Mid-turn sandbox loss recovery §2: exact/rewind restore target root + optional historical snapshotId. */
+    midTurnLossRestore?: { canonicalRemoteRoot: string; targetSnapshotId?: string | null };
   };
   reuse: {
     requestedShouldReuseExisting: boolean;
@@ -1850,6 +1852,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         ...(input.signal ? { signal: input.signal } : {}),
         assertOwned: remoteAuthority ? assertRemotePreparationOwned : controllerLease.assertOwned,
         duplexObservabilityRecorder,
+        ...(input.config.midTurnLossRestore ? { midTurnLossRestore: input.config.midTurnLossRestore } : {}),
       }));
       nativeRunnerPreparationSpans.push({
         name: "environment.workspace.realize",

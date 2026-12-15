@@ -47,6 +47,7 @@ import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { settleMidTurnBoxLoss } from "./native-runtime/native-midturn-settlement.js";
 import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../vendor/paperclip-runner/index.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
@@ -5093,6 +5094,16 @@ export function environmentRuntimeService(
           });
           if (!settled) {
             throw new Error("Pending cleanup settlement ownership changed.");
+          }
+          // M2 + M6: When cleanup/inspect confirms a box was destroyed, immediately settle any
+          // terminal failed mid-turn run on that lease so the person notice posts without waiting for C.
+          if (termination.state === "destroyed" && claimedLease.heartbeatRunId && claimed.issueId) {
+            await settleMidTurnBoxLoss(db, {
+              companyId: claimedLease.companyId,
+              issueId: claimed.issueId,
+              lostRunId: claimedLease.heartbeatRunId,
+              workspaceId: claimed.executionWorkspaceId ?? null,
+            }).catch(() => undefined);
           }
         } catch (error) {
           input.onLeaseReleaseError?.(leaseId, error);

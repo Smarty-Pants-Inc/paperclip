@@ -835,7 +835,12 @@ export function deriveTaskKeyWithHeartbeatFallback(
 
 export function shouldResetTaskSessionForWake(
   contextSnapshot: Record<string, unknown> | null | undefined,
+  lossDecision?: { kind: "ordinary" | "pending" | "exact" | "rewind" | "history" | "first" } | null,
 ) {
+  // While a scoped mid-turn loss decision stands,
+  // effective session intent comes from resumeAfterLoss, overriding any forceFreshSession hint.
+  if (lossDecision && (lossDecision.kind === "exact" || lossDecision.kind === "rewind")) return false;
+  if (lossDecision && (lossDecision.kind === "history" || lossDecision.kind === "first")) return true;
   if (contextSnapshot?.forceFreshSession === true) return true;
 
   const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
@@ -856,7 +861,12 @@ export function shouldResetTaskSessionForWake(
 
 export function describeSessionResetReason(
   contextSnapshot: Record<string, unknown> | null | undefined,
+  lossDecision?: { kind: "ordinary" | "pending" | "exact" | "rewind" | "history" | "first" } | null,
 ) {
+  if (lossDecision && (lossDecision.kind === "exact" || lossDecision.kind === "rewind")) return null;
+  if (lossDecision && (lossDecision.kind === "history" || lossDecision.kind === "first")) {
+    return `mid-turn box loss resolved to ${lossDecision.kind}`;
+  }
   if (contextSnapshot?.forceFreshSession === true)
     return "forceFreshSession was requested";
 

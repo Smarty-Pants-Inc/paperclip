@@ -55,6 +55,12 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
   manifestSha256: string;
   /** The allocation the backup restores into. Its own missing state never proves a retired source. */
   targetProviderLeaseId?: string | null;
+  /**
+   * Mid-turn sandbox loss recovery §4.5: enumerated terminal run IDs (L + authorized W) bound to
+   * a proven mid-turn loss disposition whose durable events after `stamp.completedAt` may be
+   * excluded ONLY when the source sandbox has a provider-confirmed `destroyed` termination receipt.
+   */
+  midTurnLossExcludedRunIds?: readonly string[];
 }): Promise<boolean> {
   if (!input.manifest.sourceProviderLeaseId || input.manifest.normalizedSessionId !== input.normalizedSessionId
     || input.manifest.sourceProviderLeaseId === input.targetProviderLeaseId) return false;
@@ -88,6 +94,39 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
   if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, input.currentRunId)) return false;
   // Provider work recorded after the checkpoint means the destroyed sandbox
   // held newer state than this backup. Restoring would silently rewind it.
+  // §4.5 + K8: exclude enumerated terminal runs when the source box is confirmed `destroyed`,
+  // OR (reuse-ON idle-source shape) when every excluded run itself carries a confirmed `destroyed` receipt.
+  let validatedExclusions: string[] = [];
+  if (input.midTurnLossExcludedRunIds && input.midTurnLossExcludedRunIds.length > 0) {
+    const candidateIds = [...new Set(input.midTurnLossExcludedRunIds)].filter(id => id !== input.currentRunId);
+    if (candidateIds.length > 0) {
+      const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+        inArray(heartbeatRuns.id, candidateIds),
+      ));
+      // Every enumerated exclusion must exist in this session and be terminal; any active or foreign run fails closed.
+      if (rows.length !== candidateIds.length || rows.some(row => !TERMINAL_SOURCE_RUN_STATUSES.has(row.status))) {
+        return false;
+      }
+      if (!destroyed) {
+        // When the backup's own source box was an idle warm box (reuse ON), every excluded run must independently
+        // prove its own allocation was destroyed (never waiving live/unknown runs).
+        const excludedLeases = await db.select().from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, input.companyId),
+          inArray(environmentLeases.heartbeatRunId, candidateIds),
+        ));
+        const allExcludedDestroyed = candidateIds.every(runId => {
+          const runLeases = excludedLeases.filter(l => l.heartbeatRunId === runId);
+          return runLeases.length > 0 && runLeases.some(l =>
+            hasRemoteTerminationReceipt(l) &&
+            (l.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed");
+        });
+        if (!allExcludedDestroyed) return false;
+      }
+      validatedExclusions = rows.map(row => row.id);
+    }
+  }
   const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
     .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
     .where(and(
@@ -95,6 +134,7 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
       ne(heartbeatRuns.id, input.currentRunId),
+      validatedExclusions.length > 0 ? notInArray(heartbeatRuns.id, validatedExclusions) : undefined,
       inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
       gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
     )).limit(1);

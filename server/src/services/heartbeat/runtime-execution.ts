@@ -63,6 +63,7 @@ import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
 import { reserveLiveNativeFinalization } from "../native-runtime/live-native-finalization.js";
+import type { NativeMidTurnLossExecutionBinding } from "../native-runtime/native-session-executor.js";
 import {
   buildNativeProviderEnvironment,
   executePaperclipNativeSession,
@@ -193,6 +194,10 @@ export interface HeartbeatRuntimeExecutionInput {
     configuredModel: string | null;
     sessionConfigMetadata: EffectiveRunSessionConfigMetadata;
     goalCheckpointSession: { current: { params: Record<string, unknown>; displayId: string } | null };
+    /** N1(a)+N5: #1745's single Runner resumeRequirement veto. */
+    resumeRequirement?: { normalizedSessionId: string; providerSessionId: string | null; refusedRunId: string };
+    /** Mid-turn sandbox loss recovery §3.4, §4.2, §4.3, §4.5: bound mid-turn loss context. */
+    midTurnLoss?: NativeMidTurnLossExecutionBinding;
   };
   instructions: {
     // Instruction callbacks can replace the copy and receipt while a provider is running.
@@ -718,6 +723,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           (markDispatchStarted) => {
             const clippedChatWakeComment = readClippedChatWakeComment(input, nativeExecution.provider);
             return executePaperclipNativeSession({
+              ...(input.session.resumeRequirement ? { resumeRequirement: input.session.resumeRequirement } : {}),
+              ...(input.session.midTurnLoss ? { midTurnLoss: input.session.midTurnLoss } : {}),
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
               casesEnabled: context.paperclipCasesEnabled === true,
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,

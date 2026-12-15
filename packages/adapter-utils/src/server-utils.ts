@@ -2391,6 +2391,8 @@ export function renderPaperclipWakePrompt(
   return joinPromptSections([
     // Server-rendered once, when a kept conversation's agent instructions changed.
     asString(parseObject(value).agentInstructionsUpdate, "").trim(),
+    // Server-rendered once, when resuming or recovering after a proven mid-turn machine loss.
+    asString(parseObject(value).midTurnBoxLossNotice, "").trim(),
     renderPaperclipWakePromptBody(value, options),
     instructions ? `## Assigned connector skills\n\n${instructions}` : "",
     asString(parseObject(parseObject(value).connectionInstructions).text, "").trim(),

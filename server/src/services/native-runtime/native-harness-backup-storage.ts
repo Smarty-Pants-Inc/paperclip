@@ -387,6 +387,56 @@ export async function restoreDurableNativeHarnessBackup(input: {
   return withDownloadProgressDeadline(input, (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal }));
 }
 
+/**
+ * Mid-turn sandbox loss recovery §4.2 (S4 historical rewind):
+ * Restores a pinned published backup row (`status IN ('current', 'superseded')`, never 'pending' or
+ * 'retired') by exact `(backupId, companyId, issueId, runId, scopeDigest, manifestSha256)` into a
+ * clean private projection directory WITHOUT changing global `status = 'current'` back to R.
+ */
+export async function restorePinnedNativeHarnessBackup(input: {
+  db: Db; storage: StorageService; companyId: string; issueId: string; runId: string;
+  backupId: string; scopeDigest: string; manifestSha256: string;
+  targetDir: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number;
+}): Promise<boolean> {
+  return withDownloadProgressDeadline(input, async (storage, signal) => {
+    const [row] = await input.db.select().from(nativeHarnessBackups).where(and(
+      scope(input),
+      eq(nativeHarnessBackups.id, input.backupId),
+      eq(nativeHarnessBackups.issueId, input.issueId),
+      eq(nativeHarnessBackups.runId, input.runId),
+      eq(nativeHarnessBackups.manifestSha256, input.manifestSha256),
+      inArray(nativeHarnessBackups.status, ["current", "superseded"]),
+    ));
+    if (!row) return false;
+    const ref = reference(row);
+    const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));
+    const scratch = await mkdtemp(join(os.tmpdir(), "pc-harness-pinned-"));
+    const key = Buffer.from(wrapped.key, "base64");
+    try {
+      if (key.length !== 32) fail("key_invalid");
+      const encrypted = join(scratch, "encrypted"), archive = join(scratch, "archive");
+      await receive(storage, ref, encrypted, signal);
+      const decipher = createNativeHarnessObjectDecipher(ref, wrapped, key);
+      await pipeline(createReadStream(encrypted), decipher, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal });
+      assertNativeHarnessPlaintext(await digest(archive, signal), wrapped);
+      const restored = join(scratch, "restored");
+      await restoreNativeHarnessArchive(archive, restored, signal);
+      const manifest = await readFile(join(restored, "manifest.json"));
+      if (`sha256:${createHash("sha256").update(manifest).digest("hex")}` !== ref.manifestSha256) fail("manifest_mismatch");
+      const restoredManifest = JSON.parse(manifest.toString("utf8"));
+      if (canonicalProviderPackJson(restoredManifest.providerArtifacts) !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
+      if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ db: input.db, storage, companyId: input.companyId, signal,
+        receipt: ref.providerArtifacts, targetRoot: join(restored, "provider-artifacts") });
+      const { mkdir, cp } = await import("node:fs/promises");
+      const { dirname } = await import("node:path");
+      await mkdir(dirname(input.targetDir), { recursive: true, mode: 0o700 });
+      signal?.throwIfAborted();
+      await cp(restored, input.targetDir, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+      return true;
+    } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
+  });
+}
+
 async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal;
