@@ -267,6 +267,29 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
     expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
   }, 60_000);
 
+  // The Pause and the Resume both land before the claim reads the agent again. The lifecycle is still pausing, so
+  // the agent is paused with no holds left: only the pause's recorded cause says a person paused it.
+  it("answers ORIGINAL exactly once when the Pause and the Resume both land before the claim reads the agent", async () => {
+    const f = await seed();
+    await dispatchWith(f, async () => {
+      await pausePerson(f);
+      await lifecycle.resumeAgent(f.agentId);
+    });
+    expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0])
+      .toMatchObject({ status: "paused", lifecycleState: "pausing", lifecycleHolds: [] });
+    expect(await firstRun(f)).toMatchObject({ status: "cancelled", error: GATE_CANCEL });
+    await finishPause(f);
+    // With no holds left, the completed pause resumes; the resume then completes.
+    expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]?.lifecycleState).toBe("resuming");
+    await completeLifecycle(f);
+    await resume(f, { lifecycle: false });
+    const nextId = await sendNext(f);
+    await deliverConversationComments(db, f.chat, heartbeat.wakeup);
+    await report("paused and resumed before the claim, then NEXT:", f, nextId);
+    expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
+    expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+  }, 60_000);
+
   // What must still hold: a company or budget pause continues its stopped work through its own owner, and a
   // terminated agent's work is not handed back. The same claim cancel under those writes no Pause hand-back.
   it.each([
