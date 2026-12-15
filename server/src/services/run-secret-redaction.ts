@@ -210,8 +210,50 @@ export function createRunOutputSecretStore(db: Db) {
   };
 }
 
-const hasOutputSecrets = sql`jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions') = 'array'
-  and ${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions' <> '[]'::jsonb`;
+/**
+ * Both registries of runs, exactly as stored, with whether each key is PRESENT on the run's context. A key that is
+ * present must be an array of entries the product can read (a fingerprint with material). Anything else, including
+ * a non-array or a null, fails the read with run_secret_registry_unreadable. A caller that withholds on a failed read
+ * therefore never treats a malformed registry as empty. The product's other readers skip such an entry silently.
+ * runIds null reads every run of the company that carries either key.
+ */
+async function readBothRegistries(db: Db, companyId: string, runIds: readonly string[] | null) {
+  const context = heartbeatRuns.contextSnapshot;
+  const carries = sql`(jsonb_exists(${context}, 'paperclipSecretRedactions') or jsonb_exists(${context}, 'paperclipOutputSecretRedactions'))`;
+  const rows = await db.select({
+    id: heartbeatRuns.id,
+    registries: sql<Record<string, unknown>>`jsonb_build_object(
+      'paperclipSecretRedactions', ${context} -> 'paperclipSecretRedactions',
+      'paperclipOutputSecretRedactions', ${context} -> 'paperclipOutputSecretRedactions',
+      'present', jsonb_build_array(jsonb_exists(${context}, 'paperclipSecretRedactions'),
+        jsonb_exists(${context}, 'paperclipOutputSecretRedactions')))`,
+  }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), carries, runIds ? inArray(heartbeatRuns.id, [...runIds]) : undefined));
+  return rows.map((row) => {
+    const registries = asRecord(row.registries) ?? {};
+    const present = Array.isArray(registries.present) ? registries.present : [];
+    const entries: RegistryEntry[] = [];
+    [REGISTRY_KEY, OUTPUT_SECRET_KEY].forEach((key, index) => {
+      if (present[index] !== true) return;
+      const raw = registries[key];
+      const parsed = registryEntries(registries, key);
+      if (!Array.isArray(raw) || parsed.length !== raw.length) throw new Error("run_secret_registry_unreadable");
+      entries.push(...parsed);
+    });
+    return { id: row.id, entries };
+  });
+}
+
+/** Decrypts each distinct entry once for this call; nothing is kept after it. */
+function resolveEntries() {
+  const provider = getSecretProvider("local_encrypted");
+  const resolved = new Map<string, Promise<string>>();
+  return (entry: RegistryEntry) => {
+    let value = resolved.get(entry.fingerprintSha256);
+    if (!value) resolved.set(entry.fingerprintSha256, value = provider.resolveVersion({ material: entry.material, externalRef: null }));
+    return value;
+  };
+}
 
 /**
  * Every secret value registered for ANY run of the company, under both registries: the values registered for a run
@@ -219,31 +261,32 @@ const hasOutputSecrets = sql`jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'p
  * It is for a reader whose text can quote a value that another run registered. A raw trace passage of one run can
  * carry a secret registered on a different run.
  *
- * The values are decrypted on each call and not kept. An entry that the product cannot read (not an array of
- * fingerprints with material) fails the whole read. A caller that withholds when the read fails therefore never
- * treats an unreadable registry as empty.
+ * The values are decrypted on each call and not kept. A malformed registry fails the whole read (readBothRegistries).
  */
 export async function companyRegisteredSecretValues(db: Db, companyId: string): Promise<string[]> {
-  const provider = getSecretProvider("local_encrypted");
-  const rows = await db.select({
-    contextSnapshot: sql`jsonb_build_object(
-      'paperclipSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions',
-      'paperclipOutputSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions')`,
-  }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), or(hasRegisteredSecrets, hasOutputSecrets)));
-  const entries = new Map<string, RegistryEntry>();
-  for (const row of rows) {
-    for (const key of [REGISTRY_KEY, OUTPUT_SECRET_KEY]) {
-      const raw = asRecord(row.contextSnapshot)?.[key];
-      if (raw === undefined || raw === null) continue;
-      const parsed = registryEntries(row.contextSnapshot, key);
-      if (!Array.isArray(raw) || parsed.length !== raw.length) throw new Error("run_secret_registry_unreadable");
-      for (const entry of parsed) entries.set(entry.fingerprintSha256, entry);
-    }
-  }
-  const values = await Promise.all([...entries.values()].map((entry) =>
-    provider.resolveVersion({ material: entry.material, externalRef: null })));
+  const resolve = resolveEntries();
+  const entries = new Map((await readBothRegistries(db, companyId, null)).flatMap((row) => row.entries)
+    .map((entry) => [entry.fingerprintSha256, entry] as const));
+  const values = await Promise.all([...entries.values()].map(resolve));
   return values.sort((left, right) => right.length - left.length);
+}
+
+/**
+ * The values registered for each of these runs under BOTH registries, of any length, for masking a run's own text
+ * in one pass. The run-events read masks only paperclipSecretRedactions at read time, because the product masked
+ * the output registry's values when it wrote that output. A raw trace was never written that way. A malformed
+ * registry fails the read. A run with neither key maps to [].
+ */
+export async function registeredSecretValuesForRuns(db: Db, companyId: string, runIds: readonly string[]): Promise<Map<string, string[]>> {
+  const ids = [...new Set(runIds)];
+  const out = new Map<string, string[]>(ids.map((id) => [id, []] as const));
+  if (!ids.length) return out;
+  const resolve = resolveEntries();
+  for (const row of await readBothRegistries(db, companyId, ids)) {
+    const values = await Promise.all(row.entries.map(resolve));
+    out.set(row.id, [...new Set(values)].sort((left, right) => right.length - left.length));
+  }
+  return out;
 }
 
 export type PreloadedRunRedactionRow = {

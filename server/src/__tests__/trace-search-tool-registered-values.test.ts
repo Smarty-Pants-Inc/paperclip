@@ -5,6 +5,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as schema from "@paperclipai/db";
 import { callSearchTraces, traceSearchReady } from "../services/native-runtime/trace-search-tool.js";
+import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -17,6 +18,8 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 // FAKE values. Plain words with no credential shape, so only the product's registries can catch them.
 const OUTPUT_VALUE = "amber-quill-harbor-seventeen";
 const REGISTRY_VALUE = "violet-meadow-compass-ninety";
+// Below the company-wide floor (8): masked in its own run's hits only.
+const SHORT_VALUE = "kw7q2";
 
 type FakeVector = { key: string; metadata: Record<string, string | number> };
 
@@ -26,7 +29,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
   let directory: string;
   let companyId: string;
   let agentId: string;
-  const runs: Record<"caller" | "outputOwner" | "registryOwner" | "quoting", string> = {} as never;
+  const runs: Record<"caller" | "outputOwner" | "registryOwner" | "quoting" | "broken", string> = {} as never;
   let vectors: FakeVector[] = [];
   const actor = { type: "board" as const, userId: "trace-search-test-user", isInstanceAdmin: true };
 
@@ -65,11 +68,11 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       .values({ companyId, name: "Trace Agent", adapterType: "codex_local" }).returning();
     agentId = agent.id;
     const rows = await db.insert(schema.heartbeatRuns).values(
-      ["caller", "outputOwner", "registryOwner", "quoting"].map(() => ({
+      ["caller", "outputOwner", "registryOwner", "quoting", "broken"].map(() => ({
         companyId, agentId, status: "succeeded", scopeKind: "company" as const,
       })),
     ).returning();
-    [runs.caller, runs.outputOwner, runs.registryOwner, runs.quoting] = rows.map(row => row.id);
+    [runs.caller, runs.outputOwner, runs.registryOwner, runs.quoting, runs.broken] = rows.map(row => row.id);
     vectors = [
       passage(runs.quoting, "1", `[seq 1 · tool_result · 2026-12-15T12:00:00.000Z]\nthe deploy note says ${OUTPUT_VALUE} for the harbor job`),
       passage(runs.quoting, "2", `[seq 2 · tool_result · 2026-12-15T12:00:01.000Z]\ncompass notes: ${REGISTRY_VALUE} was used`),
@@ -77,6 +80,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       // check of the whole string).
       passage(runs.quoting, "3.1", `[seq 3 · tool_result · 2026-12-15T12:00:02.000Z]\n${OUTPUT_VALUE.slice(4)} and the harbor rest`),
       passage(runs.quoting, "4", "[seq 4 · assistant · 2026-12-15T12:00:03.000Z]\nclean harbor compass notes with nothing registered"),
+      passage(runs.quoting, "5", `[seq 5 · tool_result · 2026-12-15T12:00:04.000Z]\nharbor pin ${SHORT_VALUE} noted`),
     ];
   });
 
@@ -91,7 +95,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     const result = await search();
     expect(result.outcome).toBeUndefined();
     expect(result.results?.map(hit => hit.entry_id).sort()).toEqual(
-      [`${runs.quoting}#1`, `${runs.quoting}#2`, `${runs.quoting}#3.1`, `${runs.quoting}#4`]);
+      [`${runs.quoting}#1`, `${runs.quoting}#2`, `${runs.quoting}#3.1`, `${runs.quoting}#4`, `${runs.quoting}#5`]);
   });
 
   it("withholds every passage holding a value registered on ANOTHER run, under either registry", async () => {
@@ -100,19 +104,41 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     await createRunSecretRedactionRegistry(db).register(companyId, runs.registryOwner, REGISTRY_VALUE);
     const result = await search();
     expect(result.outcome).toBeUndefined();
-    expect(result.results?.map(hit => hit.entry_id)).toEqual([`${runs.quoting}#4`]);
+    expect(result.results?.map(hit => hit.entry_id).sort()).toEqual([`${runs.quoting}#4`, `${runs.quoting}#5`]);
     const served = JSON.stringify(result);
     expect(served).not.toContain(OUTPUT_VALUE);
     expect(served).not.toContain(OUTPUT_VALUE.slice(4));
     expect(served).not.toContain(REGISTRY_VALUE);
   });
 
-  it("fails closed when a registry in the company cannot be read", async () => {
-    await db.update(schema.heartbeatRuns)
-      .set({ contextSnapshot: sql`jsonb_build_object('paperclipSecretRedactions', jsonb_build_array(jsonb_build_object('fingerprintSha256', 1)))` })
-      .where(eq(schema.heartbeatRuns.id, runs.caller));
+  it("masks a short value registered under the OUTPUT registry in its own run's hit", async () => {
+    // The run-events read masks only paperclipSecretRedactions at read time; a raw trace needs both.
+    await createRunOutputSecretStore(db).registerAll(companyId, runs.quoting, [SHORT_VALUE]);
+    const result = await search();
+    const shown = result.results?.find(hit => hit.entry_id === `${runs.quoting}#5`);
+    expect(shown?.text).toContain(REDACTED_EVENT_VALUE);
+    expect(JSON.stringify(result)).not.toContain(SHORT_VALUE);
+  });
+
+  const breakRegistry = (registries: ReturnType<typeof sql>) => db.update(schema.heartbeatRuns)
+    .set({ contextSnapshot: registries }).where(eq(schema.heartbeatRuns.id, runs.broken));
+  const expectUnavailable = async () => {
     const result = await search();
     expect(result).toMatchObject({ outcome: "failed", code: "search_traces_unavailable" });
     expect(JSON.stringify(result)).not.toContain("harbor");
+  };
+
+  it("fails closed when a registry entry in the company cannot be read", async () => {
+    await breakRegistry(sql`jsonb_build_object('paperclipSecretRedactions', jsonb_build_array(jsonb_build_object('fingerprintSha256', 1)))`);
+    await expectUnavailable();
+  });
+
+  it("fails closed when a registry key in the company is not an array (either key, or null)", async () => {
+    await breakRegistry(sql`jsonb_build_object('paperclipSecretRedactions', jsonb_build_object('fingerprintSha256', 'x'))`);
+    await expectUnavailable();
+    await breakRegistry(sql`jsonb_build_object('paperclipOutputSecretRedactions', 'not an array')`);
+    await expectUnavailable();
+    await breakRegistry(sql`jsonb_build_object('paperclipOutputSecretRedactions', 'null'::jsonb)`);
+    await expectUnavailable();
   });
 });

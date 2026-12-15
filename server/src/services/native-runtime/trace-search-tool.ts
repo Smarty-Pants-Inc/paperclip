@@ -5,7 +5,7 @@ import { authorizationService, type AuthorizationActor } from "../authorization.
 import { getHeartbeatRunReadDecisions } from "../heartbeat-run-privacy.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { secretOutputForms } from "../agent-identity-redaction.js";
-import { companyRegisteredSecretValues, createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
+import { companyRegisteredSecretValues, redactRegisteredSecretValues, registeredSecretValuesForRuns } from "../run-secret-redaction.js";
 import { redactCurrentUserValue } from "../../log-redaction.js";
 import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
@@ -134,18 +134,22 @@ async function readableRuns(db: Db, actor: AuthorizationActor, companyId: string
  * returns (routes/agents.ts, GET /heartbeat-runs/:runId/events): the event
  * payload sanitizer, then the current-user censor, then the secrets
  * registered for that hit's own run. The registries are read in one batch.
+ * Both registries are used, values of any length, in ONE pass. The run-events
+ * read applies only paperclipSecretRedactions at read time, because the product
+ * masked the output registry's values when it wrote that output. A raw trace
+ * was never written that way. So a value shorter than the company-wide floor
+ * is masked here in its own run's hits. A malformed registry fails the call.
  * A hit holding a value registered anywhere in the company never reaches this
  * text: it is withheld first (holdsRegisteredValue).
  */
 async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: string; text: string }>) {
   if (!hits.length) return [];
   const currentUser = { enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs };
-  const redactRuns = await createRunSecretRedactionRegistry(db).prepareRedactorForRuns(companyId, hits.map(hit => hit.runId));
-  const sanitized = hits.map(hit => redactCurrentUserValue({
+  const values = await registeredSecretValuesForRuns(db, companyId, hits.map(hit => hit.runId));
+  return hits.map(hit => redactRegisteredSecretValues(redactCurrentUserValue({
     id: hit.runId,
     text: String(redactEventPayload({ text: hit.text })?.text ?? ""),
-  }, currentUser));
-  return redactRuns(sanitized).map(hit => hit.text);
+  }, currentUser).text, values.get(hit.runId) ?? []));
 }
 
 /**
