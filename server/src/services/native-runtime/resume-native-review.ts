@@ -2,6 +2,7 @@ import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, ty
 import { and, desc, eq, sql } from "drizzle-orm";
 import { conflict, forbidden, notFound } from "../../errors.js";
 import { getNativeReviewAssignment } from "./native-review-participant.js";
+import { recordedUserStop } from "../run-cancellation.js";
 
 /** Read-only eligibility; the action repeats it under the issue -> interaction locks. */
 export async function nativeReviewResumeFacts(db: Db, input: {
@@ -22,8 +23,12 @@ export async function nativeReviewResumeFacts(db: Db, input: {
     sql`${heartbeatRuns.contextSnapshot}->>'nativeReviewInteractionId' = ${interaction.id}`,
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
   const latest = runs[0];
-  if (!latest || latest.runtimeMode !== "native" || latest.status !== "succeeded"
-    || !latest.finishedAt || !latest.resultJson?.personStop || typeof latest.resultJson.personStop !== "object"
+  // A person's Stop during a turn settles the run as succeeded with its personStop. A Stop before the reviewer's
+  // first turn cancels the run at startup instead; it is the same person's Stop of the same review.
+  const personStopped = latest?.status === "succeeded"
+    ? Boolean(latest.resultJson?.personStop && typeof latest.resultJson.personStop === "object")
+    : latest?.status === "cancelled" && recordedUserStop(latest) !== null;
+  if (!latest || latest.runtimeMode !== "native" || !personStopped || !latest.finishedAt
     || latest.nativeIssueId !== input.issueId
     || latest.contextSnapshot?.nativeReviewDecisionId !== target.revisionId
     || runs.some(run => run.status === "queued" || run.status === "running" || run.status === "scheduled_retry")) return null;
