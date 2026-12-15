@@ -11,6 +11,7 @@ import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { registerLiveRecoveryWork } from "./live-recovery-work.js";
 import { noteReattachRunsClaimed, notifyReattachHandOver } from "./reattach-phase.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "../native-runtime/native-controller-recovery.js";
+import { providerStartWaitResumesByRestart } from "../native-runtime/native-recovery-wait-codes.js";
 import { nativeEnvironmentSettlementDisposition, nativeEnvironmentSettlementWork } from "../native-runtime/native-environment-settlement-work.js";
 import { nativeWorkspaceFinalizationWork } from "../native-runtime/native-workspace-finalization-work.js";
 import { retainedNativeSessionCleanupWork } from "../native-runtime/retained-native-session-cleanup-work.js";
@@ -1059,6 +1060,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .select({
         runId: nativeRunFinalizations.runId,
         nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+        failureCode: nativeRunFinalizations.failureCode,
+        failureDetail: nativeRunFinalizations.failureDetail,
       })
       .from(nativeRunFinalizations)
       .innerJoin(
@@ -1081,6 +1084,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         scheduleNativeSessionResumeDispatch(
           scheduled.runId,
           scheduled.nextAttemptAt,
+          // A restart's provider wait stays with restart recovery across this restart too.
+          ...(providerStartWaitResumesByRestart(scheduled) ? ["restart" as const] : []),
         );
       }
     }
@@ -2439,7 +2444,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     // Due remote retries re-enter the existing restart-recovery owner, which
     // verifies the saved checkpoint, controller lease, and remote target.
     const retryableNativeProcesses = await db
-      .select({ run: heartbeatRuns, nextAttemptAt: nativeRunFinalizations.nextAttemptAt })
+      .select({ run: heartbeatRuns, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+        failureCode: nativeRunFinalizations.failureCode, failureDetail: nativeRunFinalizations.failureDetail })
       .from(heartbeatRuns)
       .innerJoin(
         nativeRunFinalizations,
@@ -2459,8 +2465,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     const claimableNativeRunIds = new Set<string>();
     const remoteRetryRunIds: string[] = [];
-    for (const { run, nextAttemptAt } of retryableNativeProcesses) {
+    for (const { run, nextAttemptAt, ...coordinator } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
+      // A restart's provider wait resumes through restart recovery, once due.
+      if (providerStartWaitResumesByRestart(coordinator)) {
+        if ((!nextAttemptAt || nextAttemptAt <= now) && !activeRunExecutions.has(run.id)) remoteRetryRunIds.push(run.id);
+        continue;
+      }
       if (!run.processPid && !run.processGroupId) {
         claimableNativeRunIds.add(run.id);
         continue;

@@ -769,15 +769,24 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       }
     }
 
+    // A provider-named start time holds every lane's retry, an answered
+    // question's continuation included: a start before it is refused again.
+    // As the wait honours it: never past the wait's total bound, whatever
+    // time a later refusal names.
+    const providerWaitUntil = run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && environmentProviderUnavailableUntil(run, now)
+      ? environmentProviderWaitFor(run, now)?.unavailableUntil ?? null : null;
+    const providerUnavailableUntil = providerWaitUntil && Date.parse(providerWaitUntil) > now.getTime() ? providerWaitUntil : null;
+    const retryNotBefore = [transientRetryNotBefore, providerUnavailableUntil ? new Date(providerUnavailableUntil) : null]
+      .reduce<Date | null>((latest, value) => value && (!latest || value.getTime() > latest.getTime()) ? value : latest, null);
     const schedule =
-      transientRetryNotBefore &&
-      transientRetryNotBefore.getTime() > baseSchedule.dueAt.getTime()
+      retryNotBefore &&
+      retryNotBefore.getTime() > baseSchedule.dueAt.getTime()
         ? {
             ...baseSchedule,
-            dueAt: transientRetryNotBefore,
+            dueAt: retryNotBefore,
             delayMs: Math.max(
               0,
-              transientRetryNotBefore.getTime() - now.getTime(),
+              retryNotBefore.getTime() - now.getTime(),
             ),
           }
         : baseSchedule;
@@ -1237,7 +1246,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           }
           const continuation = issueId && (retryReason === "transient_failure" || retryReason === SERVER_RESTART_RETRY_REASON
             || retryReason === INTERRUPTED_PREPARATION_RETRY_REASON || isPreparationWaitRetryReason(retryReason)
-            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON)
+            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON || retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON)
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,

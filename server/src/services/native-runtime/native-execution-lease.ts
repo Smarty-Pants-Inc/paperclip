@@ -1,7 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { environmentLeases, heartbeatRuns, livenessDb, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, gt, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
-import { currentNativeControllerIdentity, type NativeControllerIdentity } from "./native-restart-recovery.js";
+import { currentNativeControllerIdentity, REATTACH_PROVIDER_WAIT_UNTIL_KEY, type NativeControllerIdentity } from "./native-restart-recovery.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST } from "./native-controller-host-recovery.js";
 import { NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "./native-runner-ownership.js";
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
@@ -271,6 +271,11 @@ export async function releaseLapsedNativeRestartClaim(input: {
 
 /** How often one run may be handed back to restart recovery after a failed re-attach preparation. */
 export const REATTACH_PREPARATION_MAX_HAND_BACKS = 3;
+/**
+ * How often one run may be handed back to restart recovery to wait for a time
+ * the sandbox provider named (as many as the provider-wait lane's attempts).
+ */
+export const REATTACH_PROVIDER_WAIT_MAX_HAND_BACKS = 12;
 
 export type ReattachPreparationHandBack =
   | { handedBack: true; count: number; event: AppendHeartbeatRunEventResult["row"] }
@@ -290,8 +295,15 @@ export type ReattachPreparationHandBack =
 export async function handBackFailedReattachPreparation(input: {
   db: Db; companyId: string; runId: string; leaseOwner: string; controllerGeneration: number; providerAttempt: number;
   failure: ReattachPreparationFailure; nextAttemptAt: Date; maxHandBacks?: number;
+  /**
+   * The sandbox provider refused to start this lease's sandbox until a time it
+   * named. The hand-back is then a wait for that time, not a failed attempt: it
+   * has its own count and bound, and `nextAttemptAt` is never before that time.
+   */
+  providerWait?: { unavailableUntil: string };
 }): Promise<ReattachPreparationHandBack> {
-  const maxHandBacks = input.maxHandBacks ?? REATTACH_PREPARATION_MAX_HAND_BACKS;
+  const maxHandBacks = input.maxHandBacks ?? (input.providerWait ? REATTACH_PROVIDER_WAIT_MAX_HAND_BACKS : REATTACH_PREPARATION_MAX_HAND_BACKS);
+  const counter = input.providerWait ? "reattachProviderWaitHandBacks" : "reattachPreparationHandBacks";
   return input.db.transaction(async tx => {
     const [coordinator] = await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
       .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)))
@@ -300,7 +312,7 @@ export async function handBackFailedReattachPreparation(input: {
       resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("update");
     const context = { ...(run?.contextSnapshot ?? {}) } as Record<string, unknown>;
-    const count = typeof context.reattachPreparationHandBacks === "number" ? context.reattachPreparationHandBacks : 0;
+    const count = typeof context[counter] === "number" ? context[counter] as number : 0;
     if (!coordinator || !run || run.status !== "running") return { handedBack: false, reason: "run_not_running", count };
     const result = (run.resultJson ?? {}) as Record<string, unknown>;
     // A Stop or cancellation belongs to its own recovery; never keep such a run alive here.
@@ -322,11 +334,17 @@ export async function handBackFailedReattachPreparation(input: {
     // A rejected append rolls back both the claim release and the counter.
     const event = await appendHeartbeatRunEvent(tx as unknown as Db, {
       companyId: input.companyId, runId: input.runId, agentId: run.agentId,
-      eventType: "lifecycle", stream: "system", level: "warn",
-      message: "Preparation failed while re-attaching to this run's live Runner; the same run is handed back to restart recovery",
-      payload: { retryReasonCode: "reattach_preparation_failed", handBack: count + 1,
-        maxHandBacks, ...input.failure, nextAttemptAt: input.nextAttemptAt.toISOString() },
-      runUpdate: { contextSnapshot: { ...context, reattachPreparationHandBacks: count + 1 } },
+      eventType: "lifecycle", stream: "system", level: input.providerWait ? "info" : "warn",
+      message: input.providerWait
+        ? "The sandbox provider starts no sandbox before the time it named; the same run is handed back to restart recovery and re-attaches then"
+        : "Preparation failed while re-attaching to this run's live Runner; the same run is handed back to restart recovery",
+      payload: { retryReasonCode: input.providerWait ? "reattach_provider_wait" : "reattach_preparation_failed", handBack: count + 1,
+        maxHandBacks, ...input.failure, nextAttemptAt: input.nextAttemptAt.toISOString(),
+        ...(input.providerWait ? { unavailableUntil: input.providerWait.unavailableUntil } : {}) },
+      // A provider wait also records the provider's time: restart recovery
+      // claims the run only from then on, so no sweep re-attaches it earlier.
+      runUpdate: { contextSnapshot: { ...context, [counter]: count + 1,
+        ...(input.providerWait ? { [REATTACH_PROVIDER_WAIT_UNTIL_KEY]: input.providerWait.unavailableUntil } : {}) } },
     });
     return { handedBack: true, count: count + 1, event: event.row };
   });

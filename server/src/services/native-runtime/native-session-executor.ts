@@ -319,6 +319,7 @@ import {
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
+import { NATIVE_PROVIDER_START_WAIT } from "./native-recovery-wait-codes.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
@@ -11520,6 +11521,7 @@ async function performNativeCancellation(
   let auditId: string | null = null;
   let cancellationIntentId: string | null = null;
   let recoveringCancellationIntent = false;
+  let fencedProviderStartWait = false;
   let priorCoordinatorDecisionIdAtIntent: string | null = null;
   if (options && decision && decisionContext) {
     const cancellationDecision = decision;
@@ -11558,7 +11560,8 @@ async function performNativeCancellation(
       const retryCancellation = lockedRun.status === "failed"
         || record(record(lockedRun.resultJson).startupCancellation).retryCancellation === true;
       const coordinatorQuery = tx
-        .select(nativeManualAdmissionOwnerColumns)
+        .select({ ...nativeManualAdmissionOwnerColumns, leaseOwner: nativeRunFinalizations.leaseOwner,
+          fencedWait: sql<string | null>`${nativeRunFinalizations.failureDetail}->>'fencedWait'` })
         .from(nativeRunFinalizations)
         .where(
           and(
@@ -11588,9 +11591,13 @@ async function performNativeCancellation(
       const fenceManualAdmission = coordinator.failureCode === "native_restart_recovery_blocked" && nativeManualAdmissionHoldMatches({
           companyId: cancellationContext.companyId, runId, issueId: cancellationContext.issueId,
         }, coordinator);
+      // A same-run provider wait: no execution and no live lease, so no owner can
+      // acknowledge this Stop. Fencing its retry before any provider turn is the Stop.
+      const providerStartWait = runStop && lockedRun.status === "running" && coordinator.phase === "retryable_failure"
+        && coordinator.failureCode === NATIVE_PROVIDER_START_WAIT && !coordinator.leaseOwner;
       const fenceRetryCancellation = async () => {
         if (coordinator.phase !== "retryable_failure" && !fenceManualAdmission) return;
-        await tx
+        const fenced = await tx
           .update(nativeRunFinalizations)
           .set({
             phase: "terminal_failure",
@@ -11599,6 +11606,8 @@ async function performNativeCancellation(
             leaseExpiresAt: null,
             recoveryState: "blocked",
             failureCode: "native_retry_cancelled",
+            ...(providerStartWait ? { failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
+              || jsonb_build_object('fencedWait', ${NATIVE_PROVIDER_START_WAIT}::text)` } : {}),
             updatedAt: new Date(),
           })
           .where(
@@ -11606,8 +11615,11 @@ async function performNativeCancellation(
               eq(nativeRunFinalizations.runId, runId),
               eq(nativeRunFinalizations.companyId, cancellationContext.companyId),
               eq(nativeRunFinalizations.phase, coordinator.phase),
+              ...(providerStartWait ? [isNull(nativeRunFinalizations.leaseOwner)] : []),
             ),
-          );
+          )
+          .returning({ runId: nativeRunFinalizations.runId });
+        if (providerStartWait && fenced.length) fencedProviderStartWait = true;
       };
       const existing = record(resultJson.nativeCancellation);
       const existingIntentId =
@@ -11632,10 +11644,13 @@ async function performNativeCancellation(
             : null;
         if (!existingAuditId)
           throw new Error("native_cancellation_intent_audit_missing");
-        if (retryCancellation && (coordinator.phase === "retryable_failure" || fenceManualAdmission)) {
+        if ((retryCancellation || providerStartWait) && (coordinator.phase === "retryable_failure" || fenceManualAdmission)) {
           await notifyNativeResultCommit(tx, { companyId: cancellationContext.companyId, runId });
           await fenceRetryCancellation();
         }
+        // A repeated Stop of a provider wait an earlier Stop already fenced.
+        if (runStop && coordinator.phase === "terminal_failure" && coordinator.failureCode === "native_retry_cancelled"
+          && coordinator.fencedWait === NATIVE_PROVIDER_START_WAIT && !coordinator.leaseOwner) fencedProviderStartWait = true;
         return {
           intentId: existingIntentId,
           auditId: existingAuditId,
@@ -11736,7 +11751,8 @@ async function performNativeCancellation(
     // The unsettled owner is another server, or this one after a restart
     // detach. A fresh executor that exited here before dispatch cannot
     // acknowledge itself, and no provider work exists to stop.
-    if (!options.localExecutorExitedBeforeDispatch && !retiredRunnerExit && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
+    if (!options.localExecutorExitedBeforeDispatch && !retiredRunnerExit && !fencedProviderStartWait
+      && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
       && await nativeCancellationHasUnsettledOwner(options.db, runId)) {
       const acknowledged = await waitForNativeCancellation(options.db, {
         companyId: cancellationContext.companyId, runId, intentId: intent.intentId,
@@ -11762,7 +11778,7 @@ async function performNativeCancellation(
   // Proof for the acknowledgement: this Stop reached startup before it
   // published a provider handle. Publication then fences that handle, so no
   // provider turn can follow. A reattached provider may already have worked.
-  const beforeProviderTurn = runStop && (options?.beforeProviderTurn === true || Boolean(startup
+  const beforeProviderTurn = runStop && (options?.beforeProviderTurn === true || fencedProviderStartWait || Boolean(startup
     && startup.sessionPublished !== true && startup.providerWorkMayPrecede !== true));
   if (startup) {
     startup.stopRequested = true;
@@ -11862,7 +11878,9 @@ async function performNativeCancellation(
           .for("update").limit(1)).length) throw new NativeCancellationPendingRecoveryError();
         // Across processes the acknowledging controller names itself; lock the coordinator before the run.
         const owner = crossProcessWorkEnabled() ? await tx.select({ bootId: nativeRunFinalizations.controllerBootId,
-          generation: nativeRunFinalizations.controllerGeneration, leaseOwner: nativeRunFinalizations.leaseOwner })
+          generation: nativeRunFinalizations.controllerGeneration, leaseOwner: nativeRunFinalizations.leaseOwner,
+          phase: nativeRunFinalizations.phase, failureCode: nativeRunFinalizations.failureCode,
+          fencedWait: sql<string | null>`${nativeRunFinalizations.failureDetail}->>'fencedWait'` })
           .from(nativeRunFinalizations).where(coordinatorWhere).for("update").limit(1).then((rows) => rows[0] ?? null) : null;
         const lockedRun = await tx
           .select({
@@ -11931,9 +11949,12 @@ async function performNativeCancellation(
             .from(nativeRunFinalizations).where(coordinatorWhere).limit(1);
           const claim = active?.claim ?? (retiredRunnerExit
             ? { generation: retiredRunnerExit.generation, leaseOwner: retiredRunnerExit.leaseOwner } : undefined);
+          // A fenced provider wait stays fenced: no owner can claim it again.
+          const fencedWaitHeld = fencedProviderStartWait && owner.phase === "terminal_failure"
+            && owner.failureCode === "native_retry_cancelled" && owner.fencedWait === NATIVE_PROVIDER_START_WAIT && !owner.leaseOwner;
           const acting = dispatched
             ? owner.bootId === bootId && !!claim && owner.generation === claim.generation && owner.leaseOwner === claim.leaseOwner && state?.live === true
-            : state?.otherOwner !== true;
+            : state?.otherOwner !== true || fencedWaitHeld;
           if (!acting) throw new NativeCancellationPendingRecoveryError();
         }
 

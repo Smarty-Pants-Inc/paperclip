@@ -6,7 +6,7 @@ import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../control
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
-import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-controller-recovery.js";
+import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_PROVIDER_START_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-controller-recovery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
@@ -80,6 +80,12 @@ export type NativeRestartKind = "hot" | "hard" | "graceful";
 export const NATIVE_RESTART_RECOVERY_FAILED = "restart_recovery_failed";
 
 export const NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT = 3;
+
+/**
+ * The run context key holding the earliest time restart recovery may claim a
+ * run handed back for a provider wait (an ISO time, written only by the hand-back).
+ */
+export const REATTACH_PROVIDER_WAIT_UNTIL_KEY = "reattachProviderWaitUntil";
 
 export type NativeRestartRecoveryClaim =
   | {
@@ -212,7 +218,7 @@ type RecoveryClaimProgressEntry = {
   disposition?: unknown; progressWatermarkSeq?: unknown; progressAttempt?: unknown; noProgressRestarts?: unknown;
 };
 
-function previousInterruptionStartedAt(recoveryHistory: ReadonlyArray<RecoveryClaimProgressEntry & { interruptionStartedAt?: unknown }>): number | null {
+export function previousInterruptionStartedAt(recoveryHistory: ReadonlyArray<RecoveryClaimProgressEntry & { interruptionStartedAt?: unknown }>): number | null {
   for (let index = recoveryHistory.length - 1; index >= 0; index -= 1) {
     const entry = recoveryHistory[index];
     if (!RECOVERY_CLAIM_DISPOSITIONS.has(entry?.disposition)) continue;
@@ -1249,6 +1255,13 @@ export async function claimNativeRestartRecoveries(input: {
           sql`${heartbeatRuns.resultJson}->'nativeCancellation'->>'dispatchState' = 'pending'`,
         )),
         isNull(nativeRunFinalizations.resultId),
+        // A running run handed back to wait for a time the sandbox provider
+        // named is claimed again only from that time; a Stop is never held.
+        or(ne(heartbeatRuns.status, "running"),
+          sql`(${heartbeatRuns.resultJson} -> 'cancellation') is not null`,
+          sql`(${heartbeatRuns.resultJson} -> 'startupCancellation') is not null`,
+          sql`(${heartbeatRuns.resultJson} -> 'nativeCancellation') is not null`,
+          sql`coalesce((${heartbeatRuns.contextSnapshot} ->> ${REATTACH_PROVIDER_WAIT_UNTIL_KEY})::timestamptz <= ${now.toISOString()}::timestamptz, true)`),
         // A pre-provider retained-owner wait belongs to normal same-run
         // resumption, including when its deadline elapsed while we were down.
         or(isNull(nativeRunFinalizations.failureCode), ne(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT)),
@@ -1880,7 +1893,7 @@ export async function claimNativeRestartRecoveries(input: {
         && remoteWorkspace?.state === "prepared" && !pluginTask && !durableAuthority && stagedAttachment === null
         && row.run.runnerProfileJson?.nativePreparationFencingVersion === NATIVE_PREPARATION_FENCING_VERSION
         && row.coordinator.phase === "retryable_failure" && row.run.status === "running" && !row.coordinator.leaseOwner
-        && row.coordinator.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT
+        && (row.coordinator.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT || row.coordinator.failureCode === NATIVE_PROVIDER_START_WAIT)
         && settledFailure?.recoveryMode === "bootstrap_retry"
         && settledFailure?.providerSessionEstablished === false && settledFailure?.providerEventsExist === false
         && !settledFailure?.successorRunId

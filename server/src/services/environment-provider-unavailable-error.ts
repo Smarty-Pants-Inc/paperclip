@@ -74,6 +74,11 @@ export function readTransientEnvironmentProviderFailure(error: unknown): Transie
       return { ...(httpStatus !== undefined ? { httpStatus } : {}), ...(errorCode !== undefined ? { errorCode } : {}),
         ...(unavailableUntil ? { unavailableUntil } : {}) };
     }
+    // A provider that named when it starts sandboxes again, with no status
+    // (for example a start it held back without sending), is unavailable
+    // until then.
+    const namedUntil = statusValue === undefined ? boundedProviderUnavailableUntil(envelope?.unavailableUntil) : null;
+    if (namedUntil) return { unavailableUntil: namedUntil };
     // A definite non-transient status is authoritative for this layer.
     if (typeof statusValue === "number" && statusValue >= 400) return null;
   }
@@ -107,19 +112,30 @@ export function readProviderUnavailableWindow(error: unknown, nowMs = Date.now()
  * that Paperclip failed afterwards, for example while recording cleanup, and
  * must still be reported. Ownership of a provisional allocation stays with its
  * creation-cleanup record; this only decides the HTTP answer.
+ *
+ * A refusal that names only a time, with no status or errno (a start the
+ * provider held back without sending), is transient until that time, bounded
+ * as for a run's provider wait. A time on a retryable refusal sets
+ * `retryAfterSeconds`; otherwise it is the fixed 30.
  */
-export function readTransientSandboxCreationRefusal(error: unknown): { message: string } | null {
+export function readTransientSandboxCreationRefusal(error: unknown, nowMs = Date.now()): { message: string; retryAfterSeconds: number } | null {
   if (!(error instanceof JsonRpcCallError)) return null;
   const acquisition = readEnvironmentAcquisitionDiagnostic(error);
   const envelope = readEnvironmentAcquireErrorDiagnostic(error);
   const timedOut = acquisition !== null && acquisition.elapsedMs >= acquisition.budgetMs;
   const httpStatus = envelope?.httpStatus !== undefined && isRetryableEnvironmentHttpStatus(envelope.httpStatus) ? envelope.httpStatus : undefined;
   const errorCode = envelope?.errorCode !== undefined && isRetryableEnvironmentErrorCode(envelope.errorCode) ? envelope.errorCode : undefined;
-  if (!timedOut && httpStatus === undefined && errorCode === undefined) return null;
+  const timeOnly = envelope !== null && envelope.httpStatus === undefined && envelope.errorCode === undefined;
+  const until = timeOnly || httpStatus !== undefined || errorCode !== undefined
+    ? boundedProviderUnavailableUntil(envelope?.unavailableUntil, nowMs) : null;
+  if (!timedOut && httpStatus === undefined && errorCode === undefined && until === null) return null;
+  const retryAfterSeconds = until === null ? 30 : Math.max(1, Math.ceil((Date.parse(until) - nowMs) / 1000));
   const evidence = httpStatus !== undefined ? ` (HTTP ${httpStatus})` : errorCode !== undefined ? ` (${errorCode})` : "";
+  if (evidence === "" && until !== null)
+    return { message: `The sandbox provider is not starting sandboxes until ${until}. Try again then.`, retryAfterSeconds };
   return { message: evidence === ""
     ? "The sandbox provider did not finish starting the sandbox in time. Try again in a few minutes."
-    : `The sandbox provider was temporarily unavailable${evidence}. Try again in a few minutes.` };
+    : `The sandbox provider was temporarily unavailable${evidence}. Try again in a few minutes.`, retryAfterSeconds };
 }
 
 /** A definite non-transient HTTP status anywhere on the chain is authoritative: retrying cannot change it. */
@@ -212,7 +228,9 @@ export class EnvironmentProviderUnavailableError extends Error {
       : input.evidence.errorCode ?? (input.evidence.reason ? REASON_LABELS[input.evidence.reason] : undefined);
     super(status
       ? `Environment provider for "${input.environmentName}" was temporarily unavailable (${status}).`
-      : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`, { cause: input.cause });
+      : input.evidence.unavailableUntil
+        ? `Environment provider for "${input.environmentName}" starts no sandbox before ${input.evidence.unavailableUntil}.`
+        : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`, { cause: input.cause });
     this.name = "EnvironmentProviderUnavailableError";
     this.#input = input;
     this.httpStatus = input.evidence.httpStatus ?? null;
