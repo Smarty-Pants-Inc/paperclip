@@ -62,6 +62,12 @@ export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELI
 const RECOVERY_CONTINUATION_PAGES_PER_PASS = 8;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** The system stopped this GitHub review because a replacement review is queued for the current head
+ * (`stopSupersededGitHubReviewRun`). The replacement carries the task, so the stopped run is not stranded work. */
+function isSupersededGitHubReviewRun(run: { status: string; errorCode: string | null }): boolean {
+  return run.status === "cancelled" && run.errorCode === "github_review_superseded";
+}
+
 /** An operator records observed outcomes; this is not permission to blindly retry. */
 /**
  * The user-facing note for a settled recovery hold. A restart-recovery hold
@@ -943,6 +949,7 @@ export async function settleUnrecoverableExecutions(
           return;
         const current =
           !isSupersededConversationRun(task, run) &&
+          !isSupersededGitHubReviewRun(run) &&
           action.returnOwnerAgentId !== null &&
           task.assigneeAgentId === action.returnOwnerAgentId &&
           !["done", "cancelled"].includes(task.status) &&
