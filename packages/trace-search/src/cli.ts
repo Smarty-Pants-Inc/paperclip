@@ -5,7 +5,7 @@
  *   provision --company <uuid>... [--create-bucket] [--execute]   (dry run unless --execute)
  *   ingest [--execute] [--threads N] [--batch-bytes N] < passages.ndjson
  *   search --company <uuid> --query "..." [--mode hybrid|bm25|vector] [--top-k N] [--json]
- *   measure < passages.ndjson    (token lengths, over-limit count, bytes per vector; no AWS)
+ *   measure [--session-prefix p]... < passages.ndjson   (tokens, over-limit, bytes per vector; no AWS)
  *
  * PAPERCLIP_TRACE_SEARCH_BUCKET names the vector bucket (required). AWS credentials
  * come from the default chain (for example AWS_PROFILE with a role_arn chained from
@@ -19,7 +19,7 @@ import { ingestPassageLines } from "./ingest.js";
 import { parsePassageLine, passageKey, passageMetadata } from "./passage.js";
 import { provisionTraceSearch } from "./provision.js";
 import { searchTraces, type SearchMode } from "./search.js";
-import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
+import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, NON_FILTERABLE_KEYS, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
 
 function flags(argv: string[]) {
   const values = new Map<string, string[]>();
@@ -80,29 +80,49 @@ async function main() {
   }
   if (command === "measure") {
     // Local only: how the reader's passages tokenize and what each vector weighs, before any PUT.
+    // --session-prefix <p> (repeatable) adds a subtotal for sessions whose id starts with any prefix.
     const embedder = createLocalEmbedder({ threads, cacheDir });
-    let passages = 0, over = 0, textBytes = 0, metadataBytes = 0, keyBytes = 0;
-    const tokens: number[] = [];
+    const prefixes = f.all("session-prefix");
+    const nonFilterable = new Set<string>(NON_FILTERABLE_KEYS);
+    const empty = () => ({ passages: 0, over: 0, textBytes: 0, filterableBytes: 0, nonFilterableBytes: 0, keyBytes: 0, tokens: [] as number[], sessions: new Set<string>() });
+    const all = empty(), subset = empty();
     for await (const line of stdinLines()) {
       const parsed = parsePassageLine(line);
       if (parsed.kind !== "passage") continue;
-      passages += 1;
       const metadata = passageMetadata(parsed.passage);
       const count = await embedder.countTokens(String(metadata.text));
-      tokens.push(count);
-      if (count > EMBEDDING_MAX_TOKENS) over += 1;
-      textBytes += Buffer.byteLength(String(metadata.text));
-      metadataBytes += Buffer.byteLength(JSON.stringify(metadata));
-      keyBytes += Buffer.byteLength(passageKey(parsed.passage));
+      const session = String(parsed.passage.session_id ?? "");
+      const targets = prefixes.some(prefix => session.startsWith(prefix)) ? [all, subset] : [all];
+      for (const t of targets) {
+        t.passages += 1;
+        t.tokens.push(count);
+        if (count > EMBEDDING_MAX_TOKENS) t.over += 1;
+        t.textBytes += Buffer.byteLength(String(metadata.text));
+        t.keyBytes += Buffer.byteLength(passageKey(parsed.passage));
+        t.sessions.add(session);
+        for (const [key, value] of Object.entries(metadata)) {
+          // Logical size of one metadata entry: key plus value bytes.
+          const bytes = Buffer.byteLength(key) + Buffer.byteLength(typeof value === "string" ? value : String(value));
+          if (nonFilterable.has(key)) t.nonFilterableBytes += bytes; else t.filterableBytes += bytes;
+        }
+      }
     }
-    tokens.sort((a, b) => a - b);
-    const at = (q: number) => tokens.length ? tokens[Math.min(tokens.length - 1, Math.floor(q * tokens.length))] : 0;
-    const perVector = passages ? Math.round((passages * EMBEDDING_DIMENSION * 4 + keyBytes + metadataBytes) / passages) : 0;
-    print({ passages, overTokenLimit: over, tokens: { p50: at(0.5), p90: at(0.9), p99: at(0.99), max: tokens.at(-1) ?? 0 },
-      bytesPerVector: perVector, keyBytesPerVector: passages ? Math.round(keyBytes / passages) : 0,
-      metadataBytesPerVector: passages ? Math.round(metadataBytes / passages) : 0,
-      searchableBytesPerVector: passages ? Math.round(textBytes / passages) : 0,
-      searchableFraction: perVector ? +((textBytes / passages) / perVector).toFixed(3) : 0 });
+    const summary = (t: ReturnType<typeof empty>) => {
+      const tokens = [...t.tokens].sort((a, b) => a - b);
+      const at = (q: number) => tokens.length ? tokens[Math.min(tokens.length - 1, Math.floor(q * tokens.length))] : 0;
+      const n = t.passages || 1;
+      const vectorBytes = EMBEDDING_DIMENSION * 4;
+      const perVector = Math.round(vectorBytes + (t.keyBytes + t.filterableBytes + t.nonFilterableBytes) / n);
+      return { sessions: t.sessions.size, passages: t.passages, overTokenLimit: t.over,
+        tokens: { p50: at(0.5), p90: at(0.9), p99: at(0.99), max: tokens.at(-1) ?? 0 },
+        totals: { textBytes: t.textBytes, keyBytes: t.keyBytes, filterableBytes: t.filterableBytes, nonFilterableBytes: t.nonFilterableBytes,
+          vectorDataBytes: t.passages * vectorBytes },
+        perVector: { logicalBytes: t.passages ? perVector : 0, keyBytes: Math.round(t.keyBytes / n),
+          filterableBytes: Math.round(t.filterableBytes / n), nonFilterableBytes: Math.round(t.nonFilterableBytes / n),
+          searchableTextBytes: Math.round(t.textBytes / n) },
+        searchableFraction: t.passages ? +((t.textBytes / n) / perVector).toFixed(3) : 0 };
+    };
+    print({ all: summary(all), ...(prefixes.length ? { subset: { prefixes, ...summary(subset) } } : {}) });
     return;
   }
   throw new Error("usage: paperclip-trace-search provision|ingest|search|measure (see the file header)");
