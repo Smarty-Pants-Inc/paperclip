@@ -28,6 +28,8 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { registerRunProtectedText } from "../services/run-protected-text.js";
+import { secretOutputForms } from "../services/agent-identity-redaction.js";
 import { notifySecretProposalResolution } from "../services/secret-proposal-notifications.js";
 import { assertCanResolveProposal } from "../services/secret-proposal-authorization.js";
 import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
@@ -116,6 +118,12 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   const issues = deps.issues ?? issueService(db);
   const heartbeat = deps.heartbeat ?? heartbeatService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
+  // A value a run reads mid-run: kept for the run's next dispatch (persisted), and told now to the run's live output
+  // maskers in this process (stored events, run log), as the tool gateway does for a value a tool hands over.
+  const registerSecretForRun = async (companyId: string, runId: string, value: string) => {
+    await runRedactions.register(companyId, runId, value);
+    registerRunProtectedText(runId, secretOutputForms([value]));
+  };
   const defaultProvider = getConfiguredSecretProvider();
 
   async function assertSecretCatalogReadAllowed(req: Parameters<typeof assertBoard>[0], companyId: string) {
@@ -200,7 +208,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       ? await proposals.createSecret({
           companyId: context.companyId,
           heartbeatRunId: context.heartbeatRunId,
-          registerForRedaction: (value) => runRedactions.register(context.companyId, context.heartbeatRunId, value),
+          registerForRedaction: (value) => registerSecretForRun(context.companyId, context.heartbeatRunId, value),
         }, {
           name: body.name,
           key: body.key,
@@ -353,7 +361,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
         configPath: secret.configPath,
         bindingId: secret.bindingId,
         issueId: null,
-        registerForRedaction: (value) => runRedactions.register(context.companyId, context.heartbeatRunId, value),
+        registerForRedaction: (value) => registerSecretForRun(context.companyId, context.heartbeatRunId, value),
       },
     );
     res.set("Cache-Control", "no-store");
