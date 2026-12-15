@@ -213,6 +213,16 @@ export async function historyReadDeliveredCommentIds(tx: Pick<Db, "select">, inp
 
 export const COMMENT_EVIDENCE_REF_PREFIX = "comment:";
 
+/** A person's comment arrived after `startedAt`: it was created then, or the person edited its text then (a
+ * saved message's edit; a metadata change is not new input). The same rule decides what a turn is told
+ * arrived during it (commentsArrivedDuringRun), so what it is asked to cite and what a citation credits match. */
+function arrivedAfterSql(companyId: string | SQLWrapper, startedAt: SQLWrapper) {
+  return sql`(${issueComments.createdAt} > ${startedAt}
+    or exists (select 1 from ${activityLog} edited where edited.company_id = ${companyId}
+      and edited.entity_id = ${issueComments.issueId}::text and edited.action = 'issue.queued_comment_edited'
+      and edited.details->>'commentId' = ${issueComments.id}::text and edited.created_at > ${startedAt}))`;
+}
+
 /** The run's accepted result cited the comment as evidence. Only a person's comment that arrived while the
  * run was working counts: the run found it in its task history and handled it there. A request the run
  * started with, or one saved before it, is answered by a reply, never by being cited. */
@@ -222,7 +232,7 @@ function acceptedResultCitesCommentSql(companyId: string | SQLWrapper, runId: SQ
           and handled.event_type = 'run.result.accepted'
           and exists (select 1 from ${heartbeatRuns} citing_run where citing_run.company_id = ${companyId}
             and citing_run.id = ${runId} and citing_run.started_at is not null
-            and ${issueComments.createdAt} > citing_run.started_at)
+            and ${arrivedAfterSql(companyId, sql`citing_run.started_at`)})
           and (jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.evidence[*].ref ? (@ starts with $ref)',
               jsonb_build_object('ref', ${COMMENT_EVIDENCE_REF_PREFIX} || ${issueComments.id}::text))
             or jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.completionClaim.criteria[*].evidenceRefs[*] ? (@ starts with $ref)',
@@ -297,8 +307,14 @@ export async function commentsArrivedDuringRun(db: Pick<Db, "select">, input: {
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   const startedAt = run?.startedAt;
   if (!startedAt) return [];
-  return input.comments.filter(comment => comment.authorAgentId !== input.agentId
-    && Math.max(comment.createdAt.getTime(), comment.updatedAt.getTime()) > startedAt.getTime()).map(comment => comment.id);
+  // Created after the turn started, or its text edited after then (arrivedAfterSql): a metadata change is not new input.
+  const others = input.comments.filter(comment => comment.authorAgentId !== input.agentId);
+  const edited = new Set(others.length === 0 ? [] : (await db.select({ details: activityLog.details }).from(activityLog).where(and(
+    eq(activityLog.companyId, input.companyId), eq(activityLog.action, "issue.queued_comment_edited"),
+    sql`${activityLog.createdAt} > ${startedAt.toISOString()}::timestamptz`,
+    inArray(sql`${activityLog.details}->>'commentId'`, others.map(comment => comment.id)))))
+    .map(row => String((row.details as Record<string, unknown> | null)?.commentId)));
+  return others.filter(comment => comment.createdAt.getTime() > startedAt.getTime() || edited.has(comment.id)).map(comment => comment.id);
 }
 
 export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
