@@ -4253,6 +4253,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
     const responseIds = new Set(settledTurns.flatMap(({ turn }) => turn.finalResponse ? [turn.finalResponse.id] : []));
+    // A compaction divider is drawn once, in the turn where it happened: a run's turn that already
+    // draws it as one of its rows owns it, and the thread does not draw it a second time.
+    const turnDrawnCompactionIds = new Set([...runnerSegmentsById.values()].flatMap(segment =>
+      segment.items.flatMap(item => item.kind === "marker" && item.variant === "context_compacted" ? [item.id] : [])));
     // Dedupe by the rendered reply, not by a live/settling run's comment
     // ownership: that run may also have authored earlier replies and progress.
     // A segment owns every saved native answer it still draws, not just its
@@ -4268,7 +4272,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     const out = assembleThreadItems(
-      entriesWithFailures.filter((entry) => !responseIds.has(entry.id)),
+      entriesWithFailures.filter((entry) => !responseIds.has(entry.id) && !turnDrawnCompactionIds.has(entry.id)),
       turnsByAnchor,
       unanchored,
     );
