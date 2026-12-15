@@ -72,6 +72,11 @@ const toolStarted: Script = { beforeInterrupt: turnId => [...accepted(turnId),
   ["tool.execution.started", { callId: "call-1", toolName: "shell", input: {} }, `${turnId}:call-1`]],
   afterInterrupt: turnId => { const [diagnostic, ...rest] = stopped()(turnId);
     return [[diagnostic![0], { ...diagnostic![1], pendingCallIds: ["call-1"] }], ...rest]; } };
+/** The provider already has the opening (its userMessage item started and completed) and the model is still thinking
+ * when the Pause lands: no tool and no final before the interrupt; Pi then ends the turn with its stop item. */
+const receivedThenStopped: Script = { beforeInterrupt: turnId => [...accepted(turnId),
+  ...stopped()(turnId).filter(spec => spec[1].kind === "userMessage")],
+  afterInterrupt: turnId => stopped()(turnId).filter(spec => spec[1].kind !== "userMessage") };
 /** Any later turn (a restart or a follow-up): the model answers. */
 const answers: Script = { beforeInterrupt: turnId => [accepted(turnId)[0]!, ["turn.started", { status: "inProgress" }], ["turn.accepted", { turnId }],
   ["item.completed", { item: { id: "msg-1" }, kind: "agentMessage", text: "Answered.", channel: "final", providerPhase: "final_answer" },
@@ -320,6 +325,43 @@ describe.skipIf(!support.supported)("an agent Pause whose interrupt stops a chat
     const rest = await stored(f, { source: false });
     expect(rest.comments, "exactly one answering comment").toHaveLength(1);
     expect(rest.finals, "exactly one final").toHaveLength(1);
+  }, 120_000);
+
+  // The provider received the opening before the interrupt (its opening input pair is recorded first) and the model
+  // was still thinking: no tool, no real final. The opening is carried too. The restart shows the model the
+  // opening again; that is accepted behaviour, because the stopped turn produced no answer and ran no tool, and the
+  // person still gets exactly one answer.
+  it("answers an opening the provider already received, paused while the model was still thinking, exactly once", async () => {
+    const f = await live(receivedThenStopped);
+    await pausedAfterAcceptance(f);
+    const source = await stored(f, { source: true });
+    // The opening input pair is stored before the interrupt and its acknowledgement; no tool, the stop item is the only final.
+    expect(source.events.filter(event => event.runner).map(event => event.kind ? `${event.type}:${event.kind}` : event.type)).toEqual([
+      "turn.submitted", "turn.started", "turn.accepted", "provider.notice.recorded", "item.started:userMessage",
+      "item.completed:userMessage", "harness.diagnostic", "item.completed:interrupt_acknowledgement", "item.completed:agentMessage",
+      "turn.completed"]);
+    expect(source.toolStarts).toEqual([]);
+    expect(source.finals.map(event => event.item)).toEqual([expect.stringMatching(/:stopped$/)]);
+    expect(source.comments).toHaveLength(1);
+    expect(await answersOf(f, f.openingId)).toEqual([]);
+    await resume(f);
+    await report("resumed (provider had the opening):", f);
+    const answers = await answersOf(f, f.openingId);
+    expect(answers, "the opening must be answered exactly once after the Resume").toHaveLength(1);
+    expect(answers[0]!.contextSnapshot).toMatchObject({ wakeReason: "agent_pause_resumed", interruptedRunId: f.runId,
+      wakeCommentId: f.openingId, commentId: f.openingId, wakeCommentIds: [f.openingId] });
+    // A second Resume (or the run's end calling the same restart) adds nothing.
+    await pause(f); await resume(f);
+    await heartbeat.resumeAgentPauseTurnStops(f.companyId, f.agentId);
+    await settled();
+    expect((await answersOf(f, f.openingId)).map(run => run.id)).toEqual([answers[0]!.id]);
+    // No other run answers it: the restart is the only other run that did not end cancelled, and it wrote the one comment.
+    expect((await otherRuns(f)).filter(run => run.status !== "cancelled").map(run => run.id)).toEqual([answers[0]!.id]);
+    const rest = await stored(f, { source: false });
+    expect(rest.comments, "exactly one answering comment").toHaveLength(1);
+    expect(rest.comments[0]!.createdByRunId).toBe(answers[0]!.id);
+    expect(rest.finals, "exactly one final").toHaveLength(1);
+    expect(rest.toolStarts).toEqual([]);
   }, 120_000);
 
   // Steering in the same window: Pi hands back a message steered into the stopped turn. Each message is
