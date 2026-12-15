@@ -382,7 +382,9 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         let nextWake = locked.wake;
         let nextQueueRun = locked.queueRun;
 
-        if (queueBecomesEmpty) {
+        // A stage wake that messages joined loses only this message: the
+        // stage's request and its run stay.
+        if (queueBecomesEmpty && !locked.wake.carriesOwnRequest) {
           await tx.cancelWake({
             wakeId: locked.wake.id,
             reason: QUEUED_MESSAGE_DISCARD_REASON,

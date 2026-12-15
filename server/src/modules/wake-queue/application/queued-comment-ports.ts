@@ -55,6 +55,11 @@ export type QueuedCommentWakeRow = {
   status: string;
   runId: string | null;
   payload: Record<string, unknown>;
+  /**
+   * A stage wake that queued messages joined: it asks its participant for the
+   * stage. Removing its last message keeps the wake and its run.
+   */
+  carriesOwnRequest?: boolean;
 };
 
 export type QueuedCommentRunRow = {

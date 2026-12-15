@@ -43,6 +43,7 @@ import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMuta
   type SteerQueuedCommentResult } from "../application/queued-comment-use-cases.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
+import { isExecutionStageWakeContext } from "../domain/context.js";
 import { wakeDispatchOrder } from "../dispatch-order.js";
 import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, type ChatDispatchIssue } from "./chat-dispatch-group.js";
 
@@ -954,7 +955,8 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             let nextWake: IssueQueueWake | null = null;
             if (command && (wake.status !== "deferred_issue_execution" || acknowledgedRun.status !== "running")) {
               nextWake = null;
-            } else if (remainingIds.length === 0 || spentQuestionResponse) {
+            } else if ((remainingIds.length === 0 && !isExecutionStageWakeContext(parseObject(wake.payload)._paperclipWakeContext))
+              || spentQuestionResponse) {
               await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(wakeScope);
             } else {
               const reservations = { ...parseObject(wake.payload?.queuedSteeringReservations) };
@@ -963,10 +965,11 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
               if (payload.pendingManualSteers) {
                 payload.pendingManualSteers = manualSteers(payload).filter(intent => intent.commentId !== commentId);
               }
+              // A stage wake loses only the delivered message.
               const [updated] = await tx.update(agentWakeupRequests).set({
                 payload: { ...payload, queuedSteeringReservations: reservations }, updatedAt: now,
               }).where(wakeScope).returning();
-              nextWake = updated ?? wake;
+              nextWake = remainingIds.length > 0 ? updated ?? wake : null;
             }
             const receipt = tx.update(heartbeatRuns).set({
               resultJson: {
