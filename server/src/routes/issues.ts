@@ -8016,14 +8016,17 @@ export function issueRoutes(
   /**
    * The running run working this task. The task's binding names the run that checked it out, which may be working
    * another task (a parent's run that checked out its child): that run is not this task's run, so the assignee's own
-   * running run on this task is looked for instead.
+   * running run on this task is looked for instead. The run's task is read as the task API cancel reads it: the
+   * native task, then the run's task, then its context. A bound run that names no task stays the task's run, as before:
+   * the binding is the only evidence, and only a run that names another task is provably not this task's. (The task
+   * API cancel looks at an unbound run, where no binding vouches for it, so it skips one that names no task.)
    */
   async function resolveRunWorkingIssue(issue: { id: string; assigneeAgentId: string | null; executionRunId?: string | null }) {
     const bound = await resolveActiveIssueRun(issue);
     if (!bound) return null;
-    const task = readNonEmptyString(parseObject(bound.contextSnapshot).issueId)
-      ?? ("issueId" in bound ? (bound as { nativeIssueId?: string | null; issueId?: string | null }).nativeIssueId
-        ?? (bound as { issueId?: string | null }).issueId ?? null : null);
+    const row = bound as { nativeIssueId?: string | null; issueId?: string | null; contextSnapshot?: unknown };
+    const task = readNonEmptyString(row.nativeIssueId) ?? readNonEmptyString(row.issueId)
+      ?? readNonEmptyString(parseObject(row.contextSnapshot).issueId);
     return !task || task === issue.id ? bound : resolveActiveIssueRun({ ...issue, executionRunId: null });
   }
 
@@ -16520,7 +16523,7 @@ export function issueRoutes(
           return;
         }
 
-        const runToInterrupt = await resolveActiveIssueRun(existing);
+        const runToInterrupt = await resolveRunWorkingIssue(existing);
         if (runToInterrupt) {
           const cancelled = await heartbeat.cancelRun(
             runToInterrupt.id,
@@ -17069,7 +17072,7 @@ export function issueRoutes(
         });
         const runToStopForTerminalization = goalStopAction ||
           (req.actor.type === "board" && existing.executionRunId)
-          ? await resolveActiveIssueRun(existing)
+          ? await resolveRunWorkingIssue(existing)
           : null;
         // Closing a native task revokes its tool binding. Retire the board's
         // active executor before releasing that binding, even without a goal.

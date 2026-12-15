@@ -106,6 +106,47 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await run(parentRun!.id)).toMatchObject({ status: "running", errorCode: null });
   }, 60_000);
 
+  // The same, for a parent's native run and for every board path that stops the task's run: a close (Cancel or
+  // done) stops the board's active executor before the task's tool binding is released, and a comment can interrupt.
+  it.each([["person", "native", "cancelled"], ["person", "native", "done"], ["person", "legacy", "cancelled"],
+    ["parent_agent", "native", "cancelled"], ["person", "native", "comment interrupt"]] as const)(
+    "a %s's change to a child that the parent's %s run checked out (%s) leaves the parent's run running", async (canceller, mode, change) => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Cancel own run", issuePrefix: `E${companyId.slice(0, 6)}` });
+    const [parentAgent] = await db.insert(agents).values({ companyId, name: "Parent", role: "engineer", adapterType: "process",
+      status: "active" }).returning();
+    const [childAgent] = await db.insert(agents).values({ companyId, name: "Child worker", role: "engineer", adapterType: "process",
+      status: "active", reportsTo: parentAgent!.id }).returning();
+    const [parentIssue] = await db.insert(issues).values({ companyId, title: "Parent task", status: "in_progress",
+      assigneeAgentId: parentAgent!.id }).returning();
+    const startedAt = new Date(Date.now() - 60_000);
+    const [parentRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: parentAgent!.id, issueId: parentIssue!.id,
+      ...(mode === "native" ? { runtimeMode: "native", nativeIssueId: parentIssue!.id } : {}),
+      status: "running", invocationSource: "assignment", triggerDetail: "system", startedAt,
+      contextSnapshot: { issueId: parentIssue!.id } }).returning();
+    await db.update(issues).set({ executionRunId: parentRun!.id, executionLockedAt: startedAt }).where(eq(issues.id, parentIssue!.id));
+    const [child] = await db.insert(issues).values({ companyId, title: "Child", status: "in_progress",
+      parentId: parentIssue!.id, createdByAgentId: parentAgent!.id, assigneeAgentId: childAgent!.id,
+      executionRunId: parentRun!.id, checkoutRunId: parentRun!.id, executionLockedAt: startedAt }).returning();
+    // The parent has other open children, so this change does not complete its children.
+    await db.insert(issues).values({ companyId, title: "Sibling child", status: "in_progress", parentId: parentIssue!.id,
+      createdByAgentId: parentAgent!.id, assigneeAgentId: childAgent!.id });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = canceller === "person"
+        ? { type: "board", userId: "board-user", companyIds: [companyId], isInstanceAdmin: true, source: "local_implicit" }
+        : { type: "agent", agentId: parentAgent!.id, companyId, runId: parentRun!.id, source: "agent_jwt" };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as any));
+    app.use(errorHandler);
+    const response = await request(app).patch(`/api/issues/${child!.id}`)
+      .send(change === "comment interrupt" ? { comment: "Please stop this one", interrupt: true } : { status: change });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(await run(parentRun!.id)).toMatchObject({ status: "running", errorCode: null });
+  }, 60_000);
+
   it.each(["person", "parent_agent"] as const)("a %s's Cancel stops the cancelled task's live run, not the agent's newest run", async canceller => {
     const f = await fixture(canceller);
     const response = await request(f.app).patch(`/api/issues/${f.duplicate.id}`).send({ status: "cancelled" });
