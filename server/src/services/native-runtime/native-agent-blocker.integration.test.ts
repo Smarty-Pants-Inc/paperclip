@@ -261,7 +261,7 @@ describe("native run that reports a task-wide blocker it owns", () => {
     }
   }, 120_000);
 
-  it("continues a tool-output blocker in the same task session, and the continuation finishes the task", async () => {
+  it("continues a tool-output blocker in a fresh session, and the continuation finishes the task", async () => {
     const issueId = await createTask();
     const first = await runTurn(issueId, { blocker: toolOutputBlocker });
     expect(first.decision.reasonCode).toBe(NATIVE_ENVIRONMENT_BLOCKER_CODE);
@@ -269,9 +269,7 @@ describe("native run that reports a task-wide blocker it owns", () => {
     expect(first.retries).toHaveLength(1);
     expect(first.retries[0]).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: NATIVE_ENVIRONMENT_BLOCKER_CODE,
       error: NATIVE_ENVIRONMENT_BLOCKER_MESSAGE,
-      contextSnapshot: { livenessContinuationInstruction: NATIVE_ENVIRONMENT_BLOCKER_HINT } });
-    // The continuation keeps the task session: no fresh-session request on its wake.
-    expect(first.retries[0]!.contextSnapshot).not.toHaveProperty("forceFreshSession");
+      contextSnapshot: { forceFreshSession: true, livenessContinuationInstruction: NATIVE_ENVIRONMENT_BLOCKER_HINT } });
     expect(NATIVE_ENVIRONMENT_BLOCKER_MESSAGE).not.toContain("unavailable");
     expect(NATIVE_ENVIRONMENT_BLOCKER_HINT).toContain("Check whether that blocker still applies");
     expect(await ownerWakes(issueId)).toEqual([]);
@@ -286,8 +284,7 @@ describe("native run that reports a task-wide blocker it owns", () => {
     expect(first.issue).toMatchObject({ status: "in_progress", unblockDescriptor: null });
     expect(first.retries).toHaveLength(1);
     expect(first.retries[0]).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: NATIVE_AGENT_BLOCKER_CONTINUATION_CODE,
-      scheduledRetryAttempt: 1, contextSnapshot: { livenessContinuationInstruction: NATIVE_AGENT_BLOCKER_HINT } });
-    expect(first.retries[0]!.contextSnapshot).not.toHaveProperty("forceFreshSession");
+      scheduledRetryAttempt: 1, contextSnapshot: { forceFreshSession: true, livenessContinuationInstruction: NATIVE_AGENT_BLOCKER_HINT } });
     expect(await taskInterruptionPresentation(db, first.issue)).toMatchObject({ canRetry: false });
     const second = await runTurn(issueId, { blocker: selfBlocker }, first.retries[0]!.id);
     expect(second.decision.reasonCode).toBe(NATIVE_AGENT_BLOCKER_HANDOFF_CODE);
