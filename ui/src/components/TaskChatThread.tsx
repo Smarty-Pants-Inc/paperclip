@@ -2483,7 +2483,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const readMs = read?.atMs ?? Infinity;
       const interaction = interactionsById.get(commentId);
       const sentMs = toMs(commentsById.get(commentId)?.createdAt ?? interaction?.resolvedAt ?? interaction?.createdAt) || read?.atMs;
-      // A read steer's slot is where the agent took it: never before its read point (#21499). Before that read it is
+      // A read steer's slot is where the agent took it: never before its read point. Before that read it is
       // pinned below the live run; drawing it at its send time once read would move it above work done before the read.
       const atMs = read && sentMs !== undefined ? Math.max(sentMs, read.atMs) : sentMs;
       steeringAnchorByCommentId.set(commentId, readMs);
