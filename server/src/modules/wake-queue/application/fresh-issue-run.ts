@@ -73,8 +73,9 @@ type FreshIssueRunInput = {
   boardRetryReceiptId?: string;
   /** Server-validated source questions still owed by this person's Retry, not undelivered legacy input. */
   retryQuestionCommentIds?: string[];
-  /** When set, the run takes only the carried questions; the wake's other messages are handed to this callback after the run exists. */
-  carriedQuestionsOnly?: (laterCommentIds: string[], runId: string) => Promise<void>;
+  /** When set, the run takes only the carried questions. The wake's other messages and its receipts (primary
+   * first, before this run binds them) are handed to this callback once the run exists. */
+  carriedQuestionsOnly?: (laterCommentIds: string[], runId: string, receiptIds: string[]) => Promise<void>;
   failedChatRetryReceiptId?: string;
   ownsReconstructionContinuation: boolean;
   conversationResetCommentId?: string | null;
@@ -193,6 +194,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       } : {}),
     });
     await input.recordContinuationDelivery(run.id);
+    if (later.length) await input.carriedQuestionsOnly!(later, run.id, [primary.id, ...adoptedWakeIds.filter((id) => id !== primary.id)]);
     await store.bindReceipts({
       wakeId: primary.id,
       runId: run.id,
@@ -203,7 +205,6 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       } : undefined,
     });
     await store.bindCarriedReceipt?.(primary.id, run.id);
-    if (later.length) await input.carriedQuestionsOnly!(later, run.id);
     return run;
   };
 }

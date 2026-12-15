@@ -5622,7 +5622,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             )).orderBy(...wakeDispatchOrder);
             const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx as unknown as Db,
               issue.companyId, issue.id, agentId, older.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
-            oldestPersonWake = older.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
+            // A cut run's held messages count as received by that run, so their saved wakes are matched by their mark.
+            oldestPersonWake = older.find(wake => typeof wake.payload?.cutRunOwedHeldFor === "object"
+              || queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
             if (oldestPersonWake) {
               continuationWait = { reason: "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
               return deferBlockedExecution(continuationHold());
@@ -5673,25 +5675,55 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               { replace: true, publications: issueActivityPublications });
             return { kind: "deferred" as const };
           }
-          const retryQuestionCommentIds = owedBySource ?? [];
           // A message steered into a turn the system then cut gets its own run: this person's continuation
-          // answers only the owed message, and their new message waits as a saved wake for the next run.
-          const [cutSource] = retryQuestionCommentIds.length && personRetryQuestionSource?.unstopped && explicitContinuation
-            && isConversation(issue) && wakeCommentId && !retryQuestionCommentIds.includes(wakeCommentId) && opts.requestedByActorId
-            && !modelCorrection && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId
+          // answers only the oldest owed message. Each other owed message, then the person's new messages,
+          // wait as their own saved wakes in their original order. A conversation reset is never split.
+          const [cutSource] = owedBySource?.length && personRetryQuestionSource?.unstopped && explicitContinuation
+            && isConversation(issue) && wakeCommentId && !owedBySource.includes(wakeCommentId) && opts.requestedByActorId
+            && !recovery.conversationResetCommentId && !modelCorrection && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId
             ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
               eq(heartbeatRuns.id, personRetryQuestionSource.sourceRunId), eq(heartbeatRuns.status, "cancelled"))) : [];
-          const carriedQuestionsOnly = cutSource ? async (later: string[], runId: string) => {
-            const latestLater = later.at(-1)!;
-            await tx.insert(agentWakeupRequests).values({
+          const retryQuestionCommentIds = cutSource ? owedBySource!.slice(0, 1) : owedBySource ?? [];
+          const laterOwed = cutSource ? owedBySource!.slice(1) : [];
+          const carriedQuestionsOnly = cutSource ? async (handed: string[], runId: string, receiptIds: string[]) => {
+            const later = handed.filter(id => !laterOwed.includes(id));
+            const mark = { cutRunOwedHeldFor: { sourceRunId: cutSource.id, runId } };
+            const wakeContext = { issueId: issue.id, taskId: issue.id, wakeReason: "issue_commented", source: "issue.comment" };
+            // The other owed messages, one wake each, at their own place in the chat.
+            const owedAt = laterOwed.length ? await tx.select({ id: issueComments.id, createdAt: issueComments.createdAt })
+              .from(issueComments).where(and(eq(issueComments.companyId, issue.companyId), inArray(issueComments.id, laterOwed))) : [];
+            for (const id of laterOwed) await tx.insert(agentWakeupRequests).values({
               companyId: issue.companyId, agentId, source: "automation", triggerDetail: "system",
               reason: "issue_commented", status: "deferred_issue_execution",
+              requestedAt: owedAt.find(row => row.id === id)?.createdAt ?? incomingRequestedAt,
               requestedByActorType: "user", requestedByActorId: opts.requestedByActorId!,
-              payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, mutation: "comment", commentId: latestLater,
-                cutRunOwedHeldFor: { sourceRunId: cutSource.id, runId },
-                [DEFERRED_WAKE_CONTEXT_KEY]: { issueId: issue.id, taskId: issue.id, wakeReason: "issue_commented",
-                  source: "issue.comment", wakeCommentIds: later, wakeCommentId: latestLater } }, later),
+              payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, mutation: "comment", ...mark,
+                [DEFERRED_WAKE_CONTEXT_KEY]: wakeContext }, [id]),
             });
+            // The person's receipts keep their place, outbox key and payload: each is saved again as it was,
+            // with only its unsent messages, before this run binds it; the bound copy gives up its key.
+            const receipts = await tx.select().from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, issue.companyId), inArray(agentWakeupRequests.id, receiptIds)));
+            const ordered = receiptIds.flatMap(id => receipts.filter(row => row.id === id));
+            const listed = (row: typeof receipts[number]) => queuedCommentIdsFromWakePayload(row.payload).filter(id => later.includes(id));
+            const placed = new Set(ordered.slice(1).flatMap(listed));
+            for (const [index, receipt] of ordered.entries()) {
+              const ids = index === 0 ? later.filter(id => !placed.has(id)) : listed(receipt);
+              if (!ids.length) continue;
+              if (receipt.idempotencyKey) await tx.update(agentWakeupRequests).set({ idempotencyKey: null,
+                payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ releasedConversationCommentKey: receipt.idempotencyKey })}::jsonb`,
+              }).where(and(eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.id, receipt.id)));
+              // The copy is a saved message again; the earlier hold's reason does not travel with it.
+              const { executionWait: _wait, ...payload } = parseObject(receipt.payload);
+              await tx.insert(agentWakeupRequests).values({
+                companyId: receipt.companyId, agentId: receipt.agentId, source: receipt.source, triggerDetail: receipt.triggerDetail,
+                reason: receipt.reason, status: "deferred_issue_execution", requestedAt: receipt.requestedAt,
+                requestedByActorType: receipt.requestedByActorType, requestedByActorId: receipt.requestedByActorId,
+                idempotencyKey: receipt.idempotencyKey,
+                payload: { ...withQueuedCommentIdsInWakePayload({ issueId: issue.id, ...payload,
+                  [DEFERRED_WAKE_CONTEXT_KEY]: { ...wakeContext, ...parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]) } }, ids), ...mark },
+              });
+            }
           } : undefined;
           const newRun = await freshRecovery.admitFresh({
             receipt: {
