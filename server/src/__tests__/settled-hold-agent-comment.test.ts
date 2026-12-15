@@ -7,6 +7,7 @@ import {
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { parseObject } from "../adapters/utils.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
@@ -230,6 +231,43 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
     expect(personAfter, "the person's message is not promoted outside its own path").toMatchObject({
       status: "deferred_issue_execution", runId: null });
     expect(wakeId).toBeDefined();
+  }, 60_000);
+
+  it.each([["cancelled", "agent"], ["cancelled", "general"], ["done", "agent"], ["done", "general"]] as const)(
+    "a person's message a Pause saved, on a task %s meanwhile (%s pass first), is not started by the release; the agent's comment follows the drain's rule",
+    async (closed, order) => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Also add a heading to count.md.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } }).catch(() => undefined);
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    const [person] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution" && wake.requestedByActorType === "user");
+    expect(person!.payload?.executionWait).toMatchObject({ reason: "source_unavailable", recoveryActionId: hold.id });
+    // Saved by a Pause and refused at Resume by the hold: the refusal replaced the reason and kept the Pause marks.
+    await db.update(agentWakeupRequests).set({ payload: { ...person!.payload, executionWait: {
+      ...parseObject(person!.payload?.executionWait), savedAtPauseStop: true, trigger: "pause_lifted" } } }).where(eq(agentWakeupRequests.id, person!.id));
+    const { wakeId } = await savedAgentComment(f);
+    // The board closes the task through the task service.
+    await issueService(db).updateForCompany(f.issueId, f.companyId, { status: closed, actorUserId: f.userId });
+    await saveFiles(f, hold);
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, f.leaseId));
+    await settleUnrecoverableExecutions(db);
+    const before = (await receiverRuns(f)).length;
+    if (order === "agent") for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: wakeId });
+    await settleAndPass(f);
+    expect((await receiverRuns(f)).length, "no run on a closed task").toBe(before);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe(closed);
+    const [personAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, person!.id));
+    expect(personAfter, "the person's message is not started").toMatchObject({ status: "deferred_issue_execution", runId: null });
+    const [agentAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(agentAfter, "the agent's comment is closed out by the drain's rule").toMatchObject({ status: "cancelled", runId: null,
+      error: "Deferred execution wake no longer applies to a terminal task" });
   }, 60_000);
 
   const shapes = ["no resumer", "a Pause saved it", "a later person's message waits on the resolved hold"] as const;
