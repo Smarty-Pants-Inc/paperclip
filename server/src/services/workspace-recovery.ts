@@ -38,7 +38,7 @@ import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
-import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold } from "./workspace-recovery-fallback.js";
+import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold, settleSiblingRecoveredHold } from "./workspace-recovery-fallback.js";
 import { capturePolicyRearmDueCondition, retainedSourceFallbackDueCondition, stopProofRearmDueCondition } from "./workspace-recovery-fallback-discovery.js";
 import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
@@ -515,6 +515,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       });
       current = next;
       try { publishActivity(activity.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
+      return true;
     } catch (error) {
       await ownership.assertHeld();
       if (current!.state === "complete") {
@@ -579,6 +580,18 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
   // A host copyback keeps its child proof or the board confirmation.
   const owned = await withNativeWorkspaceFinalizationOwnership({ db, companyId: input.companyId, runId: input.runId,
     retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: true }, runAttempt);
+  if (owned.acquired && owned.value) {
+    // Retry renews only the newest hold. An older export hold may already have
+    // been checked before this save. Settle it against the committed receipt
+    // without another save or another pass through the recovery queue.
+    const siblings = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+      ne(issueRecoveryActions.id, input.actionId), inArray(issueRecoveryActions.cause, exportCauses),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`,
+      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`));
+    for (const sibling of siblings) await settleSiblingRecoveredHold(db, { ...input, actionId: sibling.id });
+  }
   if (!owned.acquired && owned.reason === "owner_unverified") {
     await holdForUnverifiedCopybackOwner(db, input);
     await recheckStoppedWorkspaceRecovery(db, input, false);

@@ -1,6 +1,7 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, WAKE_DISPATCH_SLOT, isAutomaticSteeringWake,
   wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
@@ -16,13 +17,13 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { savedInputContinuationSource } from "../fresh-continuation-fallback.js";
+import { continueBackedOffTaskForPersonInput, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
 import type { processRunDispatch } from "./process-run-dispatch.js";
 import type { RunDispatchScope } from "../run-dispatch-notifications.js";
-import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
@@ -85,9 +86,6 @@ import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { createWorkScheduler } from "../work-scheduler.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
-import {
-  undeliveredLegacyUserCommentIds,
-} from "../explicit-native-continuation.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
@@ -254,6 +252,7 @@ import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostC
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
+import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
@@ -990,6 +989,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         : await attempt();
       if (terminal) {
         const settled = terminal as typeof heartbeatRuns.$inferSelect;
+        // At dispatch the run was running and ended without writeRunStatus:
+        // wake its workspace-busy waiters now that the end has committed.
+        if (stage === "dispatch") await wakeWorkspaceWaitersAfterRunEnded(db, settled.id);
         publishLiveEvent({
           companyId: settled.companyId,
           type: "heartbeat.run.status",
@@ -4107,6 +4109,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           let modelCorrection: PiChatModelRetrySelection | undefined;
+          let restartCommentIds: string[] = [];
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -4157,6 +4160,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 actorId: retry.actorId, actorSource: retry.actorSource }))
                 return declineRetry("retry_authority_denied", "The user who requested Retry can no longer change this task.");
               modelCorrection = retry.modelCorrection;
+              if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
               if (retry.boardMessageOrigin) {
                 const origin = await readTaskRetryBoardMessageOrigin(tx as unknown as Db, { companyId: agent.companyId,
                   issueId, agentId, sourceRunId: retry.sourceRunId, actorId: retry.actorId });
@@ -4677,7 +4681,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 recoveryActionId: executionBlocker.recoveryActionId, actorType: opts.requestedByActorType,
                 actorId: opts.requestedByActorId, commentIds: [...queuedCommentIdsFromRunContext(enrichedContextSnapshot),
                   ...(wakeCommentId ? [wakeCommentId] : [])] }) : null;
-            return recovery.defer({
+            const deferred = await recovery.defer({
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
@@ -4693,6 +4697,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 idempotencyKey: opts.idempotencyKey ?? null,
               },
             });
+            // The hourly back-off paces only Paperclip's own attempts: once the
+            // person's own message or Retry is saved, its backed-off task continues now.
+            if (opts.requestedByActorType === "user") {
+              await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
+            }
+            return deferred;
           };
           const explicitContinuationRunId = randomUUID();
           const recovery = await prepareRecovery({
@@ -5906,7 +5916,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               { replace: true, publications: issueActivityPublications });
             return { kind: "deferred" as const };
           }
+          // A pre-turn failure already named these comments in its run, so the
+          // legacy delivery filter would discard them. Recheck the locked Retry
+          // here, then carry its input alongside any newer deferred comments.
           const retryQuestionCommentIds = owedBySource ?? [];
+          if (restartCommentIds.length && taskRetryActorId) {
+            const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+              eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+              eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, taskRetryActorId),
+              isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+              inArray(issueComments.id, restartCommentIds)));
+            const ids = live.map(row => row.id);
+            if (isConversation(issue)) {
+              const { unansweredHandedInputs } = await import("../conversation-owed-input.js");
+              const owed = await unansweredHandedInputs(tx as unknown as Db, issue.companyId, issue.id, ids);
+              for (const id of owed) if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
+            } else {
+              const delivered = await deliveredQueuedCommentIds(tx, {
+                companyId: issue.companyId, issueId: issue.id, agentId, commentIds: ids,
+              });
+              retryQuestionCommentIds.push(...ids.filter(id => !delivered.has(id)));
+            }
+          }
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -6112,7 +6143,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const mergedRun = await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: mergedContextSnapshot,
+          contextSnapshot: runContextWithRedactionHistory(mergedContextSnapshot),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
