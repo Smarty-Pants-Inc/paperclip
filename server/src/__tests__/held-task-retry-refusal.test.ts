@@ -1,8 +1,9 @@
 // Fork-only: an ordinary Retry on a task under a board hold (on the task or a parent) is accepted,
 // waits on the hold, and runs once after release. Only a Retry that would start saved-work recovery is refused.
 // Real server, real Postgres, real HTTP routes and a real local process agent; nothing mocked.
-import { randomUUID } from "node:crypto";
-import { symlink, unlink } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { symlink, unlink, writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { agents, authUsers, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { beforeAll, describe, expect, it } from "vitest";
@@ -11,7 +12,8 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { maintenanceDatabaseSupport } from "./helpers/maintenance/environment.js";
+import { createMaintenanceArtifacts, maintenanceDatabaseSupport } from "./helpers/maintenance/environment.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { prepareMaintenanceRuntime } from "./helpers/maintenance/runtime-build.js";
 import { startMaintenanceServer } from "./helpers/maintenance/server-harness.js";
 
@@ -61,16 +63,29 @@ async function withFailure(
   failure: ProcessFailure,
   run: (context: Awaited<ReturnType<typeof failProcess>>) => Promise<void>,
 ) {
-  const server = await startMaintenanceServer(databaseUrl);
+  const files = await createMaintenanceArtifacts();
+  // Each maintenance boot gets a new home. Preserve the local test instance's
+  // encryption key across both boots, just like the database and process files.
+  const childPreload = pathToFileURL(`${files.directory}/instance.cjs`);
+  await writeFile(childPreload, `process.env.PAPERCLIP_SECRETS_MASTER_KEY = '${randomBytes(32).toString("hex")}';`, { mode: 0o600 });
+  let server: Awaited<ReturnType<typeof startMaintenanceServer>> | undefined;
+  const boot = async () => {
+    await server?.stop();
+    server = await startMaintenanceServer(databaseUrl, { childPreload });
+    return server;
+  };
   const db = createDb(databaseUrl, { maxConnections: 3 });
   try {
-    await run(await failProcess(server, db, failure));
+    await run(await failProcess(await boot(), db, failure, files.directory, boot));
   } finally {
     // Closing the gate connection first also frees the worker on assertion failure.
     try {
       await db.$client.end({ timeout: 1 });
     } finally {
-      await server.stop();
+      try { await server?.stop(); } finally {
+        await unlink(childPreload);
+        await files.dispose();
+      }
       if (externalDatabaseUrl) {
         const cleanup = createDb(databaseUrl, { maxConnections: 1 });
         try {
@@ -89,8 +104,14 @@ async function failProcess(
   server: Awaited<ReturnType<typeof startMaintenanceServer>>,
   db: ReturnType<typeof createDb>,
   failure: ProcessFailure,
+  directory: string,
+  startAgain: () => Promise<Awaited<ReturnType<typeof startMaintenanceServer>>>,
 ) {
   const sql = db.$client;
+  const restart = async () => {
+    server = await startAgain();
+    return server.pid;
+  };
   await server.settled(100);
   const company = await server.api<{ id: string }>("POST", "/companies", { name: "Retry during completion" });
   const other = randomUUID();
@@ -101,12 +122,12 @@ async function failProcess(
   const board = await boardAuthService(db).createNamedBoardApiKey({ userId: other, name: "Retry operator" });
   // A temporarily unavailable executable produces a retryable bootstrap failure.
   // Unlike exit 1, no process started. Restore it before clicking Retry.
-  const temporaryCommand = `${server.directory}/node`;
+  const temporaryCommand = `${directory}/node`;
   const command = failure === "exit" ? process.execPath : temporaryCommand;
   if (failure === "second bootstrap") await symlink(process.execPath, temporaryCommand);
   const script = failure === "bootstrap" ? "console.log('held-retry-proof')" : `
     const fs = require('node:fs');
-    const marker = ${JSON.stringify(server.directory + "/started")};
+    const marker = ${JSON.stringify(directory + "/started")};
     if (!fs.existsSync(marker)) {
       fs.writeFileSync(marker, 'first');
       process.exit(1);
@@ -167,6 +188,8 @@ async function failProcess(
     w.payload->'executionWait'->>'reason' as reason, w.payload#>>'{executionWait,holdId}' as hold_id, i.status as issue
     from agent_wakeup_requests w, issues i where w.id=${id} and i.id=${task!.id}`)[0]!;
   const runs = async () => sql`select h.id, h.status, h.retry_of_run_id, h.started_at, h.result_json->'executionRecovery' as recovery,
+    h.context_snapshot#>>'{activeTreeHold,holdId}' as hold_id, h.context_snapshot->'treeHoldInteraction' as interaction,
+    h.context_snapshot->>'wakeCommentId' as comment,
     h.context_snapshot->>'wakeReason' as reason, h.context_snapshot->>'taskRetryRequestId' as retry,
     h.responsible_user_id as actor, c.responsible_user_id as identity, c.status as identity_status, c.cause, h.stdout_excerpt
     from heartbeat_runs h left join run_identity_contexts c on h.active_identity_context_id=c.id where h.agent_id=${agent!.id} order by h.created_at`;
@@ -203,7 +226,8 @@ async function failProcess(
     await until("scheduled successor", async () => Boolean(await scheduled()));
     return (await scheduled())!.id as string;
   };
-  return { db, sql, server, source, parent: parent!, task: task!, retry, read, runs, finish, succeeded, hold, release, gate, waiting, backoff, temporaryCommand };
+  return { db, sql, server, restart, source, parent: parent!, task: task!, retry, read, runs,
+    finish, succeeded, hold, release, gate, waiting, backoff, temporaryCommand };
 }
 
 describeDatabase("Retry on a held task", () => {
@@ -291,8 +315,75 @@ describeDatabase("Retry on a held task", () => {
     });
   }, 150_000);
 
+  heldTest("parked Retry survives a person's comment interaction during the pause", async ({ databaseUrl }) => {
+    await withFailure(databaseUrl, "exit", async ({ sql, task, server, gate, waiting, hold, release, retry, read, runs, finish, succeeded }) => {
+      // A new board comment is refused during Pause. Admit the comment just
+      // before Pause; let the real route deliver its interaction during it.
+      await sql.unsafe(`create trigger retry_release_gate before insert on activity_log
+        for each row when (new.action='issue.comment_added') execute function held_retry_gate('13680445')`);
+      const send = await gate(13680445);
+      const parked = { status: "deferred_issue_execution", run_id: null, reason: "issue_tree_hold_active" };
+      const [comment, { pause, id }] = await Promise.all([
+        server.api<{ id: string }>("POST", `/issues/${task.id}/comments`, { body: "How is the review going?" }),
+        waiting(13680445).then(async () => {
+          const pause = await hold();
+          const id = await retry();
+          await finish();
+          expect(await read(id)).toMatchObject(parked);
+          await send();
+          return { pause, id };
+        }),
+      ]);
+      await until("comment answered during pause", async () => (await runs()).some(row => row.comment === comment.id && row.status === "succeeded"));
+      expect((await runs()).filter(row => row.comment === comment.id)).toMatchObject([
+        { interaction: true, hold_id: pause.id, actor: "local-board", retry: null },
+      ]);
+      expect(await read(id)).toMatchObject(parked);
+      await release(pause, true);
+      const rows = await succeeded(id);
+      expect(rows.filter(row => row.reason !== "issue_disposition_repair")).toHaveLength(3);
+    });
+  }, 150_000);
+
+  for (const lostSignal of [true, false]) {
+    heldTest(lostSignal ? "backoff: startup recovers a release missed while stopped" : "backoff: restart while parked then release", async ({ databaseUrl }) => {
+      await withFailure(databaseUrl, "exit", async ({ db, server, task, restart, backoff, hold, release, retry, read, runs, succeeded }) => {
+        const scheduledId = await backoff();
+        const pause = await hold();
+        const id = await retry();
+        const dispatch = createRunDispatch(db);
+        expect(await read(id)).toMatchObject({ run_id: scheduledId, hold_id: pause.id, reason: "issue_tree_hold_active" });
+        expect(await dispatch.nextScheduledRetryAt({ cutoff: null })).toBeNull();
+        if (lostSignal) {
+          // No dispatcher can receive this signal. Read the deadline with the
+          // hold ID still present on the receipt, before starting a new process.
+          await server.stop();
+          await issueTreeControlService(db).releaseHold(task.companyId, task.id, pause.id, {
+            actor: { actorId: "local-board", actorType: "user", userId: "local-board" }, reason: "Release while stopped",
+          });
+          const due = await dispatch.nextScheduledRetryAt({ cutoff: null });
+          expect((await read(id)).hold_id).toBe(pause.id);
+          expect(due).not.toBeNull();
+          expect(due!).toBeLessThanOrEqual(Date.now());
+          expect(await restart()).not.toBe(server.pid);
+        } else {
+          expect(await restart()).not.toBe(server.pid);
+          expect((await read(id)).hold_id).toBe(pause.id);
+          expect(await dispatch.nextScheduledRetryAt({ cutoff: null })).toBeNull();
+          expect((await runs()).find(row => row.id === scheduledId)).toMatchObject({ status: "scheduled_retry", started_at: null });
+          await release(pause, false);
+        }
+        const rows = await succeeded(id);
+        expect(rows.find(row => row.id === scheduledId)).toMatchObject({ status: "succeeded", retry: id });
+        expect(rows.filter(row => row.reason !== "issue_disposition_repair")).toHaveLength(2);
+      });
+    }, 150_000);
+  }
+
   heldTest("backoff: Restore cannot revive a joined Retry after explicit Cancel", async ({ databaseUrl }) => {
-    await withFailure(databaseUrl, "exit", async ({ parent, backoff, hold, release, retry, read, runs }) => {
+    await withFailure(databaseUrl, "exit", async ({ db, server, task, parent, backoff, hold, release, retry, read, runs, succeeded }) => {
+      const view = async () => (await server.api<{ interruption: unknown }>("GET", `/issues/${task.id}`)).interruption;
+      expect(await view()).toMatchObject({ state: "failed", canRetry: true });
       const scheduledId = await backoff();
       const pause = await hold();
       const id = await retry();
@@ -301,10 +392,23 @@ describeDatabase("Retry on a held task", () => {
       expect((await read(id)).issue).toBe("cancelled");
       await hold(parent.id, "restore");
       expect((await read(id)).issue).toBe("todo");
+      expect(await read(id)).toMatchObject({ status: "cancelled", run_id: scheduledId });
+      expect(await view()).not.toHaveProperty("retryWait.reason", "issue_tree_hold_active");
       await release(pause, false);
       await until("joined run settlement", async () => (await runs()).some(row => row.id === scheduledId &&
         ["cancelled", "failed", "succeeded"].includes(row.status)));
       expect((await runs()).find(row => row.id === scheduledId)).toMatchObject({ status: "cancelled", started_at: null });
+      expect(await view()).toMatchObject({ state: "failed", canRetry: true, retryWait: {
+        reason: "board_cancelled_retry", message: expect.stringContaining("Press Retry"),
+      } });
+      // Exercise the real promotion path across a minute of deadlines without
+      // sleeping. Only a new click can run, and it cannot reuse the cancelled row.
+      const future = await createRunDispatch(db).promoteDueScheduledRetries({ now: new Date(Date.now() + 60_000), cutoff: null });
+      expect(future.runIds).not.toContain(scheduledId);
+      const again = await retry({ observedRunId: scheduledId });
+      expect(again).not.toBe(id);
+      const rows = await succeeded(again);
+      expect(rows.find(row => row.id === scheduledId)).toMatchObject({ status: "cancelled", started_at: null });
     });
   }, 150_000);
 
@@ -324,7 +428,13 @@ describeDatabase("Retry on a held task", () => {
       const [id] = await Promise.all([
         retry().then(async requestId => {
           await succeeded(requestId);
+          await until("original automatic wake settled", async () => (await sql`select 1 from agent_wakeup_requests w
+            join heartbeat_runs r on w.id=r.wakeup_request_id where r.id=${scheduledId} and w.status='completed'`).length > 0);
+          const [claim] = await sql`select w.finished_at = r.finished_at and w.finished_at >= h.released_at as settled
+            from agent_wakeup_requests w join heartbeat_runs r on r.id=w.run_id join issue_tree_holds h on h.id=${pause.id}
+            where w.id=${requestId} and r.id=${scheduledId}`;
           await resume();
+          expect(claim?.settled).toBe(true);
           return requestId;
         }),
         waiting(13680445).then(() => release(pause, true)),
@@ -399,6 +509,13 @@ describeDatabase("Retry on a held task", () => {
           await hold(parent.id, "cancel");
           expect(await read(id)).toMatchObject({ status: "cancelled", run_id: null });
           expect(await runs()).toHaveLength(1);
+          await hold(parent.id, "restore");
+          await release(pause, false);
+          const restored = await server.api<{ interruption: unknown }>("GET", `/issues/${task.id}`);
+          expect(restored.interruption).toMatchObject({ canRetry: true, retryWait: { reason: "board_cancelled_retry" } });
+          const fresh = await retry();
+          expect(fresh).not.toBe(id);
+          await succeeded(fresh);
           return;
         }
         if (order === "overlapping pauses") {
