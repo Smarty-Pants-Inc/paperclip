@@ -124,8 +124,11 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
   return new Set(rows.map(row => row.id));
 }
 
-/** A run whose live turn a task Pause took (pauseOwnsStopSql) ended with only the turn-stop note: what it received is
- * not delivered. The Resume's restart carries it (issue-tree-resume.ts), and a saved restart keeps it when admitted. */
+/** Nothing a run received counts as delivered by it when a task Pause took its live turn (`treeHoldTurnStop`, and the
+ * Pause owns the stop by pauseOwnsStopSql; a person's Stop the Pause only joined still counts). Such a run's presented
+ * reply is the Pause's turn-stop note. Whether a message it received is still owed is the owed read's call
+ * (conversation-owed-input.ts), which the Resume's restart carries (issue-tree-resume.ts); a saved restart keeps it
+ * when admitted. */
 function turnNotTakenByPause(run: SQL) {
   return sql`not (coalesce(${run}.result_json ? 'treeHoldTurnStop', false) and ${pauseOwnsStopSql(run, sql`null::timestamptz`)})`;
 }

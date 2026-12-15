@@ -584,7 +584,7 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
         "answered once, under B").toEqual([[[steer], b]]);
     }, 60_000);
 
-    it("does not carry a channel's message, and answers a handed-back one once on its own after the restart", async () => {
+    it("carries no channel's message, received or handed back, and does not re-wake it as a plain person's message", async () => {
       const f = await seedRunningTurn({ chat: false });
       // An automatic review posted through a channel, under the person's name, was the run's input.
       await db.update(issueComments).set({ metadata: { version: 1, sections: [], sourceChannel: "github" } }).where(eq(issueComments.id, f.first));
@@ -597,17 +597,8 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       const wakes = await resumeTask(f, holdId);
       expect(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))).toEqual([]);
       expect(wakes.flatMap(wake => (wake.contextSnapshot.carriedQuestionCommentIds as string[] | undefined) ?? [])).toEqual([]);
-      // Not lost: the channel's messages wait as their author's own saved message, apart from the restart.
-      // The handed-back one waits as its author's own saved message; the received one is in the run's session.
-      expect(await savedFor(f), "saved once, under the comment's author").toEqual([{ by: f.userId, ids: [returned] }]);
-      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
-        .where(eq(heartbeatRuns.id, wakes[0]!.run!.id));
-      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.issueId));
-      await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
-      const queued = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
-        eq(heartbeatRuns.status, "queued")));
-      expect(queued.map(run => queuedCommentIdsFromRunContext(run.contextSnapshot ?? {})), "answered once, after the restart")
-        .toEqual([[returned]]);
+      // A channel's message is re-admitted only through its channel's own re-authorization, never as a plain wake.
+      expect(await savedFor(f)).toEqual([]);
     }, 60_000);
   });
 

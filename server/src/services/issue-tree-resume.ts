@@ -2,6 +2,7 @@ import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issueTreeHolds, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
+import { directHumanCommentCondition } from "./issue-participation.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { logActivity } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -103,9 +104,9 @@ async function dispatch(db: Db, input: {
   const carried = await pauseResumeCarry(db, input.companyId, input.issueId, input.runId,
     [...received, ...heldIds.filter(id => !delivered.has(id))]);
   const owed = received.filter(id => carried.includes(id));
-  // Another person's messages, and a channel's, that Pi handed back are not batched with this restart; each author
-  // gets their own saved message once the restart is settled (handBackToAuthors). One the run received is not: its
-  // session already has it, and the restart answers it from there, so a saved message would answer it twice.
+  // Another person's messages that Pi handed back are not batched with this restart; each person gets their own saved
+  // message once the restart is settled (handBackToAuthors). One the run received is not: its session already has
+  // it, and the restart answers it from there, so a saved message would answer it twice.
   const others = heldIds.filter(id => !delivered.has(id) && !carried.includes(id));
   if (input.onlyIfCarrying && !carried.length) {
     await handBackToAuthors(db, input, others);
@@ -150,18 +151,17 @@ async function dispatch(db: Db, input: {
   return true;
 }
 
-/** One saved message per author for the messages among `commentIds` the restart does not carry: another person's,
- * and a channel's (saved under the comment's author, the channel's configured user). Never batched into the restart;
- * not deleted, not run- or agent-posted. As a Stop readmits another person's input (person-stop-before-turn.ts), it
- * waits behind the task's run and runs under its author. Saved once per interrupted run and first message. */
+/** One saved message per person for another person's direct messages among `commentIds` that the restart does not
+ * carry (not deleted; a channel's message is not one: it needs its channel's own re-authorization). Never batched
+ * into the restart. As a Stop readmits another person's input (person-stop-before-turn.ts), it waits behind the
+ * task's run and runs under its author. Saved once per interrupted run and first message. */
 async function handBackToAuthors(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string },
   commentIds: string[]) {
   const ids = [...new Set(commentIds)].filter(isUuidLike);
   if (!ids.length) return;
   const rows = await db.select({ id: issueComments.id, author: issueComments.authorUserId }).from(issueComments)
     .where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
-      inArray(issueComments.id, ids), isNull(issueComments.deletedAt), eq(issueComments.authorType, "user"),
-      isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId)))
+      inArray(issueComments.id, ids), isNull(issueComments.deletedAt), directHumanCommentCondition()))
     .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
   await db.transaction(async tx => {
     for (const author of new Set(rows.map(row => row.author))) {
