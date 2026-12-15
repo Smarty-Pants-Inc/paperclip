@@ -71,9 +71,14 @@ suite("masked copies of a native run's result", () => {
     return { issueId, runId };
   }
 
-  it("commits one review card whose masked prompt fits, and a second finalization reuses it", async () => {
-    // 998 characters as written; masking the short value takes it past the card's 1,000.
-    const summary = `${"a".repeat(989)} TOKEN=ab`;
+  // A review request that fits the card's 1,000 characters as written can grow past them once masked. The card then
+  // carries the whole masked question in its details, as a renewed review does, and a short instruction as its prompt.
+  it.each([
+    ["a short value last", `${"a".repeat(989)} TOKEN=ab`, "TOKEN=***REDACTED***"],
+    ["a short value early and the last sentence after it", `Set TOKEN=ab first. ${"Check the release. ".repeat(60)}`
+      .slice(0, 1_000 - " Do not ship.".length) + " Do not ship.", "Do not ship."],
+  ])("commits one review card that keeps the whole request (%s), and a second finalization reuses it", async (_case, summary, ending) => {
+    expect(summary.length).toBeLessThanOrEqual(1_000);
     const { issueId, runId } = await completedRun({ finalReply: "Please review.", result: { reportedWorkDisposition: "needs_review",
       completionClaim: openClaim, attentionRequests: [{ kind: "review", summary }] } as Partial<PrpStructuredRunResult> });
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
@@ -81,10 +86,12 @@ suite("masked copies of a native run's result", () => {
     expect(finalization?.phase).toBe("committed");
     const cards = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
     expect(cards).toHaveLength(1);
-    const prompt = String((cards[0]!.payload as { prompt?: unknown }).prompt);
+    const payload = cards[0]!.payload as { prompt?: unknown; detailsMarkdown?: unknown };
+    const prompt = String(payload.prompt), details = String(payload.detailsMarkdown ?? "");
     expect(prompt.length).toBeLessThanOrEqual(1_000);
-    expect(prompt).not.toContain("TOKEN=ab");
-    expect(prompt.endsWith("TOKEN=")).toBe(true);
+    expect(`${prompt}\n${details}`).not.toContain("TOKEN=ab");
+    // The whole request, masked: it leads the card's details.
+    expect(details.split("\n\n")[0]!.endsWith(ending)).toBe(true);
 
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId))).map(card => card.id))
@@ -105,7 +112,7 @@ suite("masked copies of a native run's result", () => {
     expect(copy).not.toContain("TOKEN=ab");
   }, 120_000);
 
-  it("posts a continuation's whole summary, masked, on recovery, while the run's copy stays within the protocol limit", async () => {
+  it.each([false, true])("posts a continuation's whole summary, masked, on recovery, once (agent posted it itself: %s)", async (agentPostedIt) => {
     // 12,000 characters as written, the protocol's limit; masking the short value early makes it longer.
     const ending = "Do not ship.";
     const summary = `Set TOKEN=ab before the next step. ${"Checked the migration. ".repeat(600)}`.slice(0, 12_000 - ending.length - 1) + ` ${ending}`;
@@ -136,13 +143,17 @@ suite("masked copies of a native run's result", () => {
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded" });
     expect((await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId)))[0]?.reasonCode)
       .toBe("live_continuation_registered");
+    // The agent's own note, as written, saying the same summary: it is the response, and no masked copy follows it.
+    const [own] = agentPostedIt ? await db.insert(issueComments).values({ companyId, issueId, authorType: "agent",
+      authorAgentId: agentId, createdByRunId: runId, body: summary }).returning() : [];
     await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
     await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
     const posted = await db.select().from(issueComments)
       .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)));
     expect(posted).toHaveLength(1);
     expect(posted[0]!.body.endsWith(ending)).toBe(true);
-    expect(posted[0]!.body).not.toContain("TOKEN=ab");
+    if (own) expect(posted[0]!.id).toBe(own.id);
+    else expect(posted[0]!.body).not.toContain("TOKEN=ab");
     const settled = await acceptedNativeAdapterResult(db, { runId, companyId, resultId, model: null, driverKind: "codex",
       postResultFailure: { stage: "post_result_execution", category: "runner_settlement_incomplete", resultAlreadyAccepted: true } });
     const copy = String((settled?.resultJson?.nativeResult as { summary?: string } | undefined)?.summary);
