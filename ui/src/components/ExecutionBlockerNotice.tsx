@@ -211,6 +211,7 @@ function formatRetryIn(nextRetryAt: string | null | undefined) {
 }
 
 const retryAlternative = "Or press Retry to try again now.";
+const RECOVERING_SAVED_WORK = "Recovering saved work…";
 const sandboxStopUnconfirmedText = "This reply failed. Paperclip can’t confirm that the agent’s sandbox stopped, so it has not continued the work. It keeps checking.";
 const hasRetryInstruction = (text: string) => /\bretry\s+to\b|\b(?:press|click|choose|select)\s+retry\b/i.test(text);
 const hasOtherContinuation = (text: string) => /\bsend\s+(?:a\s+(?:new\s+)?|your\s+|another\s+|new\s+)(?:chat\s+)?message\b|\/new\b/i.test(text);
@@ -307,14 +308,17 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Structured recovery ownership, not reassuring hold wording, means wait.
   const repairSource = (blocker?.workspaceRepairRequired ? blocker.nextAction : repairWait?.message) ?? "";
   const repairStatus = blocker?.workspaceRecovery?.status;
-  // A recovery in progress names the latest time it stops waiting. A time already past is never shown as a promise.
+  // A recovery in progress names when its retry window ends; it promises nothing about what happens then. A time
+  // already past is never shown: the recovery is named as taking longer.
   const recoveryInProgress = repairStatus === "queued" || repairStatus === "recovering";
   const recoveryStopAt = recoveryInProgress ? Date.parse(blocker?.workspaceRecovery?.waitUntil ?? "") : Number.NaN;
-  const recoveryStopText = !Number.isFinite(recoveryStopAt) ? ""
-    : !recoveryStopPassed && recoveryStopAt > Date.now() ? `It stops waiting by ${formatTaskChatTimestamp(new Date(recoveryStopAt))} at the latest.`
-      : "This is taking longer than expected.";
+  const recoveryWindowEnds = Number.isFinite(recoveryStopAt) && !recoveryStopPassed && recoveryStopAt > Date.now()
+    ? formatTaskChatTimestamp(new Date(recoveryStopAt)) : undefined;
+  const recoveryStopText = Number.isFinite(recoveryStopAt) && !recoveryWindowEnds ? "This is taking longer than expected." : "";
+  const withRecoveryWindow = (text: string) => recoveryWindowEnds && text.startsWith(RECOVERING_SAVED_WORK)
+    ? `Recovering saved work; its retry window ends at ${recoveryWindowEnds}.${text.slice(RECOVERING_SAVED_WORK.length)}` : text;
   const repairStateText = blocker?.workspaceRecovery?.message
-    ? [blocker.workspaceRecovery.message, recoveryStopText].filter(Boolean).join(" ") : undefined;
+    ? [withRecoveryWindow(blocker.workspaceRecovery.message), recoveryStopText].filter(Boolean).join(" ") : undefined;
   // A recovered receipt supersedes the old progress sentence, not the saved
   // input or other facts that accompanied it.
   const repairText = repairStatus === "recovered" && repairStateText
@@ -412,7 +416,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const savedPersonInput = heldMessageCount === 1 ? " Your message is saved."
     : heldMessageCount > 1 ? ` Your ${heldMessageCount} messages are saved.` : "";
   const recoveryFailure = blocker?.nextAction?.trim()
-    ? blocker.nextAction
+    ? withRecoveryWindow(blocker.nextAction)
     : recoveryRetryAllowed
       ? `This conversation paused after a problem on our side.${savedPersonInput}${error && !optimistic && !takingLonger ? "" : " Press Retry to continue."}`
       : messageContinues

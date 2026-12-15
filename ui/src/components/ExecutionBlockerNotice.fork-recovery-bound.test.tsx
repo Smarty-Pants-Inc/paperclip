@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Fork-only: a saved-work recovery in progress names the latest time it stops waiting, never a time already past,
+// Fork-only: a saved-work recovery in progress names when its retry window ends, never a time already past,
 // and no Retry advice shows without Retry.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -28,19 +28,19 @@ describe("saved-work recovery stop time", () => {
     <ExecutionBlockerNotice presentation={null} canRetry onRetry={vi.fn()} {...props} />
   </MemoryRouter>));
 
-  it("names the latest stop time while files are recovered for a required repair", async () => {
+  it("names when the retry window ends while files are recovered for a required repair", async () => {
     const waitUntil = inMinutes(20);
     await render({ blocker: recovering(waitUntil, { workspaceRepairRequired: true }) });
-    expect(status()).toBe(`Recovering saved work… It stops waiting by ${formatTaskChatTimestamp(new Date(waitUntil))} at the latest.`);
+    expect(status()).toBe(`Recovering saved work; its retry window ends at ${formatTaskChatTimestamp(new Date(waitUntil))}.`);
     expect(container.querySelector('[data-testid="task-execution-retry"]')).toBeNull();
   });
 
-  it("names the latest stop time in a paused conversation, with no open-ended spinner and no Retry", async () => {
+  it("names when the retry window ends in a paused conversation, with no open-ended spinner and no Retry", async () => {
     const waitUntil = inMinutes(20);
     await render({ conversationMode: true, observedStatus: "failed", blocker: recovering(waitUntil), presentation: pausedConversation });
-    expect(status()).toContain("Recovering saved work…");
-    expect(status()).toContain(`It stops waiting by ${formatTaskChatTimestamp(new Date(waitUntil))} at the latest.`);
-    expect(status()).not.toMatch(/\bretry\b/i);
+    expect(status()).toContain(`Recovering saved work; its retry window ends at ${formatTaskChatTimestamp(new Date(waitUntil))}.`);
+    expect(status(), "no Retry control named").not.toMatch(/\bRetry\b/);
+    expect(status(), "no Retry advice").not.toMatch(/\bpress retry\b|\bretry to\b/i);
     expect(container.querySelector(".motion-safe\\:animate-spin")).toBeNull();
     expect(container.querySelector('[data-testid="task-execution-retry"]')).toBeNull();
   });
@@ -51,7 +51,7 @@ describe("saved-work recovery stop time", () => {
   ] as const)("never shows a stop time already past: %s", async (_name, props) => {
     await render(props);
     expect(status()).toContain("This is taking longer than expected.");
-    expect(status()).not.toContain("It stops waiting by");
+    expect(status()).not.toContain("retry window ends");
     expect(status()).not.toContain(formatTaskChatTimestamp(new Date(props.blocker.workspaceRecovery!.waitUntil!)));
   });
 
@@ -60,10 +60,10 @@ describe("saved-work recovery stop time", () => {
     try {
       const waitUntil = new Date(Date.now() + 60_000).toISOString();
       await render({ conversationMode: true, observedStatus: "failed", blocker: recovering(waitUntil), presentation: pausedConversation });
-      expect(status()).toContain(`It stops waiting by ${formatTaskChatTimestamp(new Date(waitUntil))} at the latest.`);
+      expect(status()).toContain(`its retry window ends at ${formatTaskChatTimestamp(new Date(waitUntil))}.`);
       await act(async () => { vi.advanceTimersByTime(61_000); });
       expect(status()).toContain("This is taking longer than expected.");
-      expect(status()).not.toContain("It stops waiting by");
+      expect(status()).not.toContain("retry window ends");
       expect(status()).not.toContain("Preparing your reply");
     } finally { vi.useRealTimers(); }
   });
