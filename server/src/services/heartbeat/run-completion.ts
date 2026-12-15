@@ -483,7 +483,8 @@ function hasConfirmedPiPersonStop(run: Pick<Run, "runtimeMode" | "status" | "run
   const interrupt = parseObject(stop.interrupt);
   return run.runtimeMode === "native" && run.status === "succeeded" && provider.kind === "pi_rpc" &&
     run.resultJson?.startupCancellation == null && run.resultJson?.[RUN_CONTENT_DELETED_MARKER] == null &&
-    readNonEmptyString(stop.requestedAt) !== null &&
+    // A Board Pause stops the turn with the same interrupt and leaves its own mark.
+    (readNonEmptyString(stop.requestedAt) !== null || readNonEmptyString(parseObject(run.resultJson?.pauseTurnStop).requestedAt) !== null) &&
     // The single-process route has only the press mark; the emitted marker
     // proves the interrupt landed. Where an attempt is recorded, bind its turn too.
     (stop.interrupt == null || (interrupt.turnId === turnId &&
