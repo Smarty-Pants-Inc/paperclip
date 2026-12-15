@@ -154,6 +154,10 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
    * sandbox and live Runner over, and a pause's acknowledged Stop cancels it before its first turn. */
   async function warmFollowUpStoppedWhileStarting(options: {
     previousSaved?: boolean; turnEvent?: boolean; workspaceOperation?: boolean; by?: "pause" | "person";
+    /** The session a checkpoint recorded on the run before the Stop landed (Road's shape: the inherited one). */
+    sessionIdAfter?: "inherited" | "own"; commands?: readonly string[]; phase?: "observed" | "terminal_failure";
+    /** False when the Stop never reached the Runner. */
+    dispatched?: boolean;
   } = {}) {
     const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: ids.run,
       agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
@@ -179,7 +183,7 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
     const prepared = await prepareRemoteWorkspace({ db, storage, workspace: claimed, runId,
       lease: followUpLease as EnvironmentLease, target: { ...box, leaseId } });
     expect(prepared.remoteRoot).toBe(first.remoteRoot);
-    await insertWarmHandoverJournal({ runId, inheritedRunId: ids.run, commands: ["runner.suspend"] });
+    await insertWarmHandoverJournal({ runId, inheritedRunId: ids.run, commands: options.commands ?? ["runner.suspend"] });
     if (options.turnEvent) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId, agentId: ids.agent,
       eventType: "turn.started", stream: "system" });
     if (options.workspaceOperation) await db.insert(workspaceOperations).values({ companyId: ids.company, heartbeatRunId: runId,
@@ -187,9 +191,10 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
     const [running] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     // The Stop (a pause's, or a person's), acknowledged by the Runner: the run is cancelled before its first turn.
     const [cancelled] = await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(),
+      ...(options.sessionIdAfter ? { sessionIdAfter: options.sessionIdAfter === "inherited" ? "pi-session-1" : "pi-session-own" } : {}),
       resultJson: { ...(options.by === "person" ? { cancelledByActorType: "user", cancelledByUserId: "owner-user" } : {}),
         nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId: ids.company,
-        issueId: ids.issue, scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: true,
+        issueId: ids.issue, scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: options.dispatched ?? true,
         intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() } },
       runnerProfileJson: { ...running!.runnerProfileJson, inheritedProcessIdentityRunId: ids.run,
         sessionCheckpoint: { identity: { runId, companyId: ids.company, issueId: ids.issue, agentId: ids.agent, sessionId },
@@ -197,8 +202,8 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
           semanticResult: null } },
     }).where(eq(heartbeatRuns.id, runId)).returning();
     // Run control reaches the workspace while the coordinator still reads observed, with no result.
-    await db.insert(nativeRunFinalizations).values({ companyId: ids.company, runId, issueId: ids.issue, phase: "observed",
-      recoveryState: "pending" } as never);
+    await db.insert(nativeRunFinalizations).values({ companyId: ids.company, runId, issueId: ids.issue,
+      phase: options.phase ?? "observed", recoveryState: options.phase === "terminal_failure" ? "blocked" : "pending" } as never);
     return { runId, run: cancelled!, workspaceId: reserved.id, saved, remoteRoot: prepared.remoteRoot };
   }
 
@@ -222,7 +227,25 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
     expect(await fs.readFile(path.join(f.remoteRoot, "notes.txt"), "utf8")).toBe("step 1\n");
   }, 60_000);
 
+  // Road's shape: a checkpoint saved before the Stop wrote the inherited warm session on the run, and the coordinator
+  // already reads terminal_failure when the workspace is retained.
+  it("a stopped warm follow-up whose run carries the inherited session hands its workspace on", async () => {
+    const f = await warmFollowUpStoppedWhileStarting({ sessionIdAfter: "inherited", phase: "terminal_failure" });
+    await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true });
+    const after = await holds(f.runId);
+    expect(after.result).not.toHaveProperty("workspaceRestoreFailure");
+    expect(after.actions).toHaveLength(0);
+    expect(after.blocker).toBeNull();
+    expect(readRemoteWorkspaceAuthority((await workspace(f.workspaceId)).metadata)).toMatchObject({
+      dirty: false, writerRunId: null, snapshotId: f.saved!.snapshotId });
+  }, 60_000);
+
   it.each([
+    ["its run carries a session of its own", { sessionIdAfter: "own", phase: "terminal_failure" }],
+    ["it inherited the warm session but its journal holds a work command",
+      { sessionIdAfter: "inherited", phase: "terminal_failure", commands: ["turn.start", "runner.suspend"] }],
+    ["it inherited the warm session but its Stop never reached the Runner",
+      { sessionIdAfter: "inherited", phase: "terminal_failure", dispatched: false }],
     ["it had a turn", { turnEvent: true }],
     ["it recorded a workspace operation", { workspaceOperation: true }],
   ] as const)("keeps the hold when %s", async (_label, options) => {
