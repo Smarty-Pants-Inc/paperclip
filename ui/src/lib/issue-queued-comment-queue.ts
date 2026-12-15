@@ -128,7 +128,8 @@ export function normalizeIssueQueuedCommentQueue(
           canEdit: entry?.canEdit === true,
           canDiscard: entry?.canDiscard === true,
           ...(entry?.steeringPending === true ? { steeringPending: true as const } : {}),
-          ...(entry?.automaticHold === "until_first_reply" ? { automaticHold: "until_first_reply" as const } : {}),
+          ...(entry?.automaticHold === "next_run" || entry?.automaticHold === "behind_held"
+            ? { automaticHold: entry.automaticHold as "next_run" | "behind_held" } : {}),
         },
       ];
     })

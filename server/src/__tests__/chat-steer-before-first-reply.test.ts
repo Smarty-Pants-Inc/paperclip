@@ -3,6 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { automaticSteeringInput } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, FIRST_TURN_QUEUED_INPUT_SCHEMA } from "../services/native-runtime/first-turn-queued-input.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -24,7 +25,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   /** One chat (or task) whose run ALPHA woke (or, with `woken: false`, a run no message woke), its opening sealed
    * 57 s after the run was created, KIWI sent `kiwiAfterMs` after it, and the run's reply at `replyAfterMs`. */
-  async function seed(input: { chat?: boolean; woken?: boolean; kiwiAfterMs: number; replyAfterMs?: number }) {
+  async function seed(input: { chat?: boolean; woken?: boolean; kiwiAfterMs: number; replyAfterMs?: number; laterAfterMs?: number }) {
     const chat = input.chat ?? true, woken = input.woken ?? true;
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const runCreatedAt = new Date(Date.now() - 300_000);
@@ -48,16 +49,21 @@ const support = await getEmbeddedPostgresTestSupport();
       authorType: "agent", authorAgentId: agentId, createdByRunId: runId, body: "ALPHA-answer", createdAt: at(input.replyAfterMs) });
     await db.insert(issueComments).values({ id: kiwiId, companyId, issueId: issue!.id, authorType: "user",
       authorUserId: userId, body: "reply with KIWI", createdAt: at(input.kiwiAfterMs) });
+    // A later message joins KIWI's saved wake, as admission coalesces a person's queued messages.
+    const laterId = randomUUID();
+    if (input.laterAfterMs !== undefined) await db.insert(issueComments).values({ id: laterId, companyId, issueId: issue!.id,
+      authorType: "user", authorUserId: userId, body: "and LATER", createdAt: at(input.laterAfterMs) });
+    const queued = input.laterAfterMs !== undefined ? [kiwiId, laterId] : [kiwiId];
     // KIWI's wake waits behind the run, as admission saves it.
     await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
       reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
       requestedAt: at(input.kiwiAfterMs), idempotencyKey: `conversation-comment:${kiwiId}`,
       payload: { issueId: issue!.id, commentId: kiwiId, _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id,
         source: "issue.comment", wakeReason: "issue_commented", commentId: kiwiId, wakeCommentId: kiwiId,
-        wakeCommentIds: [kiwiId] } } });
+        wakeCommentIds: queued } } });
     const [current] = await db.select().from(issues).where(eq(issues.id, issue!.id));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    return { issue: current!, run: run!, kiwiId };
+    return { issue: current!, run: run!, kiwiId, laterId };
   }
   const head = (f: Awaited<ReturnType<typeof seed>>) => findAutomaticSteeringHead(db, f.issue, f.run, false);
 
@@ -102,8 +108,14 @@ const support = await getEmbeddedPostgresTestSupport();
     const manual = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })(input).then(() => "accepted", code);
     const automatic = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })({ ...input, automatic: true })
       .then(() => "accepted", code);
-    process.stdout.write(`STEER_HELD ${JSON.stringify({ manual, automatic })}\n`);
-    expect(manual).not.toBe("queued_comment_order_mismatch");
+    // The background worker's own request (automatic-comment-steering.ts), with the options it sends, is refused at
+    // the locked recheck too: it is automatic on every hop.
+    const worker = await createBoardQueuedCommentSteering(db, { requireQueueHead: true, includeAnswersInQueueHead: true })(
+      automaticSteeringInput(input)).then(() => "accepted", code);
+    process.stdout.write(`STEER_HELD ${JSON.stringify({ manual, automatic, worker })}\n`);
+    expect(worker).toBe("queued_comment_order_mismatch");
+    // The person's Steer clears every queue check and reaches delivery, which only the missing live session refuses.
+    expect(manual).toBe("steering_temporarily_unavailable");
     expect(automatic).toBe("queued_comment_order_mismatch");
   }, 60_000);
 
@@ -115,10 +127,19 @@ const support = await getEmbeddedPostgresTestSupport();
     const heldBoard = await readBoardQueuedComments({ executor: db, issue: held.issue, activeRun: held.run, actor });
     process.stdout.write(`BOARD_HELD ${JSON.stringify(heldBoard.entries.map(entry => ({ id: entry.comment.id === held.kiwiId
       ? "KIWI" : entry.comment.id, automaticHold: entry.automaticHold ?? null })))}\n`);
-    expect(heldBoard.entries.find(entry => entry.comment.id === held.kiwiId)).toMatchObject({ automaticHold: "until_first_reply" });
+    expect(heldBoard.entries.find(entry => entry.comment.id === held.kiwiId)).toMatchObject({ automaticHold: "next_run" });
     const after = await seed({ kiwiAfterMs: 90_000, replyAfterMs: 80_000 });
     const afterBoard = await readBoardQueuedComments({ executor: db, issue: after.issue, activeRun: after.run, actor });
     expect(afterBoard.entries.find(entry => entry.comment.id === after.kiwiId)?.automaticHold).toBeUndefined();
+    // After the reply, a message queued behind the held one is not sent into the reply either: nothing overtakes
+    // the held message. The board says so for both.
+    const backlog = await seed({ kiwiAfterMs: 70_000, replyAfterMs: 80_000, laterAfterMs: 90_000 });
+    expect(await findAutomaticSteeringHead(db, backlog.issue, backlog.run, false)).toBeNull();
+    const backlogBoard = await readBoardQueuedComments({ executor: db, issue: backlog.issue, activeRun: backlog.run, actor });
+    process.stdout.write(`BOARD_BACKLOG ${JSON.stringify(backlogBoard.entries.map(entry => ({ id: entry.comment.id === backlog.kiwiId
+      ? "KIWI" : entry.comment.id === backlog.laterId ? "LATER" : entry.comment.id, automaticHold: entry.automaticHold ?? null })))}\n`);
+    expect(backlogBoard.entries.find(entry => entry.comment.id === backlog.kiwiId)).toMatchObject({ automaticHold: "next_run" });
+    expect(backlogBoard.entries.find(entry => entry.comment.id === backlog.laterId)).toMatchObject({ automaticHold: "behind_held" });
     // Parked input left out of the opening keeps its steer, so the board does not call it held either.
     const parked = await seed({ kiwiAfterMs: 70_000 });
     await db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} || '{"preDispatchInputOnly": true}'::jsonb` })

@@ -350,6 +350,33 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
   return reply ? Math.max(activeRun.createdAt.getTime(), reply.createdAt.getTime()) : Infinity;
 }
 
+/**
+ * Marks the queued chat entries automatic delivery will not send into the live reply (findAutomaticSteeringHead),
+ * so a plain Send is not shown as joining it: one the chat fence holds for its own next run, and every entry
+ * queued behind it (nothing overtakes a held person message). A person's Steer of them is still offered.
+ */
+export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId"
+  | "assigneeAgentId" | "conversationAgentId">, activeRunId: string, wake: Pick<IssueQueueWake, "payload"> | null,
+  queue: Pick<IssueQueuedCommentQueue, "entries">) {
+  // Parked input left out of the run's opening keeps its steer, so it is not held.
+  if (!wake || !issue.conversationAgentId || parseObject(wake.payload).preDispatchInputOnly === true) return;
+  const [run] = await executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+    createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, activeRunId), eq(heartbeatRuns.companyId, issue.companyId)));
+  if (!run || run.status !== "running") return;
+  const boundary = await chatSteeringBoundary(executor, issue, run);
+  if (boundary <= run.createdAt.getTime()) return;
+  let held = false;
+  for (const entry of [...queue.entries].sort((left, right) => left.position - right.position)) {
+    if (held) { entry.automaticHold = "behind_held"; continue; }
+    if (entry.source?.kind !== "interaction" && isAutomaticSteeringComment(entry.comment, issue.assigneeAgentId ?? "")
+      && new Date(entry.comment.createdAt).getTime() < boundary) {
+      entry.automaticHold = "next_run";
+      held = true;
+    }
+  }
+}
+
 export async function findAutomaticSteeringHead(
   executor: IssueQueueDb,
   issue: AutomaticSteeringIssue,
@@ -550,20 +577,8 @@ export async function readBoardQueuedComments(input: {
     actorId: input.actor.actorId,
   });
   if (group) queue.revision = group.revision;
-  // A chat message automatic delivery holds until this run's first reply (findAutomaticSteeringHead) says so, so
-  // a plain Send is not shown as joining this reply. A person's Steer of it is still offered.
-  if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running" && input.issue.conversationAgentId
-    // Parked input left out of the run's opening keeps its steer (findAutomaticSteeringHead), so it is not held.
-    && parseObject(wake.payload).preDispatchInputOnly !== true) {
-    const [run] = await input.executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId,
-      createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, input.activeRun.id), eq(heartbeatRuns.companyId, input.issue.companyId)));
-    const boundary = run ? await chatSteeringBoundary(input.executor, input.issue, run) : null;
-    if (boundary !== null && boundary > run!.createdAt.getTime()) for (const entry of queue.entries) {
-      if (entry.source?.kind !== "interaction" && isAutomaticSteeringComment(entry.comment, input.issue.assigneeAgentId ?? "")
-        && new Date(entry.comment.createdAt).getTime() < boundary) entry.automaticHold = "until_first_reply";
-    }
-  }
+  if (queueState?.state === "deferred" && input.activeRun?.status === "running")
+    await markAutomaticHolds(input.executor, input.issue, input.activeRun.id, wake, queue);
   if (wake && queuedInteractionId(wake.payload)) {
     if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
     const entry = response && comments.some(comment => comment.id === response.comment.id) ? queuedInteractionEntry(response, input.actor) : null;
@@ -1325,6 +1340,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
       issue: { id: input.issue.id, companyId: input.issue.companyId },
       actor: { actorType: "user", actorId: authority.userId, agentId: null, runId: null, agentApiKeyId: null },
       queueId: input.queueId, revision: input.revision, targetRunId: input.targetRunId, commentId: input.commentId,
+      ...(input.automatic ? { automatic: true as const } : {}),
     };
     const readAcknowledgement = (tx: LockedSteeringTarget) => {
       const ack = tx.previousAcknowledgement;

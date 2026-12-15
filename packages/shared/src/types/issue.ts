@@ -1241,10 +1241,11 @@ export interface IssueQueuedCommentEntry {
   /** An explicit Steer was recorded for this revision and is waiting for a safe send. */
   steeringPending?: true;
   /**
-   * Automatic delivery holds this chat message from the live reply until that run has replied once; it then
-   * runs on its own after the run. A person's own Steer still sends it.
+   * Automatic delivery does not send this chat message into the live reply: the reply's run has not answered the
+   * message that woke it, so this one waits for its own next run (`next_run`), or it is queued behind such a
+   * message (`behind_held`). A person's own Steer still sends it.
    */
-  automaticHold?: "until_first_reply";
+  automaticHold?: "next_run" | "behind_held";
 }
 
 /**

@@ -405,17 +405,17 @@ function SortableQueuedMessage({
       ) : null}
 
       {/* A starting run's first turn takes these messages: they join this turn, they are not queued behind it. */}
-      {!stopPending && queue.executionWait?.reason === "first_turn_pending" ? <span className="px-1 text-xs text-muted-foreground">Joins this turn when the agent starts</span> : stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
-        <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"
-          : joinsLiveReply && !entry.comment.chatDeliveryIntent?.mode ? "Joins this turn when the agent is ready" : "Queued"}</span>
-      ) : entry.steeringPending ? (
+      {!stopPending && queue.executionWait?.reason === "first_turn_pending" ? <span className="px-1 text-xs text-muted-foreground">Joins this turn when the agent starts</span> : stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : entry.steeringPending ? (
         <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
-      ) : entry.automaticHold === "until_first_reply" ? (
-        // Held for its own run after this reply; the person can still Steer it in.
+      ) : entry.automaticHold ? (
+        // Not sent into the live reply: it waits for its own next run. The person can still Steer it in.
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-held-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground">Queued for next run</span>
           {deliveryAction}
         </span>
+      ) : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
+        <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"
+          : joinsLiveReply && !entry.comment.chatDeliveryIntent?.mode ? "Joins this turn when the agent is ready" : "Queued"}</span>
       ) : autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
