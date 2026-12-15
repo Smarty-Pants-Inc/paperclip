@@ -265,7 +265,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(sorted((pause.body.stop.runs as { runId: string; reason: string }[]).map(run => `${run.runId}:${run.reason}`))).toEqual(named);
   }, 90_000);
 
-  it("a Pause names a live run another controller executes as pending, not stopped, and answers 202", async () => {
+  it("a Pause names a live run another controller executes as unconfirmed, not stopped, and answers 202", async () => {
     const companyId = await newCompany();
     const { agentId, runIds: [foreignRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
     // A legacy execution another controller runs: this process has no handle on it and gets no receipt.
@@ -279,7 +279,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     const paused = await pausedRecords(companyId, agentId);
     expect(paused).toHaveLength(1);
     expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [foreignRunId],
-      runs: [{ runId: foreignRunId, reason: "pending", code: "legacy_stop_pending" }] });
+      runs: [{ runId: foreignRunId, reason: "unconfirmed", code: "legacy_stop_unconfirmed" }] });
     expect(pause.status).toBe(202);
     expect(pause.body).toMatchObject({ stop: { state: "pending", runIds: [foreignRunId] } });
   }, 90_000);

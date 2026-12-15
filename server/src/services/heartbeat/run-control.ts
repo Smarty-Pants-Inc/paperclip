@@ -230,16 +230,16 @@ export function classifyRunStopFailure(error: unknown): { reason: RunStopFailure
 
 const REASON_WORDS: Record<RunStopFailureReason, string> = {
   pending: "Stop recorded; its owning controller has not acknowledged it yet",
-  handed_off: "its live turn is being ended by the controller that runs it",
+  handed_off: "its live turn was handed to the controller that runs it, and has not ended yet",
   ownership_unverified: "its runner ownership could not be verified",
   unconfirmed: "it ended, but its provider's termination is not confirmed",
   failed: "Stop failed",
 };
 
 /** An agent stop reached every selected run, but some runs did not take their
- * Stop, or work after the Stop failed. `unsettled` are runs whose Stop is
- * recorded but not yet proven (handed to the run's controller): they are named
- * with the rest, but do not set the status. Its message and details carry only run
+ * Stop, or work after the Stop failed. `unsettled` are runs not confirmed
+ * stopped when this answers (a live turn handed to the run's controller, another
+ * controller's legacy execution): they are named with the rest, but do not set the status. Its message and details carry only run
  * ids, typed reasons and stages; the errors themselves stay on `cause` for the
  * server log. When every run failure shares one 4xx status and code (each run's
  * 409 native_stop_pending, say), the error keeps them, so callers classify it as
@@ -1723,8 +1723,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (run.status === "cancelled") {
         abortRunPreparation(run.id, reason);
       }
-      if (run.status === "cancelled" && readNativeStartupCleanup(run)?.state === "complete" && await settleStartupCleanup(run)) {
-        await releaseStartupCleanup(run, reason, options.deferNextRunStart);
+      if (run.status === "cancelled" && readNativeStartupCleanup(run)?.state === "complete") {
+        // The run was already cancelled: a failure here is its cleanup's, as after the terminal commit below.
+        const cancelledRun = run;
+        await (async () => {
+          if (await settleStartupCleanup(cancelledRun)) await releaseStartupCleanup(cancelledRun, reason, options.deferNextRunStart);
+        })().catch((error: unknown) => {
+          if (!options.onSettlementError) throw error;
+          options.onSettlementError(error);
+        });
       }
       return run;
     }
@@ -2133,7 +2140,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const failures: RunStopFailure[] = [];
       const cleanup: StopCleanupFailure[] = [];
       const promote = new Set<string>();
-      // Runs whose Stop is recorded but not proven when this answers: their own controller ends them.
+      // Runs still live, or not confirmed stopped, when this answers: named, never counted as stopped.
       const unsettled: RunStopFailure[] = [];
       let runsSelected = 0;
       /** Null when the run stopped, was kept by a pause, or is unsettled; otherwise why its Stop did not complete. */
@@ -2154,10 +2161,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             onSettlementError: error => cleanup.push({ stage: "settlement", agentId, runId, error }) });
           promote.add(agentId);
           // A legacy execution another controller runs has no handle here and no receipt to wait for:
-          // the cancelled row only tells that controller to stop it (its lease renewal is refused).
+          // its row is cancelled, but nothing here confirms the process ended. Report that, and promise nothing.
           if (before && before.runtimeMode !== "native" && before.status === "running" && before.controllerBootId
             && before.controllerBootId !== legacyControllerBootId) {
-            unsettled.push({ runId, agentId, reason: "pending", code: "legacy_stop_pending", error: undefined });
+            unsettled.push({ runId, agentId, reason: "unconfirmed", code: "legacy_stop_unconfirmed", error: undefined });
           }
           return null;
         } catch (error) {
@@ -2231,7 +2238,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   }
 
   /** The Pause route's stop: as cancelActiveForAgentInternal, but it also names the
-   * runs whose Stop is recorded and not yet proven, so the pause can report them. */
+   * runs not confirmed stopped, so the pause can report them. */
   async function stopActiveRunsForAgentPause(agentId: string, reason = "Cancelled due to agent pause", errorCode = "cancelled") {
     const { runsSelected, unsettled } = await stopAgentRuns([agentId], reason, errorCode, {}, false);
     return { runsSelected, unsettled };
@@ -2292,7 +2299,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       agentIds: uniqueAgentIds,
       runsCancelled: runsSelected,
       wakeupsCancelled,
-      unsettled,
+      // Only when there are some, so the result keeps its shape otherwise.
+      ...(unsettled.length ? { unsettled } : {}),
     };
   }
 

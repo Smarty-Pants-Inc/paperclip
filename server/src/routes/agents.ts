@@ -6411,8 +6411,8 @@ export function agentRoutes(
     let stopError: unknown = null;
     let report: { unsettled?: unknown } | undefined;
     try { report = await heartbeat.cancelActiveForAgent(id); } catch (error) { stopError = error; }
-    // Runs whose Stop is recorded but not yet proven (a live turn handed to its
-    // controller, another controller's execution): the pause names them as pending.
+    // Runs not confirmed stopped when this answered (a live turn handed to its
+    // controller, another controller's legacy execution): the pause names them.
     const unsettled = Array.isArray(report?.unsettled) ? report.unsettled as RunsNotStoppedError["runs"] : [];
     const stop = stopError ? agentStopOutcome(stopError)
       : unsettled.length ? { state: "stop_pending", runIds: unsettled.map(run => run.runId), runs: unsettled } : null;
@@ -6429,10 +6429,11 @@ export function agentRoutes(
       ...(stop ? { details: { stop } } : {}),
     });
 
-    // The Stop is recorded and the runs' controllers finish it: the Pause request succeeded.
+    // The pause is committed; the runs it names were not confirmed stopped. The Pause request succeeded.
     if (stopPending) {
       res.status(202).json({ ...redactAgentRowForResponse(agent), stop: { state: "pending", runIds: stop!.runIds, runs: stop!.runs,
-        reason: stopError instanceof HttpError ? stopError.message : "Stop is recorded; the controllers that run these runs end them." } });
+        reason: stopError instanceof HttpError ? stopError.message
+          : "The pause is recorded. These runs were not confirmed stopped when this answered; stop.runs gives each reason." } });
       return;
     }
     // Its message names only run ids and reasons; an unexpected error answers the fixed 500.
@@ -6638,7 +6639,7 @@ export function agentRoutes(
         agentIds: cancellation.agentIds,
         runsCancelled: cancellation.runsCancelled,
         wakeupsCancelled: cancellation.wakeupsCancelled,
-        // Runs whose Stop is recorded but not yet proven; their controllers end them.
+        // Runs not confirmed stopped when this answered.
         ...(cancellation.unsettled?.length ? { state: "stop_pending",
           runIds: cancellation.unsettled.map(run => run.runId), runs: cancellation.unsettled } : {}),
       },
