@@ -37,6 +37,8 @@ export type PagesBoxRecord = {
   nextN: number; isolated: string | null; unconfirmedRuns: string[];
   /** An accepted generation that failed a run-start check: reported once, then replaced, never selected again. */
   distrusted?: string | null;
+  /** Why the guard deselected the accepted generation before a first input; the next publication reports it as replaced. */
+  deselected?: string | null;
 };
 
 export type PagesBoxStore = {
@@ -172,6 +174,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   }
   let rec = record!;
   const E = rec.epoch;
+  if (rec.deselected) receipt.replaced = rec.deselected;
 
   const first = await guest.call("readback", [E]); // The deciding readback: base present and on our epoch? A wiped tree or a fresh box takes the first-run path.
   receipt.readback_ms = first.ms;
@@ -236,6 +239,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     rec.previous = rec.accepted?.gen ?? rec.previous;
     rec.accepted = gen;
     rec.pending = null;
+    rec.deselected = null;
     await input.store.save(rec);
     // Only after final acceptance: prune generations older than the current one, keeping the previous one.
     const cleaned = await guest.call("cleanup", [E, gen.gen, ...(rec.previous && GEN.test(rec.previous) ? [rec.previous] : [])]);
@@ -340,14 +344,26 @@ async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRec
 }
 
 /** Before a run's first input: a box that held another agent's or entitlement's pages is retired (wiped) first, so no turn
- * can read another scope's pages. Null when the box is this owner's (or now wiped for it); otherwise why not. */
+ * can read another scope's pages. On this owner's box, a selected generation the record already rejects (expired or
+ * distrusted) is deselected first, so the first input never points at it. Null when the box is ready; otherwise why not. */
 export async function guardHindsightPagesBox(input: { runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
   box: string; leaseId: string; agentId: string; scope: string }): Promise<string | null> {
   const loaded = await input.store.load().catch(() => null);
   if (!loaded) return "record_unreadable";
   const record = loaded.record, lease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
   if (record?.isolated) return `box_isolated:${record.isolated}`;
-  if (record && record.owner.agentId === input.agentId && record.owner.scope === input.scope && typeof record.lease8 === "string") return null;
+  if (record && record.owner.agentId === input.agentId && record.owner.scope === input.scope && typeof record.lease8 === "string") {
+    const accepted = record.accepted;
+    const rejected = !accepted ? null : record.distrusted === accepted.gen ? "distrusted" : Date.now() > accepted.validUntil ? "expired" : null;
+    if (!accepted || !rejected) return null; // the common case: no box call
+    const guest = new Guest(input.runner, input.program);
+    const rb = await guest.call("readback", [record.epoch]);
+    const kept = [...new Set([accepted.gen, record.pending?.gen, record.previous].filter((g): g is string => typeof g === "string" && GEN.test(g)))];
+    const cleared = rb.ok ? await guest.call("recover", [record.epoch, rb.readback?.selector_token ?? "-", "-", ...kept.slice(0, 3)]) : rb;
+    if (!cleared.ok) return `deselect:${cleared.error}`; // no line for this run
+    await input.store.save({ ...record, accepted: null, previous: accepted.gen, deselected: rejected });
+    return null;
+  }
   if (lease8.length !== 8) return "lease_id_unusable";
   const retired = await retireBox(new Guest(input.runner, input.program), input.store, record, loaded.maxEpoch,
     { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope }, input.box, lease8);
