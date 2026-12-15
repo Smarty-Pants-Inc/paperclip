@@ -10,6 +10,7 @@ import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { projectCommittedRun, recoveredExecutionFailureMetadata, settleNativeTerminalWake } from "./native-run-projection.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
@@ -385,6 +386,9 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
   if (failureCode === NATIVE_FINALIZATION_SUPERSEDED) {
     return "A newer run already decided this task, so this run's result was kept for reference and not applied.";
   }
+  if (failureCode === "native_run_secret_protection_failed") {
+    return "The run's output was withheld: secrets it was handed could not be read, so its result was not applied.";
+  }
   return failureScope === "workspace"
     ? `Native workspace finalization failed (${failureCode}).`
     : `Native run finalization failed (${failureCode}).`;
@@ -469,6 +473,7 @@ export async function endSupersededNativeFinalizationRuns(db: Db, runIds?: reado
     });
     if (!updatedRun) continue;
     ended.push(runId);
+    await wakeWorkspaceWaitersAfterRunEnded(db, runId);
     await emitAgentTaskRun(db, updatedRun);
     if (updatedRun.status === "failed") void reportRunFailure(db, updatedRun);
   }
@@ -715,7 +720,9 @@ async function recordRetryableFailure(input: {
     if (projectsTerminalStatus) await notifyInstructionCollection(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyCancelledWorkspacePreservation(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyUnsafeWorkspaceExportRunChange(tx, input.run);
-    const terminalRunStatus = input.failureScope === "workspace" ? "failed" : exhaustedRunStatus;
+    // A withheld result never reads as done: the run fails and the task stays blocked for a person.
+    const withheld = failureCode === "native_run_secret_protection_failed";
+    const terminalRunStatus = input.failureScope === "workspace" || withheld ? "failed" : exhaustedRunStatus;
     const [updatedRun] = await tx
       .update(heartbeatRuns)
       .set({
@@ -769,7 +776,7 @@ async function recordRetryableFailure(input: {
         input.coordinator.issueId,
         {
           status:
-            input.failureScope === "workspace"
+            input.failureScope === "workspace" || withheld
               ? "blocked"
               : "in_review",
         },
@@ -837,6 +844,9 @@ async function recordRetryableFailure(input: {
     };
   }));
   if (terminalRunToEmit) {
+    // The status written above is terminal. Do not rely on the run's earlier
+    // status: the wake re-reads the committed row and is harmless if repeated.
+    await wakeWorkspaceWaitersAfterRunEnded(input.db, (terminalRunToEmit as typeof heartbeatRuns.$inferSelect).id);
     await emitAgentTaskRun(input.db, terminalRunToEmit);
     void reportRunFailure(input.db, terminalRunToEmit);
   }
@@ -1342,6 +1352,8 @@ async function recoverCommittedNativeChatResponseInScope(
         const responseInput = {
           resultJson: { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
+          nativeFinalAnswer: true,
+          runComments: comments,
           // The same answered rule as live run completion.
           conversationTurnFinished: currentConversation && await conversationTurnPresentsAnswer({
             db: tx, ...input, finalizationPhase: coordinator.phase, finalizationReasonCode: decision.reasonCode,
@@ -1397,7 +1409,8 @@ async function recoverCommittedNativeChatResponseInScope(
                     presentationSource: resolved.decision.chosenSource },
                 }, replyActivity);
               }
-              continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds };
+              // The source event lets a reader find this reply's native completion exactly.
+              continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds, sourceEventId: reply.sourceEventId };
             }
             await tx.update(heartbeatRuns).set({
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
@@ -1413,8 +1426,10 @@ async function recoverCommittedNativeChatResponseInScope(
         }
         if (input.steeredRepliesOnly) return false;
         if (resolved.decision.commentAction === "reuse" && typeof resolved.decision.commentId === "string") {
-          if (existingComment?.body) {
-            await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, existingComment.body);
+          // The reused comment may be an earlier one of this run that holds the final answer, not the latest.
+          const reusedBody = comments.find(comment => comment.id === resolved.decision.commentId)?.body ?? existingComment?.body;
+          if (reusedBody) {
+            await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, reusedBody);
           }
           // The reply is already on the task (for example, the live path wrote
           // it but did not record its decision). Record it; never post again.
@@ -1522,7 +1537,7 @@ async function recoverCommittedNativeChatResponseInScope(
         })
         .where(eq(heartbeatRuns.id, run.id));
       // The finalizer's transaction holds the task; a wake projection met held is promoted after it.
-      promotionHeld = await projectCommittedRun({ db: tx, run, coordinator, deferPromotion: true })
+      promotionHeld = await projectCommittedRun({ db: tx, run, coordinator, deferPromotion: true, rootDb: db })
         ? { companyId: run.companyId, issueId: coordinator.issueId } : null;
       agentId = run.agentId;
       return true;
@@ -2369,6 +2384,10 @@ export async function finalizeNativeRun(input: {
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;
+      // A run that left running wakes its workspace-busy waiters after the
+      // commit, never under this transaction's run lock.
+      if (input.projectRunStatus && projection?.before.status === "running")
+        await wakeWorkspaceWaitersAfterRunEnded(input.db, run.id);
       if (
         input.projectRunStatus &&
         !alreadyEmittedByCommittedDecision &&

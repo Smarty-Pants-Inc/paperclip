@@ -51,6 +51,27 @@ export function startingQueuedCommentIds(
       ? [entry.comment.id] : []));
 }
 
+export function messagesAfterStop(queue: IssueQueuedCommentQueue | null, runs: readonly RunForIssue[]) {
+  const ids = new Set<string>();
+  if (queue?.state !== "deferred" || queue.executionWait || !queue.entries.length) return ids;
+  let previous: RunForIssue | undefined;
+  for (const run of runs) {
+    if (run.contextIssueId !== queue.issueId || (queue.targetRunId && queue.targetRunId !== run.runId)) continue;
+    if (!previous || Date.parse(run.createdAt) > Date.parse(previous.createdAt)) previous = run;
+  }
+  const stop = record(previous?.resultJson?.personStop);
+  if (!previous || typeof stop?.requestedAt !== "string") return ids;
+  const pressedAt = Date.parse(stop.requestedAt);
+  const finishedAt = previous.finishedAt ? Date.parse(previous.finishedAt) : Infinity;
+  const returned = new Set(Array.isArray(stop.returned) ? stop.returned : []);
+  for (const { comment, source } of queue.entries) {
+    if (source || comment.authorType !== "user" || comment.deletedAt || comment.chatDeliveryIntent || returned.has(comment.id)) continue;
+    const sentAt = new Date(comment.createdAt).getTime();
+    if (sentAt > pressedAt && sentAt <= finishedAt) ids.add(comment.id);
+  }
+  return ids;
+}
+
 function record(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -107,6 +128,8 @@ export function normalizeIssueQueuedCommentQueue(
           canEdit: entry?.canEdit === true,
           canDiscard: entry?.canDiscard === true,
           ...(entry?.steeringPending === true ? { steeringPending: true as const } : {}),
+          ...(entry?.automaticHold === "next_run" || entry?.automaticHold === "behind_held"
+            ? { automaticHold: entry.automaticHold as "next_run" | "behind_held" } : {}),
         },
       ];
     })
@@ -156,6 +179,7 @@ export interface PendingIssueQueuedComment {
 }
 
 export type DisplayIssueQueuedCommentQueue = IssueQueuedCommentQueue & {
+  afterStopCommentIds?: ReadonlySet<string>;
   /** Later wakes are visible, but never mutate or inherit the head's receipt. */
   pendingQueue?: IssueQueuedCommentQueue | null;
 };
@@ -166,11 +190,15 @@ export function mergePendingIssueQueuedComments(params: {
   authoritativeQueue: IssueQueuedCommentQueue | null | undefined;
   pendingComments: PendingIssueQueuedComment[];
   fallbackProtocol: IssueQueuedCommentProtocol;
+  /** The server's queue, which these later wakes follow, holds a message for its own run. */
+  behindHeld?: boolean;
 }): DisplayIssueQueuedCommentQueue | null {
   const authoritativeEntries = params.authoritativeQueue?.entries ?? [];
   const authoritativeIds = new Set(
     authoritativeEntries.map((entry) => entry.comment.id),
   );
+  // A message sent behind one the server holds for its own run waits behind it, as the server then marks it.
+  const behindHeld = params.behindHeld === true || authoritativeEntries.some((entry) => entry.automaticHold);
   const pendingEntries = params.pendingComments
     .filter(({ comment }) => !authoritativeIds.has(comment.id))
     .map(({ comment }, position) => ({
@@ -178,6 +206,7 @@ export function mergePendingIssueQueuedComments(params: {
       position: authoritativeEntries.length + position,
       canEdit: false,
       canDiscard: true,
+      ...(behindHeld ? { automaticHold: "behind_held" as const } : {}),
     }));
   const entries = [...authoritativeEntries, ...pendingEntries].map(
     (entry, position) => ({ ...entry, position }),
@@ -213,7 +242,7 @@ export function mergePendingIssueQueuedComments(params: {
     // In particular, /new owns a reset boundary, not the messages behind it.
     entries: authoritativeOwnsQueue ? authoritativeEntries : entries,
     pendingQueue: authoritativeOwnsQueue && pendingEntries.length ? mergePendingIssueQueuedComments({
-      ...params, authoritativeQueue: null,
+      ...params, authoritativeQueue: null, behindHeld,
       pendingComments: params.pendingComments.filter(({ comment }) => !authoritativeIds.has(comment.id)),
     }) : null,
     executionWait: params.authoritativeQueue?.executionWait ?? null,
@@ -227,4 +256,23 @@ export function mergePendingIssueQueuedComments(params: {
  */
 export function isQueuedInterruptHandoff(queue: Pick<IssueQueuedCommentQueue, "state" | "executionWait"> | null | undefined) {
   return queue?.state === "deferred" && queue.executionWait?.reason === "interrupt_handoff";
+}
+
+/**
+ * Whether the server's queue keeps this comment from the live reply for now: it lists the comment while that
+ * reply cannot take steering, or holds it for its own run (`automaticHold`). A plain Send that expected to join
+ * the reply is then shown as queued, not as "Sending into this reply".
+ */
+export function queuedCommentHeldFromLiveReply(queue: IssueQueuedCommentQueue | null | undefined, commentId: string): boolean {
+  const entry = queue?.entries.find(item => item.comment.id === commentId);
+  return Boolean(entry && (queue!.steeringDisposition !== "available" || entry.automaticHold));
+}
+
+/**
+ * Whether the server's queue lists this comment for the live reply: steering is available and nothing holds it.
+ * Until then a plain Send is not called "Sending into this reply", since the reply may not take it.
+ */
+export function queuedCommentSteerConfirmed(queue: IssueQueuedCommentQueue | null | undefined, commentId: string): boolean {
+  const entry = queue?.entries.find(item => item.comment.id === commentId);
+  return Boolean(entry && queue!.steeringDisposition === "available" && !entry.automaticHold);
 }
