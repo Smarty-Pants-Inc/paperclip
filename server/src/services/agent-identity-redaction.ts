@@ -331,6 +331,11 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
           if (end - holdFrom > SHAPE_LINE_HOLD_MAX_CHARS) overflowFrom = { index: holdFrom + sensitive.name, runsTo: sensitive.runsTo };
         }
         if (run && end - run.index <= SHAPE_HOLD_MAX_CHARS && holdsTrailingRun(run[0])) holdFrom = Math.min(holdFrom, run.index);
+        // A hold never starts inside a known value (a name such as "AccountKey=" inside a registered connection
+        // string, a protected text's last word): it starts at the value, so the value is held whole and masked whole.
+        const outside = (index: number) => masked.find(([from, to]) => from < index && index < to)?.[0] ?? index;
+        holdFrom = outside(holdFrom);
+        if (overflowFrom) overflowFrom = { ...overflowFrom, index: outside(overflowFrom.index) };
         end = overflowFrom ? overflowFrom.index : holdFrom;
       }
       if (end < text.length && !overflowFrom) pending.set(stream, text.slice(end));

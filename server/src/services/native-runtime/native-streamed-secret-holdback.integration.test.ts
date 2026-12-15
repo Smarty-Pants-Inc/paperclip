@@ -5,6 +5,7 @@ import { agents, companies, completionContracts, createDb, heartbeatRunEvents, h
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { registerRunProtectedText } from "../run-protected-text.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { formatNativeRunLogEvent } from "./native-run-log-export.js";
 import { redactCanonicalNativeRunLogChunk } from "../heartbeat/run-log.js";
@@ -35,7 +36,8 @@ suite("streamed output split across deltas", () => {
 
   /** Streams `chunks` as one item's deltas through the real port, then completes the item; reads back what is stored,
    * what the events route serves and what the run log writes. */
-  async function stream(chunks: string[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" = "item") {
+  async function stream(chunks: string[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" = "item",
+    protectedTexts: string[] = []) {
     const runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
       nativeSessionId: sessionId, runnerInstanceId: runnerId, completionContractId: contractId, completionContractSha256: "stream",
@@ -43,6 +45,8 @@ suite("streamed output split across deltas", () => {
     const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId, completionContractId: contractId,
       completionContractSha256: "stream", sourceInstanceId: runnerId, controlPlaneSourceInstanceId: `stream-${runId}` }, { secrets });
     await port.openRun({ identity: { companyId, issueId, runId, agentId, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
+    // Text the run was given that its output must not repeat: reaches the port's live redactor.
+    registerRunProtectedText(runId, protectedTexts);
     const event = (seq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>): PrpEvent => ({
       schema: "paperclip.prp.event.v1", sourceEventId: `${runId}:${seq}`, sourceSeq: seq, sourceInstanceId: runnerId, sourceKind: "runner",
       runId, normalizedSessionId: sessionId, turnId: "turn-1", itemId: "item-1", eventType, schemaVersion: 1, priority: 1,
@@ -189,6 +193,25 @@ suite("streamed output split across deltas", () => {
     const read = await stream([text.slice(0, -6), text.slice(-6)], [], end);
     for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain("abcSYNTH");
     expect(read.stored.endsWith("***REDACTED***")).toBe(true);
+  }, 60_000);
+
+  // A hold never starts inside a known value: a sensitive name inside a registered connection string, or a held last
+  // word of a protected text, would leave the rest of the value held raw and no longer matched whole.
+  it("masks a registered connection string whose inner name would start a hold", async () => {
+    const registered = "DefaultEndpointsProtocol=https;AccountName=synthacct;AccountKey=SYNTHa1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuVwXyZ==;EndpointSuffix=core.windows.net";
+    const read = await stream([`Using ${registered} for`, " the blob store\n"], [registered]);
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain("SYNTHa1B2c3D4e5F6g7H8i9J0k");
+      expect(copy).not.toContain("EndpointSuffix");
+    }
+    expect(read.stored).toBe("Using ***REDACTED*** for the blob store\n");
+  }, 60_000);
+
+  it("masks a protected text whose last word would be held", async () => {
+    const finding = "Reviewer finding: rotate the vault_key";
+    const read = await stream([`Noted. ${finding}`, " before release\n"], [], "item", [finding]);
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain("vault_key");
+    expect(read.stored).toBe("Noted. ***REDACTED*** before release\n");
   }, 60_000);
 
   // A stop or pause mid-stream ends the turn: the held end is released, masked, so the part-written answer stays whole.
