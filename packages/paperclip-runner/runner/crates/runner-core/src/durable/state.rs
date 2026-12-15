@@ -2759,9 +2759,10 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
         let full_name = &input[name_start..start + key.len()];
         let is_cli_key = full_name.starts_with('-')
             && (name_start == 0 || bytes[name_start - 1].is_ascii_whitespace());
-        let is_compound_field = key_is_compound
-            && (full_name.contains('_')
-                || full_name.chars().any(|value| value.is_ascii_uppercase()));
+        // Only a snake_case name (DB_PASSWORD) is a compound field. A CamelCase or product
+        // name in prose ("1Password write actions", "GitHubToken scopes") is not: its
+        // value still masks when it is opaque, quoted, assigned, or follows a flag.
+        let is_compound_field = key_is_compound && full_name.contains('_');
         // Opaque values in diagnostic key/value pairs remain masked. Plain
         // words such as "secret manager" do not establish an assignment.
         let (candidate_start, candidate_quote) = quoted_value_start(separator);
@@ -4348,6 +4349,38 @@ mod tests {
             completed.result["nested"]["diagnostic"],
             json!("token=[REDACTED]")
         );
+    }
+
+    #[test]
+    fn sensitive_text_masks_values_but_not_camel_case_names_in_prose() {
+        for (text, value) in [
+            ("password: hunter2xyz", "hunter2xyz"),
+            ("token: abcdef", "abcdef"),
+            ("token abcdef123456", "abcdef123456"),
+            ("Password hunter2xyz", "hunter2xyz"),
+            ("secret value9876543", "value9876543"),
+            ("--password hunter2", "hunter2"),
+            ("MyToken=abc", "abc"),
+            ("MyToken abcdef123456", "abcdef123456"),
+            ("1Password hunter2xyz", "hunter2xyz"),
+            ("DB_PASSWORD hunter2xyz", "hunter2xyz"),
+        ] {
+            let redacted = redact_sensitive_text_values(text);
+            assert!(!redacted.contains(value), "{text:?} kept its value: {redacted:?}");
+        }
+        for text in [
+            "1Password write actions",
+            "the 1Password read tools",
+            "use 1Password items",
+            "MyToken budget",
+            "GitHubToken scopes",
+            "SessionCookie banner",
+            "JiraTicket number",
+        ] {
+            assert_eq!(redact_sensitive_text_values(text), text);
+        }
+        // A colon is an explicit assignment: the word after it masks, as "token: abcdef" does.
+        assert!(!redact_sensitive_text_values("1Password: the item").contains("the item"));
     }
 
     #[test]
