@@ -101,6 +101,7 @@ import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import type { createHeartbeatRunControl } from "./run-control.js";
 import type { createHeartbeatQueue } from "./queue.js";
 import { secretOutputForms, type createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { holdRunProtectedText, registerStoredRunProtectedText } from "../run-protected-text.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import type { createAdapterExecutionControl } from "../adapter-execution-control.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
@@ -623,6 +624,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       throw new Error(WITHHELD_RUN_OUTPUT);
     }
   };
+  // This process executes the run until the finally below: only then does it keep the run's protected text.
+  const closeRunProtectedText = holdRunProtectedText(run.id);
   try {
     if (nativeRuntimeResolution.kind === "native") {
       if (!nativeExecution || !nativeRunnerInstanceId)
@@ -724,6 +727,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       await outputSecretStore.registerAll(run.companyId, run.id,
         identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
       identityRedactor.addSecretValues(await outputSecretStore.valuesForRun(run.companyId, run.id));
+      // Values a tool returned to this run before this dispatch (another process, or an earlier attempt), in the forms
+      // a live registration gives, for every redactor of the dispatch before anything is written or restored.
+      await registerStoredRunProtectedText(db, run.companyId, run.id);
       const stopCleanup = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
         && await readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner);
       const guardedDispatch =
@@ -1428,6 +1434,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     }
     throw adapterErr;
   } finally {
+    closeRunProtectedText();
     // Never throws, so a failed cleanup below cannot keep the workers waiting.
     await releaseLiveNativeFinalization?.();
     try {

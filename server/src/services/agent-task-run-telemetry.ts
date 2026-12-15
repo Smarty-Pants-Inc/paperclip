@@ -252,7 +252,7 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
   ) {
     return;
   }
-  // Every path that ends a run reports it here: the run writes no more output, so this process drops its protected text.
+  // Every path that ends a run reports it here: this process drops the run's protected text and keeps none registered later.
   if (["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) releaseRunProtectedText(run.id);
   void reportFinalizedRunDiagnostics(db, run);
   try {

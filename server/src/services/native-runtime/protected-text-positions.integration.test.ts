@@ -6,8 +6,9 @@ import { agents, companies, completionContracts, createDb, heartbeatRunEvents, h
 import type { PrpEvent } from "@paperclipai/paperclip-runner";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
-import { attachRunOutputRedactor, registerRunProtectedText } from "../run-protected-text.js";
-import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { attachRunOutputRedactor, holdRunProtectedText, registerRunProtectedText, registerStoredRunProtectedText } from "../run-protected-text.js";
+import { createAgentIdentityRedactor, secretOutputForms } from "../agent-identity-redaction.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 
@@ -76,7 +77,8 @@ describe("protected text at trusted positions", () => {
     expect(payloads[1]).not.toContain('"name":"returned_word_alias"');
   });
 
-  // The process keeps a run's protected text only while it can write that run's output, and only until the run ends.
+  // The process keeps a run's protected text for later redactors only while it executes the run, and never after the
+  // run ended. Redactors that are alive always take a registration.
   const receives = (runId: string) => {
     const got: string[] = [];
     attachRunOutputRedactor(runId, { addProtectedValues: texts => { got.push(...texts); } });
@@ -84,37 +86,63 @@ describe("protected text at trusted positions", () => {
   };
   const text = "private-ledger-value-7Kq2";
 
-  it("keeps nothing for a run with no redactor alive in this process", async () => {
+  it("keeps text for later redactors only while the run executes in this process", async () => {
     const f = await openPort();
-    // Another run of the task, whose output no redactor in this process writes.
-    const runId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId });
-    registerRunProtectedText(runId, [text]);
-    expect(receives(runId)).toEqual([]);
-    // A run whose redactor is alive here keeps it for a later redactor of the same run.
+    // The port's redactor is alive and takes the text, but no execution of the run is open here: nothing is kept.
+    registerRunProtectedText(f.identity.runId, [text]);
+    expect(receives(f.identity.runId)).toEqual([]);
+    const close = holdRunProtectedText(f.identity.runId);
     registerRunProtectedText(f.identity.runId, [text]);
     expect(receives(f.identity.runId)).toContain(text);
+    // A run that executes for days keeps its text: there is no time limit.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 25 * 60 * 60_000);
+      expect(receives(f.identity.runId)).toContain(text);
+    } finally { vi.useRealTimers(); }
+    close();
+    expect(receives(f.identity.runId)).toEqual([]);
   });
 
-  it("releases the text when the run ends; its live redactor still masks it", async () => {
+  it("drops the text when the run ends, and keeps none registered late; live redactors still mask both", async () => {
     const f = await openPort();
+    const close = holdRunProtectedText(f.identity.runId);
+    // A warm session keeps a redactor of the run alive after the run ends.
     const live = attachRunOutputRedactor(f.identity.runId, createAgentIdentityRedactor());
     registerRunProtectedText(f.identity.runId, [text]);
     const [ended] = await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, f.identity.runId)).returning();
     await emitAgentTaskRun(db, ended!);
     expect(receives(f.identity.runId)).toEqual([]);
-    expect(live.redact(`saw ${text}`)).not.toContain(text);
+    // A tool value approved for the run after it ended.
+    const late = "late-approved-value-9Rt4";
+    registerRunProtectedText(f.identity.runId, [late]);
+    expect(receives(f.identity.runId)).toEqual([]);
+    expect(live.redact(`saw ${text} and ${late}`)).toBe("saw ***REDACTED*** and ***REDACTED***");
+    close();
   });
 
-  it("drops text of a run whose end this process never sees after the time limit", async () => {
+  it("gives a new redactor the run's stored tool values in the forms a live registration gives", async () => {
     const f = await openPort();
-    registerRunProtectedText(f.identity.runId, [text]);
-    expect(receives(f.identity.runId)).toContain(text);
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(Date.now() + 25 * 60 * 60_000);
-      expect(receives(f.identity.runId)).toEqual([]);
-    } finally { vi.useRealTimers(); }
+    // A multi-line value a tool returned to the run in another process: only the run's store has it.
+    const value = "item notes\nrecovery-line-4fQz8Lw2\nsecond-line-Zp9mK3vT";
+    await createRunSecretRedactionRegistry(db).registerToolValues(companyId, f.identity.runId, [value]);
+    const close = holdRunProtectedText(f.identity.runId);
+    await registerStoredRunProtectedText(db, companyId, f.identity.runId);
+    const reloaded = receives(f.identity.runId);
+    close();
+    const other = randomUUID();
+    const closeLive = holdRunProtectedText(other);
+    registerRunProtectedText(other, secretOutputForms([value]));
+    expect(new Set(reloaded)).toEqual(new Set(receives(other)));
+    closeLive();
+    // A warm checkpoint written by a redactor attached after the reload: one line, raw and escaped twice, is masked.
+    const closeAgain = holdRunProtectedText(f.identity.runId);
+    await registerStoredRunProtectedText(db, companyId, f.identity.runId);
+    const checkpoint = attachRunOutputRedactor(f.identity.runId, createAgentIdentityRedactor());
+    closeAgain();
+    const summary = JSON.stringify(JSON.stringify({ summary: "found recovery-line-4fQz8Lw2 in the item" }));
+    const written = JSON.stringify(checkpoint.redact({ summary: "found recovery-line-4fQz8Lw2", nested: summary }));
+    expect(written).not.toContain("recovery-line-4fQz8Lw2");
   });
 });
