@@ -10,14 +10,15 @@ import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/exter
 import { createAgentLifecycle, configureAgentLifecycle } from "../../../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
 import { agentExecutionStopBlocker } from "../../../services/agent-execution-stop.js";
-import { currentProcessSpaceHash } from "../../../services/controller-process-identity.js";
+import { currentProcessSpaceHash, observedProcessStartedAt } from "../../../services/controller-process-identity.js";
 
 // A claim by a controller boot that is now gone, cancelled before its executor
 // unwound it, so it is still "preparing" with its Stop "requested". The Stop is
 // requested, then recorded as a cancellation, then marked as a startup
 // cancellation, then the run finishes; the claim's 60 s lease lapsed long ago.
-// Its controller is gone: its instance lease lapsed (a killed server), or its
-// recorded process here has exited.
+// Its controller is gone: its instance lease lapsed and its recorded process is
+// in another PID space, which the prover cannot judge (a killed container), or
+// its recorded process here has exited.
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_AGENT_LIFECYCLE_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a legacy run left at startup by a gone executor", () => {
@@ -30,7 +31,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   afterAll(async () => { if (external) await closeRegisteredClients(external); else await database?.cleanup(); });
 
   const userId = randomUUID();
-  type Owner = "instance lapsed" | "process exited" | "instance live" | "unknown";
+  type Owner = "instance lapsed" | "process exited" | "instance live" | "instance lapsed, process alive" | "unknown";
   async function fixture(stop: "person" | "agent pause" = "person", owner: Owner = "instance lapsed", adapterType = "paperclip_runner") {
     const id = randomUUID();
     const [company] = await db.insert(companies).values({ name: "Abandoned startup", issuePrefix: `A${id.slice(0, 7)}` }).returning();
@@ -41,11 +42,17 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const started = new Date(Date.now() - 31 * 60_000);
     const at = (ms: number) => new Date(started.getTime() + ms).toISOString();
     const bootId = randomUUID();
-    if (owner === "instance lapsed" || owner === "instance live") await db.insert(controllerInstances).values({ bootId,
+    if (owner !== "process exited" && owner !== "unknown") await db.insert(controllerInstances).values({ bootId,
       processSpace: "another-host", pid: 4242, leaseExpiresAt: new Date(Date.now() + (owner === "instance live" ? 90_000 : -20 * 60_000)) });
-    // A PID of this process space that has exited: the shared prover proves its owner gone.
-    const controllerProcess = owner === "process exited" ? { bootId, pid: spawnSync(process.execPath, ["-e", ""]).pid,
-      hostHash: currentProcessSpaceHash(), processStartedAt: started.toISOString() } : null;
+    const controllerProcess = owner === "process exited"
+      // A PID of this process space that has exited: the shared prover proves its owner gone.
+      ? { bootId, pid: spawnSync(process.execPath, ["-e", ""]).pid, hostHash: currentProcessSpaceHash(), processStartedAt: started.toISOString() }
+      : owner === "instance lapsed, process alive"
+        // This live process, under another boot: the shared prover finds the owner alive.
+        ? { bootId, pid: process.pid, hostHash: currentProcessSpaceHash(),
+          processStartedAt: new Date((await observedProcessStartedAt(process.pid))!).toISOString() }
+        // Another PID space: the prover cannot judge it.
+        : owner === "unknown" ? null : { bootId, pid: 4242, hostHash: "another-host", processStartedAt: started.toISOString() };
     const cancellation = stop === "person"
       ? { reason: "Cancelled by a user", source: "operator", expected: true, initiator: { type: "user", id: userId }, recordedAt: at(200) }
       : { reason: "Cancelled due to agent pause", source: "control_plane", expected: true, initiator: { type: "system" }, recordedAt: at(200) };
@@ -123,6 +130,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     // A live controller can still be preparing (say, a long checkout) after the claim's lease lapsed.
     ["an owner controller still live", () => ({ owner: "instance live" })],
     ["an owner nothing can prove gone", () => ({ owner: "unknown" })],
+    // A stalled controller can outlive every deadline and still publish its checkout:
+    // a live recorded process wins over a lapsed instance lease, however old the run.
+    ["an owner whose instance lease lapsed but whose process is alive", () => ({ owner: "instance lapsed, process alive" })],
     // An idle controller's instance lease lapses by design while its clone or checkout
     // (10 min each, no abort) can still publish: a lapsed lease alone needs a 30-min-old run.
     ["an owner's instance lease lapsed while it may still be preparing", () => ({

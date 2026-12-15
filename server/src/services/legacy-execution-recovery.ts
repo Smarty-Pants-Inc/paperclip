@@ -20,7 +20,7 @@ import { isUnclassifiedExitFailure } from "./heartbeat/run-failure-cause.js";
 import { normalizeMaxTurnStopReason } from "./heartbeat-stop-metadata.js";
 import { preservePersonStopResultSql } from "./person-stop-result.js";
 import { claimedAdapterType, CONVERSATION_ADAPTER_TYPES, CONVERSATION_CONTINUATION_POLICY, hasConversationContinuationPolicy } from "./conversation-continuation.js";
-import { legacyControllerBootId, legacyControllerProvenGone } from "./legacy-controller-lease.js";
+import { legacyControllerBootId, proveLegacyController } from "./legacy-controller-lease.js";
 import { isClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
@@ -602,7 +602,11 @@ const LONGEST_UNINTERRUPTIBLE_PREPARATION = sql`interval '30 minutes'`;
  * claim's lease has expired and its owner cannot still be preparing: it is this
  * boot (the caller checked nothing runs it here), the shared prover proved it
  * gone, or its controller instance is stopped or fenced, or is past its lease
- * with the run started over 30 minutes ago. An idle controller's lease lapses by
+ * with the run started over 30 minutes ago. A foreign owner the prover finds
+ * alive is never settled, whatever its instance row says (the caller returns
+ * before this condition): a controller whose event loop stalled past every
+ * deadline is alive and can still publish its checkout. The instance row
+ * decides only when the prover cannot judge the owner. An idle controller's lease lapses by
  * design while it is still alive, and its clone and checkout (10 minutes each,
  * not abortable) can still publish the workspace; 30 minutes outlasts them. A
  * live or unknown foreign owner fails closed. Conversation-adapter runs are left at
@@ -655,7 +659,10 @@ export async function settleUnstartedCancelledLegacyRun(
   const [candidate] = await db.select().from(heartbeatRuns).where(and(scope, unstartedCancelledLegacyCondition(owner, true)));
   const none = { stamped: false, settled: null };
   if (!candidate) return none;
-  const ownerProvenGone = owner === "lease_expired" && await legacyControllerProvenGone(candidate);
+  const proof = owner === "lease_expired" ? await proveLegacyController(candidate) : null;
+  // A live foreign owner keeps its run, whatever its instance lease and the run's age say.
+  if (proof?.verdict === "alive" && candidate.controllerBootId !== legacyControllerBootId) return none;
+  const ownerProvenGone = proof?.verdict === "gone";
   const issueId = candidate.issueId ?? candidate.contextSnapshot?.issueId;
   // Every guard is checked again under the run lock, in the transaction that
   // confirms the Stop and writes the stage (task before run, as that settle locks).
