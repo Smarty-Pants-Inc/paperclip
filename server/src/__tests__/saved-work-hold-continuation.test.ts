@@ -12,6 +12,7 @@ import { createSystemRecovery } from "../services/system-recovery-state.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 
 // A native run stops (fails, or is cancelled because its work was superseded) while its files are being kept by a
 // system-owned hold. System recovery then saves the files: its state is `complete`. Nothing but the disposition and
@@ -224,6 +225,30 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     const s = await snapshot(f.issueId);
     const openHold = s.holds.some(h => ["active", "escalated"].includes(h.status));
     expect(s.status !== "blocked" || openHold || Boolean(s.blocker?.canRetry || s.blocker?.canContinue)).toBe(true);
+  }, 60_000);
+
+  it("releasing a superseded review the system stopped, with no replacement left, keeps its work held", async () => {
+    const issueId = randomUUID(), runId = randomUUID();
+    const startedAt = new Date(Date.now() - 5 * 60_000), finishedAt = new Date(Date.now() - 60_000);
+    await db.insert(issues).values({ id: issueId, companyId, title: "Review the pull request", status: "in_progress",
+      assigneeAgentId: agentId, statusVersion: 4 });
+    // The system stopped the review as superseded, but its replacement is gone (consumed or cancelled since).
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "assignment", issueId,
+      nativeIssueId: issueId, runtimeMode: "native", status: "cancelled", errorCode: "github_review_superseded",
+      error: "A replacement GitHub review is queued for the current head", startedAt, finishedAt, createdAt: startedAt,
+      responsibleUserId: userId, nativePhase: "terminal_failure", contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    // The production release of the run's issue execution (its lock and incident decision); the drain after it is not
+    // reached when the release records the incident.
+    let drained = false;
+    await createPostgresWakeQueueAdapter(db, { resolveResponsibleUserId: async () => userId, getRoutineEnv: async () => ({}),
+      resolveSessionBeforeForWakeup: async () => null } as never)
+      .withIssueExecutionLock({ companyId, runId, now: new Date() }, async () => { drained = true; return { outcome: { kind: "released" }, postCommitEffects: [] }; });
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const holds = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.status, "active")));
+    expect({ status: task!.status, held: holds.length > 0, drained },
+      "the stopped review's work is held for recovery, never silently dropped").toEqual({ status: "blocked", held: true, drained: false });
   }, 60_000);
 
   it("completed saves the pass leaves with their owner do not starve another task's hold", async () => {
