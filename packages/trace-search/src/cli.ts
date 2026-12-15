@@ -3,7 +3,8 @@
  * paperclip-trace-search: provision | ingest | search | measure.
  *
  *   provision --company <uuid>... [--create-bucket] [--execute]   (dry run unless --execute)
- *   ingest [--execute] [--threads N] [--batch-bytes N] < passages.ndjson
+ *   ingest [--execute] [--threads N] [--batch-bytes N] [--registered-forms FILE --registered-key-pipe FIFO] < passages.ndjson
+ *     --execute needs the run-registered secret values' export and its one-time key on a named pipe (exit 6 without them);
  *     exit 3: disk guard (nothing read or written); exit 4: a passage was refused (over 512 tokens);
  *     exit 5: a passage had a credential pattern in a stored field, a stored field outside its shape,
  *     or a line was not a valid passage (never written). Logs name a refusal only by a hash.
@@ -16,7 +17,7 @@
  * the instance role). Nothing secret is printed. Reports go to stdout as JSON.
  */
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream, readFileSync, statSync } from "node:fs";
 import { mkdtemp, rm, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +29,7 @@ import { createLocalEmbedder } from "./embedder.js";
 import { ingestPassagesAllOrNothing, type IngestReport } from "./ingest.js";
 import { isPassageKey, isUuid, metadataLogicalBytes, parsePassageLine, passageKey, storedRecord } from "./passage.js";
 import { provisionTraceSearch } from "./provision.js";
+import { parseRegisteredForms, type RegisteredForms } from "./registered-values.js";
 import { credentialMatches } from "./credential-check.js";
 import { queryHash, searchTraces, type SearchMode } from "./search.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, NON_FILTERABLE_KEYS, TEXT_FIELD, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
@@ -88,6 +90,35 @@ async function main() {
       }
     }
     const execute = f.has("execute");
+    // The secret values the product registered for each run (registered-values.ts): an --execute needs the operator's
+    // export (--registered-forms FILE) and its one-time key on a named pipe (--registered-key-pipe FIFO, a pipe that
+    // survives the pnpm and tsx wrappers, which pass on no extra descriptor), never on disk or argv; without them
+    // nothing is read or written (exit 6). A dry run may check with them too.
+    let registered: RegisteredForms | undefined;
+    const formsFile = f.one("registered-forms");
+    const keyPipe = f.one("registered-key-pipe");
+    if (execute && (!formsFile || !keyPipe)) {
+      process.stderr.write("trace_search_registered_forms_required: --execute needs --registered-forms FILE and --registered-key-pipe FIFO\n");
+      process.exitCode = 6;
+      return;
+    }
+    if (formsFile || keyPipe) {
+      if (!formsFile || !keyPipe) {
+        process.stderr.write("trace_search_registered_forms_invalid: give both --registered-forms FILE and --registered-key-pipe FIFO\n");
+        process.exitCode = 6;
+        return;
+      }
+      try {
+        // The key only from a pipe: a regular file would put it on disk.
+        if (!statSync(keyPipe).isFIFO()) throw new Error("trace_search_registered_key_not_a_pipe");
+        registered = parseRegisteredForms(readFileSync(formsFile, "utf8"), readFileSync(keyPipe, "utf8").split("\n")[0] ?? "");
+      } catch (error) {
+        // The reason by name only: never the file's or the key's content.
+        process.stderr.write(`${(error instanceof Error ? error.message : "trace_search_registered_forms_invalid").split(":")[0]}\n`);
+        process.exitCode = 6;
+        return;
+      }
+    }
     // All or nothing: stdin is copied to a private file, every line is checked first, and only an input with no
     // refused line is embedded and written. A refusal therefore stops the whole input before any PutVectors.
     const spoolDir = await mkdtemp(join(spoolRoot, "trace-search-ingest-"));
@@ -98,7 +129,7 @@ async function main() {
       inputSha256 = await spoolStdin(spool);
       const open = () => createInterface({ input: createReadStream(spool), crlfDelay: Infinity });
       report = await ingestPassagesAllOrNothing(open, {
-      embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket(), dryRun: !execute,
+      embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket(), dryRun: !execute, registered,
       batchBytes: f.one("batch-bytes") ? Number(f.one("batch-bytes")) : undefined,
       client: execute ? new S3VectorsClient({ region: region() }) : undefined,
       onPut: put => process.stderr.write(`put ${put.indexName} vectors=${put.vectors.length} bytes=${put.logicalBytes} sent=${put.sent} putMs=${put.putMs}\n`),
@@ -114,7 +145,7 @@ async function main() {
     // Loud: a passage the reader did not fit is an error for the job runner, never a silent truncation.
     if (report.overTokenLimit > 0) process.exitCode = 4;
     // A passage with a credential in, or a malformed, stored field is never written, and fails the batch.
-    if (report.refusedSecret > 0 || report.refusedMetadata > 0 || report.refusedInvalid > 0) process.exitCode = 5;
+    if (report.refusedSecret > 0 || report.refusedMetadata > 0 || report.refusedInvalid > 0 || report.refusedRegistered > 0) process.exitCode = 5;
     return;
   }
   if (command === "search") {
