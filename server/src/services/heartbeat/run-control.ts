@@ -14,7 +14,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
-import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
+import { PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, reconcileTaskChatRetryReceipts, requestPersonCommentRetry } from "../task-retry.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
@@ -847,6 +847,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         });
         if (!admitted) {
           await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, wait);
+          // R53: a person's message saved while recovery ran asks for the Retry that
+          // clears a Git-state save rest once it reaches that wait, as a new message does.
+          if (PERSON_COMMENT_RETRY_WAITS.has(wait.reason) && commentId && requestedByActorId
+              && wake.requestedByActorType === "user") {
+            const scope = { companyId: run.companyId, issueId, userId: requestedByActorId, commentId, holdRunId: run.id };
+            await requestPersonCommentRetry({ db, ...scope, resume: resumeTaskRetry })
+              .then(outcome => logger.info({ ...scope, ...outcome }, "saved message on an export-repair hold"),
+                error => logger.warn({ ...scope, err: error }, "saved message could not request the Retry"));
+          }
           continue;
         }
       }

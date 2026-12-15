@@ -457,9 +457,19 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const records = await tx.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       inArray(sql`${issueRecoveryActions.evidence}->>'runId'`, retrySources ?? [latest.id]))).for("update");
+    // One physical recovery owner per source run: the newest hold, the one
+    // preserved-result finalization reads. Sibling holds of the same run never
+    // get a second generation, so one Retry does one physical save (R53).
+    const recoveryOwner = new Map<string, string>();
+    for (const action of [...records].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id))) {
+      const runId = String(action.evidence.runId);
+      if (!recoveryOwner.has(runId) && (hasRequiredWorkspaceRecovery(action.evidence) || readSystemRecovery(action.evidence)))
+        recoveryOwner.set(runId, action.id);
+    }
     for (let index = 0; !busy && index < records.length; index++) {
       const action = records[index];
       if (!hasRequiredWorkspaceRecovery(action.evidence) || readSystemRecovery(action.evidence)) continue;
+      if (recoveryOwner.get(String(action.evidence.runId)) !== action.id) continue;
       await adoptSystemRecovery(db, { companyId: issue.companyId, issueId: issue.id,
         runId: String(action.evidence.runId), actionId: action.id });
       [records[index]] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
@@ -573,9 +583,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
       for (const action of records) {
         const previous = readSystemRecovery(action.evidence);
         if (!previous || previous.sourceRunId !== action.evidence.runId) continue;
-        if (previous.state === "exhausted" && renewedSources.has(previous.sourceRunId)
-          && !(previous.failure?.retryClass === "use_alternative_strategy" && !previous.freshAttemptRunId)
-          && !savedFilesUnrecoverable(previous)) continue;
+        const bindsOnly = previous.state === "complete" || previous.state === "running" || savedFilesUnrecoverable(previous)
+          || (previous.state === "exhausted" && previous.failure?.retryClass === "use_alternative_strategy" && !previous.freshAttemptRunId);
+        if (!bindsOnly && (recoveryOwner.get(String(action.evidence.runId)) !== action.id || renewedSources.has(previous.sourceRunId))) continue;
         // A completed preservation still owns its snapshot evidence. Bind the
         // new intent so sibling holds can select that same continuation, without
         // repeating recovery or renewing its attempt budget.
