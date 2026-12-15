@@ -65,6 +65,8 @@ import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
+import { $restoreCaret, lexicalHandlePlugin, readCaret } from "../lib/keep-caret";
+import type { LexicalEditor } from "lexical";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useEditorAutocomplete, useTaskMentionPicker, type SlashCommandOption } from "../context/EditorAutocompleteContext";
@@ -806,6 +808,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   const onSubmitRef = useRef(onSubmit);
   onSubmitRef.current = onSubmit;
   const ref = useRef<MDXEditorMethods>(null);
+  const lexicalRef = useRef<LexicalEditor | null>(null);
   const fallbackTextareaRef = useRef<HTMLTextAreaElement>(null);
   const valueRef = useRef(editorValue);
   valueRef.current = editorValue;
@@ -1060,6 +1063,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       mentionDeletionPlugin(),
       listEditingPlugin({ submitKeyRef }),
       pasteNormalizationPlugin(),
+      lexicalHandlePlugin({ handle: lexicalRef }),
       thematicBreakPlugin(),
       codeBlockPlugin({
         defaultCodeBlockLanguage: "txt",
@@ -1079,7 +1083,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       if (ref.current) {
         // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
         echoIgnoreMarkdownRef.current = editorValue;
+        // Replacing the content moves the caret to the start; while the person
+        // is typing, keep it with their text (a Stop can return text mid-word).
+        const lexical = lexicalRef.current, caret = lexical ? readCaret(lexical) : null;
         ref.current.setMarkdown(editorValue);
+        if (lexical && caret) lexical.update(() => $restoreCaret(caret));
         latestValueRef.current = editorValue;
       }
     }
