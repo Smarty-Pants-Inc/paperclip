@@ -334,13 +334,18 @@ function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
   return wait.savedAtPauseStop === true || wait.trigger === "pause_lifted";
 }
 
+/** Whether a chat run that a message woke holds every later message until its first reply. Off: that hold made
+ * every follow-up sent during the first reply wait for a second run, which breaks steering a follow-up into the
+ * answer being written. A chat keeps the line at the run's creation. */
+const HOLD_UNTIL_FIRST_REPLY = false;
+
 /** In a chat, the time before which a later message is held from this run rather than steered in: the run's
- * creation, or, for a run a message woke, its first reply (until then, every message). */
+ * creation, or, with HOLD_UNTIL_FIRST_REPLY, for a run a message woke, its first reply (until then, every message). */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const context = parseObject(activeRun.contextSnapshot);
   const woken = Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds.length > 0 : Boolean(context.wakeCommentId);
-  if (!woken) return activeRun.createdAt.getTime();
+  if (!HOLD_UNTIL_FIRST_REPLY || !woken) return activeRun.createdAt.getTime();
   const [reply] = await executor.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(
     eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
     eq(issueComments.authorAgentId, activeRun.agentId), isNull(issueComments.deletedAt),
