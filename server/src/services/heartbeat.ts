@@ -844,6 +844,11 @@ export interface HeartbeatServiceOptions {
   runStartHandover?: Pick<RunStartHandover, "isYielding" | "refreshIfStale">;
   /** Test seam before the atomic native runtime handoff. */
   beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
+  /**
+   * Test seam at the executor's entry: after the queue committed its claim and
+   * before the executor first reads the run. Unset in production.
+   */
+  beforeRunAttempt?: (runId: string) => Promise<void>;
   /** Test seam immediately before the durable chat-control admission check. */
   beforeChatControlRecoveryCheck?: (input: {
     runId: string;
@@ -2076,6 +2081,7 @@ export function heartbeatService(
       onNativeExecutionLeaseAcquired?: () => Promise<void>; claim?: typeof heartbeatRuns.$inferSelect },
     runCompletion: ReturnType<typeof createHeartbeatRunCompletion>,
   ) {
+    await options.beforeRunAttempt?.(runId);
     const attemptStartedAtMs = Date.now();
     let attestedQuestionResponseAtMs: number | null = null;
     if ((await getSchedulingSuppression()).suppressed) {

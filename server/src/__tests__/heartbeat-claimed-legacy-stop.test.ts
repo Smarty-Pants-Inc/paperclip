@@ -9,7 +9,7 @@ import {
   issueComments,
   issues,
 } from "@paperclipai/db";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { agentExecutionStopBlocker } from "../services/agent-execution-stop.js";
@@ -19,28 +19,20 @@ import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtim
 import { nativeRestartFixture, waitForCondition } from "./helpers/native-restart-fixture.js";
 import { getRecoveryPostgresSupport } from "./helpers/recovery-postgres-fixture.js";
 
-// A timing gate only: the real executor runs unchanged once released. It holds
-// the claimed run's executor at its entry, after the queue committed the claim
-// (startedAt, controller boot and lease) and before the executor first reads the
-// run. On a deployment with separate API and controller processes, the Stop lands in this window from the API process.
-const executorGate = vi.hoisted(() => ({
+// A timing gate only: the real executor runs unchanged once released. Through the
+// heartbeat service's executor-entry hook it holds the claimed run's executor after
+// the queue committed the claim (startedAt, controller boot and lease) and before
+// the executor first reads the run. On a deployment with separate API and
+// controller processes, the Stop lands in this window from the API process.
+const executorGate = {
   held: undefined as Promise<void> | undefined,
   entered: [] as string[],
-}));
-
-vi.mock("../services/execution-preparation-timing.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/execution-preparation-timing.js")>();
-  return {
-    ...actual,
-    withRunExecutionTiming: async <T>(runId: string, work: () => T | Promise<T>) => {
-      if (executorGate.held) {
-        executorGate.entered.push(runId);
-        await executorGate.held;
-      }
-      return actual.withRunExecutionTiming(runId, work);
-    },
-  };
-});
+  async beforeRunAttempt(runId: string) {
+    if (!executorGate.held) return;
+    executorGate.entered.push(runId);
+    await executorGate.held;
+  },
+};
 
 const support = await getRecoveryPostgresSupport({});
 
@@ -52,7 +44,7 @@ describe.skipIf(!support.supported)("a legacy run stopped after its claim, befor
     async (stopKind) => {
       const db = createDb(fixture.current.temporary.connectionString, { maxConnections: 6 });
       const { companyId, agentId } = fixture.current;
-      const heartbeat = heartbeatService(db);
+      const heartbeat = heartbeatService(db, { beforeRunAttempt: executorGate.beforeRunAttempt });
       const work = configureAgentLifecycle(db, {
         requiredPluginIds: async () => [], runPlugin: async () => "complete",
         runHost: createLifecycleDriver(db, {} as never).runHost,
@@ -100,6 +92,7 @@ describe.skipIf(!support.supported)("a legacy run stopped after its claim, befor
         release();
         await heartbeat.drainActiveRunExecutions();
         // Real time, as in a deployment: the claim's controller lease lapses on its own.
+        // This waits (up to the 60 s lease) only when the executor left the lease in place.
         const [afterExecutor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
         const leaseEnd = afterExecutor?.controllerLeaseExpiresAt?.getTime() ?? 0;
         if (leaseEnd > Date.now()) await new Promise((resolve) => setTimeout(resolve, leaseEnd - Date.now() + 250));
@@ -147,7 +140,7 @@ describe.skipIf(!support.supported)("a legacy run stopped after its claim, befor
   ])("keeps the stop unproven with $name", async ({ patch }) => {
     const db = createDb(fixture.current.temporary.connectionString, { maxConnections: 6 });
     const { companyId, agentId } = fixture.current;
-    const heartbeat = heartbeatService(db);
+    const heartbeat = heartbeatService(db, { beforeRunAttempt: executorGate.beforeRunAttempt });
     let release!: () => void;
     executorGate.held = new Promise<void>((resolve) => { release = resolve; });
     executorGate.entered.length = 0;
