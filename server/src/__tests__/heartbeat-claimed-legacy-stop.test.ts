@@ -1,3 +1,5 @@
+// Fork-only: a legacy run stopped after the queue's claim and before its executor's first read
+// gets its never-dispatched proof from that executor, so a later Pause settles.
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import {
@@ -91,11 +93,13 @@ describe.skipIf(!support.supported)("a legacy run stopped after its claim, befor
 
         release();
         await heartbeat.drainActiveRunExecutions();
-        // Real time, as in a deployment: the claim's controller lease lapses on its own.
-        // This waits (up to the 60 s lease) only when the executor left the lease in place.
+        // The executor itself records the proof: nothing waits for the claim's lease,
+        // so the lifecycle self-heal cannot stand in for it here.
         const [afterExecutor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
-        const leaseEnd = afterExecutor?.controllerLeaseExpiresAt?.getTime() ?? 0;
-        if (leaseEnd > Date.now()) await new Promise((resolve) => setTimeout(resolve, leaseEnd - Date.now() + 250));
+        expect({ executionStage: afterExecutor?.executionStage, controllerLeaseExpiresAt: afterExecutor?.controllerLeaseExpiresAt,
+          executionCancellation: (afterExecutor?.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state,
+        }).toEqual({ executionStage: "settled", controllerLeaseExpiresAt: null,
+          executionCancellation: stopKind === "agent pause" ? undefined : "acknowledged" });
 
         if (stopKind !== "agent pause") await lifecycle.pauseAgent(agentId);
         await waitForCondition("the pause to settle", async () => {

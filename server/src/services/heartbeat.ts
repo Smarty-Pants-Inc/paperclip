@@ -2112,7 +2112,9 @@ export function heartbeatService(
       // A Stop or Pause can land after the queue committed this boot's claim and
       // before this executor first read the run. No teardown below will run, so
       // record the same never-dispatched proof that teardown records.
-      if (run.status === "cancelled") await settleCancelledBeforeExecutorStart(run);
+      // A failed write leaves the run to the lifecycle self-heal.
+      if (run.status === "cancelled") await settleCancelledBeforeExecutorStart(run)
+        .catch(error => logger.warn({ err: error, runId }, "Could not record the stop proof of a run cancelled before its executor started"));
       return;
     }
 
