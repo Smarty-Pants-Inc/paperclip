@@ -1261,9 +1261,12 @@ export const issueCommentMetadataSectionSchema = z
   })
   .strict();
 
+const resubmittedCommentIdsSchema = z.array(z.string().uuid()).min(1).max(500);
+
 export const issueCommentMetadataSchema = z
   .object({
     version: z.literal(1),
+    resubmittedCommentIds: resubmittedCommentIdsSchema.optional(),
     chatMessage: z.object({
       sourceTaskId: z.uuid(),
       sourceTaskIdentifier: z.string().min(1).max(80),
@@ -1301,7 +1304,7 @@ export const issueCommentMetadataSchema = z
     sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
   .strict()
-  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.sections.length > 0, {
+  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.sections.length > 0, {
     path: ["sections"],
     message: "Comment metadata requires at least one section",
   });
@@ -1322,6 +1325,7 @@ export const markIssueReadSchema = z.object({ throughCommentId: z.uuid().optiona
 
 export const addIssueCommentSchema = z.object({
   clientRequestId: z.string().uuid().optional(),
+  resubmittedCommentIds: resubmittedCommentIdsSchema.optional(),
   body: multilineTextSchema.pipe(z.string().min(1)),
   attachmentIds: issueCommentAttachmentIdsSchema.optional(),
   kvLabels: issueKvLabelsSchema.optional(),

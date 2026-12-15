@@ -1326,6 +1326,7 @@ export interface IssueCommentMetadataSection {
 
 export interface IssueCommentMetadata {
   version: 1;
+  resubmittedCommentIds?: string[];
   onboardingWelcomeAgentId?: string;
   chatMessage?: {
     sourceTaskId: string;
