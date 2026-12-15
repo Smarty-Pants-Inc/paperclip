@@ -170,6 +170,29 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
     expect((await receiverRuns(f)).filter(run => run.status === "queued"), "and only one").toHaveLength(1);
   }, 60_000);
 
+  it("while the new owner's on-demand wakes are off, the release starts nothing; once they are on again, the comment runs once", async () => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const { commentId, wakeId } = await savedAgentComment(f);
+    const setWakeOnDemand = (on: boolean) => db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: on, maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, f.receiverId));
+    // The comment was admitted; on-demand wakes are then turned off before the save completes.
+    await setWakeOnDemand(false);
+    const before = (await receiverRuns(f)).length;
+    await saveFiles(f, hold);
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, f.leaseId));
+    await settleAndPass(f);
+    expect((await receiverRuns(f)).length, "no run, as ordinary admission would refuse it").toBe(before);
+    const [waiting] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(waiting, "the comment stays saved").toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await setWakeOnDemand(true);
+    await settleAndPass(f);
+    const runs = (await receiverRuns(f)).slice(before);
+    expect(runs, "it runs once").toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.wakeCommentIds ?? [runs[0]!.contextSnapshot?.wakeCommentId]).toContain(commentId);
+  }, 60_000);
+
   it("a person's earlier saved message is never promoted by the release for the agent's comment behind it", async () => {
     const f = await seedHandover();
     const hold = await openFileHold(f);
