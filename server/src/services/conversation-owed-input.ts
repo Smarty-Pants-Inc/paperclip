@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -227,20 +227,24 @@ export async function pauseInterruptedRunInputs(db: Pick<Db, "select">, companyI
 }
 
 /** Of `commentIds`, in saved order, the ones a Resume restart of `runId` may carry: a person's own direct message
- * (directHumanCommentCondition: not a channel's inbound or sender-tagged message, nor run- or agent-posted) by the
- * interrupted run's own principal, its persisted responsible user. The restart then keeps that run's authority and
- * never batches two people's messages under one (run-preparation takes a batch's identity from its authors). */
+ * (directHumanCommentCondition: not a channel's inbound or sender-tagged message, nor run- or agent-posted), not
+ * deleted, by the interrupted run's own principal, its persisted responsible user. The restart then keeps that run's
+ * authority and never batches two people's messages under one (run-preparation takes a batch's identity from its
+ * authors). A run put back in the queue after its controller was lost has no principal yet (heartbeat/queue.ts):
+ * its messages are carried when they are all one person's. */
 export async function pauseResumeCarry(db: Pick<Db, "select">, companyId: string, issueId: string, runId: string,
   commentIds: string[]) {
   const ids = [...new Set(commentIds)].filter(isUuidLike);
   if (!ids.length) return [];
-  const rows = await db.select({ id: issueComments.id }).from(issueComments)
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueComments.companyId), eq(heartbeatRuns.id, runId),
-      eq(heartbeatRuns.responsibleUserId, issueComments.authorUserId)))
+  const [run] = await db.select({ principal: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+  const rows = await db.select({ id: issueComments.id, author: issueComments.authorUserId }).from(issueComments)
     .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, ids),
-      directHumanCommentCondition()))
+      isNull(issueComments.deletedAt), directHumanCommentCondition()))
     .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
-  return rows.map(row => row.id);
+  const authors = new Set(rows.map(row => row.author));
+  const principal = run?.principal ?? (authors.size === 1 ? [...authors][0] : null);
+  return rows.filter(row => principal && row.author === principal).map(row => row.id);
 }
 
 export async function inSavedOrder(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {

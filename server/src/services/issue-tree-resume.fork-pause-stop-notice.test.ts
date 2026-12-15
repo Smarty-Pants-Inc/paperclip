@@ -390,6 +390,31 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(wakes[0]!.contextSnapshot.carriedQuestionCommentIds).toEqual([f.first]);
     }, 60_000);
 
+    it("carries #1 of a queued run that lost its principal when its controller was lost", async () => {
+      const f = await seedRunningTurn({ chat: false, beforeFirstTurn: true });
+      // Put back in the queue after its controller was lost (heartbeat/queue.ts): no responsible user until it starts again.
+      await db.update(heartbeatRuns).set({ status: "queued", startedAt: null, executionStage: null, responsibleUserId: null })
+        .where(eq(heartbeatRuns.id, f.runId));
+      await db.update(agentWakeupRequests).set({ status: "queued" }).where(eq(agentWakeupRequests.runId, f.runId));
+      const holdId = await pauseTask(f);
+      await heartbeatService(db).cancelRun(f.runId, "Cancelled by a user's subtree pause",
+        { resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId } });
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.issueId));
+      const wakes = await resumeTask(f, holdId);
+      expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload), "the one person's #1").toEqual([f.first]);
+      expect(wakes[0]!.run?.responsibleUserId).toBe(f.userId);
+    }, 60_000);
+
+    it("does not carry a handed-back message deleted during the Pause", async () => {
+      const f = await seedRunningTurn({ chat: true });
+      const second = await sendSecond(f);
+      const holdId = await pauseTask(f);
+      await endStoppedTurn(f, { stop: "task_pause", holdId, handedBack: [second] });
+      await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, second));
+      const wakes = await resumeTask(f, holdId);
+      expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload)).toEqual([f.first]);
+    }, 60_000);
+
     it("carries each message once when Pi's hand-back also names the stopped turn's own message", async () => {
       const f = await seedRunningTurn({ chat: true });
       const second = await sendSecond(f);
