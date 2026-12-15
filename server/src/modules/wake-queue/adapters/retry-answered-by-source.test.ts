@@ -35,7 +35,9 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
     /** False: the run saved its final without a `continuousReplies` receipt (a lone final). */
     receipts?: boolean;
     /** The run started after the first message and before the second: the second arrives while it is alive. */
-    startedBetween?: boolean }) {
+    startedBetween?: boolean;
+    /** Only the first message exists in the conversation. */
+    onlyFirst?: boolean }) {
     const conversation = input.conversation ?? true;
     const [company] = await db.insert(companies).values({ name: "Retry fixture", issuePrefix: `R${Math.floor(Math.random() * 1e6)}`,
       defaultResponsibleUserId: "owner" }).returning();
@@ -46,7 +48,7 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
       ...(conversation ? { conversationAgentId: agent.id, conversationUserId: "owner", conversationState: "active" as const } : {}),
     }).returning();
     const asked = new Date(input.retryAt.getTime() - 60_000);
-    const [first, second] = await db.insert(issueComments).values((["first", "second"] as const).map((which, i) => ({
+    const [first, second] = await db.insert(issueComments).values((["first", "second"] as const).slice(0, input.onlyFirst ? 1 : 2).map((which, i) => ({
       companyId: company.id, issueId: issue.id, authorUserId: "owner", authorType: "user" as const,
       body: `${which} message`, createdAt: new Date(asked.getTime() + i * 1_000) }))).returning();
     const byName = { first, second };
@@ -110,6 +112,24 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
   // A message queued while the run is alive can reach it with no receipt: the run reads it through task history and
   // cites it in its result. Its single final answers that message; the first message, which only the Retry would
   // answer, has no reply bound to it.
+  // A message saved BEFORE the run was created (queued behind an earlier turn) is neither in the run's receipts nor
+  // saved while it was alive, yet the resumed run can read it through task history and answer it. That one final is
+  // bound to the newer message only: the first message, which only the Retry would answer, has no reply.
+  it("keeps the Retry when a message saved before the run was created was read and its one final answers only it", async () => {
+    const at = pressed();
+    const r = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at),
+      received: ["first"], replies: [["second"]], receipts: false });
+    kept(r);
+    expect(r.result.outcome.kind).toBe("promoted");
+    expect(r.started).toHaveLength(1);
+  });
+
+  it("keeps the Retry when a message saved before the run was created is still owed an answer", async () => {
+    const at = pressed();
+    kept(await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at),
+      received: ["first"], replies: [["first"]] }));
+  });
+
   it("keeps the Retry when a message queued during the run was read and cited and one final answers only it", async () => {
     const at = pressed();
     const r = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at),
@@ -152,7 +172,7 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
   it("folds the Retry when the source run received one message and a saved reply answers it", async () => {
     const at = pressed();
     const { after, started, source } = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at),
-      received: ["first"], replies: [["first"]], receipts: false });
+      received: ["first"], onlyFirst: true, replies: [["first"]], receipts: false });
     expect(started).toEqual([]);
     expect(after).toMatchObject({ status: "coalesced", runId: source.id });
   });
