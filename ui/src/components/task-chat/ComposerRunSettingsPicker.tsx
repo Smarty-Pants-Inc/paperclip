@@ -298,7 +298,10 @@ export function ComposerRunSettingsPicker({
     const effortModel = value ?? configuredModel;
     const nextChoices = composerEfforts(agent, effortModel, knownEffortModels, piLevels);
     const preferred = selected.effort ?? (piLevel ? null : preferredEffort);
-    const next = { model: value, effort: preferred && nextChoices.includes(preferred) ? preferred : null, fast: false };
+    // A Pi chat's level changes only by an explicit level pick or reset, never as a side effect of a model pick:
+    // a level the new model does not offer stays, is shown as not offered, and Send refuses it.
+    const keepLevel = provider === "pi_rpc" && preferred;
+    const next = { model: value, effort: preferred && (keepLevel || nextChoices.includes(preferred)) ? preferred : null, fast: false };
     if (preferenceScope && catalogPending && preferred && !nextChoices.length) {
       const validatedEffortModel = choices.includes(preferred) ? model : remembered?.effortModel ?? "";
       pendingEffort.current = { scope: preferenceScope, settings: next };
@@ -375,9 +378,11 @@ export function ComposerRunSettingsPicker({
           <div className="composer-run-effort-marks" aria-hidden="true">
             {[null, ...choices].map((choice, index) => <span key={choice ?? "default"} data-selected={index <= effortIndex} />)}
           </div>
-          <input id="composer-run-effort" type="range" min={0} max={choices.length} step={1} value={effortIndex} aria-label={piLevel ? "Reasoning level" : "Effort"} aria-valuetext={effort ? EFFORT_LABELS[effort] ?? effort : "Default"} aria-describedby="composer-run-effort-notes"
+          <input id="composer-run-effort" type="range" min={0} max={choices.length} step={1} value={effortIndex} aria-label={piLevel ? "Reasoning level" : "Effort"} aria-valuetext={effort ? EFFORT_LABELS[effort] ?? effort : unsupportedLabel ?? "Default"} aria-describedby="composer-run-effort-notes"
             onChange={(event) => {
               const nextEffort = Number(event.target.value) === 0 ? null : choices[Number(event.target.value) - 1]!;
+              // The Default position never silently drops a saved level the model does not offer; Reset does.
+              if (nextEffort === null && unsupportedEffort && selected.effort === unsupportedEffort) return;
               rememberComposerEffort(companyId, nextEffort);
               saveSelection({ ...selected, effort: nextEffort }, model);
             }}
