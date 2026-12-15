@@ -75,7 +75,7 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     expect(agent).toMatchObject({ lifecycleState: "pausing", status: "paused" });
     expect(agent!.lifecycleOperation).toMatchObject({ pendingReason: "run_process_alive" });
-    return { companyId, agentId, userId, otherUserId, task: task!, run: run!, lifecycle, work, earlyWakeId: earlyWake!.id };
+    return { companyId, agentId, userId, otherUserId, task: task!, run: run!, lifecycle, work, earlyWakeId: earlyWake!.id, earlyCommentId: early!.id };
   }
   type Held = Awaited<ReturnType<typeof pausingAgent>>;
 
@@ -154,8 +154,8 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
     const kept = await wake(actionId);
     expect(kept, "the pause's retry must not cancel a message that arrived while pausing").toMatchObject({
       status: "deferred_issue_execution", runId: null, error: null });
-    // The wake saved before the Pause is handled as before: this stop cancels it.
-    expect(await wake(f.earlyWakeId)).toMatchObject({ status: "cancelled", error: "Agent lifecycle stop requested" });
+    // The person's wake saved before the Pause is kept as the Pause's own saved message.
+    expect(await wake(f.earlyWakeId)).toMatchObject({ status: "deferred_issue_execution", payload: { executionWait: { trigger: "pause_lifted" } } });
     // The person sends it again (the chat path replays the same delivery): no second receipt.
     await chatIngress(f, actionId, message!.id);
     await retryPass(f);
@@ -170,6 +170,15 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
       await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
       expect(await runsAfterPause(f), "no run starts while the agent is paused").toEqual([]);
       expect((await wake(actionId)).status).toBe("deferred_issue_execution");
+      await resume(f);
+      await chatIngress(f, actionId, message!.id);
+      await resume(f);
+      // The person's message saved before the Pause took the task's next run; the chat message is still
+      // owed behind it. That run finishes (its outcome is outside this test), releasing the task.
+      expect(await runsCarrying(f, f.earlyCommentId)).toHaveLength(1);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        sql`${heartbeatRuns.id} <> ${f.run.id}`, eq(heartbeatRuns.status, "queued")));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.task.id));
       await resume(f);
       await chatIngress(f, actionId, message!.id);
       await resume(f);
@@ -199,7 +208,7 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
     await retryPass(f);
     expect(await wake(readmitted[0]!.id), "the pause's retry must not cancel a message that arrived while pausing").toMatchObject({
       status: "deferred_issue_execution", runId: null });
-    expect(await wake(f.earlyWakeId)).toMatchObject({ status: "cancelled", error: "Agent lifecycle stop requested" });
+    expect(await wake(f.earlyWakeId)).toMatchObject({ status: "deferred_issue_execution", payload: { executionWait: { trigger: "pause_lifted" } } });
     // The Stop still returns the stopper's own text to their input box.
     const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
     expect(JSON.stringify((stopped!.resultJson as { personStop?: unknown }).personStop)).toContain(own!.id);
@@ -255,7 +264,7 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
       payload: { ...(issueId ? { issueId } : {}), commentId: comment!.id, _paperclipWakeContext: context, ...extra } }).returning();
     return { wakeId: row!.id, commentId: comment!.id };
   }
-  /** Each wake ends cancelled by this stop, as one made before the Pause, and stays so after two Resumes. */
+  /** Each wake ends cancelled by this stop, as such a wake made before the Pause, and stays so after two Resumes. */
   async function cancelledAsBefore(f: Held, wakes: { wakeId: string; commentId?: string }[]) {
     await retryPass(f);
     for (const { wakeId } of wakes) {
@@ -263,7 +272,8 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
       expect(row, `handled as a wake made before the Pause: cancelled, not saved (${row.reason}${row.idempotencyKey ?? ""})`).toMatchObject({
         status: "cancelled", runId: null });
     }
-    expect(await wake(f.earlyWakeId)).toMatchObject({ status: "cancelled", error: "Agent lifecycle stop requested" });
+    // The person's wake saved before the Pause is kept as the Pause's own saved message.
+    expect(await wake(f.earlyWakeId)).toMatchObject({ status: "deferred_issue_execution", payload: { executionWait: { trigger: "pause_lifted" } } });
     await settlePause(f);
     await resume(f);
     await resume(f);
