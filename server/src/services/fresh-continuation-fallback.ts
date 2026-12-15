@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
@@ -14,7 +14,7 @@ import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
-import { personStopOutcome } from "./person-stop-result.js";
+import { personStopOutcome, runStoppedByPerson } from "./person-stop-result.js";
 import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
@@ -155,7 +155,8 @@ const object = (value: unknown): Record<string, unknown> =>
 
 export const SAVED_INPUT_CONTINUATION_KEY = "savedInputFreshContinuation" as const;
 
-async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }) {
+async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
+  /** The continuation record that proves the source's directory is not to be reused (set under fresh_isolated_workspace). */ isolationRecordId?: string }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
   const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
@@ -171,7 +172,9 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   if (!head) return;
   const payload = object(head.payload);
   const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), forceFreshSession: true, previousRunId: input.sourceRunId,
-    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
+    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId },
+    // The message's run prepares a new workspace and never reuses the unverified one, as a recorded continuation's run does.
+    ...(input.isolationRecordId ? { freshContinuationIsolation: input.isolationRecordId } : {}) };
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
 }
@@ -419,6 +422,74 @@ export async function readFreshContinuationReadiness(db: Db, run: Pick<typeof he
 }
 
 /**
+ * A stopped run's saved message continues without a recorded run of its own, so its isolation decision cannot name the run that will consume it:
+ * another comment can adopt the saved message, a rebuilt wake or a queued Send can lose the marker. The decision is therefore CLAIMED, once, by the run
+ * that actually adopts it (the run created for the task's agent while the decision is unclaimed), and that run alone prepares a new workspace.
+ * A claim whose run was cancelled before it started does not count: the requirement stays until a run that can prepare a workspace takes it.
+ */
+function pendingIsolationRecord(runId: SQL | null, companyId: string, issueId: string, agentId: string) {
+  const unclaimed = sql`(${issueRecoveryActions.evidence}->>'isolationRunId' is null or exists (
+    select 1 from heartbeat_runs claimer where claimer.company_id = ${issueRecoveryActions.companyId}
+      and claimer.id::text = ${issueRecoveryActions.evidence}->>'isolationRunId' and claimer.started_at is null
+      and claimer.status in ('cancelled', 'failed', 'timed_out', 'interrupted')${runId ? sql` and claimer.id <> ${runId}` : sql``}))`;
+  return and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,isolation}' = 'fresh_isolated_workspace'`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'saved_input'`,
+    sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'not_requested'`,
+    sql`exists (select 1 from heartbeat_runs source where source.company_id = ${issueRecoveryActions.companyId}
+      and source.id::text = ${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' and source.agent_id = ${agentId})`,
+    unclaimed);
+}
+
+/** Read-only, for the workspace preflight: would a run for this agent adopt a pending isolation decision? */
+export async function hasPendingFreshIsolation(db: Db, input: { companyId: string; issueId: string; agentId: string }) {
+  const [record] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .where(pendingIsolationRecord(null, input.companyId, input.issueId, input.agentId)).limit(1);
+  return record !== undefined;
+}
+
+/**
+ * Called under the task lock right after a run is created for the task. A run that carries the decision's marker (the saved message's own wake) or
+ * that finds an unclaimed decision for its agent claims it exactly once and carries it in its context; a run that carries the marker of a decision
+ * another live run already claimed drops it: it continues in that run's workspace instead of asking for a second clean root.
+ */
+export async function adoptFreshIsolation(tx: Db, input: { companyId: string; issueId: string; agentId: string; runId: string }) {
+  const [run] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  const marker = object(run?.context).freshContinuationIsolation;
+  const claim = async (recordId: string | null) => {
+    const [claimed] = await tx.update(issueRecoveryActions).set({
+      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ isolationRunId: input.runId })}::jsonb`, updatedAt: new Date() })
+      .where(and(pendingIsolationRecord(sql`${input.runId}::uuid`, input.companyId, input.issueId, input.agentId),
+        ...(recordId ? [sql`${issueRecoveryActions.id}::text = ${recordId}`] : []))).returning({ id: issueRecoveryActions.id });
+    return claimed?.id ?? null;
+  };
+  if (typeof marker === "string" && /^[0-9a-f-]{36}$/i.test(marker)) {
+    const [alreadyThisRun] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId), sql`${issueRecoveryActions.id}::text = ${marker}`,
+      sql`${issueRecoveryActions.evidence}->>'isolationRunId' = ${input.runId}`));
+    if (alreadyThisRun || await claim(marker)) return marker;
+    // Another run already holds this decision (or it is not a pending saved-input decision): the marker is not a second clean root.
+    const [other] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId), sql`${issueRecoveryActions.id}::text = ${marker}`,
+      sql`${issueRecoveryActions.evidence}->>'isolationRunId' is not null`));
+    if (other) {
+      await tx.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'freshContinuationIsolation'` })
+        .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+      return null;
+    }
+    return marker;
+  }
+  const [pending] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .where(pendingIsolationRecord(sql`${input.runId}::uuid`, input.companyId, input.issueId, input.agentId)).limit(1);
+  const recordId = pending ? await claim(pending.id) : null;
+  if (recordId) await tx.update(heartbeatRuns).set({
+    contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ freshContinuationIsolation: recordId })}::jsonb` })
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  return recordId;
+}
+
+/**
  * True when a wake continues a cut-off run in a new isolated workspace. The
  * fallback cleared the task's workspace binding on purpose, and the run
  * prepares a new workspace itself, so admission must not refuse the wake for
@@ -482,6 +553,18 @@ async function gitStateRetryReceipt(tx: Db, input: { companyId: string; issueId:
     sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${input.runId}`)).limit(5);
   return retries.some(retry => rests.some(({ state, activeAt }) => state.intentId === retry.id
     || (state.intentId === null && activeAt !== null && activeAt > retry.requestedAt.getTime())));
+}
+
+/** A person's message the task has saved and the agent has not received: new input, which a Stop never withholds. */
+async function hasUndeliveredPersonMessage(tx: Db, input: { companyId: string; issueId: string; agentId: string }) {
+  const wakes = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`)).limit(5);
+  for (const wake of wakes) {
+    const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
+    if (commentIds.length && (await undeliveredLegacyUserCommentIds(tx, input.companyId, input.issueId, input.agentId, commentIds)).length) return true;
+  }
+  return false;
 }
 
 export async function continueFreshInTransaction(tx: Db, input: Input): Promise<FreshContinuationResult> {
@@ -657,17 +740,21 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (companyPause && !preservedAfterCompanyPause)
     return { kind: "person_owned", reason: await personOwnedTaskWait(tx, { companyId, issue, run }) ?? "execution_reconciliation_required" };
 
-  // (b) Causes that are the person's.
-  if (!preservedAfterCompanyPause && (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run))))
-    return { kind: "person_owned", reason: run.errorCode! };
-  // A Stop a person (or an agent acting on the task) asked for is never undone.
+  // A Stop a person (or an agent acting on the task) asked for is never undone: the stopped turn is never replayed. It still leaves the task a way
+  // forward: the person's own Retry that saved once more and was refused again restores the last saved files and starts no turn, and the person's
+  // undelivered message continues through normal admission. Anything else waits for the person.
   const cancellation = readRunCancellation(run.resultJson);
-  if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+  const stoppedOnRequest = runStoppedByPerson(run) || Boolean(cancellation && ["user", "agent"].includes(cancellation.initiator.type))
     || object(run.resultJson).operatorInterrupted === true
     || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
     // A cancellation that recorded neither its cause nor a system initiator may
     // be a person's Stop saved by an older release; it is never undone.
-    || (!cancellation && !run.errorCode))))
+    || (!cancellation && !run.errorCode)));
+  // (b) Causes that are the person's. A Stop's own failure code (the runner was unreachable) is judged by the Stop, below.
+  if (!preservedAfterCompanyPause && (isPersonOwnedFailureCode(run.errorCode)
+      || (run.errorCode && !stoppedOnRequest && !continuationCauseIsSystemOwned(run))))
+    return { kind: "person_owned", reason: run.errorCode! };
+  if (stoppedOnRequest && !gitStateRetry && !await hasUndeliveredPersonMessage(tx, { companyId, issueId: issue.id, agentId: run.agentId }))
     return { kind: "person_owned", reason: "stopped_on_request" };
   // A task in review waits for its reviewer.
   if (issue.status === "in_review") return { kind: "person_owned", reason: "in_review" };
@@ -711,6 +798,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // A Git-state Retry restores the last saved files and starts no turn by itself:
     // only a person's undelivered message is input for a new turn (R53).
     if (gitStateRetry && !commentIds.length) continue;
+    // A stopped turn is not re-asked by a bare Retry wake: only a person's undelivered message is input.
+    if (stoppedOnRequest && !commentIds.length) continue;
     const undelivered = commentIds.length ? await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds) : [];
     if (!commentIds.length || undelivered.length) {
       savedInput ??= wake;
@@ -724,6 +813,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Count every continuation when deciding whether the next system run is due.
   let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
     : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
+  // A stopped run's turn is never replayed: no continuation is recorded or delivered for it. Only the restore (a person's refused Git-state Retry)
+  // and the person's own message, through normal admission, follow; under a fresh isolation a saved message stays saved_input (a new workspace is
+  // prepared for it), never the Git-state restore wait.
+  if (stoppedOnRequest && (delivery === "recorded" || delivery === "caller_owns")) {
+    if (!gitStateRetry) return { kind: "person_owned", reason: "stopped_on_request" };
+    delivery = "restore_only";
+  }
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
     ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
@@ -761,7 +857,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // Even a commentless Retry can pick up another person's message while
     // pending or queued. The isolated run inherits the previous run's identity.
     if (hourlyBackoff) return hourlyBackoff;
-    if (delivery === "saved_input") delivery = "recorded";
+    // A stopped run's turn is never recorded again: its saved message stays saved input, and the isolation is bound to the run that consumes it.
+    if (delivery === "saved_input") delivery = stoppedOnRequest ? "saved_input" : "recorded";
   }
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
@@ -809,20 +906,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
-  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id });
-  if (delivery === "saved_input") {
-    // The recovery hold these saved wakes waited on is settled here. The wait
-    // stays as it was; it is marked due now, so the person's input resumes at
-    // once instead of after the saved-wake spacing (one pass: a later refusal
-    // updates the wake and the spacing applies again).
-    await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: sql`jsonb_set(${agentWakeupRequests.payload},
-      '{executionWait,expediteAt}', to_jsonb(${now.getTime()}::bigint))` })
-      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-        personOwnWake(), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-        sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`));
-    await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
-  }
-
   let primaryId: string;
   const continuationDelivery = delivery === "recorded" ? "pending" : "not_requested";
   if (ownerHold) {
@@ -868,6 +951,20 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       evidence: { runId: run.id, originalFailureCode: run.errorCode ?? null, executionReconciliation: reconciliation,
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
+  }
+  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id,
+    ...(isolation === "fresh_isolated_workspace" ? { isolationRecordId: primaryId } : {}) });
+  if (delivery === "saved_input") {
+    // The recovery hold these saved wakes waited on is settled here. The wait
+    // stays as it was; it is marked due now, so the person's input resumes at
+    // once instead of after the saved-wake spacing (one pass: a later refusal
+    // updates the wake and the spacing applies again).
+    await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: sql`jsonb_set(${agentWakeupRequests.payload},
+      '{executionWait,expediteAt}', to_jsonb(${now.getTime()}::bigint))` })
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        personOwnWake(), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+        sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`));
+    await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
   }
   // The replaced run loses its write authority: its agent may still be alive
   // in an unreachable sandbox, and only the continuation may act on the task.

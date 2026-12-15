@@ -1,3 +1,4 @@
+import { personStoppedResultSql, runStoppedByPerson } from "./person-stop-result.js";
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
@@ -98,7 +99,7 @@ const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = ["openai_dot", "muse"] as const;
 const UNFINISHED_RUN_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
 
 type ClassifiedRun = Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCode" | "retryOfRunId" | "scheduledRetryReason"
-  | "contextSnapshot"> & { error?: string | null; runnerProfileJson?: unknown; resultJson?: unknown };
+  | "contextSnapshot"> & { error?: string | null; runnerProfileJson?: unknown; resultJson: unknown };
 
 const TRANSIENT_SETUP_FAILURE_CODES = [
   REUSABLE_SANDBOX_RESUME_FAILED, "remote_workspace_prepare_timeout", "environment_provider_unavailable",
@@ -115,8 +116,10 @@ export function isSystemOwnedFailureCode(code: string | null | undefined): boole
     && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code);
 }
 
-export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson">): boolean {
+export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson"> & { resultJson: unknown }): boolean {
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
+  // A run a person stopped fails with a system code when its runner cannot be reached; that is still the person's Stop, never a system cause.
+  if (runStoppedByPerson({ resultJson: object(run.resultJson) })) return false;
   if (nativeCheckpointRefusalInText(run.error)) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
@@ -166,11 +169,13 @@ export function isRestartClassFailureCode(code: string | null | undefined): bool
 
 const list = (values: readonly string[]) => sql.join(values.map(value => sql`${value}`), sql`, `);
 
-export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
+/** `personStop: false` reads the cause alone, as before a person's Stop was read (the GitHub response's publication timing is unchanged by it). */
+export function continuationCauseIsSystemOwnedSql(alias: string, options: { personStop?: boolean } = {}): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const code = column("error_code");
   return sql`(${column("status")} in (${list(UNFINISHED_RUN_STATUSES)}) and ${code} is not null and ${code} <> ''
     and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES])})
+    ${options.personStop === false ? sql`` : sql`and not ${personStoppedResultSql(sql`coalesce(${column("result_json")}, '{}'::jsonb)`)}`}
     and coalesce(${column("error")}, '') !~ ${CHECKPOINT_REFUSAL_TEXT_SQL.join("|")}
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
@@ -195,9 +200,9 @@ export function setupFailureBeforeProviderWorkSql(alias: string): SQL {
     and ${column("result_json")}#>>'{executionRecovery,providerWorkStarted}' = 'false')`;
 }
 
-export function continuesAutomaticallySql(alias: string): SQL {
+export function continuesAutomaticallySql(alias: string, options: { personStop?: boolean } = {}): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
-  return sql`(${continuationCauseIsSystemOwnedSql(alias)} and (${recoveryRunSql(alias)}
+  return sql`(${continuationCauseIsSystemOwnedSql(alias, options)} and (${recoveryRunSql(alias)}
     or ${column("error_code")} in (${list(RESTART_CLASS_FAILURE_CODES)})
     or ${setupFailureBeforeProviderWorkSql(alias)}))`;
 }

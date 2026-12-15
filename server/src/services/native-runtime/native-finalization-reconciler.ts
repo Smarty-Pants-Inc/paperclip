@@ -1,3 +1,7 @@
+import { personStopOutcome, runStoppedByPerson } from "../person-stop-result.js";
+import { notifyExecutionRunWork } from "../execution-control-notifications.js";
+import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import { appendBoundedRecoveryHistory } from "./native-restart-recovery.js";
@@ -206,6 +210,46 @@ export async function claimNativeSessionResumptions(input: {
         !["running", "failed"].includes(row.run.status)
       )
         return false;
+      // A person's Stop of this run (a held or turn-only Stop leaves it running or failed) is never undone by a resume. The Stop also ends the run's
+      // wait for that resume: a FAILED run that waits for its resume still owns the task (it defers every new message and Retry behind it), and a RUNNING
+      // one in retryable_failure (a retained-owner wait, no process of its own) would stay due and first in the oldest-first scan for ever. A press still
+      // settling is decided again by the Stop route if it finds no turn (the run-end seam marks it deferred): only a confirmed Stop ends the wait.
+      if (runStoppedByPerson(row.run)) {
+        if (personStopOutcome(row.run.resultJson) !== "pending") {
+          const wasRunning = row.run.status === "running";
+          await notifyExecutionRunWork(tx as unknown as Db, { companyId: row.run.companyId, runId: row.run.id });
+          await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
+            nextAttemptAt: null, controlDeadlineAt: null, recoveryState: "blocked",
+            failureDetail: { ...record(row.coordinator.failureDetail), reason: "stopped_by_person" }, updatedAt: now,
+          }).where(eq(nativeRunFinalizations.runId, row.run.id));
+          if (wasRunning) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, row.run.companyId);
+            await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
+            await notifyQueuedRunDispatch(tx, { companyId: row.run.companyId });
+            await notifyExternalAgentSettlement(tx, { companyId: row.run.companyId, runId: row.run.id });
+            await notifyInstructionCollection(tx, { companyId: row.run.companyId, runId: row.run.id });
+            await notifyCancelledWorkspacePreservation(tx, { companyId: row.run.companyId, runId: row.run.id });
+            await notifyUnsafeWorkspaceExportRunChange(tx, row.run);
+            // The run's end is a milestone a connected conversation is told about: signal it in this transaction, as every run end does.
+            await notifyChatRunMilestones(tx, { companyId: row.run.companyId, issueId: row.coordinator.issueId, runId: row.run.id });
+          }
+          // A message the person sent while the run waited is saved behind it: the Stop ends that hold. Release the task's execution slot this run held
+          // and tell the saved input it can be promoted, as the end of any run does.
+          await tx.update(issues).set({ executionRunId: sql`case when ${issues.executionRunId} = ${row.run.id} then null else ${issues.executionRunId} end`,
+            executionAgentNameKey: sql`case when ${issues.executionRunId} = ${row.run.id} then null else ${issues.executionAgentNameKey} end`,
+            executionLockedAt: sql`case when ${issues.executionRunId} = ${row.run.id} then null else ${issues.executionLockedAt} end`,
+            checkoutRunId: sql`case when ${issues.checkoutRunId} = ${row.run.id} then null else ${issues.checkoutRunId} end`, updatedAt: now })
+            .where(and(eq(issues.companyId, row.run.companyId), eq(issues.id, row.coordinator.issueId)));
+          await notifyDeferredWakesForIssue(tx, { companyId: row.run.companyId, issueId: row.coordinator.issueId });
+          await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now,
+            // A Stop ends the run as cancelled (every consumer of a stopped run keeps its cancellation semantics). The marker records that the Stop
+            // ended its wait for its owner: the run is settled for good, so the input saved behind it is the task's next turn.
+            ...(wasRunning ? { status: "cancelled", errorCode: "cancelled", finishedAt: now } : {}),
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ stoppedWhileWaitingForOwner: now.toISOString() })}::jsonb`,
+          }).where(eq(heartbeatRuns.id, row.run.id));
+        }
+        return false;
+      }
 
       const agent = await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator });
       if (!agent) return false;

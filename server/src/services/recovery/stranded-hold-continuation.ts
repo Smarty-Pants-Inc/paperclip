@@ -40,10 +40,10 @@ export function strandedHoldContinuesAutomatically(
 
 export function strandedRunCauseIsTemporary(
   run: Pick<StrandedHoldRun, "status" | "errorCode" | "error" | "executionRecovery" | "retryOfRunId" | "scheduledRetryReason"
-    | "contextSnapshot" | "runnerProfileJson">,
+    | "contextSnapshot" | "runnerProfileJson"> & { resultJson?: Record<string, unknown> | null },
 ): boolean {
   return continuesAutomatically({ status: run.status, errorCode: run.errorCode, error: run.error,
     retryOfRunId: run.retryOfRunId ?? null, scheduledRetryReason: run.scheduledRetryReason ?? null,
     contextSnapshot: run.contextSnapshot ?? null, runnerProfileJson: run.runnerProfileJson,
-    resultJson: { executionRecovery: run.executionRecovery } });
+    resultJson: { ...(run.resultJson ?? {}), executionRecovery: run.executionRecovery } });
 }

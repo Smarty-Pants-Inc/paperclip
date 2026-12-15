@@ -1,3 +1,4 @@
+import { personStoppedIssueSince, runStoppedByPerson, systemRecordedContinuation } from "../person-stop-result.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
@@ -16,7 +17,7 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { continueBackedOffTaskForPersonInput, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
+import { adoptFreshIsolation, continueBackedOffTaskForPersonInput, hasPendingFreshIsolation, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
@@ -4492,6 +4493,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 return { kind: "skipped" as const };
               }
             }
+            // A Stop a person asked for is never undone: a continuation recorded before the Stop is dropped here too, under the task lock.
+            const [stopSource] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sourceRunId)));
+            if (systemRecordedContinuation(action.evidence) && ((stopSource && runStoppedByPerson(stopSource)) || await personStoppedIssueSince(tx as unknown as Db,
+              { companyId: issue.companyId, issueId: issue.id, since: new Date(freshRecordedAt ?? action.createdAt) }))) {
+              await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} ||
+                '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"stopped_on_request"}'::jsonb` })
+                .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, action.id)));
+              await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: issue.companyId, primaryId: action.id, delivery: "invalidated" });
+              return { kind: "skipped" as const };
+            }
             const [reconciledRun] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sourceRunId),
             ));
@@ -5242,8 +5254,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 reusableExecutionWorkspaceAvailable:
                   reuseRequest.existingExecutionWorkspaceAvailable,
                 hasResolvablePriorSessionWorkspace,
+                // Resolved before the preflight, so a rebuilt wake or a queued Send that lost the marker is judged as the run that will adopt the decision.
                 freshIsolatedContinuation: await isFreshIsolatedContinuationWake(tx as unknown as Db, {
-                  companyId: issue.companyId, issueId: issue.id, contextSnapshot: enrichedContextSnapshot }),
+                  companyId: issue.companyId, issueId: issue.id, contextSnapshot: enrichedContextSnapshot })
+                  || await hasPendingFreshIsolation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: agent.id }),
               })
             ) {
               if (caseRequest) waitForCaseAdmission(WORKSPACE_WORKTREE_REQUIRES_PROJECT_CODE, WORKSPACE_WORKTREE_REQUIRES_PROJECT_MESSAGE);
@@ -6066,6 +6080,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .then((rows) => rows[0]);
 
       const continuedIssueId = readNonEmptyString(enrichedContextSnapshot.issueId);
+      // A stopped run's saved message continues in a new workspace: the run that actually takes it claims that decision, once, whatever carried it.
+      if (continuedIssueId) await adoptFreshIsolation(tx as unknown as Db, { companyId: agent.companyId, issueId: continuedIssueId, agentId: agent.id, runId: newRun.id });
       if (continuedIssueId && readNonEmptyString(enrichedContextSnapshot.freshContinuationIsolation)) {
         await tx.execute(sql`select id from issues where company_id = ${agent.companyId} and id = ${continuedIssueId} for update`);
         await foldWaitingRetriesIntoContinuation(tx as unknown as Db, { companyId: agent.companyId, issueId: continuedIssueId, runId: newRun.id,

@@ -18,6 +18,7 @@ import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { runStoppedByPerson } from "../person-stop-result.js";
 
 /** The chat service's Retry callback, which a connected conversation's Retry needs. */
 export type PrepareChatRetry = NonNullable<Parameters<typeof requestTaskRetry>[0]["prepareChatRetry"]>;
@@ -192,6 +193,7 @@ const NOT_RETRIED = {
   automatic_retry_budget_used: "three automatic Retries in a row did not restore usage",
   retry_stale: "a newer run exists",
   retry_refused: "Retry was not allowed for the accountable user",
+  stopped_by_person: "a person stopped the run",
   reset_stale: "the reset passed more than a day ago",
 } as const;
 type NotRetriedReason = keyof typeof NOT_RETRIED;
@@ -223,6 +225,8 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
   if (run && ["queued", "running"].includes(run.status)) return { requested: false, waitUntil: new Date(now.getTime() + 60_000) };
   if (!run || run.runtimeMode !== "native" || run.status !== "failed" || run.errorCode !== NATIVE_PROVIDER_USAGE_LIMIT)
     return done("source_run_mismatch");
+  // The reset's Retry is the one a person would click; a person who stopped this run did not ask for it.
+  if (runStoppedByPerson(run)) return done("stopped_by_person");
   const reset = await readNativeUsageLimitReset(db, run, holdStartupLimit(action.evidence));
   if (!reset) return done("reset_unknown");
   if (!reset.withinAutomaticWait) {

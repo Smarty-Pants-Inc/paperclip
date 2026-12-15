@@ -132,7 +132,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
-import { personStopOutcome } from "../person-stop-result.js";
+import { personStopOutcome, runStoppedByPerson } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
@@ -638,7 +638,8 @@ function assignedWorkSweepOwnsFailedRun(
     && Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime() <= STRANDED_CONTINUATION_MAX_AGE_MS
     && canContinueRecoveryRunAutomatically({ status: latestRun.status, errorCode: latestRun.errorCode, error: latestRun.error,
       retryOfRunId: latestRun.retryOfRunId ?? null, scheduledRetryReason: latestRun.scheduledRetryReason ?? null,
-      contextSnapshot: latestRun.contextSnapshot as Record<string, unknown> | null, runnerProfileJson: latestRun.runnerProfileJson }));
+      contextSnapshot: latestRun.contextSnapshot as Record<string, unknown> | null, runnerProfileJson: latestRun.runnerProfileJson,
+      resultJson: latestRun.resultJson }));
 }
 
 function isTerminalIssueRun(latestRun: LatestIssueRun) {
@@ -1022,6 +1023,8 @@ function isOperatorCancelledRun(
     personStopOutcome(latestRun.resultJson) === "confirmed"
   )
     return true;
+  // A person's Stop of this agent's run, whatever status the run settled in (its runner was unreachable, so it failed): the one common reading.
+  if (latestRun?.agentId === currentAgentId && runStoppedByPerson({ resultJson: parseObject(latestRun.resultJson) })) return true;
   if (!latestRun || latestRun.status !== "cancelled") return false;
   if (latestRun.errorCode === "operator_interrupted") return true;
   const result = parseObject(latestRun.resultJson);
@@ -4620,6 +4623,7 @@ export function recoveryService(
           scheduledRetryReason: input.latestRun?.scheduledRetryReason ?? null,
           contextSnapshot: (input.latestRun?.contextSnapshot ?? null) as Record<string, unknown> | null,
           runnerProfileJson: input.latestRun?.runnerProfileJson,
+          resultJson: parseObject(input.latestRun?.resultJson),
           executionRecovery: (parseObject(input.latestRun?.resultJson).executionRecovery ?? null) as StrandedHoldRun["executionRecovery"],
         }),
       recoveryOwner:
