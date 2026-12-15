@@ -3,19 +3,21 @@ import { createHash } from "node:crypto";
 /**
  * The product's own credential policy, as detection: the ingest refuses any passage where
  * the product's text redaction (redactSensitiveText in server/src/redaction.ts, which runs
- * redactCommandText from packages/adapter-utils/src/command-redaction.ts) would change
+ * redactCommandText from packages/adapter-utils/src/command-redaction.ts, then the run log's
+ * redactInvitationTokens from server/src/middleware/invitation-token-redaction.ts) would change
  * something, so the index never stores text less masked than the product shows. The
  * product's regular expressions below are copied verbatim from those two files; the
  * product's authorization and standalone bearer parsers are written as patterns that
  * match wherever those parsers would redact (they may match more, never less).
  *
- * MIRRORED_PRODUCT_SOURCES_SHA256 pins the two source files mirrored here (sha256 of each,
+ * MIRRORED_PRODUCT_SOURCES_SHA256 pins the three source files mirrored here (sha256 of each,
  * in that order, joined by a newline). PRODUCT_PATTERNS_SHA256 covers the sources below;
  * the module refuses to load if they change without it.
  */
 export const MIRRORED_PRODUCT_SOURCES_SHA256 = createHash("sha256").update([
   "31dc5730cfb93796e5562c11309236fa1d770124fd5168671e36733122305eec", // server/src/redaction.ts
   "26777c9db0db7529d06be517bac99c5a0bdb58314eeac645e97c4659e9b39c1b", // packages/adapter-utils/src/command-redaction.ts
+  "df3c95d253f4e2c1f437cdf151e609e7ff8b350528cecfdd7db64b6c01602aec", // server/src/middleware/invitation-token-redaction.ts
 ].join("\n")).digest("hex");
 
 // packages/adapter-utils/src/command-redaction.ts
@@ -49,8 +51,13 @@ const PRODUCT_ALTERNATIVES: Array<[string, string, string]> = [
   // then a Bearer or Basic scheme (raw, quoted or escaped-quoted).
   ["product_authorization_scheme", String.raw`(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*Authorization[A-Za-z0-9_-]*\b(?:\\?["'][ \t]*(?=:))?[ \t]*[:=]?[ \t]*(?:\\?["']\s*)?(?:Bearer|Basic)\b`, "i"],
   // redaction.ts sanitizeCommandArgs with CLI_SECRET_FLAG_RE: in an argv list the element after a secret flag is
-  // redacted. Serialized as text (a JSON or escaped-JSON list), that is a quoted secret flag followed by a comma.
-  ["product_argv_secret_flag", String.raw`\\*["']\s*-{1,2}${SECRET_FIELD_NAME_PATTERN}\s*\\*["']\s*,`, "i"],
+  // redacted. Serialized as text (a JSON or escaped-JSON list), that is a quoted secret flag followed by a comma and a
+  // next element that is not already a redaction marker (the reader's "[redacted]" or the product's own).
+  ["product_argv_secret_flag", String.raw`\\*["']\s*-{1,2}${SECRET_FIELD_NAME_PATTERN}\s*\\*["']\s*,\s*(?!\\*["'](?:\[redacted\]|\*\*\*REDACTED\*\*\*)\\*["'])`, "i"],
+  // invitation-token-redaction.ts (run after redactSensitiveText for run logs): an invitation join link's token
+  // segment and any raw invitation token.
+  ["product_invitation_link", String.raw`(\/invite\/)[A-Za-z0-9_.~%-]+`, "i"],
+  ["product_invitation_token", String.raw`pcp_invite_[A-Za-z0-9_-]+`, ""],
   // redaction.ts redactStandaloneBearerCredentials: a Bearer word, inline whitespace, then anything on the line.
   ["product_standalone_bearer", String.raw`\bBearer\b[ \t]+[^\r\n]`, "i"],
 ];
@@ -75,7 +82,7 @@ function looksLikeCredentialJwt(value: string): boolean {
   }
 }
 
-export const PRODUCT_PATTERNS_SHA256 = "0c0ba4218e6b77cbf3682468e3935d9255ecb4efeab123101f39e9354338858f";
+export const PRODUCT_PATTERNS_SHA256 = "d93b0d10a05025cdf810dadabe629db8925a4fec7bb6b292a381f0edf0e8b6c1";
 const productSources = [...PRODUCT_ALTERNATIVES.map(([, source, flags]) => `${flags}:${source}`), JWT_CANDIDATE.source].join("\n");
 if (createHash("sha256").update(productSources).digest("hex") !== PRODUCT_PATTERNS_SHA256) {
   throw new Error("trace_search_product_patterns_changed: update PRODUCT_PATTERNS_SHA256 with the list");

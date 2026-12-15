@@ -15,8 +15,10 @@
  * come from the default chain (for example AWS_PROFILE with a role_arn chained from
  * the instance role). Nothing secret is printed. Reports go to stdout as JSON.
  */
+import { createHash } from "node:crypto";
 import { statfs } from "node:fs/promises";
 import { createInterface } from "node:readline";
+import { Transform } from "node:stream";
 import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
 import { createLocalEmbedder } from "./embedder.js";
 import { ingestPassageLines } from "./ingest.js";
@@ -39,6 +41,12 @@ function flags(argv: string[]) {
 }
 
 const stdinLines = () => createInterface({ input: process.stdin, crlfDelay: Infinity });
+/** stdin's lines, and the sha256 of exactly the bytes read (every byte, line feeds included), once they are all read. */
+const hashedStdinLines = () => {
+  const hash = createHash("sha256");
+  const counted = process.stdin.pipe(new Transform({ transform(chunk, _encoding, done) { hash.update(chunk); done(null, chunk); } }));
+  return { lines: createInterface({ input: counted, crlfDelay: Infinity }), digest: () => hash.digest("hex") };
+};
 const region = () => process.env.PAPERCLIP_TRACE_SEARCH_REGION || TRACE_SEARCH_REGION;
 const bucket = () => traceSearchBucket();
 const print = (value: unknown) => process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
@@ -65,7 +73,8 @@ async function main() {
       return;
     }
     const execute = f.has("execute");
-    const report = await ingestPassageLines(stdinLines(), {
+    const input = hashedStdinLines();
+    const report = await ingestPassageLines(input.lines, {
       embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket(), dryRun: !execute,
       batchBytes: f.one("batch-bytes") ? Number(f.one("batch-bytes")) : undefined,
       client: execute ? new S3VectorsClient({ region: region() }) : undefined,
@@ -73,6 +82,8 @@ async function main() {
       onRefused: refusal => process.stderr.write(`REFUSED id_sha256=${refusal.idHash} ${refusal.reason} tokens=${refusal.tokens ?? "?"}\n`),
       onWarning: warning => process.stderr.write(`WARN id_sha256=${warning.idHash} ${warning.reason} tokens=${warning.tokens ?? "?"}\n`),
     });
+    // Binds this report to the reader's output: the reader's manifest holds the sha256 of what it wrote.
+    report.inputSha256 = input.digest();
     print(report);
     // Loud: a passage the reader did not fit is an error for the job runner, never a silent truncation.
     if (report.overTokenLimit > 0) process.exitCode = 4;
@@ -84,7 +95,9 @@ async function main() {
     const company = f.one("company");
     const query = f.one("query");
     if (!company || !query) throw new Error("trace_search_usage: search needs --company and --query");
+    if (!isUuid(company)) throw new Error("trace_search_company_id_invalid");
     const mode = (f.one("mode") ?? "hybrid") as SearchMode;
+    if (!["hybrid", "bm25", "vector"].includes(mode)) throw new Error("trace_search_mode_invalid");
     const started = performance.now();
     const hits = await searchTraces({ companyId: company, query, mode, topK: f.one("top-k") ? Number(f.one("top-k")) : 5 },
       { client: new S3VectorsClient({ region: region() }), embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket() });
@@ -97,6 +110,8 @@ async function main() {
     const company = f.one("company");
     const queriesFile = f.one("queries");
     if (!company || !queriesFile) throw new Error("trace_search_usage: eval needs --company and --queries (and optionally --passages for the window check)");
+    // Only checked values reach the report: the company as a UUID, top-k as an integer in range.
+    if (!isUuid(company)) throw new Error("trace_search_company_id_invalid");
     const { readFile } = await import("node:fs/promises");
     let spec: { queries: Array<{ n: unknown; kind: unknown; query: string; expect: string }> };
     // A parse error can quote the file; report only that it failed.
@@ -111,6 +126,7 @@ async function main() {
       typeof value === "string" && valid(value) && credentialMatches(value).length === 0 ? value : `sha256:${queryHash(String(value))}`;
     const deps = { client: new S3VectorsClient({ region: region() }), embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket() };
     const topK = f.one("top-k") ? Number(f.one("top-k")) : 10;
+    if (!Number.isInteger(topK) || topK < 1 || topK > 100) throw new Error("trace_search_top_k_invalid");
     const rows = [];
     for (const query of spec.queries) {
       const expected = query.expect.split(/\s+or\s+/).map(value => value.trim());
@@ -219,7 +235,9 @@ async function main() {
         // Text bytes as a share of the logical vector size (not text as a share of the source).
         textShareOfLogicalBytes: t.passages ? +((t.textBytes / n) / perVector).toFixed(3) : 0 };
     };
-    print({ all: summary(all), ...(prefixes.length ? { subset: { prefixes, ...summary(subset) } } : {}) });
+    // A prefix is printed only as a lower-case id prefix; anything else by its hash.
+    const shownPrefixes = prefixes.map(prefix => /^[0-9a-f-]{1,36}$/.test(prefix) ? prefix : `sha256:${queryHash(prefix)}`);
+    print({ all: summary(all), ...(prefixes.length ? { subset: { prefixes: shownPrefixes, ...summary(subset) } } : {}) });
     return;
   }
   throw new Error("trace_search_usage: paperclip-trace-search provision|ingest|search|measure|eval (see the file header)");

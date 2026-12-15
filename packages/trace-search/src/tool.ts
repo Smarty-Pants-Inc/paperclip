@@ -2,6 +2,7 @@ import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
 import { assumeRoleCredentials } from "./credentials.js";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
 import type { VectorsClient } from "./ingest.js";
+import { credentialMatches } from "./credential-check.js";
 import { isRole, isUuid, ROLES } from "./passage.js";
 import { searchTracesCounted, type SearchHit, type SearchMode } from "./search.js";
 import { LIMITS, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
@@ -11,16 +12,17 @@ export const SEARCH_TRACES = "search_traces";
 /** Agent-facing definition, in the native tool authority's {name, description, inputSchema} shape. */
 export const SEARCH_TRACES_DEFINITION = {
   name: SEARCH_TRACES,
-  description: "Search this company's past agent session traces. mode 'bm25' matches exact words and identifiers "
-    + "(error strings, box ids, file names); 'vector' matches meaning (a paraphrase); 'hybrid' (default) does both. "
-    + "Each result is a passage with its run_id and a link to the run.",
+  description: "Search this company's past agent session traces. mode 'hybrid' (default) matches both meaning (a "
+    + "paraphrase) and exact words; 'bm25' matches only whole words and identifiers (error strings, box ids, file "
+    + "names, full commit hashes); a prefix of an identifier does not match. Each result is a passage with its run_id "
+    + "and a link to the run.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
     required: ["query"],
     properties: {
       query: { type: "string", minLength: 1, maxLength: LIMITS.queryTextChars, description: "What to find." },
-      mode: { type: "string", enum: ["hybrid", "bm25", "vector"], description: "Default hybrid." },
+      mode: { type: "string", enum: ["hybrid", "bm25"], description: "Default hybrid." },
       limit: { type: "integer", minimum: 1, maximum: 25, description: "Results to return. Default 10." },
       since: { type: "string", description: "ISO-8601 time with Z or an offset; only passages at or after it." },
       until: { type: "string", description: "ISO-8601 time with Z or an offset; only passages at or before it." },
@@ -45,7 +47,8 @@ export function parseSearchTracesArgs(input: unknown): SearchTracesArgs {
   const query = typeof args.query === "string" ? args.query.trim() : "";
   if (!query || query.length > LIMITS.queryTextChars) throw new Error("search_traces_query_invalid");
   const mode = args.mode === undefined ? "hybrid" : args.mode;
-  if (mode !== "hybrid" && mode !== "bm25" && mode !== "vector") throw new Error("search_traces_mode_invalid");
+  // Agents get hybrid and bm25 only; vector-only stays a library and CLI mode for our own tests and evals.
+  if (mode !== "hybrid" && mode !== "bm25") throw new Error("search_traces_mode_invalid");
   const limit = args.limit === undefined ? 10 : args.limit;
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 25) throw new Error("search_traces_limit_invalid");
   const optional = (key: string) => {
@@ -105,19 +108,25 @@ export async function executeSearchTraces(binding: { companyId: string }, input:
     }
     throw error;
   }
-  // Fail closed: a hit is shown only when it passed the output check and the server resolves its run's link.
-  const hits = found.hits;
-  const resolved = await Promise.all(hits.map(async hit => ({ hit, link: hit.run_id ? await deps.resolveLink(hit) : null })));
-  const shown = resolved.filter((item): item is { hit: SearchHit; link: string } => typeof item.link === "string" && item.link.length > 0);
-  const results = await Promise.all(shown.map(async ({ hit, link }) => ({
+  // Fail closed: a hit is shown only when it passed the output check, the server resolves its run's link, and the
+  // resolved link and agent name (any non-empty name is a valid agent name) carry no credential.
+  const resolved = await Promise.all(found.hits.map(async hit => ({
+    hit,
+    link: hit.run_id ? await deps.resolveLink(hit) : null,
+    agent: hit.agent_id && deps.resolveAgentName ? (await deps.resolveAgentName(hit.agent_id)) ?? hit.agent : hit.agent,
+  })));
+  const shown = resolved.filter((item): item is { hit: SearchHit; link: string; agent: string | null } =>
+    typeof item.link === "string" && item.link.length > 0 && credentialMatches(item.link).length === 0
+    && (item.agent === null || credentialMatches(item.agent).length === 0));
+  const results = shown.map(({ hit, link, agent }) => ({
     text: hit.text,
     link,
     run_id: hit.run_id,
-    agent: hit.agent_id && deps.resolveAgentName ? (await deps.resolveAgentName(hit.agent_id)) ?? hit.agent : hit.agent,
+    agent,
     role: hit.role,
     ts: hit.ts,
     entry_id: hit.key,
-  })));
+  }));
   // Nothing tells the agent that hits were withheld, or how many.
   return { mode: args.mode, results };
 }

@@ -66,6 +66,8 @@ export type IngestReport = {
   wallSeconds: number;
   wallVectorsPerSecond: number;
   dryRun: boolean;
+  /** The CLI's sha256 of exactly the bytes it read from stdin (set after the whole input is read). */
+  inputSha256?: string;
 };
 
 type Pending = { key: string; text: string; metadata: Record<string, string | number> };

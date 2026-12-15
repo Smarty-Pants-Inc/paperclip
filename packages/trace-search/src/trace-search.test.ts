@@ -13,6 +13,8 @@ import { executeSearchTraces, parseSearchTracesArgs, SEARCH_TRACES_DEFINITION } 
 const COMPANY = "0b7e2c1a-4d3f-4a8e-9c21-5f6a7b8c9d0e";
 const RUN = "6f1d2e3c-8a9b-4c5d-9e0f-1a2b3c4d5e6f";
 const OTHER_RUN = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+const THIRD_RUN = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
+const AGENT = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
 const passage = (seq: number, text: string, extra: Record<string, unknown> = {}): Passage => ({
   id: `${RUN}#${seq}`, run_id: RUN, session_id: "5d0f8a52-7c1e-4b6a-9e2d-3f4a5b6c7d8e", company_id: COMPANY,
   agent_id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", agent_name: "A1", seq, entry_type: "message",
@@ -71,6 +73,9 @@ describe("ingest guards", () => {
       ["sensitive_flag", "deploy --api" + "-key " + alnum(6)],
       ["bearer_any", "Bea" + "rer " + alnum(5)],
       ["url_userinfo", "https://user" + ":" + alnum(6) + "@example.com/x"],
+      ["user_flag", "curl -u user" + ":" + alnum(6) + " https://example.com"],
+      // The reader drops any line still carrying its "[redacted]" marker, so one that arrives is refused.
+      ["redacted_marker", 'argv: ["--api_key", "[redacted]"]'],
       // A complete credential header goes whole at any length, even with its values redacted.
       ["credential_header_line", "Coo" + "kie: [redacted]; " + "y".repeat(400)],
       // A short value behind double-escaped JSON quotes (any depth of backslashes before a quote).
@@ -94,6 +99,8 @@ describe("ingest guards", () => {
       ["product_standalone_bearer", "provider said Bea" + "rer " + alnum(12)],
       ["product_jwt", Buffer.from(' {"alg":"HS256","typ":"JWT"}').toString("base64url") + "." + alnum(11) + "." + alnum(12)],
       // An argv list serialized as text: the element after a secret flag (the product redacts it in structured argv).
+      ["product_invitation_link", "join at https://app.example.test/in" + "vite/" + alnum(10)],
+      ["product_invitation_token", "pcp_" + "invite_" + alnum(10)],
       ["product_argv_secret_flag", '["deploy", "--api' + '-key", "' + alnum(9) + '"]'],
       ["product_argv_secret_flag", '[\\"--pass' + 'word\\", \\"' + alnum(9) + '\\"]'],
       // An escaped JSON secret field whose value holds an escaped backslash: only the product's real function takes it.
@@ -112,8 +119,7 @@ describe("ingest guards", () => {
     const invalidLines = [line(passage(300, "clean", { id: `${RUN}#300 ${token(11)}` })), line(passage(301, "clean", { run_id: token(12) })),
       line(passage(302, "   ")), ""];
     const unstored = [line(passage(50, "clean words", { agent_name: token(13), link: token(14), entries: [{ note: token(15) }] }))];
-    // The reader's redacted form of a LONG credential line is stored (nothing is left once "[redacted]" is removed);
-    // a short one is refused, as the reader drops it whole.
+    // Every credential line goes whole at any length now, so a redacted one, long or short, is refused.
     const longRedacted = `{"pass${"word"}": [redacted], "count": 2, "note": "${"x".repeat(400)}"}`;
     const redacted = [line(passage(51, longRedacted)), line(passage(52, `{"pass${"word"}": [redacted], "count": 2}`))];
     const lines = [
@@ -130,8 +136,8 @@ describe("ingest guards", () => {
     const report = await ingestPassageLines(lines, { embedder, bucket: "example-trace-search", dryRun: true,
       onPut: put => puts.push(put), onRefused: notice => notices.push(notice), onWarning: notice => notices.push(notice) });
     const stored = puts.flatMap(put => put.vectors.map(({ key, metadata }) => ({ key, metadata })));
-    expect(stored.map(vector => vector.key)).toEqual([`${RUN}#1`, `${RUN}#50`, `${RUN}#51`]);
-    expect(report).toMatchObject({ vectors: 3, refusedSecret: inText.length + inField.length + 1, refusedMetadata: 0,
+    expect(stored.map(vector => vector.key)).toEqual([`${RUN}#1`, `${RUN}#50`]);
+    expect(report).toMatchObject({ vectors: 2, refusedSecret: inText.length + inField.length + 2, refusedMetadata: 0,
       refusedInvalid: 3, droppedClientLines: 1, emptyLines: 1 });
     expect(report.invalid).toEqual({ id: 1, run_id: 1, text_blank: 1 });
     for (const [i, reason] of ["invalid:id", "invalid:run_id", "invalid:text_blank"].entries()) {
@@ -175,6 +181,9 @@ describe("search tool", () => {
     expect(() => parseSearchTracesArgs({ query: "x", run_id: "not-a-run" })).toThrow(/^search_traces_run_id_invalid$/);
     expect(() => parseSearchTracesArgs({ query: "x", agent_id: "gh" + "p_" + "Ab1".repeat(12) })).toThrow(/^search_traces_agent_id_invalid$/);
     expect(() => parseSearchTracesArgs({ query: "x", role: "narrator" })).toThrow(/^search_traces_role_invalid$/);
+    // Agents choose hybrid (the default) or bm25; vector-only is not an agent mode.
+    expect(() => parseSearchTracesArgs({ query: "x", mode: "vector" })).toThrow(/^search_traces_mode_invalid$/);
+    expect(parseSearchTracesArgs({ query: "x" })).toMatchObject({ mode: "hybrid" });
     expect(parseSearchTracesArgs({ query: "x", run_id: RUN, role: "tool_result" })).toMatchObject({ run_id: RUN, role: "tool_result" });
     // The server calls searchTraces directly, so the filter builder checks them again.
     expect(() => searchFilter({ runId: "x" })).toThrow(/^trace_search_run_id_invalid$/);
@@ -194,11 +203,13 @@ describe("search tool", () => {
     // server). If it cannot be imported, this test fails; it is never skipped.
     const serverRedaction = fileURLToPath(new URL("../../../server/src/redaction.ts", import.meta.url));
     const { redactSensitiveText } = await import(/* @vite-ignore */ serverRedaction) as { redactSensitiveText: (text: string) => string };
+    const serverInvitations = fileURLToPath(new URL("../../../server/src/middleware/invitation-token-redaction.ts", import.meta.url));
+    const { redactInvitationTokens } = await import(/* @vite-ignore */ serverInvitations) as { redactInvitationTokens: (text: string) => string };
     const { redactDiagnosticText } = await import("@paperclipai/adapter-utils/command-redaction");
-    const real = (text: string) => redactSensitiveText(redactDiagnosticText(text));
+    const real = (text: string) => redactInvitationTokens(redactSensitiveText(redactDiagnosticText(text)));
     // Every string literal of the product's redaction test files, enumerated by code.
     const files = ["../../../server/src/__tests__/redaction.test.ts", "../../../server/src/__tests__/remote-mcp-redaction.test.ts",
-      "../../adapter-utils/src/command-redaction.test.ts"];
+      "../../adapter-utils/src/command-redaction.test.ts", "../../../server/src/__tests__/invitation-token-redaction.test.ts"];
     const literals = files.flatMap(file => stringLiterals(readFileSync(new URL(file, import.meta.url), "utf8")));
     expect(literals.length).toBeGreaterThan(500);
     const changed = literals.filter(text => real(text) !== text);
@@ -217,6 +228,8 @@ describe("search tool", () => {
       ["product_authorization_scheme", "authorization" + "Header: Basic " + alnum(12)],
       ["product_standalone_bearer", "provider said Bea" + "rer " + alnum(12)],
       ["product_jwt", Buffer.from(' {"alg":"HS256","typ":"JWT"}').toString("base64url") + "." + alnum(11) + "." + alnum(12)],
+      ["product_invitation_link", "Open https://app.example.test/in" + "vite/" + alnum(10) + " now"],
+      ["product_invitation_token", "token pcp_" + "invite_" + alnum(10)],
     ];
     expect(new Set(perRule.map(([name]) => name))).toEqual(new Set(PRODUCT_PATTERN_NAMES.filter(name => name !== "product_argv_secret_flag")));
     for (const [name, text] of perRule) {
@@ -236,11 +249,17 @@ describe("search tool", () => {
         // A returned hit is checked again before output: a credential in it, or a field out of shape, withholds it.
         { key: `${RUN}#3`, distance: 0.3, metadata: { run_id: RUN, text: "returned pass" + "word: hunter22", ts_start: 0 } },
         { key: `${RUN}#4 extra`, distance: 0.4, metadata: { run_id: RUN, text: "bad key", ts_start: 0 } },
+        // The RESOLVED link and agent name are checked too: a credential in either withholds the hit.
+        { key: `${RUN}#5`, distance: 0.5, metadata: { run_id: RUN, agent_id: AGENT, text: "named text", ts_start: 0 } },
+        { key: `${THIRD_RUN}#6`, distance: 0.6, metadata: { run_id: THIRD_RUN, text: "linked text", ts_start: 0 } },
       ] };
     } };
     const result = await executeSearchTraces({ companyId: COMPANY }, { query: "build", mode: "bm25" },
-      { client, bucket: "example-trace-search", resolveLink: async hit => hit.run_id === RUN ? `/TST/runs/${RUN}` : null });
+      { client, bucket: "example-trace-search",
+        resolveLink: async hit => hit.run_id === RUN ? `/TST/runs/${RUN}` : hit.run_id === THIRD_RUN ? "https://app.example.test/in" + "vite/Ab1Ab1Ab1A" : null,
+        resolveAgentName: async id => id === AGENT ? "pass" + "word: hunter33" : null });
     expect(result.results.map(hit => hit.text)).toEqual(["shown text"]);
+    expect(JSON.stringify(result)).not.toMatch(/hunter33|Ab1Ab1Ab1A|named text|linked text/);
     expect(JSON.stringify(result)).not.toContain("withheld text");
     // The agent is not told that hits were withheld.
     expect(result.note).toBeUndefined();
