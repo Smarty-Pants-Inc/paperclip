@@ -1,4 +1,3 @@
-import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -8,7 +7,7 @@ import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION, remoteWorkspaceCaptureFailureM
 
 export const SYSTEM_RECOVERY_POLICY_VERSION = 1;
 export const SYSTEM_RECOVERY_MAX_RETRIES = 5;
-export const SYSTEM_RECOVERY_WINDOW_MS = HELD_RECOVERY_BOUND_MS;
+export const SYSTEM_RECOVERY_WINDOW_MS = 30 * 60_000;
 export function infrastructureRetryDelayMs(retryNumber: number, sample: number) {
   return Math.round(30_000 * 2 ** (retryNumber - 1) * (0.8 + Math.min(1, Math.max(0, sample)) * 0.4));
 }

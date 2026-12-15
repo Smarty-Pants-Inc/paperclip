@@ -14,8 +14,6 @@ export function parseObject(value: unknown): Record<string, unknown> {
 }
 
 export const QUEUED_MESSAGE_DISCARD_REASON = "Queued message discarded before dispatch";
-/** A deferred wake whose task is done or cancelled: closed out, recorded and not run. */
-export const TERMINAL_TASK_DEFERRED_WAKE_REASON = "Deferred execution wake no longer applies to a terminal task";
 export const WORKSPACE_VALIDATION_FAILURE_CODE = "workspace_validation_failed";
 export const CONFIGURATION_INCOMPLETE_FAILURE_CODE = "configuration_incomplete";
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON = "execution_review_participant_recovery";
