@@ -258,8 +258,8 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     await failTurn();
   }, 60_000);
 
-  it("recognizes a recovered steer after its run failed, until its check ends", async () => {
-    const { db, run, review, failTurn, send, worker } = await start("steer");
+  it.each([true, false])("recognizes a recovered steer until its check ends (healthy: %s)", async healthy => {
+    const { db, run, review, failTurn, send, worker } = await start("steer", false, healthy);
     const id = randomUUID();
     const rows = () => h.readChatGitHubReviewsByEndpointId(review.endpointId);
     // Lose just the consume commit, not the Runner's persisted steering acknowledgement.
@@ -285,8 +285,10 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     // Native replay has a separate admission fence. Exercise the review guard on
     // the recovered row, without bypassing that fence to fabricate a retry.
     expect(await canRetryGitHubReview(db, await read())).toBe(true);
-    for (let i = 0; i < 8; i++) await worker.dispatch(check.id);
-    expect((await h.readChatActionsById(check.id))[0]).toMatchObject({ status: "failed", result: { retryable: false } });
+    for (let i = 0; i < (healthy ? 1 : 8); i++) await worker.dispatch(check.id);
+    expect((await h.readChatActionsById(check.id))[0]).toMatchObject(healthy
+      ? { status: "processed", result: { state: "error" } } : { status: "failed", result: { retryable: false } });
+    expect(await read()).toMatchObject({ state: "error", checkId: null, conclusion: null });
     expect(await canRetryGitHubReview(db, await read())).toBe(false);
   }, 60_000);
 
@@ -318,6 +320,9 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
       expect.soft(await dispatch()).toMatchObject({ status: "received", result: { state: expect.stringMatching(/^(queued|running)$/) } });
       expect.soft((await read()).state).toMatch(/^(queued|running)$/);
     }
+    const systemComments = async () => (await h.readIssueCommentsByIssueId(review.issueId)).filter(c => c.authorType === "system").map(c => c.id);
+    // A permanent setup failure can already have its own heartbeat recovery message.
+    const before = automatic ? [] : await systemComments();
     const after = await promote(retry.id);
     expect.soft({ status: after?.status, failure: after?.resultJson?.githubFailure }).toEqual({ status: "succeeded" });
     const rows = await h.readChatGitHubReviewsByEndpointId(review.endpointId);
@@ -325,7 +330,7 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
       assessment: { complete: true } }]);
     await dispatch();
     for (const row of rows) await settleEndedGitHubReview(db, row.id);
-    expect((await h.readIssueCommentsByIssueId(review.issueId)).filter(c => c.authorType === "system" && c.body.includes("new review"))).toEqual([]);
+    expect(await systemComments()).toEqual(before);
   }, 60_000);
 
   it("a posted attempt cannot hide a later settled retry of that delivery", async () => {
@@ -347,7 +352,7 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     expect(await retry(second!.id)).toMatchObject({ status: "failed", resultJson: { githubFailure: "github_review_already_settled" } });
   }, 60_000);
 
-  it("a ready event with no review cannot reopen a settled draft or duplicate its warning", async () => {
+  it.each(["before", "after"])("a ready event %s draft settlement cannot rewrite it or duplicate its warning", async order => {
     const db = h.db;
     const f = await rev.reviewBotFixture();
     await f.service.shutdown();
@@ -396,15 +401,23 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     const refused = githubReviewCheckService(db, async () => Response.json({ message: "Refused" }, { status: 401 }));
     for (let i = 0; i < 8; i++) await refused.dispatch(draft.id);
     const notices = async () => (await h.readIssueCommentsByIssueId(review.issueId)).filter(c => c.authorType === "system" && c.body.includes("after 8 attempts"));
-    await settleEndedGitHubReview(db, review.id);
-    expect(await read()).toMatchObject({ state: "error", checkId: null });
-    expect(await notices()).toHaveLength(1);
+    if (order === "after") {
+      await settleEndedGitHubReview(db, review.id);
+      expect(await read()).toMatchObject({ state: "error", checkId: null });
+      expect(await notices()).toHaveLength(1);
+    }
     pull.draft = false;
     const ready = await send("ready_for_review");
     expect(ready.payload.admitted).toBe(false);
+    const healthy = githubReviewCheckService(db, f.providerFetch);
+    if (order === "before") {
+      await healthy.dispatch(ready.id);
+      expect((await h.readChatActionsById(ready.id))[0]).toMatchObject({ status: "received", result: { state: "queued" } });
+      expect(await read()).toMatchObject({ state: "queued", checkId: null });
+    }
     await settleEndedGitHubReview(db, review.id);
     expect(await notices()).toHaveLength(1);
-    await githubReviewCheckService(db, f.providerFetch).dispatch(ready.id);
+    await healthy.dispatch(ready.id);
     expect.soft((await h.readChatActionsById(ready.id))[0]).toMatchObject({ status: "processed", result: { state: "manual_required" } });
     expect.soft(await read()).toMatchObject({ state: "error", checkId: null });
     await settleEndedGitHubReview(db, review.id);
