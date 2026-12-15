@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
@@ -12,6 +14,8 @@ import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
 import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { applyAgentPolicyHoldsInTransaction } from "../../modules/agent-lifecycle/index.js";
 import { createLifecycleStore } from "../../modules/agent-lifecycle/adapters/postgres.js";
+import { errorHandler } from "../../middleware/index.js";
+import { issueTreeControlRoutes } from "../../routes/issue-tree-control.js";
 
 // An Agent Chat (tracker #26858, tracker #26930): the person sends ORIGINAL, whose run is queued, and pauses
 // the agent before that run starts. A dispatch pass that had already found the agent invokable reads the
@@ -289,6 +293,80 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
     expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
     expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
   }, 60_000);
+
+  /** The task Pause's routes (routes/issue-tree-control.ts), as the board person who owns the chat. */
+  function taskPauseRoutes(f: Chat) {
+    const app = express().use(express.json()).use((req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId: f.userId, companyIds: [f.companyId],
+        source: "session", isInstanceAdmin: false };
+      next();
+    }).use("/api", issueTreeControlRoutes(db)).use(errorHandler);
+    return {
+      apply: async () => {
+        const created = await request(app).post(`/api/issues/${f.issueId}/tree-holds`).send({ mode: "pause" });
+        expect(created.status).toBe(201);
+        return created.body.hold.id as string;
+      },
+      release: async (holdId: string) => expect((await request(app)
+        .post(`/api/issues/${f.issueId}/tree-holds/${holdId}/release`).send({})).status).toBe(200),
+    };
+  }
+
+  // Stacked holds: the agent Pause saved ORIGINAL's hand-back and NEXT is sent while paused. While the agent stays
+  // paused, a person applies and releases a task Pause through its routes; applying it cancels the task's unclaimed
+  // wakes. NEXT waits in the chat's outbox, but ORIGINAL's receipt is in none. After Resume, ORIGINAL is sent once,
+  // in its own run ahead of NEXT, and NEXT once.
+  it.each([["the claim's own cancel", true, false], ["the Pause route's own stop", false, false],
+    ["the claim's own cancel, with the agent resumed before the task Pause is released", true, true]] as const)(
+    "answers ORIGINAL exactly once after %s, a task Pause applied and released while paused, NEXT and Resume", async (label, viaClaim, resumeFirst) => {
+      const f = await seed();
+      if (viaClaim) await dispatchWith(f, () => pausePerson(f));
+      else await pausePerson(f);
+      await finishPause(f);
+      expect(await handBacks(f)).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+      const nextId = await sendNext(f);
+      expect(await deliverConversationComments(db, f.chat, heartbeat.wakeup)).toBe("deferred");
+      const task = taskPauseRoutes(f);
+      const holdId = await task.apply();
+      await report(`${label}, task Pause applied:`, f, nextId);
+      if (resumeFirst) {
+        // A person's message is an interaction a task Pause lets through (isVerifiedIssueTreeControlInteractionWake),
+        // so the kept receipt is sent at Resume even while the task Pause holds; releasing it adds nothing.
+        await resume(f);
+        expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
+      }
+      await task.release(holdId);
+      await resume(f, { lifecycle: !resumeFirst });
+      await report(`${label}, task Pause released, resumed:`, f, nextId);
+      const original = await liveRunsCarrying(f, f.originalId);
+      expect(original).toHaveLength(1);
+      expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+      expect(carries(original[0]!.contextSnapshot, nextId)).toBe(false);
+      expect((await liveRunsCarrying(f, nextId)).length + (await unboundWakesCarrying(f, nextId)).length).toBe(1);
+    }, 60_000);
+
+  // A receipt that a task Pause cancelled before task Pauses kept it, while ORIGINAL was still owed: the stopped
+  // run's bounded retry restores the receipt, once, and sends nothing itself. Input deleted since is not restored,
+  // and a receipt cancelled for another reason (a person's Stop that returned the input leaves none) stays cancelled.
+  it.each([["owed", 1], ["deleted", 0], ["cancelled for another reason", 0]] as const)(
+    "restores a receipt a task Pause cancelled only while ORIGINAL is owed (%s)", async (state, runs) => {
+      const f = await seed();
+      await dispatchWith(f, () => pausePerson(f));
+      await finishPause(f);
+      // The text the task Pause's route wrote on the wakes it cancelled.
+      await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(),
+        error: state === "cancelled for another reason" ? null : "Cancelled because an active subtree pause hold was created" })
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId),
+          sql`${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'`));
+      if (state === "deleted") await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, f.originalId));
+      await resume(f, { retryFirst: true });
+      // Repeated passes add nothing.
+      await heartbeat.scheduleBoundedRetry((await firstRun(f)).id);
+      await resume(f, { lifecycle: false });
+      await report(`receipt cancelled by a task Pause before (${state}), resumed:`, f);
+      expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(runs);
+      expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+    }, 60_000);
 
   // What must still hold: a company or budget pause continues its stopped work through its own owner, and a
   // terminated agent's work is not handed back. The same claim cancel under those writes no Pause hand-back.
