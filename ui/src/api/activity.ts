@@ -6,8 +6,6 @@ export type { RunLivenessState } from "@paperclipai/shared";
 export type RunWorkMark = { at: string } & (
   | { kind: "tool" | "check" | "progress"; name: string | null; eventSeq?: number }
   | { kind: "reasoning"; name: null }
-  /** A context compaction that divides the run's work (body-free: its token sizes only). */
-  | { kind: "compaction"; name: null; eventSeq?: number; preTokens?: number | null; postTokens?: number | null }
 );
 
 export interface RunForIssue {

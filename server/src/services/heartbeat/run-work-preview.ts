@@ -1,4 +1,4 @@
-import { foldableProviderActivities, PROVIDER_ACTIVITY_PRESENTATIONS } from "@paperclipai/shared/provider-activity-presentations";
+import { foldableProviderActivities } from "@paperclipai/shared/provider-activity-presentations";
 import { createBridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
 import { sql } from "drizzle-orm";
 import { heartbeatRuns, workPreviewEventTypesSql } from "@paperclipai/db";
@@ -7,21 +7,13 @@ import { reasoningItemFields } from "./conversation-events.js";
 export interface WorkMark {
   at: string;
   name: string | null;
-  kind: "tool" | "check" | "progress" | "reasoning" | "compaction";
+  kind: "tool" | "check" | "progress" | "reasoning";
   /** Run cursor at the first receipt, for ordering against protected reasoning. */
   eventSeq?: number;
-  /** A compaction's context size before and after, when the provider reported them. */
-  preTokens?: number | null;
-  postTokens?: number | null;
 }
 
 interface WorkFact extends WorkMark {
   id: string;
-  compactionId?: string | null;
-  /** The provider turn that reported a compaction. */
-  turnId?: string | null;
-  /** The stored receipt's own identity, the same one the transcript reads: a replay repeats it. */
-  receiptId?: string | null;
   firstSeq: number;
   execution: number | null;
   completed: number | null;
@@ -41,37 +33,10 @@ function compactMarks(facts: WorkFact[]): WorkMark[] {
     else pairing.execution(type, { executionId: fact.id, name: fact.name, namespace: fact.namespace });
   }
   const hasReasoning = facts.some(fact => fact.kind === "reasoning");
-  // A compaction is one divider, however often its receipt was stored; it carries its token sizes.
-  // A provider can also report one compaction twice in its turn: as the compaction item, and as
-  // the thread's notice (whose id is the thread and turn). Within a turn an item and a notice
-  // count as one compaction; the later receipt only adds token sizes the first lacked.
-  const seenCompactions = new Set<string>();
-  const unpaired = new Map<string, { notice: WorkFact[]; item: WorkFact[] }>();
-  const oneReceiptPerCompaction = (fact: WorkFact) => {
-    // A compaction item's id names one compaction, so any repeat of it is a replay. A thread notice
-    // reuses its id for each compaction in its turn: only a repeat of the same stored receipt is a
-    // replay. A receipt without a turn keeps the one-per-id rule.
-    const receipt = fact.turnId && fact.compactionId?.endsWith(`:${fact.turnId}`) ? "notice" : "item";
-    const replayKey = receipt === "notice" ? JSON.stringify([fact.compactionId, fact.receiptId ?? fact.firstSeq])
-      : fact.compactionId ?? null;
-    if (replayKey && seenCompactions.has(replayKey)) return false;
-    if (replayKey) seenCompactions.add(replayKey);
-    if (!fact.turnId) return true;
-    const turn = unpaired.get(fact.turnId) ?? unpaired.set(fact.turnId, { notice: [], item: [] }).get(fact.turnId)!;
-    const partner = turn[receipt === "notice" ? "item" : "notice"].shift();
-    if (!partner) return Boolean(turn[receipt].push(fact));
-    partner.preTokens ??= fact.preTokens;
-    partner.postTokens ??= fact.postTokens;
-    return false;
-  };
   return facts.filter(fact => fact.kind !== "tool" || !pairing.pairedExecution(fact.id))
-    .filter(fact => fact.kind !== "compaction" || oneReceiptPerCompaction(fact))
-    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.firstSeq - b.firstSeq)
-    .map(({ at, kind, name, firstSeq, preTokens, postTokens }) => kind === "compaction"
-      ? { at, kind, name: null, eventSeq: firstSeq, preTokens: preTokens ?? null, postTokens: postTokens ?? null }
-      : hasReasoning && kind !== "reasoning"
-        ? { at, kind, name, eventSeq: firstSeq }
-        : { at, kind, name });
+    .map(({ at, kind, name, firstSeq }) => hasReasoning && kind !== "reasoning"
+      ? { at, kind, name, eventSeq: firstSeq }
+      : { at, kind, name });
 }
 
 const activityRows = sql.join(foldableProviderActivities.map(([type, { schema, idKey, name }]) =>
@@ -133,20 +98,5 @@ export const runWorkPreview = sql<WorkMark[]>`
             ) end
       ) facts group by kind, identity
     ) calls where name is distinct from 'paperclip_finish'
-  ) || (
-    -- Compactions divide a run's work: body-free, read through the compaction run index.
-    select coalesce(jsonb_agg(jsonb_build_object('at', coalesce(c.payload #>> '{prpEvent,emittedAt}', to_jsonb(c.created_at)#>>'{}'),
-      'kind', 'compaction', 'name', null, 'id', 'compaction:' || c.seq::text, 'firstSeq', c.seq,
-      'execution', null, 'completed', null, 'bridge', null, 'namespace', null,
-      'compactionId', c.payload #>> '{prpEvent,payload,compactionId}',
-      'turnId', nullif(trim(c.payload #>> '{prpEvent,turnId}'), ''),
-      'receiptId', coalesce(c.payload #>> '{prpEvent,sequence}', c.source_event_id, c.payload #>> '{prpEvent,emittedAt}', to_jsonb(c.created_at)#>>'{}'),
-      'preTokens', case when jsonb_typeof(c.payload #> '{prpEvent,payload,preTokens}') = 'number' then c.payload #> '{prpEvent,payload,preTokens}' end,
-      'postTokens', case when jsonb_typeof(c.payload #> '{prpEvent,payload,postTokens}') = 'number' then c.payload #> '{prpEvent,payload,postTokens}' end)
-      order by c.seq), '[]'::jsonb)
-    from heartbeat_run_events c
-    where c.run_id = ${heartbeatRuns.id} and c.event_type = 'context.compacted'
-      and c.company_id = ${heartbeatRuns.companyId}
-      and c.payload #>> '{prpEvent,payload,schema}' = ${PROVIDER_ACTIVITY_PRESENTATIONS["context.compacted"].schema}
   ) else '[]'::jsonb end
 `.mapWith(compactMarks);

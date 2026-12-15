@@ -63,11 +63,6 @@ export const heartbeatRunEvents = pgTable(
     usageItemRunIdx: index("heartbeat_run_events_usage_item_run_idx")
       .on(table.runId, table.createdAt)
       .where(sql`${table.eventType} = 'item.completed' and (${table.payload} -> 'prpEvent' -> 'payload' ->> 'kind') = 'usage'`),
-    // Compaction dividers for a run's compact preview: the few per run, in run order.
-    compactionRunIdx: index("heartbeat_run_events_compaction_run_idx")
-      .on(table.runId, table.seq)
-      .where(sql`${table.eventType} = 'context.compacted'`)
-      .concurrently(),
     // Compactions counted per agent session across runs.
     compactionSessionIdx: index("heartbeat_run_events_compaction_session_idx")
       .on(table.companyId, sql`(${table.payload} -> 'prpEvent' ->> 'normalizedSessionId')`)

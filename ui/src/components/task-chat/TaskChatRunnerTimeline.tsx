@@ -32,8 +32,7 @@ function commandLabel(count: number, name?: string | null) {
 }
 
 export function compactWorkLabel(marks: readonly RunWorkMark[] | undefined, start = -Infinity, end = Infinity) {
-  // A compaction divides the work; it is not work of its own.
-  return workLabel(marks?.filter(mark => mark.kind !== "compaction" && Date.parse(mark.at) >= start && Date.parse(mark.at) < end));
+  return workLabel(marks?.filter(mark => Date.parse(mark.at) >= start && Date.parse(mark.at) < end));
 }
 
 function workLabel(work: readonly RunWorkMark[] | undefined) {
@@ -57,7 +56,7 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
   return useMemo(() => {
     // Until the read has drawn a line, the ordinary disclosure stays: it still opens the full history.
     if (!compact || !reasoning?.length) return undefined;
-    const marks = compact.marks.filter(mark => mark.kind !== "reasoning" && mark.kind !== "compaction");
+    const marks = compact.marks.filter(mark => mark.kind !== "reasoning");
     const thoughts = reasoning.map(({ text, ...position }) => ({
       ...position, kind: "thinking" as const, lines: text.split("\n"),
     }));
