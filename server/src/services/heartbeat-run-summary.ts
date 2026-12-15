@@ -525,6 +525,8 @@ export function resolveHeartbeatRunResponse(input: {
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
   nativeConversationFinalResponse?: boolean;
+  /** A native run: its completed final answer is saved even after an earlier, different explicit comment. */
+  nativeFinalAnswer?: boolean;
   externalChatResponseWakeSummaryAuthorized?: boolean;
   /** Server-only proof of the exact accepted response after durable status
    * finalization. Never read this capability from provider/context JSON. */
@@ -736,7 +738,13 @@ export function resolveHeartbeatRunResponse(input: {
       decision: decision("none", { commentAction: "none", reasonCodes: ["native_conversation_final_response_unavailable"] }),
     };
   }
-  if (input.existingComment && existingText) {
+  // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
+  // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
+  // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
+  const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
+    !isStructuredSemanticResultText(finalAgentText) && !existingText.includes(finalAgentText.trim()) &&
+    !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
+  if (input.existingComment && existingText && !finalOutsideExisting) {
     return {
       text: existingText,
       decision: decision("existing_issue_comment", {

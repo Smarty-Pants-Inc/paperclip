@@ -1075,6 +1075,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
             })),
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
+          nativeFinalAnswer: livenessRun.runtimeMode === "native",
           existingComment: existingRunComment,
           finalAgentMessage,
           preferFinalResponseOverExistingComment:
