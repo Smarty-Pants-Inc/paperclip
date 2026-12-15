@@ -12161,6 +12161,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   afterFirstTurnAdmitted?: (reserved: boolean) => void;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
+  /** Fork (#26984 A1): called once the run's accepted result is durable, before the post-turn settle. Never throws. */
+  onResultCommitted?: () => Promise<unknown>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
   onSpanEvent?: Parameters<typeof createNativeRunTrace>[0]["onSpanEvent"];
   onDeferredSpanEvents?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
@@ -13927,6 +13929,8 @@ async function executePaperclipNativeSessionAttempt(
       onResultCommitted: async () => {
         const at=Date.now();
         await trace.record({name:"completion.result_committed",parentName:"native.session.execute",startedAtMs:at,endedAtMs:at});
+        // Fork (#26984 A1): the reply as soon as the result is durable, before the post-turn settle.
+        await input.onResultCommitted?.().catch(() => undefined);
       },
       onEventPersistence: async (event, startedAtMs, endedAtMs) => {
         if (["turn.submitted", "turn.started", "turn.accepted", "run.result.accepted"].includes(event.eventType)) {

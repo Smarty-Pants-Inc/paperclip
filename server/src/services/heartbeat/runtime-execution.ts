@@ -222,6 +222,8 @@ export interface HeartbeatRuntimeExecutionInput {
   };
   output: Pick<AdapterExecutionContext, "onLog"> & {
     onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
+    /** Fork (#26984 A1): called once a native run's accepted result is durable, before the post-turn settle. */
+    onResultCommitted?: () => Promise<unknown>;
     onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>;
     onSpanEvent?: NativeSessionInput["onSpanEvent"];
     onDeferredSpanEvents?: NativeSessionInput["onDeferredSpanEvents"];
@@ -796,6 +798,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               },
               onLog,
               onPersistedNativeLog: input.output.onPersistedNativeLog,
+              onResultCommitted: input.output.onResultCommitted,
               onEvent: onAdapterEvent,
               onSpanEvent: input.output.onSpanEvent,
               onDeferredSpanEvents: input.output.onDeferredSpanEvents,
