@@ -10766,6 +10766,16 @@ const NATIVE_PROVIDER_SIDE_EFFECT_PENDING_ACTION =
 const RUNNER_TASK_ADMISSION_REJECTED_ACTION =
   "The execution provider refused to start this task. Review the admission reason before retrying. Automatic retries are stopped.";
 
+/** Ours: a conversation refused on resume resumes only its own saved provider session. When this run carries that
+ * requirement and the runtime cannot restore the session, it is that refusal again, typed and terminal, not an
+ * incompatible state, whose next action offers a fresh provider session the refusal forbids (Retry is refused for it). */
+export function refusedConversationRestoreFailure(error: unknown,
+  requirement: ConstructorParameters<typeof NativeResumeRequirementUnmetError>[0] | null | undefined): unknown {
+  if (!requirement || !(error instanceof NativeProviderStateIncompatibleError)) return error;
+  return new NativeResumeRequirementUnmetError(requirement,
+    `its saved provider session could not be restored here (${error.message.slice(0, 300)})`);
+}
+
 const NATIVE_PROVIDER_STATE_INCOMPATIBLE_ACTION =
   "The current runner cannot restore this task's saved provider session, so retrying this run cannot succeed. Retry the task to continue in a fresh provider session with the same workspace. The earlier provider conversation is not carried over.";
 
@@ -15427,6 +15437,8 @@ async function executePaperclipNativeSessionAttempt(
     } else {
       error = identityRedactor.redact(error);
     }
+    // A refused conversation whose saved session cannot be restored stays refused (never a fresh-session next action).
+    error = refusedConversationRestoreFailure(error, resumeRequirement);
     // A closed runtime API listener means this process is shutting down; it
     // closes HTTP admission before it drains runs. For a local Runner, keep the
     // claim for the drain to suspend: the next controller proves the Runner
