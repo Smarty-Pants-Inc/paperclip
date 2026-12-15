@@ -180,6 +180,13 @@ describe("search tool", () => {
     expect(() => searchFilter({ runId: "x" })).toThrow(/^trace_search_run_id_invalid$/);
     expect(() => searchFilter({ tool: "bad tool!" })).toThrow(/^trace_search_tool_invalid$/);
     expect(searchFilter({ runId: RUN, role: "user" })).toEqual({ $and: [{ run_id: { $eq: RUN } }, { role: { $eq: "user" } }] });
+    // The server's exclusion list for its next round: UUIDs only, de-duplicated, at most 100, only when non-empty.
+    expect(searchFilter({ excludeRunIds: [RUN, RUN, OTHER_RUN] })).toEqual({ run_id: { $nin: [RUN, OTHER_RUN] } });
+    expect(searchFilter({ role: "user", excludeRunIds: [RUN] })).toEqual({ $and: [{ role: { $eq: "user" } }, { run_id: { $nin: [RUN] } }] });
+    expect(searchFilter({ excludeRunIds: [] })).toBeUndefined();
+    expect(() => searchFilter({ excludeRunIds: [RUN, "not-a-run"] })).toThrow(/^trace_search_run_id_invalid$/);
+    const many = Array.from({ length: 101 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`);
+    expect(() => searchFilter({ excludeRunIds: many })).toThrow(/^trace_search_exclude_run_ids_too_many$/);
   });
 
   it("refuses wherever the product's real redaction would change the text (parity receipt)", async () => {
@@ -235,7 +242,8 @@ describe("search tool", () => {
       { client, bucket: "example-trace-search", resolveLink: async hit => hit.run_id === RUN ? `/TST/runs/${RUN}` : null });
     expect(result.results.map(hit => hit.text)).toEqual(["shown text"]);
     expect(JSON.stringify(result)).not.toContain("withheld text");
-    expect(result.note).toMatch(/3 result\(s\) withheld/);
+    // The agent is not told that hits were withheld.
+    expect(result.note).toBeUndefined();
     expect(JSON.stringify(result)).not.toContain("hunter22");
     const refused = await executeSearchTraces({ companyId: COMPANY }, { query: "pass" + "word: hunter22", mode: "bm25" },
       { client, bucket: "example-trace-search", resolveLink: async () => "/x" });

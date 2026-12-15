@@ -118,8 +118,8 @@ export async function executeSearchTraces(binding: { companyId: string }, input:
     ts: hit.ts,
     entry_id: hit.key,
   })));
-  const withheld = found.withheld + hits.length - shown.length;
-  return { mode: args.mode, results, ...(withheld ? { note: `${withheld} result(s) withheld: their run could not be resolved or they did not pass the credential check.` } : {}) };
+  // Nothing tells the agent that hits were withheld, or how many.
+  return { mode: args.mode, results };
 }
 
 let defaultDeps: Omit<SearchTracesDeps, "resolveLink"> | null = null;

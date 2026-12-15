@@ -25,6 +25,12 @@ export type SearchRequest = {
   agentId?: string;
   role?: string;
   tool?: string;
+  /**
+   * Server only, never an agent argument: runs to leave out (UUIDs, at most 100), so a caller
+   * that drops unreadable runs after a search can ask again for the next candidates
+   * (S3 Vectors has no offset). Sent as run_id $nin (s3-vectors-metadata-filtering.html, read 2026-12-15).
+   */
+  excludeRunIds?: string[];
 };
 
 export type SearchHit = {
@@ -48,7 +54,7 @@ export type SearchResult = { hits: SearchHit[]; withheld: number };
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 
 /** The S3 Vectors metadata filter for the optional narrowing fields. */
-export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "runId" | "agentId" | "role" | "tool">) {
+export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "runId" | "agentId" | "role" | "tool" | "excludeRunIds">) {
   const clauses: Record<string, unknown>[] = [];
   const epoch = (value: string | undefined, name: string) => {
     if (value === undefined) return undefined;
@@ -68,6 +74,13 @@ export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "r
     if (value === undefined) continue;
     if (!shapes[key](value) || credentialMatches(value).length) throw new Error(`trace_search_${key}_invalid`);
     clauses.push({ [key]: { $eq: value } });
+  }
+  if (request.excludeRunIds !== undefined) {
+    if (!Array.isArray(request.excludeRunIds)) throw new Error("trace_search_run_id_invalid");
+    const excluded = [...new Set(request.excludeRunIds)];
+    if (excluded.some(value => !isUuid(value) || credentialMatches(value).length)) throw new Error("trace_search_run_id_invalid");
+    if (excluded.length > 100) throw new Error("trace_search_exclude_run_ids_too_many");
+    if (excluded.length) clauses.push({ run_id: { $nin: excluded } });
   }
   return clauses.length === 0 ? undefined : clauses.length === 1 ? clauses[0] : { $and: clauses };
 }
