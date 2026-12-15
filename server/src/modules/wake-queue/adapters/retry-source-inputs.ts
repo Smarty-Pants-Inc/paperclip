@@ -32,18 +32,41 @@ export function receivedCommentIds(run: { id: string; nativeSessionId: string | 
 }
 
 /**
+ * `inputs` each bound to a reply of its own: a matching of inputs to DISTINCT saved replies, where an input
+ * may use a reply only if a receipt names it as that reply's question. One reply that merely follows two
+ * messages, or one receipt naming both, answers at most one of them.
+ */
+export function distinctReplyBindings(inputs: string[], bound: Map<string, Set<string>>): boolean {
+  const owner = new Map<string, string>();   // reply -> input using it
+  const place = (input: string, seen: Set<string>): boolean => {
+    for (const reply of bound.get(input) ?? []) {
+      if (seen.has(reply)) continue;
+      seen.add(reply);
+      const other = owner.get(reply);
+      if (other === undefined || place(other, seen)) { owner.set(reply, input); return true; }
+    }
+    return false;
+  };
+  return inputs.every(input => place(input, new Set()));
+}
+
+/**
  * Durable reply evidence for a Retry's source run: the run received at least one person's message in this
- * conversation, and every such message already has a published answer (a saved agent reply from a run that
- * received it, by `unansweredHandedInputs`). A run that succeeded without a published answer, a reply to
- * only some of the inputs, a run that received no message of a conversation, and a task that is not a
- * conversation all give `false`: the Retry stays, and the person still gets an answer.
+ * conversation, and every such message has a saved reply that is positively bound to it.
+ * - One message: a saved agent reply to it (`unansweredHandedInputs`) is enough.
+ * - Several messages: each needs its OWN saved reply, named by a `continuousReplies` receipt of the run
+ *   (`questionCommentIds`). A run whose single final follows all of them has no such receipt, and
+ *   `unansweredHandedInputs` alone would count that one reply for every message, so the Retry stays.
+ * A run that succeeded without a reply, a reply to only some of the messages, a run that received no message
+ * of a conversation, a task that is not a conversation, and any coverage that is ambiguous all give `false`:
+ * the Retry stays, and the person still gets an answer.
  */
 export async function sourceRunInputsAnswered(tx: Db, input: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
   const [run] = await tx.select({ id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
     contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   const received = run ? receivedCommentIds(run) : [];
-  if (!received.length) return false;
+  if (!run || !received.length) return false;
   // Only a person's saved message of this conversation can be owed an answer (the filter
   // conversationOwedInputs applies); anything else a run's receipts name is not an input.
   const persons = await tx.select({ id: issueComments.id }).from(issueComments)
@@ -53,6 +76,22 @@ export async function sourceRunInputsAnswered(tx: Db, input: { companyId: string
       isNull(issueComments.conversationSessionGeneration), eq(issueComments.origin, "comment"),
       sql`${issues.conversationAgentId} is not null and ${issueComments.authorUserId} = ${issues.conversationUserId}
         and coalesce(${issueComments.authorType}, 'user') = 'user' and btrim(${issueComments.body}) <> '/new'`));
-  if (!persons.length) return false;
-  return (await unansweredHandedInputs(tx, input.companyId, input.issueId, persons.map(row => row.id))).length === 0;
+  const inputs = persons.map(row => row.id);
+  if (!inputs.length) return false;
+  if ((await unansweredHandedInputs(tx, input.companyId, input.issueId, inputs)).length > 0) return false;
+  if (inputs.length === 1) return true;
+  const receipts = Object.values(record(record(run.resultJson)?.continuousReplies) ?? {}).map(record)
+    .filter((receipt): receipt is Json => receipt !== null && typeof receipt.commentId === "string");
+  if (!receipts.length) return false;
+  const replies = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+    inArray(issueComments.id, receipts.map(receipt => receipt.commentId as string)), eq(issueComments.authorType, "agent"),
+    isNull(issueComments.deletedAt), sql`btrim(${issueComments.body}) <> ''`));
+  const saved = new Set(replies.map(row => row.id));
+  const bound = new Map<string, Set<string>>(inputs.map(id => [id, new Set<string>()]));
+  for (const receipt of receipts) {
+    if (!saved.has(receipt.commentId as string)) continue;
+    for (const id of strings(receipt.questionCommentIds)) bound.get(id)?.add(receipt.commentId as string);
+  }
+  return distinctReplyBindings(inputs, bound);
 }

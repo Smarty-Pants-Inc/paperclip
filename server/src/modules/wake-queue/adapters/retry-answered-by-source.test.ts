@@ -29,7 +29,11 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
   async function parkedRetry(input: { sourceStatus: "succeeded" | "failed"; retryAt: Date; finishedAt: Date;
     payloadExtra?: Record<string, unknown>; coalescedCount?: number;
     /** One saved agent reply per entry, with the messages its receipt (`continuousReplies`) says it answered. */
-    replies?: Reply[][]; conversation?: boolean; received?: Reply[] }) {
+    replies?: Reply[][]; conversation?: boolean; received?: Reply[];
+    /** Messages the run received by an acknowledged steer after it started, not in its wake. */
+    steered?: Reply[];
+    /** False: the run saved its final without a `continuousReplies` receipt (a lone final). */
+    receipts?: boolean }) {
     const conversation = input.conversation ?? true;
     const [company] = await db.insert(companies).values({ name: "Retry fixture", issuePrefix: `R${Math.floor(Math.random() * 1e6)}`,
       defaultResponsibleUserId: "owner" }).returning();
@@ -44,7 +48,8 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
       companyId: company.id, issueId: issue.id, authorUserId: "owner", authorType: "user" as const,
       body: `${which} message`, createdAt: new Date(asked.getTime() + i * 1_000) }))).returning();
     const byName = { first, second };
-    const received = (input.received ?? ["first", "second"]).map(which => byName[which].id);
+    const steered = input.steered ?? [];
+    const received = (input.received ?? ["first", "second"]).filter(which => !steered.includes(which)).map(which => byName[which].id);
     const [source] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
       invocationSource: "on_demand", status: input.sourceStatus, finishedAt: input.finishedAt,
       contextSnapshot: { issueId: issue.id, wakeCommentIds: received } }).returning();
@@ -56,7 +61,9 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
         createdAt: new Date(input.retryAt.getTime() + 10_000 + i * 1_000) }).returning();
       receipts[`reply-${i}`] = { commentId: reply.id, questionCommentIds: answers.map(which => byName[which].id) };
     }
-    if (input.replies?.length) await db.update(heartbeatRuns).set({ resultJson: { continuousReplies: receipts } })
+    const acknowledged = Object.fromEntries(steered.map(which => [byName[which].id, { status: "acknowledged" }]));
+    await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: acknowledged,
+      ...(input.replies?.length && input.receipts !== false ? { continuousReplies: receipts } : {}) } })
       .where(eq(heartbeatRuns.id, source.id));
     const [wake] = await db.insert(agentWakeupRequests).values({
       companyId: company.id, agentId: agent.id, source: "on_demand", triggerDetail: "manual", reason: "task_retry",
@@ -92,6 +99,40 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
       finishedAt: finishedAfter(at), replies: [["first"], ["second"]] });
     expect(started).toEqual([]);
     expect(result.outcome.kind).not.toBe("promoted");
+    expect(after).toMatchObject({ status: "coalesced", runId: source.id });
+  });
+
+  // The live shape of a resumed run that takes the newer message by an acknowledged steer: it saves ONE final, after
+  // both messages, and records no receipt. That reply follows both messages but is not bound to the first.
+  it("keeps the Retry when a lone final follows two messages and no receipt binds it to the first", async () => {
+    const at = pressed();
+    const r = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at),
+      steered: ["second"], replies: [["second"]], receipts: false });
+    kept(r);
+    expect(r.result.outcome.kind).toBe("promoted");
+    expect(r.started).toHaveLength(1);
+  });
+
+  it("keeps the Retry when one reply is the only binding for both messages", async () => {
+    const at = pressed();
+    const r = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at),
+      steered: ["second"], replies: [["first", "second"]] });
+    kept(r);
+  });
+
+  it("folds the Retry when the source run received one message and a saved reply answers it", async () => {
+    const at = pressed();
+    const { after, started, source } = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at),
+      received: ["first"], replies: [["first"]], receipts: false });
+    expect(started).toEqual([]);
+    expect(after).toMatchObject({ status: "coalesced", runId: source.id });
+  });
+
+  it("folds the Retry when each of two messages, one steered, has its own bound reply", async () => {
+    const at = pressed();
+    const { after, started, source } = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at),
+      steered: ["second"], replies: [["first"], ["second"]] });
+    expect(started).toEqual([]);
     expect(after).toMatchObject({ status: "coalesced", runId: source.id });
   });
 
