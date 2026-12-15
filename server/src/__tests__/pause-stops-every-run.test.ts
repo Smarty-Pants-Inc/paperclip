@@ -8,6 +8,8 @@ import { activityLog, agents, agentWakeupRequests, companies, createDb, heartbea
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import pino from "pino";
+import { createHttpLogger, logger } from "../middleware/logger.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { adapterExecutionControls, createAdapterExecutionControl, registerAdapterExecutionControl } from "../services/adapter-execution-control.js";
 import { notifyNativeCancellation } from "../services/native-runtime/native-cancellation-delivery.js";
@@ -313,6 +315,47 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(paused).toHaveLength(1);
     expect(stopOf(paused[0]!.details)).toMatchObject({ state: "not_completed", runIds: [brokenRunId], runs: [{ runId: brokenRunId, reason: "failed" }] });
     expect(JSON.stringify(paused[0]!.details)).not.toMatch(/db-7\.internal|Failed query|heartbeat_runs/);
+  }, 90_000);
+
+  it("a failed Stop logs only bounded fields: the database error's message and the run's stored result never reach the server log", async () => {
+    const companyId = await newCompany();
+    const { agentId, runIds: [brokenRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
+    const marker = `PRIVATE-MARKER-${randomUUID()}`;
+    // The run's stored result holds private text the Stop's update binds again.
+    await db.update(heartbeatRuns).set({ resultJson: { summary: `comment ${marker}` } }).where(eq(heartbeatRuns.id, brokenRunId!));
+    await failUpdatesOf("heartbeat_runs", brokenRunId!, `refused ${marker}`);
+
+    // The server's own logger and request logger, writing to a capturing destination.
+    const lines: string[] = [];
+    const streamSym = pino.symbols.streamSym as unknown as keyof typeof logger;
+    const destination = logger[streamSym];
+    (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = { write: (line: string) => { lines.push(line); } };
+    let pause: request.Response;
+    try {
+      const app = express(); app.use(createHttpLogger(logger)); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", userId: "board", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never; next(); });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+      pause = await request(app).post(`/api/agents/${agentId}/pause`);
+    } finally {
+      (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = destination;
+    }
+
+    expect(await runStatus(liveRunId!)).toBe("cancelled");
+    expect(pause.status).toBe(500);
+    const log = lines.join("");
+    expect(lines.length).toBeGreaterThan(0);
+    // No log line carries the private text, by message, query values, stack or cause.
+    expect(lines.filter(line => line.includes(marker)).length).toBe(0);
+    // The diagnostics that stay: the run, its agent, the database's error code and the stop's code.
+    const stopLine = lines.find(line => line.includes("agent stop: a run did not take its Stop"));
+    expect(stopLine).toContain(brokenRunId);
+    expect(stopLine).toContain(agentId);
+    expect(stopLine).toContain("P0001");
+    expect(log).toContain("runs_not_stopped");
+    // The request log keeps the stop error's bounded fields, each failure by run, class and code.
+    const requestLine = lines.find(line => line.includes(`/api/agents/${agentId}/pause 500`));
+    expect(requestLine).toContain('"type":"RunsNotStoppedError"');
+    expect(JSON.parse(requestLine!).err.causes).toEqual([{ runId: brokenRunId, agentId, errorClass: "DrizzleQueryError", errorCode: "P0001" }]);
   }, 90_000);
 
   it("terminating an agent names only the run that did not stop, even though stopping the other run starts a fresh sweep of the terminated agent", async () => {

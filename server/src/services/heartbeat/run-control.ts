@@ -207,6 +207,7 @@ export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?:
 
 export { RunsNotStoppedError } from "./run-stop-errors.js";
 export type { RunStopFailureReason, RunStopFailure, StopCleanupFailure } from "./run-stop-errors.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { httpErrorCode, RunsNotStoppedError, type RunStopFailureReason, type RunStopFailure, type StopCleanupFailure } from "./run-stop-errors.js";
 
 export function classifyRunStopFailure(error: unknown): { reason: RunStopFailureReason; code?: string } {
@@ -2153,13 +2154,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         catch (error) { cleanup.push({ stage: "wakeups", error }); }
       }
 
-      // The errors' own text stays in the server log; callers get run ids, reasons and stages.
+      // An error's message and fields can hold a query's bound values and a run's stored
+      // result, so the log keeps only bounded fields: ids, reasons, stages, error class and code.
       for (const { runId, agentId, reason: failureReason, code, error } of failures) {
-        logger.warn({ ...(failureReason === "failed" ? { err: error } : {}), runId, agentId, reason: failureReason, code },
+        logger.warn({ ...boundedErrorFields(error), runId, agentId, reason: failureReason, code },
           "agent stop: a run did not take its Stop");
       }
       for (const { stage, agentId, runId, error } of cleanup) {
-        logger.error({ err: error, stage, agentId, runId }, "agent stop: work after the Stop failed");
+        logger.error({ ...boundedErrorFields(error), stage, agentId, runId }, "agent stop: work after the Stop failed");
       }
       if (failures.length || cleanup.length) throw new RunsNotStoppedError(failures, cleanup, unsettled);
       return { runsSelected, wakeupsCancelled, unsettled: unsettled.map(({ runId, reason: runReason, code }) =>

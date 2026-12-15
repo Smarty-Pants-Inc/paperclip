@@ -2,6 +2,7 @@
  * imports so a route can classify a stop result without loading the run
  * control service and everything it imports. */
 import { HttpError } from "../../errors.js";
+import { BOUNDED_LOG_FIELDS, boundedErrorFields } from "../../lib/bounded-log.js";
 
 /** Why a run did not take its Stop. Only these words, never an error's own text,
  * reach a caller or an activity record. */
@@ -28,8 +29,8 @@ const REASON_WORDS: Record<RunStopFailureReason, string> = {
  * Stop, or work after the Stop failed. `unsettled` are runs not confirmed
  * stopped when this answers (a live turn handed to the run's controller, another
  * controller's legacy execution): they are named with the rest, but do not set the status. Its message and details carry only run
- * ids, typed reasons and stages; the errors themselves stay on `cause` for the
- * server log. When every run failure shares one 4xx status and code (each run's
+ * ids, typed reasons and stages; the errors themselves stay only on `cause`,
+ * which the server log never reads: it logs the bounded fields below. When every run failure shares one 4xx status and code (each run's
  * 409 native_stop_pending, say), the error keeps them, so callers classify it as
  * before. */
 export class RunsNotStoppedError extends HttpError {
@@ -37,8 +38,10 @@ export class RunsNotStoppedError extends HttpError {
   readonly runs: { runId: string; reason: RunStopFailureReason; code?: string }[];
   readonly cleanup: { stage: StopCleanupFailure["stage"]; agentId?: string; runId?: string }[];
 
-  constructor(readonly failures: RunStopFailure[], readonly cleanupFailures: StopCleanupFailure[] = [],
-    readonly unsettled: RunStopFailure[] = []) {
+  /** Each failure's class name and code, by run or stage: what the server log keeps of it. */
+  private readonly causes: ({ runId?: string; agentId?: string; stage?: string } & ReturnType<typeof boundedErrorFields>)[];
+
+  constructor(failures: RunStopFailure[], cleanupFailures: StopCleanupFailure[] = [], unsettled: RunStopFailure[] = []) {
     const first = failures[0]?.error;
     const shared = !cleanupFailures.length && first instanceof HttpError && first.status < 500 && httpErrorCode(first) !== undefined
       && failures.every(({ error }) => error instanceof HttpError && error.status === first.status && httpErrorCode(error) === httpErrorCode(first));
@@ -63,6 +66,20 @@ export class RunsNotStoppedError extends HttpError {
     this.runs = runs;
     this.cleanup = cleanup;
     const errors = [...failures, ...cleanupFailures].map(failure => failure.error);
-    this.cause = errors.length === 1 ? errors[0] : new AggregateError(errors);
+    // Not enumerable, like a cause given to the Error constructor.
+    Object.defineProperty(this, "cause", { value: errors.length === 1 ? errors[0] : new AggregateError(errors),
+      enumerable: false, writable: true, configurable: true });
+    this.causes = [
+      ...failures.map(({ runId, agentId, error }) => ({ runId, agentId, ...boundedErrorFields(error) })),
+      ...cleanupFailures.map(({ stage, agentId, runId, error }) =>
+        ({ stage, ...(agentId ? { agentId } : {}), ...(runId ? { runId } : {}), ...boundedErrorFields(error) })),
+    ];
+    Object.defineProperty(this, "causes", { enumerable: false });
+  }
+
+  /** What the server log keeps: run and agent ids, reasons, stages, error class names and codes. */
+  [BOUNDED_LOG_FIELDS]() {
+    return { type: this.name, message: this.message, stack: this.stack, status: this.status, details: this.details,
+      causes: this.causes };
   }
 }
