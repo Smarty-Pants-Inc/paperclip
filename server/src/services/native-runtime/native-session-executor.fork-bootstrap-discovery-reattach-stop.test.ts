@@ -5,11 +5,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 
-// Fork-only: a native session bootstrap waits for a tool-discovery slot. Stop takes a fresh start's waiting listing
-// out of the queue, but a restart reattachment keeps the pre-wait Stop semantics: its Runner may already have worked,
-// so Stop waits for the reattachment to publish and, past its deadline, leaves its durable intent pending for the
-// late handle. A replacement bootstrap's own deadline still releases its waiting listing; an execution context is
-// forwarded except for an actual reattachment.
+// Fork-only: a native session bootstrap waits for a tool-discovery slot. Stop never takes a waiting listing out of
+// the queue, so a restart reattachment keeps the pre-wait Stop semantics: its Runner may already have worked, so Stop
+// waits for the reattachment to publish and, past its deadline, leaves its durable intent pending for the late handle.
+// A replacement bootstrap's own deadline still releases its waiting listing; no execution context is forwarded.
 type FakeSession = { cancel: ReturnType<typeof vi.fn>; snapshot: () => Promise<unknown> };
 const captured = vi.hoisted(() => ({
   backend: 0,
@@ -290,27 +289,19 @@ describe("durable Stop of a restart reattachment waiting for a tool-discovery sl
 });
 
 describe("bootstrap discovery signal of a replacement built after startup", () => {
-  it("forwards the replacement's own signal when no startup is live, and drops a completed context", () => {
+  it("forwards the replacement's own signal when no startup is live", () => {
     const replacement = new AbortController();
-    const completedContext = { signal: AbortSignal.abort(new Error("native_execution_startup_completed")) };
-    const signal = nativeBootstrapDiscoverySignal("run-replacement-no-startup", completedContext as never, replacement.signal);
+    const signal = nativeBootstrapDiscoverySignal("run-replacement-no-startup", replacement.signal);
     expect(signal).toBe(replacement.signal);
     expect(signal!.aborted).toBe(false);
     replacement.abort(new Error("native session replacement bootstrap timed out"));
     expect(signal!.aborted).toBe(true);
   });
 
-  it("forwards a live execution context unless the start is an actual reattachment", () => {
-    const own = new AbortController(), context = new AbortController();
-    // Not a reattachment (a fresh start or a verified-unlaunched portable replay): the context's deadline reaches the wait.
-    const forwarded = nativeBootstrapDiscoverySignal("run-context-forwarded", { signal: context.signal } as never, own.signal);
-    // A reattachment (including a remote reattachment's replacement): only its own signal.
-    const withheld = nativeBootstrapDiscoverySignal("run-context-withheld", { signal: context.signal } as never, own.signal, true);
-    expect(withheld).toBe(own.signal);
-    expect(forwarded!.aborted).toBe(false);
-    context.abort(new Error("native_execution_context_deadline"));
-    expect(forwarded!.aborted).toBe(true);
-    expect(forwarded!.reason).toMatchObject({ message: "native_execution_context_deadline" });
-    expect(withheld!.aborted).toBe(false);
+  it("has no execution-context or Stop input: only startup end or the replacement's own deadline ends the wait", () => {
+    // No live startup and no own signal: nothing can cancel the wait (the pre-wait slow-startup path).
+    expect(nativeBootstrapDiscoverySignal("run-no-startup")).toBeUndefined();
+    const own = new AbortController();
+    expect(nativeBootstrapDiscoverySignal("run-own-only", own.signal)).toBe(own.signal);
   });
 });

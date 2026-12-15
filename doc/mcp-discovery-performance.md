@@ -13,13 +13,12 @@ discovery; a disconnected tool invocation is not automatically cancelled.
 Native session bootstraps list their assigned tools in-process. They wait in the
 same first-in, first-out queue instead of receiving `tool_discovery_busy`, so a
 restart that resumes many runs delays their bootstraps rather than failing them.
-A fresh run that is stopped leaves the queue without taking a slot. A stopped
-restart reattachment keeps its place, because its existing provider may already
-have worked: Stop waits for it to attach and stop that provider, and past its
-deadline stays pending for redelivery. When a run has a startup execution
-context and is not a reattachment, that context's deadline also removes its
-waiting bootstrap. Lease loss does not otherwise remove a waiting bootstrap, so
-a lost run's listing can still take a slot later. Waiting bootstraps are never
+Stop and lease loss do not remove a waiting bootstrap. They take the existing
+slow-startup path: Stop waits up to 30 seconds for startup, then stays pending
+and is delivered again once startup ends or publishes its session. A stopped or
+lost run's listing can therefore still take one slot later. A waiting bootstrap
+leaves the queue only when its run's startup ends, or, for a replacement
+bootstrap, when its own deadline passes. Waiting bootstraps are never
 refused, so the queue can grow past its limit; they count toward it, so HTTP
 listing requests behind them still receive the 503. The Hindsight Pages listing
 is not a bootstrap and keeps the default admission.

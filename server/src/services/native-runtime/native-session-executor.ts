@@ -558,9 +558,9 @@ type NativeSessionStartup = {
   leaseOwner?: string;
   executionLeaseRenewal?: NativeExecutionLeaseRenewal;
   providerPackSourceAbort: AbortController;
-  /** Fork: cancels this startup's bootstrap-time assigned-tool discovery wait. Startup end aborts it; Stop aborts it
-   * only when no provider work may precede startup (a restart reattachment keeps Stop waiting for publication).
-   * Lease loss does not abort it: a lost owner's listing stays on the pre-existing slow-startup path. */
+  /** Fork: ends this startup's bootstrap-time assigned-tool discovery wait when startup ends, so no listing outlives it.
+   * Nothing else aborts it: Stop and lease loss keep the pre-existing slow-startup path (Stop waits for startup, then
+   * stays pending and is redelivered after publication). */
   bootstrapDiscoveryAbort: AbortController;
   /** A fresh claim whose preparation failed before any provider turn. */
   unstartedClaim?: { leaseOwner: string; attempt: number };
@@ -9565,19 +9565,15 @@ function harnessBackupRoot(root: string): string {
 }
 
 /** Fork: cancellation for a bootstrap waiting for a tool-discovery slot. A bootstrap inside its run's startup
- * observes the startup's discovery abort: startup end always fires it; Stop fires it only for a fresh start.
- * The execution context, when one exists, is forwarded too (its deadline, Stop and lease loss), except for an
- * actual reattachment of a Runner that may already have worked (`reattachment`): there Stop keeps the pre-wait
- * semantics (it waits for publication, or leaves its intent pending). Lease loss is not forwarded separately.
- * A replacement backend built after startup passes its own signal (its replacement deadline).
- * A completed startup's signal is not reused. Exported for the fork's tests. */
-export function nativeBootstrapDiscoverySignal(runId: string, executionContext?: NativeExecutionContext, ownSignal?: AbortSignal,
-  reattachment = false) {
+ * observes only the startup's discovery abort, which startup end fires. Stop, lease loss and the execution context
+ * never reach the wait, so they keep the pre-wait semantics: Stop waits for startup, then stays pending and is
+ * redelivered after publication. A replacement backend built after startup passes its own signal (its replacement
+ * deadline), which Stop cannot reach. A completed startup's signal is not reused. Exported for the fork's tests. */
+export function nativeBootstrapDiscoverySignal(runId: string, ownSignal?: AbortSignal) {
   const startup = nativeSessionStartups.get(runId);
   const completed = (signal?: AbortSignal) => signal?.aborted === true && signal.reason instanceof Error
     && signal.reason.message === "native_execution_startup_completed";
-  const contextSignal = reattachment ? undefined : executionContext?.signal;
-  const signals = [startup?.bootstrapDiscoveryAbort.signal, contextSignal, ownSignal]
+  const signals = [startup?.bootstrapDiscoveryAbort.signal, ownSignal]
     .filter((signal): signal is AbortSignal => signal !== undefined && !completed(signal));
   return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 }
@@ -11752,9 +11748,6 @@ async function performNativeCancellation(
   if (startup) {
     startup.stopRequested = true;
     startup.providerPackSourceAbort.abort(new NativeCancellationPendingRecoveryError());
-    // A fresh start's queued discovery leaves at once (Stop is acknowledged before any provider turn). A reattachment's
-    // continues: this Stop waits for it to publish, or stays pending for redelivery.
-    if (startup.providerWorkMayPrecede !== true) startup.bootstrapDiscoveryAbort.abort(new NativeCancellationPendingRecoveryError());
     startup.executionContext?.abort(new Error("native_session_cancelled"));
     startup.cancellationSettled = new Promise<void>(resolve => { settleStartupCancellation = resolve; });
   }
@@ -19509,13 +19502,8 @@ async function createRunnerdBackendWithinSessionClaim(
     && input.execution.schema !== "paperclip.native-execution-input.v6"
     && input.execution.schema !== "paperclip.native-execution-input.v8"
     && ["codex", "opencode", "pi_rpc"].includes(input.execution.provider.kind);
-  // Fork: only an actual reattachment of an existing Runner withholds the execution context's signal. That includes the
-  // replacement backend of a remote reattachment (the only caller passing `bootstrapSignal`), which is relabelled
-  // bootstrap_incomplete. Every other start, including a verified-unlaunched portable bootstrap_incomplete replay,
-  // forwards the context whenever it exists.
-  const discoverySignal = nativeBootstrapDiscoverySignal(input.execution.binding.runId, input.executionContext, bootstrapSignal,
-    input.restartRecovery?.kind === "reattach_existing_runner" || input.restartRecovery?.kind === "reattach_remote_runner"
-      || bootstrapSignal !== undefined);
+  // Fork: the waiting listing ends with startup, or with a replacement's own deadline; Stop and lease loss do not reach it.
+  const discoverySignal = nativeBootstrapDiscoverySignal(input.execution.binding.runId, bootstrapSignal);
   const [preparedAssignedMcp, preparedPluginTaskOwner] = await Promise.allSettled([
     Promise.resolve().then(() => !nativeReview && !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
       ? timeController("assigned_mcp", () => createAssignedMcpTools({
@@ -19527,7 +19515,7 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
         // Bootstraps, including reattaches after a controller restart, wait for
         // a discovery slot; the 503 busy cap is for external listing requests.
-        // A fresh start's Stop removes a waiting bootstrap from the queue; a reattachment's Stop does not.
+        // Stop does not remove a waiting bootstrap: it takes the pre-existing slow-startup path.
         discoveryAdmission: { wait: true },
         ...(discoverySignal ? { signal: discoverySignal } : {}),
       }))
