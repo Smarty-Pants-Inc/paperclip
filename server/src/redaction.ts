@@ -1097,32 +1097,56 @@ export function redactNativeReplyText(text: string): string {
   return looksLikeCredentialJwt(text) && !isPublicExecutorToolSelector(text) ? REDACTED_EVENT_VALUE : redactSensitiveText(text);
 }
 
+/** Marks the place where bounded text left part of its middle out. */
+export const BOUNDED_TEXT_OMISSION_MARKER = "\n[content omitted]\n";
+
 /**
  * Masked text bounded to a field's limit: `utf16` counts UTF-16 units (a string's length, as the request validators
- * do), `codePoint` counts code points (as the run-result protocol's JSON schema does). The cut is never inside a code
- * point or a masked marker, and the bounded text masks to itself, so masking it again (a replay, a second copy) gives
- * the same text within the same limit.
+ * do), `codePoint` counts code points (as the run-result protocol's JSON schema does). Text past the limit keeps its
+ * start and its end and leaves part of its middle out, marked with BOUNDED_TEXT_OMISSION_MARKER, so a closing
+ * sentence survives. A cut is never inside a code point or a masked marker, and the bounded text masks to itself, so
+ * masking it again (a replay, a second copy) gives the same text within the same limit.
  */
 export function boundMaskedText(text: string, maxLength: number, unit: "utf16" | "codePoint" = "utf16"): string {
   const masked = redactNativeReplyText(text);
   const size = (value: string) => unit === "utf16" ? value.length : Array.from(value).length;
   if (size(masked) <= maxLength) return masked;
   const points = Array.from(masked);
-  let end = 0;
-  for (let used = 0; end < points.length; end++) {
-    used += unit === "utf16" ? points[end]!.length : 1;
-    if (used > maxLength) break;
+  const pointSize = (point: string) => unit === "utf16" ? point.length : 1;
+  const budget = maxLength - size(BOUNDED_TEXT_OMISSION_MARKER);
+  if (budget <= 0) return "";
+  // String offset of a code-point position, and the code-point position of a string offset.
+  const offsetOf = (position: number) => points.slice(0, position).join("").length;
+  const positionOf = (offset: number) => Array.from(masked.slice(0, offset)).length;
+  const tailBudget = Math.floor(budget / 4);
+  let headEnd = 0;
+  for (let used = 0; headEnd < points.length; headEnd++) {
+    used += pointSize(points[headEnd]!);
+    if (used > budget - tailBudget) break;
   }
-  // A marker that the cut would split is left out whole.
-  const kept = points.slice(0, end).join("");
-  const marker = masked.lastIndexOf(REDACTED_EVENT_VALUE, kept.length - 1);
-  if (marker !== -1 && marker + REDACTED_EVENT_VALUE.length > kept.length) end = Array.from(masked.slice(0, marker)).length;
-  // The kept prefix must mask to itself; a cut can leave text the masker reads differently. Step back until it does.
-  for (let step = 0; end > 0; end -= step < 64 ? 1 : 64, step++) {
-    const candidate = points.slice(0, end).join("");
+  let tailStart = points.length;
+  for (let used = 0; tailStart > headEnd; tailStart--) {
+    used += pointSize(points[tailStart - 1]!);
+    if (used > tailBudget) break;
+  }
+  // A masked marker that a cut would split is left out whole: before the head's end, after the tail's start.
+  const headOffset = offsetOf(headEnd);
+  const headMarker = masked.lastIndexOf(REDACTED_EVENT_VALUE, headOffset - 1);
+  if (headMarker !== -1 && headMarker + REDACTED_EVENT_VALUE.length > headOffset) headEnd = positionOf(headMarker);
+  const tailOffset = offsetOf(tailStart);
+  const tailMarker = masked.lastIndexOf(REDACTED_EVENT_VALUE, tailOffset - 1);
+  if (tailMarker !== -1 && tailMarker + REDACTED_EVENT_VALUE.length > tailOffset) {
+    tailStart = positionOf(tailMarker + REDACTED_EVENT_VALUE.length);
+  }
+  // The kept text must mask to itself; a cut can leave text the masker reads differently. Step the cuts outward.
+  for (let step = 0; headEnd > 0 || tailStart < points.length; step++) {
+    const candidate = `${points.slice(0, headEnd).join("")}${BOUNDED_TEXT_OMISSION_MARKER}${points.slice(tailStart).join("")}`;
     if (redactNativeReplyText(candidate) === candidate) return candidate;
+    const move = step < 64 ? 1 : 64;
+    headEnd = Math.max(0, headEnd - move);
+    tailStart = Math.min(points.length, tailStart + move);
   }
-  return "";
+  return BOUNDED_TEXT_OMISSION_MARKER.trim();
 }
 
 /** The run-result protocol's limit for the result's own `summary` (result.schema.json); nested summaries have none. */
@@ -1134,7 +1158,7 @@ const NATIVE_RESULT_SUMMARY_MAX_CHARS = 12_000;
  * digests and replay comparisons are over those bytes. Only string leaves change; keys, numbers, booleans and every
  * subtree without a masked string are returned as they were, so an ordinary result is the same object. A masked string
  * keeps its whole text; only the result's own `summary` (a run result at the top of the value) that masking takes past
- * the protocol's 12,000-character limit is bounded there (boundMaskedText).
+ * the protocol's 12,000-character limit is bounded there, its omitted middle marked (boundMaskedText).
  */
 export function redactNativeResultText<T>(value: T): T {
   // A run result: it reports a work disposition beside its own summary.

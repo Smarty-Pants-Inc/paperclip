@@ -1260,21 +1260,16 @@ async function recoverCommittedNativeChatResponseInScope(
         const resolved = resolveHeartbeatRunResponse({ resultJson: monitorResult });
         if (!resolved.text) return false;
         await notifyChatRunMilestones(tx, input);
-        // A note of this run that already says the summary as written is the response, as on live completion: the
-        // masked text would not match it, and is compared in code so no answer text is bound into a query.
-        const asWritten = resolved.sourceText?.trim();
-        const posted = asWritten ? (await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments)
-          .where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
-            eq(issueComments.createdByRunId, run.id), isNull(issueComments.deletedAt)))
-          .orderBy(issueComments.createdAt, issueComments.id)).find(note => note.body.replace(/^ +| +$/g, "") === asWritten) : undefined;
-        const comment = posted ?? await issueService(db).addComment(input.issueId, resolved.text,
+        // The masked response goes through addComment, which reuses a note of this run with the same text and queues
+        // its chat delivery. A note holding the summary as written with a secret is not reused: its text would be
+        // delivered unmasked, so the masked response is posted beside it.
+        const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id }, { authorizationReason, completionReply: true }, tx);
-        if (!posted) await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
+        await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-            presentationDecision: { ...resolved.decision, commentId: comment.id, ...(posted ? { commentAction: "reuse" } : {}),
-              reasonCodes: [...resolved.decision.reasonCodes, "committed_monitor_response_recovered",
-                ...(posted ? ["same_run_comment_is_final_answer"] : [])] },
+            presentationDecision: { ...resolved.decision, commentId: comment.id,
+              reasonCodes: [...resolved.decision.reasonCodes, "committed_monitor_response_recovered"] },
           })}::jsonb`, updatedAt: new Date(),
         }).where(eq(heartbeatRuns.id, run.id));
         agentId = run.agentId;
