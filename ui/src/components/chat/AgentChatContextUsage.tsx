@@ -1,11 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
-import type { ReactNode } from "react";
 import { heartbeatsApi } from "@/api/heartbeats";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { useQueryView } from "@/components/QueryView";
 import { useIssueContextUsage } from "@/hooks/useIssueContextUsage";
 import { formatFullContextTokens } from "@/lib/context-tokens";
 import { queryKeys } from "@/lib/queryKeys";
 
+/** The share of the context window at which the chat suggests a fresh start. */
+const NEAR_LIMIT_SHARE = 0.8;
+
+/**
+ * Nothing in an ordinary chat. When the last reported context reaches about
+ * 80% of the agent's window, one plain line suggests a new chat; the exact
+ * figure is in the line's hover title.
+ */
 export function AgentChatContextUsage({
   issueId,
   assigneeAgentId,
@@ -48,36 +55,11 @@ export function AgentChatContextUsage({
   const reportingRunView = useQueryView(reportingRun);
   const current = reading && (sessionGeneration === 0 || reportingRunView.data === sessionGeneration) ? reading : null;
 
-  const failedView = usageIssueId && usageView.kind === "error" ? usageView
-    : runId && reportingRunView.kind === "error" ? reportingRunView : null;
-  const pendingView = usageIssueId !== null && usageView.data === undefined
-    ? usageView
-    : runId && reportingRunView.data === undefined ? reportingRunView : null;
-
-  let content: ReactNode;
-  // Both reads can retain verified data even when a refresh fails.
-  if (current) {
-    content = (
-      <>
-        <span className="font-mono tabular-nums">
-          <bdi className="whitespace-nowrap">{formatFullContextTokens(current.usedTokens)}</bdi>
-          {" / "}
-          <bdi className="whitespace-nowrap">{formatFullContextTokens(current.windowTokens)}</bdi>
-        </span>{" tokens"}
-      </>
-    );
-  } else if (failedView) {
-    content = (
-      <QueryErrorState size="inline" action="load the context reading" error={failedView.error}
-        onRetry={failedView.retry} retrying={failedView.isFetching} />
-    );
-  } else if (pendingView?.kind === "reconnecting") {
-    content = <span role="status">Reconnecting…</span>;
-  } else if (pendingView?.kind === "loading") {
-    content = <span role="status">Loading…</span>;
-  } else {
-    content = "Not measured";
-  }
-
-  return <p className="px-1 text-xs text-muted-foreground">Last measured context: {content}</p>;
+  if (!current || current.usedTokens < NEAR_LIMIT_SHARE * current.windowTokens) return null;
+  const figure = `${formatFullContextTokens(current.usedTokens)} / ${formatFullContextTokens(current.windowTokens)} tokens of context used`;
+  return (
+    <p className="px-1 text-xs text-muted-foreground" title={figure} data-testid="agent-chat-context-near-limit">
+      This conversation is getting long; start a new chat for a fresh start.
+    </p>
+  );
 }
