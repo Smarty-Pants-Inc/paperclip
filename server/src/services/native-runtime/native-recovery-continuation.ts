@@ -18,6 +18,7 @@ export function deliverNativeRecovery(decision: NativeStatusDecision, delivery: 
   if (delivery === "stopped") return { ...decision, effects: decision.effects.filter(effect => effect.kind !== "record_recovery") };
   if (delivery === "continue") return { ...decision, effects: decision.effects.map(effect => effect.kind === "record_recovery"
     ? { kind: "schedule_retry", cause: NATIVE_RECOVERY_CONTINUATION_CODE, summary: effect.nextAction, agentId: effect.agentId } : effect) };
-  return { ...decision, statusAction: "blocked", toStatus: "blocked", unblockDescriptor: { owner: "board", action: recovery.nextAction },
-    effects: [{ kind: "bind_blocker", owner: "board", action: recovery.nextAction }] };
+  const action = recovery.personAction ?? recovery.nextAction;
+  return { ...decision, statusAction: "blocked", toStatus: "blocked", unblockDescriptor: { owner: "board", action },
+    effects: [{ kind: "bind_blocker", owner: "board", action }] };
 }

@@ -23,6 +23,7 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
 import { deliverNativeRecovery, NATIVE_RECOVERY_MAX_CONTINUATIONS } from "./native-recovery-continuation.js";
+import { latestNativeCompletionReviewRejected, NATIVE_REVIEW_REJECTED_NOT_RESUBMITTED_REASON } from "./native-review-round.js";
 import { conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
@@ -2037,6 +2038,20 @@ export async function finalizeNativeRun(input: {
         })) {
       proposedDecision = { ...proposedDecision, statusAction: "in_review", toStatus: "in_review",
         reasonCode: OWN_QUESTION_UNANSWERED_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    }
+    // A reviewer sent the work back and this turn made no finish call (its result is the runner's, built only from the
+    // last message), so it never asked for the review again. That is neither the agent's completion claim nor a stage
+    // approval this run recorded: keep the task in progress and ask the worker to resubmit. The agent's own explicit done
+    // stays with the completion claim policy.
+    if (proposedDecision.statusAction === "done" && !isConversation(authoritativeIssue) && !reviewContext &&
+        !statusInput.executionStageApprovedByRun && reportsOnlyProviderMessage(result) &&
+        await latestNativeCompletionReviewRejected(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id })) {
+      proposedDecision = { ...proposedDecision, statusAction: "in_progress", toStatus: "in_progress",
+        reasonCode: NATIVE_REVIEW_REJECTED_NOT_RESUBMITTED_REASON, unblockDescriptor: null,
+        effects: [{ kind: "release_checkout" }, { kind: "record_recovery", cause: NATIVE_REVIEW_REJECTED_NOT_RESUBMITTED_REASON,
+          nextAction: "The reviewer sent this work back and the revision was not submitted for review. Make the requested changes if they are not done, then request the same completion review again; do not mark the task done.",
+          personAction: "The reviewer sent this work back and the worker did not submit the revision for review. Ask the worker to request the same completion review again, or decide the task yourself.",
+          agentId: run.agentId }] };
     }
     if (proposedDecision.statusAction === "done" || proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
       if (authoritativeIssue.resultSchemaRef) {
