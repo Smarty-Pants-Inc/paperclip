@@ -276,15 +276,26 @@ suite("hourly back-off and a person's own input", () => {
       .toMatchObject({ kind: "continued" });
   }, 60_000);
 
-  it("keeps a person's message on a shared task out of the isolated continuation's run, as the person's own wake", async () => {
-    // Not a chat: an ordinary task's run would otherwise adopt saved board comments.
+  it("leaves a continuation it can't prove safe to the owning controller, keeping each saved message as its author's", async () => {
+    // A shared task (not a chat) whose failed turn ran in another process space:
+    // from here its end can't be proven, so continuing now would need isolation.
     const f = await failedRun();
     await backedOff(f, true);
-    const message = await personMessage(f.issueId);
-    await personInputPass();
-    const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
-    expect(next).toBeDefined();
-    expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).not.toContain(message.id);
+    const signals: number[] = [];
+    const unsubscribe = subscribeDeliveryWork(db, PERSON_INPUT_QUEUE, () => signals.push(Date.now()));
+    try {
+      await personMessage(f.issueId);
+      await expect.poll(() => signals.length, { timeout: 5_000 }).toBeGreaterThan(0);
+    } finally { unsubscribe(); }
+    // Nothing is continued from the person's request: no isolated run is recorded here.
+    expect(await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${f.runId}`))).toHaveLength(0);
+    // The backed-off check is due now, for the controller's person-input pass.
+    const [hold] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      eq(issueRecoveryActions.status, "active")));
+    expect(Number((hold!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt)).toBeLessThanOrEqual(Date.now());
+    // The person's message stays their own saved wake.
     expect(await db.select({ actor: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)))
       .toEqual([{ actor: userId }]);

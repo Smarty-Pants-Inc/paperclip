@@ -141,6 +141,13 @@ type Input = {
    * task in the same transaction, and that wake is the continuation.
    */
   delivery?: "record" | "caller_owns";
+  /**
+   * Continue only when the person's saved wake itself carries the input, in the
+   * task's own workspace. A continuation that would need isolation (the failed
+   * turn's end cannot be proven from here) is left to the owning controller's
+   * disposition pass, and nothing is recorded here.
+   */
+  savedInputOnly?: boolean;
   assignedWorkClaim?: true;
 };
 
@@ -755,10 +762,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const unverified = [...new Set([...await unverifiedActions(tx, run),
     ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
   if (preservedAfterCompanyPause && unverified.length) return { kind: "person_owned", reason: "execution_reconciliation_required" };
-  const fenced = await fenceSourceWorkspace(tx, run);
   const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
   const workspaceBindingInvalidated = workspaceProviderFailure?.retryable === false
     && workspaceProviderFailure.reason === "binding_mismatch";
+  if (input.savedInputOnly && (delivery !== "saved_input"
+    || (!remoteSource && !(writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated)))) {
+    return { kind: "not_applicable", reason: "controller_continues" };
+  }
+  const fenced = await fenceSourceWorkspace(tx, run);
   // Never claim a stop that was not proven: record what isolates the successor.
   // Only a workspace binding mismatch forces a fresh isolated workspace; other
   // non-retryable operator/provider errors (e.g. credential_unavailable,
@@ -1038,7 +1049,7 @@ export async function continueBackedOffTaskForPersonInput(tx: Db, input: { compa
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionPersonInput);
   for (const runId of new Set(expedited.filter(hold => hold.status !== "resolved" && hold.runId).map(hold => hold.runId!))) {
     const result = await continueFreshInTransaction(tx, { companyId: input.companyId, runId, trigger: "continuation_wake",
-      delivery: "record", now });
+      delivery: "record", savedInputOnly: true, now });
     if (result.kind === "continued" || result.kind === "already_continued") return;
   }
 }
