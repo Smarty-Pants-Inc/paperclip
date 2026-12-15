@@ -24,7 +24,12 @@ import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
-import { confirmedNativePersonStopSql, strandedAcceptedConfirmationSql } from "./stopped-accepted-confirmation.js";
+import {
+  confirmedNativePersonStopSql,
+  stoppedRunCommittedToolActionSql,
+  stoppedRunPostedCommentSql,
+  strandedAcceptedConfirmationSql,
+} from "./stopped-accepted-confirmation.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
 
@@ -217,6 +222,8 @@ export async function loadLatestInterruptionRuns(
         issueStatus: reqIssue.status,
       }),
       confirmedPersonStop: confirmedNativePersonStop,
+      stoppedRunPostedComment: stoppedRunPostedCommentSql({ requestedUuid }),
+      stoppedRunCommittedToolAction: stoppedRunCommittedToolActionSql(),
       nativeStopBeforeProviderTurn: sql<boolean>`coalesce(${rjCol("nativeCancellation")}->'beforeProviderTurn' = 'true'::jsonb, false)`,
       // The terminal attempt's own typed refusal (pi-chat-model-retry.ts); the run row keeps the first attempt's.
       piChatTerminalAttempt: sql<PiChatTerminalAttempt | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'

@@ -84,6 +84,12 @@ export const STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE =
   "Your accepted confirmation was not applied because the run was stopped.";
 export const LIVE_STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE =
   "Your accepted confirmation may not have been fully applied because the run was stopped. Review what happened, then press Retry to continue.";
+export const STOPPED_WITH_COMMENT_RETRY_MESSAGE =
+  "The stopped run posted a comment, so your accepted confirmation may already have been applied. Review the comment, then press Retry if it still needs to run.";
+export const STOPPED_WITH_TOOL_ACTION_RETRY_MESSAGE =
+  "The stopped run ran a tool action, so your accepted confirmation may already have been applied. Review what happened, then press Retry if it still needs to run.";
+export const STOPPED_WITH_COMMENT_AND_TOOL_RETRY_MESSAGE =
+  "The stopped run posted a comment and ran a tool action, so your accepted confirmation may already have been applied. Review what happened, then press Retry if it still needs to run.";
 
 function awaitsExactRemoteResume(issue: Pick<typeof issues.$inferSelect, "status" | "executionRunId">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "processPid" | "processGroupId">,
@@ -123,6 +129,10 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   strandedAcceptedConfirmation?: boolean;
   /** A succeeded native run ended by a confirmed live in-turn person Stop. */
   confirmedPersonStop?: boolean;
+  /** The stopped confirmation run posted a non-marker agent comment before stopping. */
+  stoppedRunPostedComment?: boolean;
+  /** The stopped confirmation run committed a runner tool receipt before stopping. */
+  stoppedRunCommittedToolAction?: boolean;
   /** An acknowledged native cancellation settled before the provider turn started. */
   nativeStopBeforeProviderTurn?: boolean;
 };
@@ -464,16 +474,25 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
         action && (system?.state === "running" || (system?.nextAttemptAt && system.nextAttemptAt > now)),
       );
       if (input.cleanupSettling || recoveryActive) return { ...base, state: "working", canRetry: false };
+      const postedComment = run.stoppedRunPostedComment === true;
+      const committedTool = run.stoppedRunCommittedToolAction === true;
       const mayHaveActed = livePiUserStop || (nativeAcceptedCardStop && run.startedAt != null);
+      const message = postedComment && committedTool
+        ? STOPPED_WITH_COMMENT_AND_TOOL_RETRY_MESSAGE
+        : postedComment
+          ? STOPPED_WITH_COMMENT_RETRY_MESSAGE
+          : committedTool
+            ? STOPPED_WITH_TOOL_ACTION_RETRY_MESSAGE
+            : mayHaveActed
+              ? LIVE_STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE
+              : STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE;
       return {
         ...base,
         state: "failed",
         canRetry: true,
         retryWait: {
           reason: STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON,
-          message: mayHaveActed
-            ? LIVE_STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE
-            : STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE,
+          message,
         },
       };
     }

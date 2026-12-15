@@ -111,13 +111,14 @@ export async function isStoppedAcceptedConfirmationRun(
 
 /**
  * Exact-provenance SQL check: true iff an accepted confirmation card already
- * has a durable delivery, consumption, or committed side-effect receipt.
+ * has a durable delivery or card-bound effect receipt.
  *
- * Committed interaction-bound effects (agent comments excluding Pi's standalone
- * Stop marker, semanticToolReceipts, interaction activity_log effects,
- * completed plan decompositions, and delivered tool actions) are checked
- * INDEPENDENTLY of terminal status / personStop so a live Stop after a write
- * never triggers duplicate application.
+ * Card-bound effect receipts (interaction activity_log effects, completed plan
+ * decompositions, and delivered tool actions) are checked INDEPENDENTLY of
+ * terminal status / personStop so a live Stop after the card's own effect never
+ * re-offers Retry. Unbound agent writes (progress/narration comments or other
+ * tool calls) are reported as review-first "may have acted" hints instead of
+ * hiding Retry.
  */
 export function acceptedConfirmationConsumedSql(input: {
   companyId: SQLWrapper;
@@ -166,36 +167,6 @@ export function acceptedConfirmationConsumedSql(input: {
         )
     )
     or exists (
-      select 1 from ${heartbeatRuns} acted_run
-      where acted_run.company_id = ${input.companyId}
-        and acted_run.id is distinct from ${input.sourceRunId}
-        and acted_run.context_snapshot->>'interactionId' = ${input.interactionId}::text
-        and (
-          acted_run.native_issue_id = ${input.issueIdUuid}
-          or (acted_run.native_issue_id is null and acted_run.issue_id = ${input.issueIdUuid})
-          or (acted_run.native_issue_id is null and acted_run.issue_id is null
-            and acted_run.context_snapshot->>'issueId' = ${input.issueIdText})
-        )
-        and (
-          (
-            jsonb_typeof(acted_run.result_json->'semanticToolReceipts') = 'object'
-            and acted_run.result_json->'semanticToolReceipts' <> '{}'::jsonb
-          )
-          or exists (
-            select 1 from ${issueComments} acted_comment
-            where acted_comment.company_id = acted_run.company_id
-              and acted_comment.issue_id = ${input.issueIdUuid}
-              and acted_comment.created_by_run_id = acted_run.id
-              and acted_comment.author_agent_id is not null
-              and acted_comment.deleted_at is null
-              and not (
-                coalesce(acted_comment.client_request_id, '') like '%:stopped'
-                and acted_comment.body = 'Stopped.'
-              )
-          )
-        )
-    )
-    or exists (
       select 1 from ${activityLog} effect_log
       where effect_log.company_id = ${input.companyId}
         and effect_log.run_id is not null
@@ -217,6 +188,66 @@ export function acceptedConfirmationConsumedSql(input: {
         and tool_delivery.interaction_id = ${input.interactionId}
         and tool_delivery.delivered_at is not null
     )
+  )`;
+}
+
+/**
+ * True iff a stopped confirmation run already posted a non-marker agent
+ * comment before stopping. Used to name what the run wrote in the review-first
+ * Retry notice without hiding Retry.
+ */
+export function stoppedRunPostedCommentSql(input: {
+  requestedUuid: SQLWrapper;
+}): SQL<boolean> {
+  return sql<boolean>`case when (
+      ${heartbeatRuns.status} = 'cancelled'
+      or ${confirmedNativePersonStopSql({
+        companyId: heartbeatRuns.companyId,
+        runId: heartbeatRuns.id,
+        status: heartbeatRuns.status,
+        runtimeMode: heartbeatRuns.runtimeMode,
+        resultJson: heartbeatRuns.resultJson,
+      })}
+    )
+    and ${input.requestedUuid} is not null
+    and ${heartbeatRuns.contextSnapshot}->>'interactionId' ~ ${UUID_SQL_REGEX}
+    and ${heartbeatRuns.contextSnapshot}->>'interactionStatus' = 'accepted'
+    then exists (
+      select 1 from ${issueComments} acted_comment
+      where acted_comment.company_id = ${heartbeatRuns.companyId}
+        and acted_comment.issue_id = ${input.requestedUuid}
+        and acted_comment.created_by_run_id = ${heartbeatRuns.id}
+        and acted_comment.author_agent_id is not null
+        and acted_comment.deleted_at is null
+        and not (
+          coalesce(acted_comment.client_request_id, '') like '%:stopped'
+          and acted_comment.body = 'Stopped.'
+        )
+    ) else false end`;
+}
+
+/**
+ * True iff a stopped confirmation run already committed a runner tool receipt
+ * before stopping. Used to name what the run wrote in the review-first Retry
+ * notice without hiding Retry.
+ */
+export function stoppedRunCommittedToolActionSql(): SQL<boolean> {
+  return sql<boolean>`coalesce(
+    (
+      ${heartbeatRuns.status} = 'cancelled'
+      or ${confirmedNativePersonStopSql({
+        companyId: heartbeatRuns.companyId,
+        runId: heartbeatRuns.id,
+        status: heartbeatRuns.status,
+        runtimeMode: heartbeatRuns.runtimeMode,
+        resultJson: heartbeatRuns.resultJson,
+      })}
+    )
+    and ${heartbeatRuns.contextSnapshot}->>'interactionId' ~ ${UUID_SQL_REGEX}
+    and ${heartbeatRuns.contextSnapshot}->>'interactionStatus' = 'accepted'
+    and jsonb_typeof(${heartbeatRuns.resultJson}->'semanticToolReceipts') = 'object'
+    and ${heartbeatRuns.resultJson}->'semanticToolReceipts' <> '{}'::jsonb,
+    false
   )`;
 }
 
