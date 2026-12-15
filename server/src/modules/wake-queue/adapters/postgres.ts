@@ -1,3 +1,4 @@
+import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
@@ -951,6 +952,24 @@ async function ownRetryTheDrainPromotes(tx: Db, deps: WakeQueuePostgresAdapterDe
   return await personStoppedRun(tx, run) ? null : w.id;
 }
 
+/** The exact hold recorded for this run has settled, no other hold is open on the task, and the run's
+ * finalization (if any) has ended: nothing still owns the run's execution. */
+async function recoveryHoldSettledForRun(tx: Db, input: { companyId: string; issueId: string; runId: string; holdId: string }) {
+  const [settled] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.holdId),
+    eq(issueRecoveryActions.sourceIssueId, input.issueId), inArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
+    sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`)).limit(1);
+  if (!settled) return false;
+  const [open] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    inArray(issueRecoveryActions.status, ["active", "escalated"]))).limit(1);
+  if (open) return false;
+  const [unfinished] = await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
+    notInArray(nativeRunFinalizations.phase, [...FINISHED_COORDINATOR_PHASES]))).limit(1);
+  return !unfinished;
+}
+
 async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
   const applies =
     run.runtimeMode === "native" &&
@@ -1550,7 +1569,14 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // A run the fresh-continuation fallback replaced is settled for good: its
         // finalization may stay terminal_failure (restart recovery ended it), and
         // the saved input queued behind it is now the task's next turn.
-        if (input.resumeStrandedQueue && run.runtimeMode === "native" && !agentRunSupersededByFreshContinuation(run)) {
+        // A recovery hold recorded for this run that has since settled (resolved or cancelled) decided the run:
+        // its finalization may stay terminal_failure, and what waited behind it is the task's next turn. That
+        // release does not record the run's failure again (the settled hold already did).
+        const settledHoldRelease = Boolean(input.resumeStrandedQueue && input.settledRecoveryHoldId && contextIssueId
+          && await recoveryHoldSettledForRun(tx, { companyId: input.companyId, issueId: contextIssueId, runId: run.id,
+            holdId: input.settledRecoveryHoldId }));
+        if (input.resumeStrandedQueue && run.runtimeMode === "native" && !agentRunSupersededByFreshContinuation(run)
+          && !settledHoldRelease) {
           const [finalized] = contextIssueId && run.nativeIssueId === contextIssueId
             ? await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
                 eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id),
@@ -1725,7 +1751,8 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         }
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
-        const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run);
+        const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
+          && !settledHoldRelease;
         const ownRetryId = holdBranch ? await ownRetryTheDrainPromotes(tx, deps, db, run, issueRow,
           Boolean(isolatedReplacement && isolatedReplacement.continuationPending)) : null;
         if (holdBranch && !ownRetryId && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
