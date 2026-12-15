@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import { issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { NativeStatusDecision } from "./status-arbiter.js";
 
@@ -9,6 +9,19 @@ export function leftNativeReviewerCondition() {
     and (${issueThreadInteractions.dismissedAt} is not null or (${issueThreadInteractions.status} = 'cancelled'
       and ${issueThreadInteractions.result}->>'outcome' = 'withdrawn'
       and (${issueThreadInteractions.resolvedByUserId} is not null or ${issueThreadInteractions.resolvedByAgentId} is not null))))`;
+}
+
+export const NATIVE_REVIEW_REJECTED_NOT_RESUBMITTED_REASON = "native_review_rejected_not_resubmitted";
+
+/** True when the task's latest completion review is a rejection that is still on the task: the reviewer sent the work back
+ * and no later review was requested. A card a person dismissed is no longer a decision on the task. */
+export async function latestNativeCompletionReviewRejected(db: Pick<Db, "select">, scope: { companyId: string; issueId: string }) {
+  const [latest] = await db.select({ status: issueThreadInteractions.status, dismissedAt: issueThreadInteractions.dismissedAt })
+    .from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.companyId, scope.companyId), eq(issueThreadInteractions.issueId, scope.issueId),
+      sql`${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review'`))
+    .orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id)).limit(1);
+  return latest?.status === "rejected" && latest.dismissedAt === null;
 }
 
 /** The agents that left a completion review round on this task. Only a person puts one back. */
