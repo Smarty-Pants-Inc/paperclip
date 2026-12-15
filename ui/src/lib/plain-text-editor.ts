@@ -342,14 +342,16 @@ export function movedPlainOffset(old: string, next: string, before: number, at?:
   if (at !== undefined && added >= 0 && next.startsWith(old.slice(0, at)) && next.endsWith(old.slice(at))) {
     return before < at || (before === at && next[at] === "\n") ? before : before + added;
   }
-  // Otherwise the unchanged text before the caret, else the unchanged text after it.
+  // Otherwise the unchanged text before the caret, else the unchanged text after it;
+  // where both are unchanged, a caret at the start of a line stays with that line.
   const min = Math.min(old.length, next.length);
   let prefix = 0;
   while (prefix < min && old[prefix] === next[prefix]) prefix++;
   let suffix = 0;
   while (suffix < min && old[old.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
-  if (before <= prefix) return before;
-  if (old.length - before <= suffix) return next.length - (old.length - before);
+  const fromStart = before <= prefix, fromEnd = old.length - before <= suffix;
+  if (fromEnd && (!fromStart || before === 0 || old[before - 1] === "\n")) return next.length - (old.length - before);
+  if (fromStart) return before;
   return Math.max(prefix, next.length - suffix);
 }
 
