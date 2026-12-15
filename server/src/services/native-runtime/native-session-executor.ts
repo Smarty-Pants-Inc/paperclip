@@ -995,11 +995,13 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   if (entry.controllerDetachedForRestart) return detachReleasedWarmNativeSession(entry);
   // Revoke before awaiting process retirement/checkpoint IO.
   const stopping = entry.githubAccess?.stop();
+  // Report-only: each step of the close reaches the owner run's log while its controller still records it.
+  const timed = createRunPreparationTiming(entry.runId, "native.controller");
   try {
-    if (entry.checkpointInFlight) await entry.checkpointInFlight;
+    if (entry.checkpointInFlight) await timed("warm_close_checkpoint_wait", () => entry.checkpointInFlight);
     const diagnostics = nativeSessionDiagnostics(entry.session);
     const close = () => entry.session.close({ reason });
-    try { await (diagnostics ? diagnostics.observeClose(origin, reason, close) : close()); }
+    try { await timed("warm_close_provider", () => diagnostics ? diagnostics.observeClose(origin, reason, close) : close()); }
     catch (error) {
       // A new conversation does not consume the old checkpoint, so the old
       // owner's unprovable close must not fail it once that owner is contained:
@@ -1034,7 +1036,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         throw error;
       }
     }
-    await collectWarmNativeInstructions(entry, options?.preserveInstructionsForRunId);
+    await timed("warm_close_collection", () => collectWarmNativeInstructions(entry, options?.preserveInstructionsForRunId));
   }
   finally { await stopping; }
 }

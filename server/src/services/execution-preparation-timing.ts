@@ -43,6 +43,8 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "instruction_checkpoint_precapture" | "instruction_checkpoint_serial" | "instruction_checkpoint_capture"
   | "instruction_checkpoint_save" | "instruction_checkpoint_upload" | "instruction_checkpoint_exec"
   | "instruction_checkpoint_download" | "instruction_checkpoint_cleanup"
+  // A warm session's close (a released turn that keeps no warm session): report-only, as above.
+  | "warm_close_checkpoint_wait" | "warm_close_provider" | "warm_close_collection"
   | "instruction_changes" | "warm_release" | "instruction_collection"
   | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration";
 
