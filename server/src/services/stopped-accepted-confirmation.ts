@@ -227,9 +227,9 @@ export function stoppedRunPostedCommentSql(input: {
 }
 
 /**
- * True iff a stopped confirmation run already committed a runner tool receipt
- * before stopping. Used to name what the run wrote in the review-first Retry
- * notice without hiding Retry.
+ * True iff a stopped confirmation run already recorded a runner tool receipt
+ * (`semanticToolReceipts` or `apiToolReceipts`) before stopping. Used to name
+ * what the run wrote in the review-first Retry notice without hiding Retry.
  */
 export function stoppedRunCommittedToolActionSql(): SQL<boolean> {
   return sql<boolean>`coalesce(
@@ -245,8 +245,16 @@ export function stoppedRunCommittedToolActionSql(): SQL<boolean> {
     )
     and ${heartbeatRuns.contextSnapshot}->>'interactionId' ~ ${UUID_SQL_REGEX}
     and ${heartbeatRuns.contextSnapshot}->>'interactionStatus' = 'accepted'
-    and jsonb_typeof(${heartbeatRuns.resultJson}->'semanticToolReceipts') = 'object'
-    and ${heartbeatRuns.resultJson}->'semanticToolReceipts' <> '{}'::jsonb,
+    and (
+      (
+        jsonb_typeof(${heartbeatRuns.resultJson}->'semanticToolReceipts') = 'object'
+        and ${heartbeatRuns.resultJson}->'semanticToolReceipts' <> '{}'::jsonb
+      )
+      or (
+        jsonb_typeof(${heartbeatRuns.resultJson}->'apiToolReceipts') = 'object'
+        and ${heartbeatRuns.resultJson}->'apiToolReceipts' <> '{}'::jsonb
+      )
+    ),
     false
   )`;
 }
