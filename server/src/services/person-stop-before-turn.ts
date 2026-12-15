@@ -200,6 +200,21 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
 /** A person's Stop of a run still waiting in line: the messages that woke it go back to them. */
 export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
   await returnWakeComments(db, queued, stop);
+  // The run can start between the request's read and that write, which then matches no row. Settle the same
+  // press as a Stop before the first turn, in the routed Stop's lock order: issue, its queued wakes, then the run.
+  // Only a run that is running now qualifies. A run that something else ended (a retry took its input, or a
+  // budget pause cancelled it) keeps its own settlement; its input is not handed back here.
+  const issueId = queued.nativeIssueId ?? queued.issueId ?? asRecord(queued.contextSnapshot)?.issueId;
+  if (typeof issueId !== "string") return;
+  await db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, queued.companyId))).for("no key update");
+    const lockedWakeIds = await lockQueuedStopWakes(tx, { companyId: queued.companyId, agentId: queued.agentId, issueId });
+    const [current] = await tx.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, queued.companyId), eq(heartbeatRuns.id, queued.id))).for("no key update");
+    if (current?.status !== "running" || current.resultJson?.personStop) return;
+    await settleStartupStop(tx as unknown as Db, current, stop, lockedWakeIds);
+  });
 }
 
 /** A provider's clear_queue receipt cannot move the person's click cutoff. */
