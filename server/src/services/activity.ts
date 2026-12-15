@@ -656,6 +656,13 @@ export function activityService(db: Db) {
         .select({
           runId: heartbeatRuns.id,
           workPreview: runWorkPreview,
+          // A saved reply can replace the transcript on a compact open, but
+          // not its dividers. Only the conversation event read owns their data.
+          hasContextCompaction: sql<boolean>`exists (
+            select 1 from heartbeat_run_events e
+            where e.company_id = ${heartbeatRuns.companyId} and e.run_id = ${heartbeatRuns.id}
+              and e.event_type = 'context.compacted'
+          )`,
           runtimeMode: heartbeatRuns.runtimeMode,
           wakeupRequestId: heartbeatRuns.wakeupRequestId,
           status: heartbeatRuns.status,

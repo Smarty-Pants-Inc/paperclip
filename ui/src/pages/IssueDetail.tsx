@@ -1799,13 +1799,20 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   useEffect(() => {
     if (endedRunStatus && !linkedRunsPending && endedRunRead !== endedRunStatus) void refetchLinkedRuns();
   }, [endedRunStatus, endedRunRead, linkedRunsPending, refetchLinkedRuns]);
+  // Manual maintenance has no saved answer to link it once a newer turn
+  // arrives. The request anchors a run read, never a divider by itself.
+  const maintenanceRunIds = useMemo(() => (activity ?? []).flatMap(event => {
+    const id = event.action === "issue.context_compaction_requested" && event.details?.compactionRunId;
+    return typeof id === "string" && isUuidLike(id) ? [id] : [];
+  }), [activity]);
   const observedRunIds = useMemo(() => [...new Set([
+    ...maintenanceRunIds,
     ...comments.flatMap(comment => [comment.createdByRunId, comment.derivedCreatedByRunId]),
     ...(inputFacts.data ?? []).flatMap(event =>
       conversationMode && event.action === "issue.conversation_session_started" && typeof event.details?.boundaryCommentId === "string"
         ? [] // The reset receipt itself places the divider; no by-ID run read is needed.
         : [event.runId, event.details?.targetRunId]),
-  ].filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort(), [comments, conversationMode, inputFacts.data]);
+  ].filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort(), [comments, conversationMode, inputFacts.data, maintenanceRunIds]);
   const commentRuns = useIssueIdBatches(
     [...queryKeys.issues.runs(issueQueryRef), "comment-window"], observedRunIds,
     ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
@@ -1827,10 +1834,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const steeredRunIds = useMemo(() => {
     if (conversationMode || historyExpanded) return [];
     const shown = new Set(comments.filter(comment => !comment.deletedAt).map(comment => comment.id));
-    return [...new Set((inputFacts.data ?? []).flatMap(event => event.action === "issue.queued_comment_steered" &&
+    const steered = (inputFacts.data ?? []).flatMap(event => event.action === "issue.queued_comment_steered" &&
       typeof event.details?.commentId === "string" && shown.has(event.details.commentId) ? [event.details.targetRunId] : [],
-    ).filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort();
-  }, [conversationMode, historyExpanded, comments, inputFacts.data]);
+    ).filter((id): id is string => typeof id === "string" && isUuidLike(id));
+    return [...new Set([...maintenanceRunIds, ...steered])].sort();
+  }, [conversationMode, historyExpanded, comments, inputFacts.data, maintenanceRunIds]);
   const steeredRuns = useQuery({
     queryKey: [...queryKeys.issues.runs(issueQueryRef), "steered", steeredRunIds],
     queryFn: () => activityApi.runsByIdsForIssue(issueQueryRef, steeredRunIds),
