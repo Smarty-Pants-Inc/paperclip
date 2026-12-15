@@ -1024,6 +1024,9 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
+  // The system stopped a GitHub review because a newer review of the current head is queued: that stop is intended,
+  // and the replacement carries the task. It is never a reconciliation incident that blocks the task again.
+  if (run.status === "cancelled" && run.errorCode === "github_review_superseded") return false;
   // A pause's stop is intentional: the task keeps its status and resuming
   // continues it. It is never a reconciliation incident with no control. A
   // termination that replaced the pause shares its stop reason, so the agent
@@ -1628,8 +1631,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (settledHoldWakeIds && !settledHoldWakeIds.length) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
+        // A GitHub review the system stopped as superseded stays terminal_failure too; the replacement review queued
+        // behind it is the task's next turn (the admission below still checks every hold).
+        const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
         if (input.resumeStrandedQueue && run.runtimeMode === "native" && !agentRunSupersededByFreshContinuation(run)
-          && !settledHoldRelease) {
+          && !settledHoldRelease && !supersededReview) {
           const [finalized] = contextIssueId && run.nativeIssueId === contextIssueId
             ? await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
                 eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id),
