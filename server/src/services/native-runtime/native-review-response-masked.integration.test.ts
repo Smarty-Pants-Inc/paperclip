@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, authUsers, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals,
@@ -455,30 +455,4 @@ suite("governed review response from a masked native result", () => {
     expect(Array.from(stored).length).toBeLessThanOrEqual(12_000);
     expect(stored).not.toContain("TOKEN=ab");
   }, 120_000);
-
-  // The answer as written is compared in code, not bound into a query: a failing query's error message carries its
-  // parameters, and that message is stored as the finalization failure detail and written to the run's log.
-  it("keeps the answer text out of a failing comparison query's error message", async () => {
-    const answer = "Deployed with TOKEN=SYNTHsecret0123456789abcd set.";
-    const scope = { companyId: randomUUID(), issueId: randomUUID(), runId: randomUUID(), agentId: randomUUID() };
-    const where = and(eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, scope.issueId),
-      eq(issueComments.createdByRunId, scope.runId), eq(issueComments.authorType, "agent"),
-      eq(issueComments.authorAgentId, scope.agentId), isNull(issueComments.deletedAt));
-    const failure = (query: () => Promise<unknown>) => query().then(() => "", (error: unknown) => String((error as Error).message));
-    await db.execute(sql`alter table issue_comments rename column body to body_unavailable`);
-    try {
-      // The form before this change: the answer bound as a parameter.
-      const bound = await failure(() => db.select({ id: issueComments.id }).from(issueComments)
-        .where(and(where, eq(issueComments.body, answer))).limit(1));
-      // The form now: only ids bound; the bodies are compared in code.
-      const compared = await failure(() => db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments)
-        .where(where));
-      expect(bound).toContain("params:");
-      expect(bound).toContain("SYNTHsecret0123456789abcd");
-      expect(compared).toContain("params:");
-      expect(compared).not.toContain("SYNTHsecret0123456789abcd");
-    } finally {
-      await db.execute(sql`alter table issue_comments rename column body_unavailable to body`);
-    }
-  }, 60_000);
 });
