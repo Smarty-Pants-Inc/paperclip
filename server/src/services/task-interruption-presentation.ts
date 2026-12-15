@@ -6,7 +6,7 @@ import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavai
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
 import { and, desc, eq, gte, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { heldRetryStartsSavedWork, TASK_RETRY_HELD_CODE, TASK_RETRY_PARKED_REASON, taskRetryHoldMessage, taskRetryParkedMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
+import { heldRetryStartsSavedWork, SUBTREE_CANCEL_WAKE_ERROR, TASK_RETRY_HELD_CODE, TASK_RETRY_PARKED_REASON, taskRetryHoldMessage, taskRetryParkedMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
@@ -21,7 +21,7 @@ import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
-import { scheduledTaskRetryBinding, taskAttemptCondition } from "./task-retry-eligibility.js";
+import { canonicalTaskRetryReceipt, scheduledTaskRetryBinding, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
@@ -1199,6 +1199,24 @@ export async function taskInterruptionPresentations(
       },
       { "paperclip.issue_list.issue_count": offered.length },
     );
+  }
+  // Only explain a revoked click on the very attempt the task now offers
+  // to retry. A newer attempt or an actual execution wait takes precedence.
+  const retryable = [...result].flatMap(([id, view]) => view?.state === "failed" && view.canRetry &&
+    !view.retryWait && !view.retryRefusal && !view.retryAction && !view.canRetryWithModel && view.observedRunId
+    ? [{ id, runId: view.observedRunId }] : []);
+  if (retryable.length) {
+    const source = sql<string>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`;
+    const revoked = await db.selectDistinct({ issueId: wakeIssue, runId: source }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, retryable.map(item => item.id)),
+      inArray(source, retryable.map(item => item.runId)),
+      eq(agentWakeupRequests.status, "cancelled"), eq(agentWakeupRequests.error, SUBTREE_CANCEL_WAKE_ERROR),
+      canonicalTaskRetryReceipt(), sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${TASK_RETRY_PARKED_REASON}`));
+    for (const row of revoked) {
+      const view = result.get(row.issueId);
+      if (view && view.observedRunId === row.runId) view.retryWait = { reason: "board_cancelled_retry",
+        message: "The board cancelled this task and its saved Retry. Press Retry to run it again." };
+    }
   }
   // Redact each explanation with the registry of the run that recorded it: the
   // workspace failure is the observed run's, while a scheduled retry's provider
