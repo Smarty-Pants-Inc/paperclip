@@ -1396,7 +1396,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
           toolUseId: executionId,
           toolName: presentation.name,
           content,
-          isError: payload.status === "failed" || nativeToolItem?.isError === true,
+          ...(payload.status === "interrupted"
+            ? { toolInterrupted: true, isError: false }
+            : { isError: payload.status === "failed" || nativeToolItem?.isError === true }),
         });
       }
       continue;

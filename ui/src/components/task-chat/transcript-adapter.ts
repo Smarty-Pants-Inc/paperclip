@@ -1114,9 +1114,9 @@ export function transcriptToTaskChatItems(
             existing.finishedAtMs = Date.parse(entry.ts);
             existing.status = entry.delta
               ? "in_progress"
-              : entry.isError
-                ? "failed"
-                : "completed";
+              : entry.toolInterrupted
+                ? "interrupted"
+                : entry.isError ? "failed" : "completed";
             if (
               isGenericToolName(existing.rawName) &&
               !isGenericToolName(entry.toolName)
