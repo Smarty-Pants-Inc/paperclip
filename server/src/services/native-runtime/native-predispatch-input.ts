@@ -208,10 +208,14 @@ async function owedPersonInput(tx: Pick<Db, "select" | "selectDistinctOn">, issu
  * (issue-tree-control.ts, run-control.ts), before it reached any run, was not the person's choice: it is restored
  * with the input still owed and owns that. Any other cancellation (a person's
  * Stop that returned the input, a discard) stands, and the input is not sent again. Input deleted or answered
- * since is never restored.
+ * since is never restored. A run a person stopped as well owns nothing to resend: its input went back to them
+ * (person-stop-before-turn.ts), and nothing self-starts after a person's Stop.
  */
 export async function pauseHandBackOwnsInput(tx: Pick<Db, "select" | "selectDistinctOn" | "update" | "execute">,
   run: typeof heartbeatRuns.$inferSelect) {
+  const [stopped] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+  if (typeof parseObject(parseObject(stopped?.resultJson).personStop).requestedAt === "string") return true;
   const receipts = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId),
     eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${run.id}`))).orderBy(asc(agentWakeupRequests.id)).for("update");
   if (!receipts.length) return false;

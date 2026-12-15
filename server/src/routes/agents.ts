@@ -7956,7 +7956,15 @@ export function agentRoutes(
       } finally { await settle("release").catch(error => logger.warn({ error, runId }, "person Stop could not release its claim")); }
     }
     // Seam 0254: a Stop on a run still waiting in line returns the messages that woke it (never received), like 0247.
-    if (existing.status === "queued") await returnWakeComments(db, existing);
+    if (existing.status === "queued") {
+      await returnWakeComments(db, existing);
+      // A Pause can cancel the run after this Stop read it waiting (its claim's cancel or its own stop), and save its
+      // messages for the Resume. Settle the Stop on the run as it is now, as for a run that had already ended:
+      // under the task and run locks, its messages and any the Pause saved go back to the person, and the Resume
+      // sends nothing (native-predispatch-input.ts skips a run a person stopped).
+      if ((await heartbeat.getRun(runId))?.status === "cancelled") await settlePersonStartupStop(db, existing,
+        { pressedAt, userId: req.actor.userId ?? null });
+    }
     await cancelStoppedRun();
     async function rejectStopOnHeldSave(run: typeof heartbeatRuns.$inferSelect) {
       if (run.status !== "running" || !run.nativeIssueId) return;

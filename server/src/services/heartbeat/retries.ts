@@ -982,7 +982,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           // A person's Pause stopped this run and handed its input back as the receipt the Resume sends: that
           // receipt is the run's one successor (native-predispatch-input.ts), and a retry would send it twice.
           if (isManualOnlyPauseStop(run) && await pauseHandBackOwnsInput(tx as unknown as Db, run))
-            return { outcome: "not_scheduled", reason: "The Pause saved this run's message; the Resume sends it.",
+            return { outcome: "not_scheduled", reason: "A person's Pause or Stop owns this run's message: the Resume sends it, or it went back to them.",
               errorCode: "pause_handback_owns_input", issueId, details: {} };
           if (transientIssueId !== null) {
             if (transientIssueId !== issueId)
