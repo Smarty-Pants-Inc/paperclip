@@ -18,12 +18,24 @@ const ownOwnedReceipt = sql`from chat_actions inbound join agent_wakeup_requests
     and inbound.kind = 'inbound_wakeup' and inbound.delivery_id = ${delivery}
     and inbound.payload->>'issueId' = ${review.issueId}::text`;
 
-/** A claim wins (including a manual run: row), then the delivery's receipt (or the wake it coalesced into). Older and coalesced requests
- * may be identifiable only through the inbound comment; the last comment isn't necessarily ours. */
+/** The latest run in the scheduled-retry chain from a run: a retry is a new run (with its own wake) whose
+ * retry_of_run_id names the run it replaces, and it carries the same input (retries.ts). */
+function retryChainTip(start: SQL): SQL {
+  return sql`(with recursive chain(id, depth) as (
+      select (${start})::uuid, 0
+      union all
+      select next.id, chain.depth + 1 from heartbeat_runs next join chain on next.retry_of_run_id = chain.id
+        where next.company_id = ${review.companyId} and chain.depth < 32
+    ) select id from chain where id is not null order by depth desc limit 1)`;
+}
+
+/** A claim wins (including a manual run: row), then the delivery's receipt (or the wake it coalesced into),
+ * followed through its scheduled retries. Older and coalesced requests may be identifiable only through the
+ * inbound comment; the last comment isn't necessarily ours. */
 function ownRunId(): SQL {
   return sql`coalesce(${review.runId},
-    (select coalesce(receipt.run_id, owner_wake.run_id) ${ownOwnedReceipt}
-      and coalesce(receipt.run_id, owner_wake.run_id) is not null limit 1),
+    ${retryChainTip(sql`select coalesce(receipt.run_id, owner_wake.run_id) ${ownOwnedReceipt}
+      and coalesce(receipt.run_id, owner_wake.run_id) is not null limit 1`)},
     (select r.id from chat_message_links link
       join chat_endpoints ep on ep.company_id = link.company_id and ep.id = link.endpoint_id
       join heartbeat_runs r on r.company_id = ep.company_id and r.agent_id = ep.assigned_agent_id
@@ -94,7 +106,7 @@ export async function settleEndedGitHubReview(db: Db, id: string): Promise<numbe
     await tx.execute(sql`select i.id from issues i join ${review} r on r.issue_id = i.id and r.company_id = i.company_id
       where r.id = ${id}::uuid for update of i`);
     const [row] = await tx.execute<{ company_id: string; issue_id: string; state: string | null; run_status: string | null;
-      exhausted: boolean; held: boolean; ended_at: string | null }>(sql`
+      exhausted: boolean; held: boolean; newer: boolean; ended_at: string | null }>(sql`
       with candidate as materialized (
         select id, company_id, issue_id, run_id, endpoint_id, repository_id, pull_number, head_sha, created_at,
           ${ownRunId()} as owner_id, ${checkEndedAt()} as ended_at,
@@ -106,6 +118,11 @@ export async function settleEndedGitHubReview(db: Db, id: string): Promise<numbe
         from ${review} where id = ${id}::uuid and ${unresolvedReview()}
       ), decision as (
         select candidate.*, run.status as run_status, run.error_code as run_error,
+          -- A newer review of the same head (a later or steered delivery) supersedes this one, whatever ended it.
+          exists (select 1 from ${review} newer where newer.company_id = candidate.company_id
+            and newer.endpoint_id = candidate.endpoint_id and newer.repository_id = candidate.repository_id
+            and newer.pull_number = candidate.pull_number and newer.head_sha = candidate.head_sha
+            and (newer.created_at, newer.id) > (candidate.created_at, candidate.id)) as newer,
           not quiet or (run.id is not null and run.status not in ${terminalRun})
           -- After a legacy shutdown or lost process the ownership watch can close the wake
           -- before restart recovery transfers the task's execution claim or releases it.
@@ -119,10 +136,7 @@ export async function settleEndedGitHubReview(db: Db, id: string): Promise<numbe
         where ended_at is not null
       ), settled as (
         update ${review} set state = case
-            -- A newer review of the same head (a later or steered delivery) supersedes this one, whatever ended it.
-            when exists (select 1 from ${review} newer where newer.endpoint_id = d.endpoint_id
-              and newer.repository_id = d.repository_id and newer.pull_number = d.pull_number
-              and newer.head_sha = d.head_sha and (newer.created_at, newer.id) > (d.created_at, d.id)) then 'superseded'
+            when d.newer then 'superseded'
             when d.run_status = 'succeeded' then 'incomplete'
             when d.run_status = 'cancelled' and d.run_error = 'github_review_superseded' then 'superseded'
             else 'error' end, updated_at = now()
@@ -130,9 +144,11 @@ export async function settleEndedGitHubReview(db: Db, id: string): Promise<numbe
             and ${review.runId} is not distinct from d.run_id and not d.held
             and (d.run_status in ${terminalRun} or (d.owner_id is null and d.ended_without_run))
           returning ${review.id}, ${review.state}
-      ) select d.company_id, d.issue_id, d.ended_at, d.held, d.exhausted, d.run_status, settled.state
+      ) select d.company_id, d.issue_id, d.ended_at, d.held, d.exhausted, d.run_status, d.newer, settled.state
         from decision d left join settled on settled.id = d.id`);
     if (!row?.state) return row?.held ? Number(row.ended_at) : null;
+    // The newer review of the same head speaks for the pull request: no notice, and no request for another review.
+    if (row.newer) return null;
     const { title, body } = notice({ ...row, state: row.state });
     await insertIssueComment(tx, { companyId: row.company_id, issueId: row.issue_id, authorType: "system", body,
       presentation: systemNoticePresentation({ tone: "warning", title }) });

@@ -30,7 +30,7 @@ describe.skipIf(!support.supported)("GitHub review projection repair and settlem
         delivery_id text not null, state text not null, assessment jsonb,
         created_at timestamptz not null default now(), updated_at timestamptz not null default now())`);
       await setup.execute(sql`create table heartbeat_runs (id uuid primary key, status text not null, company_id uuid,
-        agent_id uuid, issue_id uuid, native_issue_id uuid, context_snapshot jsonb, created_at timestamptz)`);
+        agent_id uuid, issue_id uuid, native_issue_id uuid, context_snapshot jsonb, created_at timestamptz, retry_of_run_id uuid)`);
       await setup.execute(sql`create table chat_endpoints (id uuid primary key, company_id uuid, assigned_agent_id uuid)`);
       await setup.execute(sql`create table chat_message_links (company_id uuid, endpoint_id uuid, delivery_id uuid,
         direction text, comment_id uuid)`);
