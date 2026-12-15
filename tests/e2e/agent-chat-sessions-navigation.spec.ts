@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 import { createLocalAgentJwt } from "../../server/src/agent-auth-jwt";
 
@@ -6,6 +6,18 @@ import { idle, json, send, setup } from "./agent-chat.shared";
 
 test.use({ trace: "retain-on-failure" });
 test.setTimeout(120_000);
+
+/**
+ * An open chat is drawn alone; the chat list beside it is a remembered,
+ * off-by-default choice behind the breadcrumb bar toggle.
+ */
+async function showChatListBeside(page: Page) {
+  const show = page.getByRole("button", { name: "Show chat list", exact: true });
+  await expect(show).toHaveAttribute("aria-pressed", "false");
+  await show.click();
+  await expect(page.getByRole("button", { name: "Hide chat list", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("complementary", { name: "Chat contacts", exact: true })).toBeVisible();
+}
 
 /**
  * Agent chat session reset and sidebar navigation coverage split out of
@@ -119,7 +131,10 @@ test("Coordinator agent switching preserves drafts and opens one conversation on
       await contact.click();
       await expect(contact).toHaveAttribute("aria-current", "page");
     };
-    await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
+    // An open chat is drawn alone; the list beside it is an opt-in toggle.
+    await expect(page.getByRole("link", { name: "All chats", exact: true })).toHaveAttribute("href", /\/chats$/);
+    await expect(contacts).toHaveCount(0);
+    await showChatListBeside(page);
     await expect(contacts.getByRole("button", { name: "Add chat", exact: true })).toHaveCount(0);
     await editor.fill("Unsent Coordinator draft for Alpha");
     await switchTo("Beta");
@@ -129,6 +144,8 @@ test("Coordinator agent switching preserves drafts and opens one conversation on
     await expect(editor).toContainText("Unsent Coordinator draft for Alpha");
     await page.reload();
     await expect(editor).toContainText("Unsent Coordinator draft for Alpha");
+    // The list-beside choice is remembered across reloads.
+    await expect(page.getByRole("button", { name: "Hide chat list", exact: true })).toHaveAttribute("aria-pressed", "true");
     expect(await json(await request.get(f.chatPath))).toBeNull();
     await editor.fill("");
     await send(page, "Coordinator conversation acceptance");
@@ -163,7 +180,11 @@ test("secondary chat navigation preserves layout, unique conversations, history,
       }),
     );
     await page.goto(`/${f.company.issuePrefix}/dashboard`);
-    await page.getByRole("link", { name: /^Chat(?:\s|$)/ }).click();
+    const chatNavLink = page.getByRole("link", { name: /^Chat(?:\s|$)/ });
+    await chatNavLink.click();
+    // Chat is the list of all chats, as the page; it does not open a chat by itself.
+    await expect(page).toHaveURL(new RegExp(`/${f.company.issuePrefix}/chats$`));
+    await expect(page.getByRole("heading", { name: "Chat", exact: true })).toBeVisible();
     expect(await json(await request.get(`/api/companies/${f.company.id}/primary-agent/me`))).toMatchObject({
       primaryAgentId: f.agents[0].id, initialized: true,
     });
@@ -173,13 +194,21 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     const chatNames = ["Alpha", "Beta", "Delta", "Epsilon", "Gamma", "Zeta"];
     const alphaLink = nav.getByRole("link", { name: "Open chat with Alpha", exact: true });
     const betaLink = nav.getByRole("link", { name: "Open chat with Beta", exact: true });
+    await expect(chatLinks).toHaveCount(chatNames.length);
+    for (const [index, name] of chatNames.entries()) {
+      await expect(chatLinks.nth(index)).toHaveAccessibleName(`Open chat with ${name}`);
+      await expect(chatLinks.nth(index)).not.toHaveAttribute("aria-current", "page");
+    }
+    expect(await json(await request.get(f.chatPath))).toBeNull();
+    expect(await json(await request.get(`/api/companies/${f.company.id}/heartbeat-runs`))).toHaveLength(0);
+    await alphaLink.click();
+    await expect(page).toHaveURL(new RegExp(`/chats/${f.agents[0].urlKey}$`));
+    await expect(sidebar).toHaveCount(0);
+    await showChatListBeside(page);
     await expect(alphaLink).toHaveAttribute("aria-current", "page");
     expect(await json(await request.get(f.chatPath))).toBeNull();
     expect(await json(await request.get(`/api/companies/${f.company.id}/heartbeat-runs`))).toHaveLength(0);
     await expect(chatLinks).toHaveCount(chatNames.length);
-    for (const [index, name] of chatNames.entries()) {
-      await expect(chatLinks.nth(index)).toHaveAccessibleName(`Open chat with ${name}`);
-    }
     const landingBounds = await sidebar.boundingBox();
     const chatListPath = `/api/companies/${f.company.id}/chats`;
     const betaPath = `${chatListPath}/${f.agents[1].id}`;
@@ -223,7 +252,9 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     await expect(editor).toContainText("Unsent draft for Alpha");
     await expect(chatLinks).toHaveCount(chatNames.length);
 
-    await page.getByRole("link", { name: /^Chat(?:\s|$)/ }).click();
+    await chatNavLink.click();
+    await expect(page).toHaveURL(new RegExp(`/${f.company.issuePrefix}/chats$`));
+    await alphaLink.click();
     await expect(alphaLink).toHaveAttribute("aria-current", "page");
     await expect(editor).toContainText("Unsent draft for Alpha");
     expect(await sidebar.boundingBox()).toEqual(landingBounds);
@@ -236,8 +267,8 @@ test("secondary chat navigation preserves layout, unique conversations, history,
       },
     }));
     await idle(request, betaPath);
-    await page.getByRole("link", { name: /^Chat(?:\s|$)/ }).click();
-    await expect(alphaLink).toHaveAttribute("aria-current", "page");
+    await chatNavLink.click();
+    await expect(page).toHaveURL(new RegExp(`/${f.company.issuePrefix}/chats$`));
     await betaLink.click();
     await expect(betaLink).toHaveAttribute("aria-current", "page");
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
@@ -266,6 +297,7 @@ test("chat list row kebab menu sits left of the pin and opens the agent configur
   const f = await setup(request, { agentCount: 2 });
   try {
     await page.goto(f.route);
+    await showChatListBeside(page);
     const contacts = page.getByRole("complementary", { name: "Chat contacts", exact: true });
     const nav = contacts.getByRole("navigation", { name: "Agent conversations" });
     const betaLink = nav.getByRole("link", { name: "Open chat with Beta", exact: true });
