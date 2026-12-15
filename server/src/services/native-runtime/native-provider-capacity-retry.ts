@@ -160,8 +160,11 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
   const now = new Date();
   const dueAt = new Date(now.getTime() + lane.delayMs(attempt));
   const retryId = randomUUID();
-  const keepTaskSession = lane.keepTaskSession === true && run.driverKind === "pi_rpc";
   const predecessorContext = freshSessionRetryContext(run.contextSnapshot);
+  // A workspace reconstruction chain must stay fresh: its dispatch requires forceFreshSession on every run
+  // (native-workspace-reconstruction.ts validateReconstructedWorkspaceDispatch).
+  const keepTaskSession = lane.keepTaskSession === true && run.driverKind === "pi_rpc"
+    && typeof predecessorContext.workspaceReconstructionActionId !== "string";
   if (keepTaskSession) delete predecessorContext.forceFreshSession;
   const contextSnapshot = {
     ...predecessorContext,

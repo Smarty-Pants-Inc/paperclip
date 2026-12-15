@@ -29,18 +29,19 @@ describe("native blocker continuation keeps the task session (fork)", () => {
   afterAll(async () => { await temporary?.cleanup(); });
 
   // A finished native run of a task whose own context asked for a fresh session (as an assignment wake can).
-  async function settledRun(driverKind: string) {
+  async function settledRun(driverKind: string, extra: Record<string, unknown> = {}) {
     const issueId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Bounded task", status: "in_progress", workMode: "standard",
       assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native",
       nativeIssueId: issueId, nativeSessionId: randomUUID(), driverKind,
-      contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: "issue_assigned", forceFreshSession: true } });
+      contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: "issue_assigned", forceFreshSession: true, ...extra } });
     return { issueId, runId };
   }
 
-  async function retryContext(materialize: typeof materializeNativeEnvironmentBlockerRetry, driverKind = "pi_rpc") {
-    const { issueId, runId } = await settledRun(driverKind);
+  async function retryContext(materialize: typeof materializeNativeEnvironmentBlockerRetry, driverKind = "pi_rpc",
+    extra: Record<string, unknown> = {}) {
+    const { issueId, runId } = await settledRun(driverKind, extra);
     const retryId = await db.transaction(tx => materialize({ tx: tx as unknown as Db, companyId, issueId, runId, agentId }));
     const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retryId));
     return { retry, context: retry.contextSnapshot as Record<string, unknown> };
@@ -58,6 +59,9 @@ describe("native blocker continuation keeps the task session (fork)", () => {
     const other = await retryContext(materialize, "codex_app_server");
     expect(other.context).toMatchObject({ wakeReason: lane, forceFreshSession: true });
     expect(shouldResetTaskSessionForWake(other.context)).toBe(true);
+    // A workspace reconstruction chain stays fresh: its dispatch requires forceFreshSession on every run.
+    const rebuilt = await retryContext(materialize, "pi_rpc", { workspaceReconstructionActionId: randomUUID() });
+    expect(rebuilt.context).toMatchObject({ forceFreshSession: true });
   }, 120_000);
 
   it("the tool-receipt-limit continuation still starts a fresh session", async () => {
