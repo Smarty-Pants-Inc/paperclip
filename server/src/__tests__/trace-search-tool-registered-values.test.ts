@@ -1,0 +1,118 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import * as schema from "@paperclipai/db";
+import { callSearchTraces, traceSearchReady } from "../services/native-runtime/trace-search-tool.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+// search_traces must never serve a secret value the product registered for ANY run of the company. A raw trace
+// passage of one run can quote a value another run registered, including a run's environment value
+// (paperclipOutputSecretRedactions), which the product masks only where it captures that run's own output.
+// Everything is real (Postgres, the product's registration and decryption, the tool) except the S3 Vectors client,
+// whose send() is replaced at the client edge so the test needs no AWS.
+
+// FAKE values. Plain words with no credential shape, so only the product's registries can catch them.
+const OUTPUT_VALUE = "amber-quill-harbor-seventeen";
+const REGISTRY_VALUE = "violet-meadow-compass-ninety";
+
+type FakeVector = { key: string; metadata: Record<string, string | number> };
+
+describe("search_traces withholds hits that hold a value registered anywhere in the company", () => {
+  let db: schema.Db;
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let directory: string;
+  let companyId: string;
+  let agentId: string;
+  const runs: Record<"caller" | "outputOwner" | "registryOwner" | "quoting", string> = {} as never;
+  let vectors: FakeVector[] = [];
+  const actor = { type: "board" as const, userId: "trace-search-test-user", isInstanceAdmin: true };
+
+  const passage = (run: string, seq: string, text: string): FakeVector => ({
+    key: `${run}#${seq}`,
+    metadata: { run_id: run, agent_id: agentId, role: "tool_result", ts_start: Date.UTC(2026, 11, 15, 12), text },
+  });
+  const search = async () => callSearchTraces(db, { companyId, runId: runs.caller },
+    actor, { query: "harbor compass notes", mode: "bm25", limit: 10 }) as {
+    results?: Array<{ entry_id: string; text: string }>; outcome?: string; code?: string;
+  };
+
+  beforeAll(async () => {
+    directory = await mkdtemp(join(tmpdir(), "trace-search-registered-"));
+    vi.stubEnv("PAPERCLIP_HOME", directory);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_ENABLED", "true");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_BUCKET", "trace-search-test-bucket");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_REGION", "eu-central-1");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
+    database = await startEmbeddedPostgresTestDatabase("trace-search-registered-");
+    db = schema.createDb(database.connectionString);
+
+    const pkg = await traceSearchReady();
+    if (!pkg) throw new Error("the trace-search package did not load");
+    // The client edge only: the real package builds its real S3 Vectors client; its send() answers from `vectors`.
+    const deps = pkg.defaultSearchTracesDeps();
+    vi.spyOn(deps.client, "send").mockImplementation((async (command: { input?: { indexName?: string } }) => ({
+      vectors: command.input?.indexName === pkg.traceIndexName(companyId) ? vectors : [],
+    })) as never);
+
+    const [company] = await db.insert(schema.companies).values({ name: "TraceSearchCo", issuePrefix: "TSC" }).returning();
+    companyId = company.id;
+    const [agent] = await db.insert(schema.agents)
+      .values({ companyId, name: "Trace Agent", adapterType: "codex_local" }).returning();
+    agentId = agent.id;
+    const rows = await db.insert(schema.heartbeatRuns).values(
+      ["caller", "outputOwner", "registryOwner", "quoting"].map(() => ({
+        companyId, agentId, status: "succeeded", scopeKind: "company" as const,
+      })),
+    ).returning();
+    [runs.caller, runs.outputOwner, runs.registryOwner, runs.quoting] = rows.map(row => row.id);
+    vectors = [
+      passage(runs.quoting, "1", `[seq 1 · tool_result · 2026-12-15T12:00:00.000Z]\nthe deploy note says ${OUTPUT_VALUE} for the harbor job`),
+      passage(runs.quoting, "2", `[seq 2 · tool_result · 2026-12-15T12:00:01.000Z]\ncompass notes: ${REGISTRY_VALUE} was used`),
+      // A value split across two pieces: this piece's body BEGINS inside it (the header hides that edge from a
+      // check of the whole string).
+      passage(runs.quoting, "3.1", `[seq 3 · tool_result · 2026-12-15T12:00:02.000Z]\n${OUTPUT_VALUE.slice(4)} and the harbor rest`),
+      passage(runs.quoting, "4", "[seq 4 · assistant · 2026-12-15T12:00:03.000Z]\nclean harbor compass notes with nothing registered"),
+    ];
+  });
+
+  afterAll(async () => {
+    vi.restoreAllMocks();
+    await database?.cleanup();
+    vi.unstubAllEnvs();
+    if (directory) await rm(directory, { recursive: true, force: true });
+  });
+
+  it("serves the passages while nothing is registered (control: no shape rule catches the fake values)", async () => {
+    const result = await search();
+    expect(result.outcome).toBeUndefined();
+    expect(result.results?.map(hit => hit.entry_id).sort()).toEqual(
+      [`${runs.quoting}#1`, `${runs.quoting}#2`, `${runs.quoting}#3.1`, `${runs.quoting}#4`]);
+  });
+
+  it("withholds every passage holding a value registered on ANOTHER run, under either registry", async () => {
+    // Real product writes: an environment value under the output registry, a value registered for another run.
+    await createRunOutputSecretStore(db).registerAll(companyId, runs.outputOwner, [OUTPUT_VALUE]);
+    await createRunSecretRedactionRegistry(db).register(companyId, runs.registryOwner, REGISTRY_VALUE);
+    const result = await search();
+    expect(result.outcome).toBeUndefined();
+    expect(result.results?.map(hit => hit.entry_id)).toEqual([`${runs.quoting}#4`]);
+    const served = JSON.stringify(result);
+    expect(served).not.toContain(OUTPUT_VALUE);
+    expect(served).not.toContain(OUTPUT_VALUE.slice(4));
+    expect(served).not.toContain(REGISTRY_VALUE);
+  });
+
+  it("fails closed when a registry in the company cannot be read", async () => {
+    await db.update(schema.heartbeatRuns)
+      .set({ contextSnapshot: sql`jsonb_build_object('paperclipSecretRedactions', jsonb_build_array(jsonb_build_object('fingerprintSha256', 1)))` })
+      .where(eq(schema.heartbeatRuns.id, runs.caller));
+    const result = await search();
+    expect(result).toMatchObject({ outcome: "failed", code: "search_traces_unavailable" });
+    expect(JSON.stringify(result)).not.toContain("harbor");
+  });
+});

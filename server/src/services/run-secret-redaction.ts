@@ -210,6 +210,42 @@ export function createRunOutputSecretStore(db: Db) {
   };
 }
 
+const hasOutputSecrets = sql`jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions') = 'array'
+  and ${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions' <> '[]'::jsonb`;
+
+/**
+ * Every secret value registered for ANY run of the company, under both registries: the values registered for a run
+ * (paperclipSecretRedactions) and the values its environment's secrets resolved to (paperclipOutputSecretRedactions).
+ * It is for a reader whose text can quote a value that another run registered. A raw trace passage of one run can
+ * carry a secret registered on a different run.
+ *
+ * The values are decrypted on each call and not kept. An entry that the product cannot read (not an array of
+ * fingerprints with material) fails the whole read. A caller that withholds when the read fails therefore never
+ * treats an unreadable registry as empty.
+ */
+export async function companyRegisteredSecretValues(db: Db, companyId: string): Promise<string[]> {
+  const provider = getSecretProvider("local_encrypted");
+  const rows = await db.select({
+    contextSnapshot: sql`jsonb_build_object(
+      'paperclipSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions',
+      'paperclipOutputSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions')`,
+  }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), or(hasRegisteredSecrets, hasOutputSecrets)));
+  const entries = new Map<string, RegistryEntry>();
+  for (const row of rows) {
+    for (const key of [REGISTRY_KEY, OUTPUT_SECRET_KEY]) {
+      const raw = asRecord(row.contextSnapshot)?.[key];
+      if (raw === undefined || raw === null) continue;
+      const parsed = registryEntries(row.contextSnapshot, key);
+      if (!Array.isArray(raw) || parsed.length !== raw.length) throw new Error("run_secret_registry_unreadable");
+      for (const entry of parsed) entries.set(entry.fingerprintSha256, entry);
+    }
+  }
+  const values = await Promise.all([...entries.values()].map((entry) =>
+    provider.resolveVersion({ material: entry.material, externalRef: null })));
+  return values.sort((left, right) => right.length - left.length);
+}
+
 export type PreloadedRunRedactionRow = {
   contextSnapshot: unknown;
   credentialConnectionName?: string | null;

@@ -4,7 +4,8 @@ import type * as TraceSearchPackage from "@paperclipai/trace-search";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import { getHeartbeatRunReadDecisions } from "../heartbeat-run-privacy.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { secretOutputForms } from "../agent-identity-redaction.js";
+import { companyRegisteredSecretValues, createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
 import { redactCurrentUserValue } from "../../log-redaction.js";
 import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
@@ -133,6 +134,8 @@ async function readableRuns(db: Db, actor: AuthorizationActor, companyId: string
  * returns (routes/agents.ts, GET /heartbeat-runs/:runId/events): the event
  * payload sanitizer, then the current-user censor, then the secrets
  * registered for that hit's own run. The registries are read in one batch.
+ * A hit holding a value registered anywhere in the company never reaches this
+ * text: it is withheld first (holdsRegisteredValue).
  */
 async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: string; text: string }>) {
   if (!hits.length) return [];
@@ -146,6 +149,42 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
 }
 
 /**
+ * The secret values registered for any run of the company, from both
+ * registries, as the screen below uses them. A trace passage is raw text. One
+ * run's passage can quote a value that another run registered, or a value from
+ * a run's environment (paperclipOutputSecretRedactions), which the product
+ * masks only where it captures that run's own output.
+ *
+ * Only values with an output form of at least MIN_SECRET_OUTPUT_VALUE_LENGTH
+ * (8) characters are used, that is, secretOutputForms([value]) is not empty.
+ * This is the product's own floor for masking a value in output. A shorter
+ * value is not screened company-wide; it is still masked in its own run's hits
+ * by redactHitTexts.
+ *
+ * The values are read once per search call into ONE array, so the product
+ * memoizes its forms, and they are not kept. A failed or unreadable read
+ * throws, and the call fails closed with no hits.
+ */
+async function companyScreenValues(db: Db, companyId: string): Promise<string[]> {
+  return (await companyRegisteredSecretValues(db, companyId)).filter(value => secretOutputForms([value]).length > 0);
+}
+
+/**
+ * Whether a hit's stored fields hold a value registered in the company. The
+ * product's own redaction decides, with its forms, escapes and edge rule. The
+ * check runs on the RAW stored text before any sanitizer, like
+ * productWouldRedact. The text after the passage's "[seq …]" header line is
+ * also checked on its own: the edge rule sees only the start of the whole
+ * string, so without this a body that begins inside a value (a value split
+ * across two pieces) would not be found.
+ */
+function holdsRegisteredValue(hit: { text: string; role: string | null; ts: string | null }, values: string[]) {
+  if (!values.length) return false;
+  const body = hit.text.startsWith("[seq ") && hit.text.includes("\n") ? hit.text.slice(hit.text.indexOf("\n") + 1) : null;
+  return [hit.text, body, hit.role, hit.ts].some(field => typeof field === "string" && redactRegisteredSecretValues(field, values) !== field);
+}
+
+/**
  * Runs search_traces for the company bound to the calling run, as the run's
  * own actor (its agent and the person it acts for). The agent's arguments
  * cannot name a company. Hits from runs the actor cannot read are dropped
@@ -154,7 +193,9 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
  * the runs found unreadable so far, fill the limit in the index's order.
  * Each kept hit's text is redacted as that run's events are, and a hit whose
  * final fields (redacted text, run link, agent name) carry a credential is
- * withheld whole. Every failure is a failed tool outcome with a fixed
+ * withheld whole. So is a hit whose stored fields hold a secret value
+ * registered for ANY run of the company (both registries, read once per call;
+ * a failed read fails the call). Every failure is a failed tool outcome with a fixed
  * message: an argument the agent can fix gets its own fixed message; anything
  * else, including the search service's error (its name and message, logged on
  * the server only), is "Trace search failed. Try again later."
@@ -170,6 +211,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     const denied = new Set<string>();
     const seen = new Set<string>();
     let withheld = 0;
+    let registered: string[] | null = null;
     const results: Array<{ text: string; link: string | null; run_id: string | null; agent: string; role: string | null; ts: string | null; entry_id: string }> = [];
     for (let round = 0; round < ROUNDS && results.length < args.limit; round++) {
       let hits: Awaited<ReturnType<TraceSearch["searchTraces"]>>;
@@ -198,6 +240,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
       }
       // Later rounds exclude denied runs, so their new hits rank below the ones already kept.
       const kept = fresh.filter(hit => hit.run_id !== null && runs.has(hit.run_id));
+      if (kept.length && registered === null) registered = await companyScreenValues(db, binding.companyId);
       const texts = await redactHitTexts(db, binding.companyId, kept.map(hit => ({ runId: hit.run_id!, text: hit.text })));
       kept.forEach((hit, index) => {
         const run = runs.get(hit.run_id!)!;
@@ -206,7 +249,8 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         // a hit with a credential in any of them is withheld whole, with no marker.
         if (results.length >= args.limit) return;
         // A hit whose stored text the product's own redaction would change is withheld whole too.
-        if (productWouldRedact(hit.text) || !search.hitIsShowable(final)) { withheld++; return; }
+        // So is a hit whose stored fields hold a secret value registered for any run of the company.
+        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; return; }
         results.push({ text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
           role: hit.role, ts: hit.ts, entry_id: hit.key });
       });
