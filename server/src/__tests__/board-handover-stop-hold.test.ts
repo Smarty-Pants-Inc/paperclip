@@ -178,6 +178,97 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId]).toContain(f.commentId);
   }, 60_000);
 
+  /** The hold's saving gives up for good (system recovery exhausted). */
+  async function exhaust(hold: typeof issueRecoveryActions.$inferSelect) {
+    const [current] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id));
+    const state = readSystemRecovery(current!.evidence)!;
+    await db.update(issueRecoveryActions).set({ evidence: { ...current!.evidence,
+      systemRecovery: { ...state, state: "exhausted", revision: state.revision + 1 } } }).where(eq(issueRecoveryActions.id, hold.id));
+  }
+  const pass = () => heartbeat.resumeDeferredExecutionReceipts({});
+  const refuseAtGate = async (f: Handover, runId: string) => createPostgresRunDispatchAdapter(db)
+    .cancelStaleQueuedRun({ runId, companyId: f.companyId, now: new Date(), expectedStatus: "queued" });
+
+  it.each([["saved", false], ["given up", true]])("a slow save: passes while saving, then the files are %s", async (_end, givesUp) => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    for (let i = 0; i < 3; i++) await pass();
+    expect(await retryNotices(f), "no Retry advice while the files are still being saved").toEqual([]);
+    expect((await receiverRuns(f)).filter(run => run.id !== queued.id)).toEqual([]);
+    if (givesUp) await exhaust(hold); else await saveFiles(f, hold);
+    for (let i = 0; i < 3; i++) await pass();
+    const after = (await receiverRuns(f)).filter(run => run.id !== queued.id);
+    if (givesUp) {
+      expect(await retryNotices(f), "told once that the request is kept and Retry continues it").toHaveLength(1);
+      expect(after).toEqual([]);
+    } else {
+      expect(await retryNotices(f)).toEqual([]);
+      expect(after, "the hand-over runs once").toHaveLength(1);
+    }
+  }, 60_000);
+
+  it("a hold recorded before the hand-over's wake is queued: the hand-over runs once the files are saved", async () => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    await heartbeat.wakeup(f.receiverId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: f.issueId, commentId: f.commentId, mutation: "update", interruptedRunId: f.senderRunId },
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: f.commentId, wakeCommentId: f.commentId,
+        source: "issue.update", interruptedRunId: f.senderRunId },
+    });
+    for (let i = 0; i < 2; i++) await pass();
+    expect(await retryNotices(f)).toEqual([]);
+    const queuedEarly = (await receiverRuns(f)).filter(run => run.status === "queued");
+    for (const run of queuedEarly) await refuseAtGate(f, run.id);
+    await saveFiles(f, hold);
+    for (let i = 0; i < 3; i++) await pass();
+    const wakes = await receiverWakes(f);
+    (await import("node:fs")).appendFileSync("/tmp/sl-speed-livelease-1-ksMR/early-26706.out", JSON.stringify({
+      wakes: wakes.map(wake => ({ status: wake.status, executionWait: wake.payload?.executionWait })),
+      runs: (await receiverRuns(f)).map(run => ({ status: run.status, errorCode: run.errorCode })) }) + "\n");
+    expect((await receiverRuns(f)).filter(run => run.status === "queued"), "the hand-over runs once").toHaveLength(1);
+  }, 60_000);
+
+  it("a person's message to the new owner, refused at the gate behind the hold, waits and runs once the files are saved", async () => {
+    const f = await seedHandover();
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Also add a heading to count.md.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, {
+      source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] },
+    });
+    const [queued] = (await receiverRuns(f)).filter(run => run.status === "queued");
+    expect(queued, "the message is admitted before the hold exists").toBeDefined();
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued!.id);
+    expect((await receiverWakes(f)).map(wake => wake.status)).toEqual(["deferred_issue_execution"]);
+    await saveFiles(f, hold);
+    for (let i = 0; i < 3; i++) await pass();
+    const after = (await receiverRuns(f)).filter(run => run.id !== queued!.id);
+    expect(after, "the message runs once").toHaveLength(1);
+    expect(after[0]!.contextSnapshot?.wakeCommentIds).toContain(messageId);
+  }, 60_000);
+
+  it("guard: a system wake no saved-receipt resumer re-admits keeps today's path (left to the stranded-work sweep)", async () => {
+    const f = await seedHandover();
+    await heartbeat.wakeup(f.receiverId, {
+      source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      payload: { issueId: f.issueId }, requestedByActorType: "system",
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "automation", wakeReason: "issue_continuation_needed" },
+    });
+    const [queued] = (await receiverRuns(f)).filter(run => run.status === "queued");
+    expect(queued).toBeDefined();
+    await openFileHold(f);
+    await refuseAtGate(f, queued!.id);
+    expect((await receiverWakes(f)).map(wake => wake.status)).toEqual(["skipped"]);
+  }, 60_000);
+
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
     const f = await seedHandover();
     const queued = await queueReceiverWake(f);
