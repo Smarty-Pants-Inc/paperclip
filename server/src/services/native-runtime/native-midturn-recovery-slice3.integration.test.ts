@@ -34,7 +34,7 @@ import {
   nativeToolContractFingerprintForTarget,
 } from "./native-session-resume.js";
 import { resolveNativeControllerRecovery } from "./native-controller-recovery.js";
-import { nativeHarnessBackupCursorConflict } from "./native-session-executor.js";
+import { isHarnessBackupIntegrityError, nativeHarnessBackupCursorConflict } from "./native-session-executor.js";
 import { retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 import {
   insertMigratedNativeRunnerCheckpoint,
@@ -699,5 +699,16 @@ describeEmbeddedPostgres("Slice 3: end-to-end RED->GREEN across §1, §4.1-§4.5
     expect(commentsAfterReselect).toHaveLength(1);
     expect(commentsAfterReselect[0]!.body).toContain("this task's history");
     expect(commentsAfterReselect[0]!.body).toContain("[steer #cmt-b-st](#comment-cmt-b-steer)");
+
+    // Integrity classification must accept ONLY fixed native_harness_storage_* fail() codes,
+    // never free-text words (sha256, not_found, no_such_key, AccessDenied, transient storage errors).
+    expect(isHarnessBackupIntegrityError(new Error("native_harness_storage_manifest_mismatch"))).toBe(true);
+    expect(isHarnessBackupIntegrityError(new Error("native_harness_storage_key_invalid"))).toBe(true);
+    expect(isHarnessBackupIntegrityError(new Error("native_harness_storage_provider_artifacts_mismatch"))).toBe(true);
+    expect(isHarnessBackupIntegrityError(new Error("native_harness_storage_size_limit_exceeded"))).toBe(true);
+    expect(isHarnessBackupIntegrityError(new Error("native_harness_storage_hash_mismatch"))).toBe(true);
+    expect(isHarnessBackupIntegrityError(new Error("NoSuchKey: not_found for sha256:abcd"))).toBe(false);
+    expect(isHarnessBackupIntegrityError(new Error("AccessDenied: bucket permission changed"))).toBe(false);
+    expect(isHarnessBackupIntegrityError(new Error("ECONNRESET during decrypt stream"))).toBe(false);
   }, 60_000);
 });

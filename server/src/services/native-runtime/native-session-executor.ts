@@ -9587,12 +9587,26 @@ function harnessBackupRoot(root: string): string {
   return resolve(root, "failover-backups");
 }
 
-const HARNESS_BACKUP_INTEGRITY_ERROR_PATTERN =
-  /\b(manifest_mismatch|key_invalid|decrypt|auth_tag|checksum|sha256|corrupt|invalid_archive|invalid_manifest|no_such_key|not_found|backup_missing|unsupported_state)\b/i;
+/**
+ * Closed set of exact `fail()` error codes from `native-harness-backup-storage.ts` and
+ * `native-harness-object.ts` that prove the stored backup bytes/metadata are permanently corrupt
+ * or mismatched. Never uses free-text regex matching: storage outages, permission changes,
+ * wrong-bucket 404s, and eventual-consistency misses stay retryable.
+ */
+export const NATIVE_HARNESS_BACKUP_INTEGRITY_ERROR_CODES = new Set<string>([
+  "native_harness_storage_manifest_mismatch",
+  "native_harness_storage_key_invalid",
+  "native_harness_storage_provider_artifacts_mismatch",
+  "native_harness_storage_size_limit_exceeded",
+  "native_harness_storage_reference_invalid",
+  "native_harness_storage_size_mismatch",
+  "native_harness_storage_hash_mismatch",
+  "native_harness_storage_binding_mismatch",
+  "native_harness_storage_plaintext_mismatch",
+]);
 
-function isHarnessBackupIntegrityError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  return HARNESS_BACKUP_INTEGRITY_ERROR_PATTERN.test(message);
+export function isHarnessBackupIntegrityError(error: unknown): boolean {
+  return error instanceof Error && NATIVE_HARNESS_BACKUP_INTEGRITY_ERROR_CODES.has(error.message);
 }
 
 async function restoreDurableHarnessForExecution(
