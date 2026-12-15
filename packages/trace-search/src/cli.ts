@@ -7,6 +7,7 @@
  *     exit 3: disk guard (nothing read or written); exit 4: a passage was refused (over 512 tokens)
  *   search --company <uuid> --query "..." [--mode hybrid|bm25|vector] [--top-k N] [--json]
  *   measure [--session-prefix p]... < passages.ndjson   (tokens, over-limit, bytes per vector; no AWS)
+ *   eval --company <uuid> --queries queries.json [--passages passages.ndjson] [--top-k 10]
  *
  * PAPERCLIP_TRACE_SEARCH_BUCKET names the vector bucket (required). AWS credentials
  * come from the default chain (for example AWS_PROFILE with a role_arn chained from
@@ -82,6 +83,55 @@ async function main() {
     const hits = await searchTraces({ companyId: company, query, mode, topK: f.one("top-k") ? Number(f.one("top-k")) : 5 },
       { client: new S3VectorsClient({ region: region() }), embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket() });
     print({ mode, query, ms: Math.round(performance.now() - started), hits });
+    return;
+  }
+  if (command === "eval") {
+    // The cross-route proof: each query in each mode, the expected passage's rank in the top K (or miss),
+    // the top-3 keys, and a time-window check cutting between two adjacent entries of one run.
+    const company = f.one("company");
+    const queriesFile = f.one("queries");
+    if (!company || !queriesFile) throw new Error("eval needs --company and --queries (and optionally --passages for the window check)");
+    const { readFile } = await import("node:fs/promises");
+    const spec = JSON.parse(await readFile(queriesFile, "utf8")) as { queries: Array<{ n: number; kind: string; query: string; expect: string }> };
+    const deps = { client: new S3VectorsClient({ region: region() }), embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket() };
+    const topK = f.one("top-k") ? Number(f.one("top-k")) : 10;
+    const rows = [];
+    for (const query of spec.queries) {
+      const expected = query.expect.split(/\s+or\s+/).map(value => value.trim());
+      const modes: Record<string, unknown> = {};
+      for (const mode of ["bm25", "vector", "hybrid"] as const) {
+        const started = performance.now();
+        const hits = await searchTraces({ companyId: company, query: query.query, mode, topK }, deps);
+        const rank = hits.findIndex(hit => expected.includes(hit.key));
+        modes[mode] = { rank: rank < 0 ? "miss" : rank + 1, top3: hits.slice(0, 3).map(hit => hit.key), ms: Math.round(performance.now() - started) };
+      }
+      rows.push({ n: query.n, kind: query.kind, query: query.query, expect: expected, ...modes });
+    }
+    let window: unknown = null;
+    const passagesFile = f.one("passages");
+    if (passagesFile) {
+      const passages = (await readFile(passagesFile, "utf8")).split("\n").flatMap(line => {
+        const parsed = parsePassageLine(line);
+        return parsed.kind === "passage" ? [parsed.passage] : [];
+      });
+      // Two adjacent entries of one run, more than a second apart; cut halfway between them.
+      const pair = passages.flatMap((p, i) => {
+        const next = passages[i + 1];
+        if (!next || next.run_id !== p.run_id || !p.ts || !next.ts) return [];
+        const a = Date.parse(p.ts_end ?? p.ts), b = Date.parse(next.ts);
+        return b - a > 1000 && next.text.length > 40 && p.text.length > 40 ? [{ before: p, after: next, cut: new Date(Math.floor((a + b) / 2)).toISOString() }] : [];
+      })[0];
+      if (pair) {
+        const probe = async (args: { since?: string; until?: string }, text: string) =>
+          (await searchTraces({ companyId: company, query: text.slice(0, 200), mode: "hybrid", topK: 10, runId: pair.before.run_id, ...args }, deps)).map(hit => hit.key);
+        const since = await probe({ since: pair.cut }, pair.after.text);
+        const until = await probe({ until: pair.cut }, pair.before.text);
+        window = { run_id: pair.before.run_id, before: pair.before.id, after: pair.after.id, cut: pair.cut,
+          since: { afterPresent: since.includes(pair.after.id), beforeAbsent: !since.includes(pair.before.id), top3: since.slice(0, 3) },
+          until: { beforePresent: until.includes(pair.before.id), afterAbsent: !until.includes(pair.after.id), top3: until.slice(0, 3) } };
+      }
+    }
+    print({ company, topK, queries: rows, window });
     return;
   }
   if (command === "measure") {
