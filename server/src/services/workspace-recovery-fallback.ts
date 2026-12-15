@@ -51,7 +51,7 @@ const FALLBACK_RECHECK_MS = 5 * 60_000;
 const FALLBACK_MAX_CHECKS = 12;
 const outOfScopeReasons = ["not_unverifiable_source_hold", "not_remote_workspace_source"];
 const transientReasons = ["writer_active", "workspace_operation_running", "execution_not_stopped", "side_effect_pending",
-  "allocation_in_use", "ownership_busy", "fallback_failed", "source_changed"];
+  "allocation_in_use", "ownership_busy", "fallback_failed", "source_changed", "unsaved_files_unreadable"];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
@@ -214,7 +214,10 @@ async function quarantineRetainedRoot(db: Db, input: Source & { environmentRunti
         environment, leaseId: lease.id, leaseMetadata: lease.metadata, lease: lease as EnvironmentLease, environmentRuntime: input.environmentRuntime });
       if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return unreadable("target_unavailable");
       await input.ownership.assertHeld();
-      const captured = await captureReadOnlyWorkspaceArchive({ target, remoteCwd: reference.remoteCwd, operationId: randomUUID() });
+      // Repository metadata is left out of the copy (it is never attached), so no Git state, such as a rebase in
+      // progress, can keep the person from their files.
+      const captured = await captureReadOnlyWorkspaceArchive({ target, remoteCwd: reference.remoteCwd, operationId: randomUUID(),
+        withoutRepositoryMetadata: true });
       const files = path.join(scratch, "files");
       try {
         await restoreRemoteWorkspaceArchive({ archivePath: captured.archivePath, targetDir: files, expectedManifestDigest: captured.manifestDigest });
@@ -316,6 +319,10 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     && await sandboxHeldByAnotherLease(db, sourceLease)) return { kind: "ineligible", reason: "allocation_in_use" };
   // Read before stopping: a stopped sandbox cannot be read without resuming it.
   const quarantine = await quarantineRetainedRoot(db, input, initial);
+  // An export whose saving gave up holds the task's own unsaved work, not unverifiable files: the task continues from the
+  // last save only with those files attached. Until they can be read, the hold keeps waiting (checked again, bounded).
+  if (quarantine.state !== "captured" && exportHoldPastRecoveryBound(initial.action.cause, initial.action.evidence, initial.system))
+    return { kind: "ineligible", reason: "unsaved_files_unreadable" };
   const stop = await confirmSourceAllocationStopped(db, input, initial.reference.leaseId);
   if (stop !== "stopped") return { kind: "ineligible", reason: stop === "in_use" ? "allocation_in_use" : "execution_not_stopped" };
   await input.ownership.assertHeld();

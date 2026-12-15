@@ -5,8 +5,9 @@ export const EXCLUDED_DEPENDENCY_MARKERS = {
   pythonVenvChildMarker: "pyvenv.cfg",
 } as const;
 
-/** Runs unchanged in the sandbox and on its transferred, private controller copy. */
-export async function readWorkspaceInventory(root: string, controllerCopy = false, signal?: AbortSignal) {
+/** Runs unchanged in the sandbox and on its transferred, private controller copy. Without repository metadata, every
+ * `.git` directory is excluded and Git is never run: a copy for a person to inspect, not a workspace to restore. */
+export async function readWorkspaceInventory(root: string, controllerCopy = false, signal?: AbortSignal, withoutRepositoryMetadata = false) {
   const fs = await import("node:fs/promises"), path = await import("node:path"), crypto = await import("node:crypto");
   const fail = (): never => { throw new Error("remote_workspace_readonly_capture_unsafe"); };
   const budget = (): never => { throw new Error("remote_workspace_readonly_capture_budget"); };
@@ -42,8 +43,8 @@ export async function readWorkspaceInventory(root: string, controllerCopy = fals
       check(); if (++scannedEntries > 2_000_000) budget(); names.push(entry.name);
     }
     const inGit = relative.split("/").includes(".git");
-    const repository = !inGit && names.includes(".git") ? directory : parentRepository;
-    if (!inGit && names.includes(".git")) {
+    const repository = !withoutRepositoryMetadata && !inGit && names.includes(".git") ? directory : parentRepository;
+    if (!withoutRepositoryMetadata && !inGit && names.includes(".git")) {
       const entry = await fs.lstat(path.join(directory, ".git"));
       if (!entry.isDirectory() || entry.isSymbolicLink()) fail();
       repositories.push(directory); if (repositories.length > 64) budget();
@@ -56,6 +57,7 @@ export async function readWorkspaceInventory(root: string, controllerCopy = fals
       const next = relative ? `${relative}/${name}` : name;
       if (next === ".paperclip-runtime") continue;
       if (!name || name === "." || name === ".." || /[\\\u0000-\u001f\u007f]/u.test(name)) fail();
+      if (withoutRepositoryMetadata && name === ".git") { exclude.push(next); continue; }
       const file = path.join(root, next), stat = await fs.lstat(file);
       // A copied worktree pointer or alternate could resolve against the
       // controller's filesystem. Only standalone, self-contained Git metadata
@@ -149,5 +151,5 @@ export async function readWorkspaceInventory(root: string, controllerCopy = fals
 export function readonlyWorkspaceInventoryScript() {
   const source = readWorkspaceInventory.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
   // A refusal names only its fixed token or an errno-style code; never error text or paths.
-  return `const __name=value=>value;const EXCLUDED_DEPENDENCY_MARKERS=${JSON.stringify(EXCLUDED_DEPENDENCY_MARKERS)};const inspect=${source};inspect(process.argv[1]).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const code=typeof error?.code==='string'&&/^E[A-Z0-9]{2,15}$/.test(error.code)?error.code.toLowerCase():null;process.stderr.write(/^remote_workspace_readonly_capture_(?:budget|git_storage_limit|git_storage_guard_unavailable)$/.test(error?.message)?error.message:code?'remote_workspace_readonly_capture_fs_'+code:'remote_workspace_readonly_capture_unsafe');process.exitCode=1});`;
+  return `const __name=value=>value;const EXCLUDED_DEPENDENCY_MARKERS=${JSON.stringify(EXCLUDED_DEPENDENCY_MARKERS)};const inspect=${source};inspect(process.argv[1],false,undefined,process.argv[2]==='without-repository-metadata').then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const code=typeof error?.code==='string'&&/^E[A-Z0-9]{2,15}$/.test(error.code)?error.code.toLowerCase():null;process.stderr.write(/^remote_workspace_readonly_capture_(?:budget|git_storage_limit|git_storage_guard_unavailable)$/.test(error?.message)?error.message:code?'remote_workspace_readonly_capture_fs_'+code:'remote_workspace_readonly_capture_unsafe');process.exitCode=1});`;
 }

@@ -881,10 +881,13 @@ export function isReadOnlyCaptureTimeout(error: unknown) {
  * verified against an inventory taken before and after the transfer. */
 export async function captureReadOnlyWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string;
+  /** A copy for a person to inspect: every `.git` directory is left out, and no Git state can refuse the copy. */
+  withoutRepositoryMetadata?: boolean;
 }) {
   if (!/^[a-f0-9-]{36}$/.test(input.operationId)) throw new Error("remote_workspace_operation_identity_invalid");
   const inspect = async (timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) => {
-    const value = JSON.parse(await command(input.target, "capture", ["-e", readonlyWorkspaceInventoryScript(), input.remoteCwd], undefined, timeoutMs)) as Awaited<ReturnType<typeof readWorkspaceInventory>>;
+    const value = JSON.parse(await command(input.target, "capture", ["-e", readonlyWorkspaceInventoryScript(), input.remoteCwd,
+      ...(input.withoutRepositoryMetadata ? ["without-repository-metadata"] : [])], undefined, timeoutMs)) as Awaited<ReturnType<typeof readWorkspaceInventory>>;
     if (!/^[a-f0-9]{64}$/.test(value.sha256) || !Number.isSafeInteger(value.byteSize) || value.byteSize < 0
       || !Number.isSafeInteger(value.entries) || value.entries < 0 || !Array.isArray(value.exclude)
       || value.exclude.length > 4096 || !value.exclude.every(item => typeof item === "string" && item.length > 0
@@ -906,13 +909,14 @@ export async function captureReadOnlyWorkspaceArchive(input: {
         followSymlinks: false, preserveSourceEntries: true, exclude: before.exclude }] }], Math.max(1, before.byteSize));
     stage = "verify";
     const copyVerificationSignal = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
-    const received = await readWorkspaceInventory(copy, true, copyVerificationSignal);
+    const received = await readWorkspaceInventory(copy, true, copyVerificationSignal, input.withoutRepositoryMetadata);
     const same = (observed: typeof before) => observed.sha256 === before.sha256
       && observed.byteSize === before.byteSize && observed.entries === before.entries;
     if (!same(received) || !same(await inspect(WORKSPACE_COMMAND_TIMEOUT_MS))) throw new Error("remote_workspace_readonly_capture_changed");
     stage = "archive";
     const captureSignal = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
-    const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal });
+    const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal,
+      ...(input.withoutRepositoryMetadata ? { requireNoGit: true } : {}) });
     captureSignal.throwIfAborted();
     stage = "verify";
     if (!same(await inspect(WORKSPACE_COMMAND_TIMEOUT_MS))) throw new Error("remote_workspace_readonly_capture_changed");
