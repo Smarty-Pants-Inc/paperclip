@@ -11,6 +11,8 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
+import { liftInterruptionBlock } from "./interruption-block-release.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { logger } from "../middleware/logger.js";
@@ -66,6 +68,28 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * (`stopSupersededGitHubReviewRun`). The replacement carries the task, so the stopped run is not stranded work. */
 function isSupersededGitHubReviewRun(run: { status: string; errorCode: string | null }): boolean {
   return run.status === "cancelled" && run.errorCode === "github_review_superseded";
+}
+
+/** Lifts the Blocked status a superseded review's own stop set, once no other hold of the task is open: the queued
+ * replacement review carries the task. A block somebody chose, a newer status decision or an unfinished blocking task
+ * keeps it (`liftInterruptionBlock`). Runs in the settlement transaction with the task row locked. */
+async function releaseSupersededRunBlock(db: Db, input: { task: typeof issues.$inferSelect;
+  run: typeof heartbeatRuns.$inferSelect; actionId: string; now: Date }) {
+  const { task, run } = input;
+  if (task.status !== "blocked") return;
+  const [open] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
+    inArray(issueRecoveryActions.status, ["active", "escalated"]), not(eq(issueRecoveryActions.id, input.actionId)))).limit(1);
+  if (open) return;
+  const holds = await db.select().from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
+    sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`));
+  // Register the work before the write it describes: the replacement's saved wake and the task's monitors.
+  await notifyDeferredExecutionWork(db, { companyId: task.companyId });
+  await notifyDeliveryWork(db, DELIVERY_QUEUES.issueMonitors);
+  await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);
+  await notifyRoutineExecutionStatus(db, task.id, task.companyId);
+  await liftInterruptionBlock(db, task, holds, [run], null, "superseded_run_replaced");
 }
 
 /** An operator records observed outcomes; this is not permission to blindly retry. */
@@ -955,6 +979,10 @@ export async function settleUnrecoverableExecutions(
           !["done", "cancelled"].includes(task.status) &&
           (!task.executionRunId || task.executionRunId === run.id) &&
           (!task.checkoutRunId || task.checkoutRunId === run.id);
+        // A completed save is decided here only when that leaves a route: the run continues from its saved work, or a
+        // superseded review is settled and its replacement carries the task. Settling any other completed save would
+        // only trade the hold for a Blocked task that nothing continues, so it stays with its owner.
+        if (save && !current && !isSupersededGitHubReviewRun(run)) return;
         // Exact recovery is ruled out. Unless the cause is the person's, the
         // task continues in a fresh run from its last saved work instead of
         // waiting for a person.
@@ -1063,6 +1091,8 @@ export async function settleUnrecoverableExecutions(
             replay: "blocked",
           },
         });
+        // A superseded review's own failure block would hold its replacement back; nothing else would lift it.
+        if (!current && isSupersededGitHubReviewRun(run)) await releaseSupersededRunBlock(tx as unknown as Db, { task, run, actionId: action.id, now });
         options.failpoint?.("persisted");
       });
     } catch (err) {
