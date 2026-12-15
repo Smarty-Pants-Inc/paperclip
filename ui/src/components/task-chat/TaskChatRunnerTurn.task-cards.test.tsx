@@ -7,6 +7,8 @@ import { TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
 import { TaskChatAnswerPlacementProvider, TaskChatAnswerSlot } from "./TaskChatAnswerPlacement";
 import { ThemeProvider } from "@/context/ThemeContext";
 import type { TaskChatItem } from "./task-chat-model";
+import { isAmbientCompanyQueryKey } from "@/lib/live-invalidation-policy";
+import { queryKeys } from "@/lib/queryKeys";
 vi.mock("@/lib/router", () => ({
   Link: ({ to, children, ...props }: { to: string; children: React.ReactNode }) => <a href={to} {...props}>{children}</a>,
 }));
@@ -71,5 +73,13 @@ describe("TaskChatRunnerTurn task rows", () => {
     } finally {
       await act(() => root.unmount()); host.remove(); client.clear(); vi.restoreAllMocks();
     }
+  });
+});
+
+describe("subtask card refresh lane", () => {
+  it("keeps an open task's subtask list on the fast lane, off the spaced company-wide lane", () => {
+    // A second window must redraw a changed subtask's card promptly, not after the ambient spacing (fork #1943).
+    expect(isAmbientCompanyQueryKey("company-1", queryKeys.issues.listByDescendantRoot("company-1", "task-1"))).toBe(false);
+    expect(isAmbientCompanyQueryKey("company-1", queryKeys.issues.list("company-1"))).toBe(true);
   });
 });
