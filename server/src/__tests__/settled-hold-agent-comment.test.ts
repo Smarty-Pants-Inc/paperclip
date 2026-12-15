@@ -170,7 +170,7 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
     expect((await receiverRuns(f)).filter(run => run.status === "queued"), "and only one").toHaveLength(1);
   }, 60_000);
 
-  it("a person's earlier saved message keeps its place and its own path: the agent's comment behind it never promotes it", async () => {
+  it("a person's earlier saved message is never promoted by the release for the agent's comment behind it", async () => {
     const f = await seedHandover();
     const hold = await openFileHold(f);
     // The person writes to the new owner first; the other agent comments after.
@@ -194,11 +194,47 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
     const before = (await receiverRuns(f)).map(run => run.id);
     // The worker's pass for the agent's comment alone.
     for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: wakeId });
-    expect((await receiverRuns(f)).filter(run => !before.includes(run.id)), "nothing starts").toEqual([]);
+    const started = (await receiverRuns(f)).filter(run => !before.includes(run.id));
+    expect(started.filter(run => JSON.stringify(run.contextSnapshot ?? {}).includes(messageId)),
+      "no run carries the person's message").toEqual([]);
+    expect(started.length, "at most the agent's comment starts").toBeLessThanOrEqual(1);
     const [personAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, person!.id));
-    expect(personAfter!.status, "the person's message is not promoted outside its own path").toBe("deferred_issue_execution");
-    const [agentAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
-    expect(agentAfter!.status, "the agent's comment waits behind it").toBe("deferred_issue_execution");
+    expect(personAfter, "the person's message is not promoted outside its own path").toMatchObject({
+      status: "deferred_issue_execution", runId: null });
+    expect(wakeId).toBeDefined();
+  }, 60_000);
+
+  it("a person's earlier message that nothing re-admits does not strand the agent's comment behind it: the comment runs once, the message stays saved", async () => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Also add a heading to count.md.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } }).catch(() => undefined);
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    const [person] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution" && wake.requestedByActorType === "user");
+    expect(person, "the person's message is saved").toBeDefined();
+    // Behind another agent's stopped run, the person's request waits as "owner changed": no saved-request resumer
+    // re-admits that wait.
+    expect(person!.payload?.executionWait).toMatchObject({ reason: "source_unavailable" });
+    const { commentId, wakeId } = await savedAgentComment(f);
+    await saveFiles(f, hold);
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, f.leaseId));
+    await settleUnrecoverableExecutions(db);
+    // The worker's passes for each saved request, then the general passes.
+    for (let i = 0; i < 2; i++) for (const requestId of [person!.id, wakeId])
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId });
+    await settleAndPass(f);
+    const runs = (await receiverRuns(f)).filter(run => run.status === "queued");
+    expect(runs, "the agent's comment runs once").toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.wakeCommentIds ?? [runs[0]!.contextSnapshot?.wakeCommentId]).toContain(commentId);
+    expect(JSON.stringify(runs[0]!.contextSnapshot ?? {}), "and does not carry the person's message").not.toContain(messageId);
+    const [personAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, person!.id));
+    expect(personAfter, "the person's message stays saved, untouched").toMatchObject({ status: "deferred_issue_execution", runId: null });
   }, 60_000);
 
   it("on a task done meanwhile, a saved comment that also carries a person's message follows the drain: the task reopens and it runs once", async () => {
