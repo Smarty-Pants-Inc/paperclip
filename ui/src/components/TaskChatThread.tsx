@@ -2437,8 +2437,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return pinned;
   }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds]);
 
-  const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId } = useMemo(() => {
-    type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
+  const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, laterSendsAtSteerSlot } = useMemo(() => {
+    type Slot = { id: string; atMs: number | undefined; sentMs: number | undefined; readMs: number; afterEventSeq?: number };
     const steeringSlotsByRun = new Map<string, Slot[]>();
     const steeringAnchorByCommentId = new Map<string, number>();
     const steeringSlotByQuestionId = new Map<string, number>();
@@ -2488,17 +2488,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const atMs = read && sentMs !== undefined ? Math.max(sentMs, read.atMs) : sentMs;
       steeringAnchorByCommentId.set(commentId, readMs);
       const slots = steeringSlotsByRun.get(runId) ?? [];
-      slots.push({ id: commentId, atMs, readMs, afterEventSeq: read?.afterEventSeq });
+      slots.push({ id: commentId, atMs, sentMs, readMs, afterEventSeq: read?.afterEventSeq });
       steeringSlotsByRun.set(runId, slots);
     }
     const steeringAnchorsByRun = new Map<string, number[]>();
     for (const [runId, slots] of steeringSlotsByRun) {
       slots.sort((a, b) => (a.afterEventSeq ?? Infinity) - (b.afterEventSeq ?? Infinity) || a.readMs - b.readMs ||
-        (a.atMs ?? Infinity) - (b.atMs ?? Infinity) || a.id.localeCompare(b.id));
+        (a.atMs ?? Infinity) - (b.atMs ?? Infinity) || (a.sentMs ?? Infinity) - (b.sentMs ?? Infinity) || a.id.localeCompare(b.id));
       slots.forEach((slot, index) => steeringSlotByQuestionId.set(`${runId}:${slot.id}`, index + 1));
       steeringAnchorsByRun.set(runId, slots.map(slot => slot.readMs));
     }
-    return { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId };
+    // Steers read at one point share its time. Count the later sends at that time, so the earlier send draws first (J87).
+    const allSlots = [...steeringSlotsByRun.values()].flat();
+    const laterSendsAtSteerSlot = new Map(allSlots.map(slot => [slot.id, allSlots.filter(other => slot.atMs !== undefined &&
+      other.atMs === slot.atMs && other.sentMs !== undefined && slot.sentMs !== undefined && other.sentMs > slot.sentMs).length]));
+    return { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, laterSendsAtSteerSlot };
   }, [comments, commentsById, runs, linkedRuns, linkedRunMetaById, openingInputsByRun, nativeReplyKeysByCommentId, deliveryPointsByRun, inputHeardPoints, inputRunIds, replyQuestions, interactions]);
   const runnerSegmentId = useCallback((runId: string, index: number) => {
     const slot = steeringSlotsByRun.get(runId)?.[index - 1];
@@ -2771,19 +2775,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const readMs = steeringAnchorByCommentId.get(comment.id);
       const useSavedAnchor = (item?.kind === "marker" && item.variant === "session_start") ||
         (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
+      const sentMs = toMs(comment.createdAt);
+      const readSlot = !(item?.kind === "message" && isUnrecoveredFilesNotice(item)) &&
+        !((!isInput || useSavedAnchor) && comment.conversationAnchorAt) && readMs !== undefined && Number.isFinite(readMs);
       return {
         ms: item?.kind === "message" && isUnrecoveredFilesNotice(item)
-          ? toMs(comment.createdAt)
+          ? sentMs
           : !isInput && replyPlacementByCommentId.has(comment.id)
           ? replyPlacementByCommentId.get(comment.id)!.atMs
           : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
             ? toMs(comment.conversationAnchorAt)
             // A read steer sits where it was read, as its slot does; send order among inputs still holds (J87).
-            : readMs !== undefined && Number.isFinite(readMs) ? Math.max(toMs(comment.createdAt), readMs)
-            : toMs(comment.createdAt),
+            : readSlot ? Math.max(sentMs, readMs!)
+            : sentMs,
         // A standalone opening reply can share its request's exact send time.
         // Input wins that tie even when the saved reply has no sequence yet.
-        order: 1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
+        order: 1 - (readSlot ? Math.min(laterSendsAtSteerSlot.get(comment.id) ?? 0, 40) / 100 : 0) + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
           replyPlacementByCommentId.get(comment.id)?.segmentIndex === 0 ? 1 : 0), 999) / 1000,
       };
     };
@@ -3035,6 +3042,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     planDocumentSourceRunId,
     queuedCommentIds,
     steeringAnchorByCommentId,
+    laterSendsAtSteerSlot,
     replyPlacementByCommentId,
     returnedCommentIds,
     heldPaperclipRunnerRunId,
