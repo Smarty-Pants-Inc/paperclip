@@ -1740,6 +1740,27 @@ function invalidateIssueDetailsEmbeddingRelation(queryClient: QueryClient, refs:
   });
 }
 
+/**
+ * An open task draws its subtask cards from its descendant list. When one of
+ * those subtasks changes, refresh the lists that hold it (or are rooted at it)
+ * on the fast lane, not with the company-wide lists' spaced refresh, so a
+ * second window does not keep drawing the subtask's old status.
+ */
+function invalidateDescendantListsHolding(queryClient: QueryClient, companyId: string, refs: Iterable<string>) {
+  const changed = new Set([...refs].filter(Boolean));
+  if (changed.size === 0) return;
+  // Exact keys (no predicate), so a burst of events for one subtask coalesces into one refresh per list.
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["issues", companyId, "descendants"] })) {
+    const root = query.queryKey[3];
+    const rows = query.state.data;
+    const holds = (typeof root === "string" && changed.has(root)) || (Array.isArray(rows) && rows.some((row) => {
+      const record = readRecord(row);
+      return !!record && (changed.has(readString(record.id) ?? "") || changed.has(readString(record.identifier) ?? ""));
+    }));
+    if (holds) queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+  }
+}
+
 function hasLocallySubmittedComment(
   queryClient: QueryClient,
   companyId: string,
@@ -1907,6 +1928,7 @@ function invalidateActivityQueries(
       queryKey: queryKeys.issues.list(companyId),
       predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId), queryKeys.issues.mentionPoolIndex(companyId)),
     });
+    if (entityId) invalidateDescendantListsHolding(queryClient, companyId, [entityId, ...(subtaskParents ?? [])]);
     if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
     }

@@ -219,7 +219,6 @@ describe("ambient invalidation lane", () => {
   it.each([
     queryKeys.issues.list(COMPANY),
     queryKeys.issues.summaryBatch(COMPANY, "viewer", ["a"]),
-    queryKeys.issues.listByDescendantRoot(COMPANY, TASK_UUID),
     queryKeys.agents.list(COMPANY),
     queryKeys.liveRuns(COMPANY),
     queryKeys.heartbeats(COMPANY),
@@ -235,6 +234,8 @@ describe("ambient invalidation lane", () => {
     queryKeys.issues.comments(TASK_UUID),
     queryKeys.issues.liveRuns(TASK_REF),
     queryKeys.issues.activeRun(TASK_UUID),
+    // An open task's subtask cards.
+    queryKeys.issues.listByDescendantRoot(COMPANY, TASK_UUID),
     queryKeys.agents.detail("agent-1"),
     taskBrowsersQueryKey(TASK_UUID),
     queryKeys.attention(COMPANY),
