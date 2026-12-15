@@ -238,4 +238,38 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause of 
     });
     await expectDeliveredOnce(f);
   }, 120_000);
+
+  // Its own resume after the lift (resumeQueuedCommentInterrupt) is not exercised here: only that the stop keeps it.
+  it("keeps a person's Interrupt queue as it is through a manual Pause, saving a queued one, with no run while held", async () => {
+    const f = await seed();
+    const interruptWake = async (status: "queued" | "deferred_issue_execution") => {
+      const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.task.id, authorType: "user",
+        authorUserId: f.userId, body: `interrupt with this (${status})`, createdAt: new Date(Date.now() - 20_000) }).returning();
+      const payload = { issueId: f.task.id, commentId: comment!.id,
+        queuedCommentInterrupt: { actorId: f.userId, requestedAt: new Date(Date.now() - 20_000).toISOString() },
+        _paperclipWakeContext: { issueId: f.task.id, taskId: f.task.id, commentId: comment!.id, wakeCommentId: comment!.id,
+          wakeCommentIds: [comment!.id], source: "issue.comment", wakeReason: "issue_commented" } };
+      const [row] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",
+        triggerDetail: "manual", reason: "issue_commented", status, requestedByActorType: "user", requestedByActorId: f.userId,
+        createdAt: new Date(Date.now() - 20_000), requestedAt: new Date(Date.now() - 20_000), payload }).returning();
+      return { id: row!.id, payload };
+    };
+    const saved = await interruptWake("deferred_issue_execution");
+    const queued = await interruptWake("queued");
+    await f.lifecycle.pauseAgent(f.agentId);
+    await pauseHeld(f);
+    for (const kept of [saved, queued]) {
+      // Kept as it is: no pause wait is added, so the pause-lifted pass never sends it; its own resume does.
+      const row = await wake(kept.id);
+      expect(row, "the person's Interrupt queue is kept").toMatchObject({ status: "deferred_issue_execution", runId: null, error: null });
+      expect(row.payload).toEqual(kept.payload);
+    }
+    for (const id of f.otherWakeIds) expect((await wake(id)).status, "not a person's: cancelled as before").toBe("cancelled");
+    expect(await runsAfterPause(f), "no run starts while the agent is pausing").toEqual([]);
+    await settlePause(f);
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(await runsAfterPause(f), "no run starts while the agent is paused").toEqual([]);
+    for (const kept of [saved, queued]) expect((await wake(kept.id)).status).toBe("deferred_issue_execution");
+  }, 120_000);
 });
