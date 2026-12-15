@@ -14975,8 +14975,12 @@ async function executePaperclipNativeSessionAttempt(
               if (conversationReply) return conversationReply;
               // A chat turn that completed with no reply text and no wait still finished: end it as such, never as a
               // missing result that is retried and then continued in fresh runs.
-              if (conversation?.agentId === input.execution.binding.agentId) return nativeConversationSilentResult({
-                terminalEvent, completionContract: input.execution.completionContract.contract });
+              // A person's Stop or a pause keeps its own ending.
+              if (conversation?.agentId === input.execution.binding.agentId
+                  && record(record(stopRun?.resultJson).personStop).requestedAt === undefined
+                  && record(record(stopRun?.resultJson).pauseTurnStop).requestedAt === undefined)
+                return nativeConversationSilentResult({
+                  terminalEvent, completionContract: input.execution.completionContract.contract });
               if (isConversation) return conversationReply;
               // A task turn that replied but had every completion report refused ends without an accepted
               // finish, as a non-failure: no same-run disposition retry, no new-session recovery.
