@@ -26,6 +26,7 @@ import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
+import { personOwnedTaskWait } from "./fresh-continuation-fallback.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, exportHoldPastRecoveryBound,
   isRetainedFileHold, isSupersededWorkspaceExportHold, retainedHoldFallbackEligible } from "./workspace-recovery-fallback-discovery.js";
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
@@ -51,7 +52,9 @@ const FALLBACK_RECHECK_MS = 5 * 60_000;
 const FALLBACK_MAX_CHECKS = 12;
 const outOfScopeReasons = ["not_unverifiable_source_hold", "not_remote_workspace_source"];
 const transientReasons = ["writer_active", "workspace_operation_running", "execution_not_stopped", "side_effect_pending",
-  "allocation_in_use", "ownership_busy", "fallback_failed", "source_changed", "unsaved_files_unreadable"];
+  "allocation_in_use", "ownership_busy", "fallback_failed", "source_changed", "unsaved_files_unreadable",
+  // A board decision the bounded export waits for (the fresh-continuation fallback's human gates).
+  "in_review", "approval_pending", "question_pending", "agent_not_available", "company_paused"];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
@@ -118,6 +121,14 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
     || !retainedHoldFallbackEligible(action.evidence, system, action)) return refuse("not_unverifiable_source_hold");
   if (run.runtimeMode !== "native" || !terminal.includes(run.status) || !run.finishedAt
     || (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issue.id) return refuse("source_run_not_terminal");
+  // An export whose saving gave up continues on its own only while no decision of the board's is pending: the same
+  // human gates as the fresh-continuation fallback (a task in review, a pending approval or question, an agent or
+  // company that is not available). Checked before the files are read and again under the lock.
+  if (exportHoldPastRecoveryBound(action.cause, action.evidence, system)) {
+    if (issue.status === "in_review") return refuse("in_review");
+    const wait = await personOwnedTaskWait(db, { companyId: input.companyId, issue, run });
+    if (wait) return refuse(wait);
+  }
   // No second executor: the source run, its controller and its finalizer have stopped.
   if (adapterExecutionControls.has(run.id) || (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date())
     || coordinator?.leaseOwner || coordinator?.failureDetail?.successorRunId) return refuse("execution_not_stopped");

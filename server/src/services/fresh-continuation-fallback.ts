@@ -215,7 +215,7 @@ function holdRunId(evidence: Record<string, unknown>): string | null {
 }
 
 /** Task-level waits that belong to a person. Read under the task lock. */
-async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
+export async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
   run: typeof heartbeatRuns.$inferSelect }): Promise<string | null> {
   const { companyId, issue, run } = input;
   const [approval] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
