@@ -75,7 +75,7 @@ const AGENT_REFUSALS: Record<string, string> = {
   search_traces_arguments_invalid: "The arguments must be one object matching the search_traces schema.",
   search_traces_argument_unknown: "search_traces does not accept one of these arguments; use only the fields in its schema.",
   search_traces_query_invalid: "query must be text of 1 to 1,024 characters.",
-  search_traces_mode_invalid: "mode must be bm25, vector or hybrid.",
+  search_traces_mode_invalid: "mode must be hybrid or bm25.",
   search_traces_limit_invalid: "limit must be a whole number from 1 to 25.",
   search_traces_since_invalid: "since must be non-empty text.",
   search_traces_until_invalid: "until must be non-empty text.",
