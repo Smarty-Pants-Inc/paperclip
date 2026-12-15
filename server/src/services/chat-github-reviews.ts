@@ -659,6 +659,17 @@ export function githubChatReviewService(
     source: Awaited<ReturnType<typeof scope>>,
     pull: Pull,
   ) {
+    const automatic = source.delivery.normalizedEvent.githubAutomatic as
+      | {
+          context: GitHubReviewEventContext;
+          policy: GitHubReviewPolicy;
+          revision: number;
+        }
+      | undefined;
+    // A run-key fallback copies the event and therefore reuses its check. Look up this input,
+    // not just the newest request for the head, and prefer its original delivery receipt.
+    const original = eq(chatGitHubReviews.deliveryId, source.delivery.id);
+    const eventId = automatic?.context.deliveryId ?? source.delivery.id;
     const [prior] = await db
       .select()
       .from(chatGitHubReviews)
@@ -668,19 +679,18 @@ export function githubChatReviewService(
           eq(chatGitHubReviews.endpointId, source.endpoint.id),
           eq(chatGitHubReviews.issueId, source.issue.id),
           eq(chatGitHubReviews.headSha, pull.head.sha),
+          or(original, sql`${chatGitHubReviews.event}->>'deliveryId' = ${eventId}`),
         ),
       )
-      .orderBy(desc(chatGitHubReviews.createdAt))
+      .orderBy(desc(original), desc(chatGitHubReviews.createdAt))
       .limit(1);
     if (prior && prior.runId === source.run.id) return prior;
+    if (prior && (prior.assessment || !["queued", "running"].includes(prior.state))) {
+      throw conflict("This review has ended. Request a new review to start another.", {
+        code: "github_review_already_settled", retryable: false,
+      });
+    }
     if (prior && !prior.runId && prior.deliveryId === source.delivery.id) {
-      // Settlement leaves an unclaimed delivery's runId null. A late retry cannot reopen it and
-      // post a second failure notice. A new delivery is still a separate review.
-      if (prior.assessment || !["queued", "running"].includes(prior.state)) {
-        throw conflict("This review has ended. Request a new review to start another.", {
-          code: "github_review_already_settled", retryable: false,
-        });
-      }
       const [claimed] = await db.transaction(async tx => {
         await notifyGitHubReviewProjection(tx, { companyId: source.endpoint.companyId, endpointId: source.endpoint.id });
         await notifyGitHubReviewChecks(tx, { companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
@@ -706,13 +716,6 @@ export function githubChatReviewService(
           policy: GitHubReviewPolicy;
           revision: number;
           event: "mention" | "comment";
-        }
-      | undefined;
-    const automatic = source.delivery.normalizedEvent.githubAutomatic as
-      | {
-          context: GitHubReviewEventContext;
-          policy: GitHubReviewPolicy;
-          revision: number;
         }
       | undefined;
     const context: GitHubReviewEventContext = {
