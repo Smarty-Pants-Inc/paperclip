@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { secretPatternMatches } from "./secret-patterns.js";
 import { LIMITS } from "./spec.js";
 
 /** One passage line from the trace reader (the shared NDJSON contract). */
@@ -40,6 +42,9 @@ export type PassageParse =
   | { kind: "invalid"; reason: string };
 
 const str = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** The reader's id: <run_id>#<seq> or <run_id>#<seq>.<k> for a split piece, nothing else. */
+const KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}#\d{1,9}(?:\.\d{1,6})?$/;
 
 /** Parse one NDJSON line. Client lines are dropped by contract; blank text has nothing to search. */
 export function parsePassageLine(line: string): PassageParse {
@@ -51,10 +56,10 @@ export function parsePassageLine(line: string): PassageParse {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { kind: "invalid", reason: "not_object" };
   const row = value as Record<string, unknown>;
   if (row.client !== undefined && row.client !== null && row.client !== false) return { kind: "client" };
-  if (!str(row.run_id)) return { kind: "invalid", reason: "run_id" };
+  if (typeof row.run_id !== "string" || !UUID.test(row.run_id)) return { kind: "invalid", reason: "run_id" };
   // The key is the reader's full id, split suffix included; never derived here (pieces would overwrite each other).
-  if (typeof row.id !== "string" || !row.id.startsWith(`${row.run_id}#`)) return { kind: "invalid", reason: "id" };
-  if (!str(row.company_id)) return { kind: "invalid", reason: "company_id" };
+  if (typeof row.id !== "string" || !KEY.test(row.id) || !row.id.startsWith(`${row.run_id}#`)) return { kind: "invalid", reason: "id" };
+  if (typeof row.company_id !== "string" || !UUID.test(row.company_id)) return { kind: "invalid", reason: "company_id" };
   if (typeof row.seq !== "number" || !Number.isInteger(row.seq) || row.seq < 0) return { kind: "invalid", reason: "seq" };
   if (typeof row.text !== "string") return { kind: "invalid", reason: "text" };
   if (!row.text.trim()) return { kind: "empty" };
@@ -66,21 +71,19 @@ export function passageKey(passage: Pick<Passage, "id">): string {
   return passage.id;
 }
 
-/** Cut a string to at most `maxBytes` of UTF-8 without splitting a character. */
-export function truncateUtf8(value: string, maxBytes: number): string {
-  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
-  const bytes = Buffer.from(value, "utf8").subarray(0, maxBytes);
-  // Drop a trailing partial character (continuation bytes 10xxxxxx and its lead byte).
-  let end = bytes.length;
-  while (end > 0 && (bytes[end - 1]! & 0xc0) === 0x80) end--;
-  if (end > 0 && bytes[end - 1]! >= 0xc0) end--;
-  return bytes.subarray(0, end).toString("utf8");
+/** What logs may say about a passage: a hash of its id, never the id or any other value of it. */
+export function passageIdHash(passage: Pick<Passage, "id">): string {
+  return createHash("sha256").update(String(passage.id)).digest("hex").slice(0, 16);
 }
 
-const filterable = (value: unknown) => {
-  const text = str(value);
-  return text === null ? undefined : truncateUtf8(text, LIMITS.filterableStringBytes);
-};
+/** The reader's roles and entry types (the searchable blocks it emits). */
+export const ROLES = ["user", "assistant", "tool_call", "tool_result"] as const;
+export const ENTRY_TYPES = ["message", "compaction", "branch_summary", "custom_message"] as const;
+const TOOL = /^[A-Za-z0-9_.:-]{1,128}$/;
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+/** A relative path inside the run's own folder, with an optional byte range: receipt.json#11783-58334. */
+const COMPACT_SOURCE = /^[A-Za-z0-9._-]{1,128}(?:\/[A-Za-z0-9._-]{1,128}){0,7}(?:#\d{1,15}-\d{1,15})?$/;
+const COMPACT_SOURCE_MAX_BYTES = 256;
 
 /**
  * Compact source for citation only: the part after the run's own path segment
@@ -88,11 +91,10 @@ const filterable = (value: unknown) => {
  * the metadata, so the shared prefix is not stored on every vector.
  */
 export function compactSource(passage: Pick<Passage, "source" | "run_id">): string | undefined {
-  if (passage.source === undefined || passage.source === null) return undefined;
-  const source = typeof passage.source === "string" ? passage.source : JSON.stringify(passage.source);
+  if (typeof passage.source !== "string") return undefined;
   const marker = `/${passage.run_id}/`;
-  const at = source.lastIndexOf(marker);
-  return at >= 0 ? source.slice(at + marker.length) : source;
+  const at = passage.source.lastIndexOf(marker);
+  return at >= 0 ? passage.source.slice(at + marker.length) : passage.source;
 }
 
 /**
@@ -107,27 +109,82 @@ export function metadataLogicalBytes(metadata: Record<string, string | number>):
   return bytes;
 }
 
-/** Metadata for one vector. Keys must match the index's non-filterable list (spec.ts). */
-export function passageMetadata(passage: Passage): Record<string, string | number> {
-  const epoch = (value: string | null | undefined) => value ? Date.parse(value) : Number.NaN;
-  const start = epoch(passage.ts_start ?? passage.ts), end = epoch(passage.ts_end ?? passage.ts_start ?? passage.ts);
+export type StoredRecord = { key: string; metadata: Record<string, string | number> };
+export type StoredRecordResult =
+  | { ok: true; record: StoredRecord }
+  /** reason names fields and pattern names only, never a value. */
+  | { ok: false; secret: boolean; reason: string };
+
+/**
+ * The only fields a vector stores, each with a fixed shape: the key, run_id,
+ * session_id and agent_id (UUIDs), role and entry_type (the reader's values), tool (a
+ * tool name), ts_start and ts_end (epoch ms from ISO times), source (a compact relative
+ * path) and text. Every other field of the line is never stored. Every input to a
+ * stored field is checked against the reader's credential and PEM patterns first: one
+ * match anywhere refuses the passage, and so does a value outside its shape.
+ */
+export function storedRecord(passage: Passage): StoredRecordResult {
+  const inputs: Record<string, unknown> = {
+    key: passage.id, run_id: passage.run_id, session_id: passage.session_id, agent_id: passage.agent_id,
+    role: passage.role, tool: passage.tool, entry_type: passage.entry_type,
+    ts: passage.ts, ts_start: passage.ts_start, ts_end: passage.ts_end, source: passage.source, text: passage.text,
+  };
+  const secrets = Object.entries(inputs).flatMap(([field, value]) => {
+    if (value === undefined || value === null) return [];
+    const names = secretPatternMatches(typeof value === "string" ? value : JSON.stringify(value));
+    return names.length ? [`${field}:${names.join("+")}`] : [];
+  });
+  if (secrets.length) return { ok: false, secret: true, reason: `secret_pattern:${secrets.join(",")}` };
+
+  const badShape: string[] = [];
+  const shaped = (field: string, valid: (value: string) => boolean): string | undefined => {
+    const value = inputs[field];
+    if (value === undefined || value === null) return undefined;
+    if (typeof value === "string" && valid(value)) return value;
+    badShape.push(field);
+    return undefined;
+  };
+  const uuid = (value: string) => UUID.test(value);
+  const run_id = shaped("run_id", uuid);
+  const session_id = shaped("session_id", uuid);
+  const agent_id = shaped("agent_id", uuid);
+  const role = shaped("role", value => (ROLES as readonly string[]).includes(value));
+  const tool = shaped("tool", value => TOOL.test(value));
+  const entry_type = shaped("entry_type", value => (ENTRY_TYPES as readonly string[]).includes(value));
+  const time = (field: string) => {
+    const value = shaped(field, text => ISO_TIME.test(text) && Number.isFinite(Date.parse(text)));
+    return value === undefined ? undefined : Date.parse(value);
+  };
+  const ts = time("ts"), tsStart = time("ts_start"), tsEnd = time("ts_end");
+  let source: string | undefined;
+  if (inputs.source !== undefined && inputs.source !== null) {
+    source = compactSource(passage);
+    if (source === undefined || !COMPACT_SOURCE.test(source) || Buffer.byteLength(source) > COMPACT_SOURCE_MAX_BYTES) {
+      badShape.push("source");
+      source = undefined;
+    }
+  }
+  if (!KEY.test(passage.id) || run_id === undefined) badShape.push("key");
+  if (badShape.length) return { ok: false, secret: false, reason: `metadata_shape:${[...new Set(badShape)].join(",")}` };
+
+  const start = tsStart ?? ts, end = tsEnd ?? start;
   const metadata: Record<string, string | number | undefined> = {
     // Filterable.
-    run_id: filterable(passage.run_id),
-    session_id: filterable(passage.session_id),
-    agent_id: filterable(passage.agent_id),
-    role: filterable(passage.role),
-    tool: filterable(passage.tool),
-    entry_type: filterable(passage.entry_type),
+    run_id, session_id, agent_id, role, tool, entry_type,
     // Epoch milliseconds, filterable for since/until.
-    ts_start: Number.isFinite(start) ? start : undefined,
-    ts_end: Number.isFinite(end) ? end : undefined,
+    ts_start: start, ts_end: end,
     // Non-filterable (text is the BM25 field).
-    text: truncateUtf8(passage.text, LIMITS.fullTextFieldBytes),
+    text: passage.text,
     // Citation only; never returned to agents. Everything else the tool shows is derived at
     // query time: the time from ts_start, the agent name and link from agent_id and run_id,
     // and seq and part from the key.
-    source: compactSource(passage),
+    source,
   };
-  return Object.fromEntries(Object.entries(metadata).filter((entry): entry is [string, string | number] => entry[1] !== undefined));
+  return { ok: true, record: { key: passage.id, metadata: Object.fromEntries(
+    Object.entries(metadata).filter((entry): entry is [string, string | number] => entry[1] !== undefined)) } };
+}
+
+/** Whether the text fits the index's full-text field (S3 Vectors limit); larger is refused, never cut. */
+export function fitsTextField(text: string): boolean {
+  return Buffer.byteLength(text, "utf8") <= LIMITS.fullTextFieldBytes;
 }

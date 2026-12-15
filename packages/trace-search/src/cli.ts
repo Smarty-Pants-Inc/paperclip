@@ -5,7 +5,8 @@
  *   provision --company <uuid>... [--create-bucket] [--execute]   (dry run unless --execute)
  *   ingest [--execute] [--threads N] [--batch-bytes N] < passages.ndjson
  *     exit 3: disk guard (nothing read or written); exit 4: a passage was refused (over 512 tokens);
- *     exit 5: a passage still matched a credential or PEM pattern (never written; named by key only)
+ *     exit 5: a passage had a credential or PEM pattern in a stored field, or a stored field outside
+ *     its shape (never written). Logs name a refused passage only by a hash of its id.
  *   search --company <uuid> --query "..." [--mode hybrid|bm25|vector] [--top-k N] [--json]
  *   measure [--session-prefix p]... < passages.ndjson   (tokens, over-limit, bytes per vector; no AWS)
  *   eval --company <uuid> --queries queries.json [--passages passages.ndjson] [--top-k 10]
@@ -19,7 +20,7 @@ import { createInterface } from "node:readline";
 import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
 import { createLocalEmbedder } from "./embedder.js";
 import { ingestPassageLines } from "./ingest.js";
-import { metadataLogicalBytes, parsePassageLine, passageKey, passageMetadata } from "./passage.js";
+import { metadataLogicalBytes, parsePassageLine, passageKey, storedRecord } from "./passage.js";
 import { provisionTraceSearch } from "./provision.js";
 import { searchTraces, type SearchMode } from "./search.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, NON_FILTERABLE_KEYS, TEXT_FIELD, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
@@ -67,15 +68,15 @@ async function main() {
       embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket(), dryRun: !execute,
       batchBytes: f.one("batch-bytes") ? Number(f.one("batch-bytes")) : undefined,
       client: execute ? new S3VectorsClient({ region: region() }) : undefined,
-      onPut: put => process.stderr.write(`put ${put.indexName} vectors=${put.vectors} bytes=${put.logicalBytes} sent=${put.sent} putMs=${put.putMs}\n`),
-      onRefused: refusal => process.stderr.write(`REFUSED ${refusal.key} ${refusal.reason} tokens=${refusal.tokens ?? "?"}\n`),
-      onWarning: warning => process.stderr.write(`WARN ${warning.key} ${warning.reason} tokens=${warning.tokens ?? "?"}\n`),
+      onPut: put => process.stderr.write(`put ${put.indexName} vectors=${put.vectors.length} bytes=${put.logicalBytes} sent=${put.sent} putMs=${put.putMs}\n`),
+      onRefused: refusal => process.stderr.write(`REFUSED id_sha256=${refusal.idHash} ${refusal.reason} tokens=${refusal.tokens ?? "?"}\n`),
+      onWarning: warning => process.stderr.write(`WARN id_sha256=${warning.idHash} ${warning.reason} tokens=${warning.tokens ?? "?"}\n`),
     });
     print(report);
     // Loud: a passage the reader did not fit is an error for the job runner, never a silent truncation.
     if (report.overTokenLimit > 0) process.exitCode = 4;
-    // A passage that still carries a credential is never written, and fails the batch.
-    if (report.refusedSecret > 0) process.exitCode = 5;
+    // A passage with a credential in, or a malformed, stored field is never written, and fails the batch.
+    if (report.refusedSecret > 0 || report.refusedMetadata > 0) process.exitCode = 5;
     return;
   }
   if (command === "search") {
@@ -149,7 +150,9 @@ async function main() {
     for await (const line of stdinLines()) {
       const parsed = parsePassageLine(line);
       if (parsed.kind !== "passage") continue;
-      const metadata = passageMetadata(parsed.passage);
+      const built = storedRecord(parsed.passage);
+      if (!built.ok) continue;
+      const { metadata } = built.record;
       const count = await embedder.countTokens(String(metadata.text));
       const session = String(parsed.passage.session_id ?? "");
       const targets = prefixes.some(prefix => session.startsWith(prefix)) ? [all, subset] : [all];

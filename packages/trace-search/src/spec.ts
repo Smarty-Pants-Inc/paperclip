@@ -38,7 +38,6 @@ export const FILTERABLE_KEYS = ["run_id", "session_id", "agent_id", "role", "too
 export const LIMITS = {
   vectorsPerPut: 500,
   fullTextFieldBytes: 100 * 1024,
-  filterableStringBytes: 2 * 1024,
   queryTextChars: 1024,
   maxTopK: 100,
 } as const;
@@ -51,7 +50,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** One ENHANCED index per company. */
 export function traceIndexName(companyId: string): string {
   const id = companyId.trim().toLowerCase();
-  if (!UUID.test(id)) throw new Error(`trace_search_company_id_invalid: ${companyId}`);
+  // The value is not echoed: an invalid id is input this package does not log.
+  if (!UUID.test(id)) throw new Error("trace_search_company_id_invalid");
   return `traces-${id}`;
 }
 

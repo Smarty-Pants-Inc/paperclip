@@ -1,22 +1,22 @@
-/**
- * Credential and PEM patterns a passage must NOT contain when it reaches the index.
- * The trace reader masks them before it emits a passage (it drops a PEM block whole and
- * every line matching SECRET); the ingest re-checks every passage with the SAME
- * patterns and never writes one that still matches.
- *
- * SOURCE PIN: mirrored from the trace reader's passages.py at commit
- * 131cdfbf744f21ece723290de393393df035829a (sha256 e9cfefaf2248e7750c0977344d26c03b8a61e592a31b0d9b2664c1a8bf0d045f),
- * its PEM and SECRET regexes, in the same order. Python's scoped (?i:...) groups are
- * JavaScript inline modifiers here (Node 24 supports them). Change both together.
- * One known difference: JavaScript's \b is ASCII-only, so next to a non-ASCII letter
- * this check can match where Python would not. That errs toward refusing.
- */
-export const SECRET_PATTERNS_SOURCE = "passages.py@131cdfbf744f21ece723290de393393df035829a";
+import { createHash } from "node:crypto";
 
-/** passages.py PEM: a block from BEGIN to END, or to the end of the text. */
+/**
+ * Credential and PEM patterns a passage must NOT contain in anything the index stores.
+ * The trace reader masks them before it emits a passage (it drops a PEM block whole and
+ * every line matching one of the alternatives); the ingest re-checks every stored field
+ * with the same patterns and never writes a passage that still matches.
+ *
+ * This list mirrors the upstream trace reader's patterns, in the same order and with
+ * the same case rules (its scoped (?i:...) groups are inline modifiers here, which
+ * Node 24 supports). SECRET_PATTERNS_SHA256 is the sha256 of the pattern sources below,
+ * joined by newlines, PEM first; the module refuses to load if the list changes without it.
+ * One known difference: JavaScript's \b is ASCII-only, so next to a non-ASCII letter this
+ * check can match where the reader would not. That errs toward refusing.
+ */
+/** The PEM block: from BEGIN to END, or to the end of the text. */
 const PEM = /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)/;
 
-/** passages.py SECRET, one alternative per entry, applied per line as the reader does. */
+/** The credential alternatives, applied per line as the reader does. */
 const SECRET_ALTERNATIVES: Array<[string, string]> = [
   ["aws_access_key", String.raw`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`],
   ["private_key_header", String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----`],
@@ -34,6 +34,13 @@ const SECRET_ALTERNATIVES: Array<[string, string]> = [
 ];
 const SECRET_LINE = SECRET_ALTERNATIVES.map(([name, source]) => ({ name, pattern: new RegExp(source) }));
 
+/** sha256 of the pattern sources, PEM first, joined by newlines (see the header). */
+export const SECRET_PATTERNS_SHA256 = "2d9d164e43e628177d911f0a1fd52b48a853096bb757247fc85d1ed664406ca3";
+const patternSources = [PEM.source, ...SECRET_ALTERNATIVES.map(([, source]) => source)].join("\n");
+if (createHash("sha256").update(patternSources).digest("hex") !== SECRET_PATTERNS_SHA256) {
+  throw new Error("trace_search_secret_patterns_changed: update SECRET_PATTERNS_SHA256 with the list");
+}
+
 /** Names of the patterns that match the text (never the matching text itself). */
 export function secretPatternMatches(text: string): string[] {
   const names = new Set<string>();
@@ -44,5 +51,5 @@ export function secretPatternMatches(text: string): string[] {
   return [...names];
 }
 
-/** The alternative names, in passages.py order (for tests and reports). */
+/** The pattern names, in the reader's order (for tests and reports). */
 export const SECRET_PATTERN_NAMES = ["pem", ...SECRET_ALTERNATIVES.map(([name]) => name)];

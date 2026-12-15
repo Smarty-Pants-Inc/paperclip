@@ -514,9 +514,6 @@ jobs:
         # policy-job artifact: that dependency put the policy job's queue and
         # runtime (~60s) on every lane's critical path, and policy still
         # validates resolution as a required check in parallel.
-        env:
-          # The CPU runtime is in onnxruntime-node's package; skip its GPU download.
-          ONNXRUNTIME_NODE_INSTALL: skip
         run: |
           if ! pnpm install --frozen-lockfile; then
             echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'
@@ -784,9 +781,6 @@ jobs:
         # policy-job artifact: that dependency put the policy job's queue and
         # runtime (~60s) on every lane's critical path, and policy still
         # validates resolution as a required check in parallel.
-        env:
-          # The CPU runtime is in onnxruntime-node's package; skip its GPU download.
-          ONNXRUNTIME_NODE_INSTALL: skip
         run: |
           if ! pnpm install --frozen-lockfile; then
             echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'
@@ -1162,9 +1156,6 @@ jobs:
         # policy-job artifact: that dependency put the policy job's queue and
         # runtime (~60s) on every lane's critical path, and policy still
         # validates resolution as a required check in parallel.
-        env:
-          # The CPU runtime is in onnxruntime-node's package; skip its GPU download.
-          ONNXRUNTIME_NODE_INSTALL: skip
         run: |
           if ! pnpm install --frozen-lockfile; then
             echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'
@@ -1418,9 +1409,6 @@ jobs:
         # policy-job artifact: that dependency put the policy job's queue and
         # runtime (~60s) on every lane's critical path, and policy still
         # validates resolution as a required check in parallel.
-        env:
-          # The CPU runtime is in onnxruntime-node's package; skip its GPU download.
-          ONNXRUNTIME_NODE_INSTALL: skip
         run: |
           if ! pnpm install --frozen-lockfile; then
             echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'
@@ -1667,9 +1655,6 @@ jobs:
         # policy-job artifact: that dependency put the policy job's queue and
         # runtime (~60s) on every lane's critical path, and policy still
         # validates resolution as a required check in parallel.
-        env:
-          # The CPU runtime is in onnxruntime-node's package; skip its GPU download.
-          ONNXRUNTIME_NODE_INSTALL: skip
         run: |
           if ! pnpm install --frozen-lockfile; then
             echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'
@@ -1779,9 +1764,6 @@ jobs:
         # policy-job artifact: that dependency put the policy job's queue and
         # runtime (~60s) on every lane's critical path, and policy still
         # validates resolution as a required check in parallel.
-        env:
-          # The CPU runtime is in onnxruntime-node's package; skip its GPU download.
-          ONNXRUNTIME_NODE_INSTALL: skip
         run: |
           if ! pnpm install --frozen-lockfile; then
             echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'
@@ -2017,9 +1999,6 @@ jobs:
         # policy-job artifact: that dependency put the policy job's queue and
         # runtime (~60s) on every lane's critical path, and policy still
         # validates resolution as a required check in parallel.
-        env:
-          # The CPU runtime is in onnxruntime-node's package; skip its GPU download.
-          ONNXRUNTIME_NODE_INSTALL: skip
         run: |
           if ! pnpm install --frozen-lockfile; then
             echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'
