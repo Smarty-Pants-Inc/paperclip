@@ -22,7 +22,8 @@ import { nativePostResultFailureCategory, nativePostResultFailureEventCodes, typ
 import { logger } from "../../middleware/logger.js";
 import { canRestoreMigratedNativeSession } from "./native-workspace-migration.js";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
-import { consumeMidTurnBoxLossOnHandoff, NativeLossCandidateUnusableError } from "./native-midturn-loss.js";
+import { consumeMidTurnBoxLossOnHandoff, NATIVE_LOSS_CANDIDATE_UNUSABLE, NativeLossCandidateUnusableError } from "./native-midturn-loss.js";
+import { isNativeLossCandidateUnusableProviderFailure } from "./native-provider-failure.js";
 import {
   quarantineRetiredMidTurnControllerRoot,
   settleMidTurnBoxLoss,
@@ -10302,6 +10303,9 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "native_event_replay_conflict" ||
     // Ours (T11c): the saved checkpoint is stale or missing; the person decides.
     sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED ||
+    // Mid-turn loss candidate unusable: never re-drive the same run C (which holds a write-once
+    // branch binding for the rejected candidate); reselection schedules a new successor run C2.
+    sourceFailureCode === NATIVE_LOSS_CANDIDATE_UNUSABLE ||
     sourceFailureCode === "command_journal_full" ||
     sourceFailureCode === "runner_remote_provider_artifact_incompatible" ||
     sourceFailureCode === "runner_remote_provider_verification_unavailable" && !options.freshBootstrap ||
@@ -10610,7 +10614,11 @@ function classifyNativeSessionFailure(
   | WorkspaceStorageRetryCode
   | typeof WORKSPACE_PROVIDER_FAILED_CODE
   | typeof NATIVE_CHECKPOINT_RESUME_REFUSED
+  | typeof NATIVE_LOSS_CANDIDATE_UNUSABLE
   | "native_session_interrupted" {
+  if (error instanceof NativeLossCandidateUnusableError || isNativeLossCandidateUnusableProviderFailure(error)) {
+    return NATIVE_LOSS_CANDIDATE_UNUSABLE;
+  }
   // Ours (T11c): a refused exact resume of a stale or missing checkpoint is classified whatever
   // wraps it, before any generic, admission or run.attach classification. A stale failover backup
   // keeps the integrity conflict it always was (board reconciliation, no one-click Retry); the Pi

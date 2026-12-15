@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, readdir, rename } from "node:fs/promises";
 import path from "node:path";
 import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import {
+  agentWakeupRequests,
   executionWorkspaces,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -9,6 +11,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  NATIVE_LOSS_CANDIDATE_UNUSABLE,
   NATIVE_MIDTURN_BOX_LOSS_KEY,
   deduplicateInterruptedInputs,
   electMidTurnRecoveryOutcome,
@@ -28,6 +31,10 @@ import {
   type AbandonMidTurnWorkspaceResult,
 } from "./native-midturn-workspace.js";
 import { logActivity } from "../activity-log.js";
+import { accountingForScheduledRetry, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
+import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
+import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
+import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 
 export type QuarantineMidTurnControllerResult = {
   quarantined: boolean;
@@ -397,6 +404,130 @@ export async function reselectMidTurnLossAfterCandidateUnusable(
       },
     ],
     nextMessageAlreadySaved: input.nextMessageAlreadySaved,
+  });
+}
+
+const MIDTURN_RESELECT_MAX_SUCCESSOR_RUNS = 8;
+
+/**
+ * Materializes a new successor run C2 (status `scheduled_retry`, `retryOfRunId = C.id`) for the
+ * same saved input after C failed terminally with `native_loss_candidate_unusable`. Because C's
+ * `piHistoryBranchBinding` is write-once immutable (bound to rejected candidate R1), scheduling
+ * a fresh run C2 guarantees C2 gets a clean binding pointing at the newly elected candidate R2
+ * (or `history`/`first`) without ever mutating C or re-driving C against a stale binding.
+ */
+export async function materializeMidTurnReselectedSuccessorRun(
+  db: Db,
+  input: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    failedRunId: string;
+    lostRunId: string;
+  },
+): Promise<{ successorRunId: string; alreadyScheduled: boolean } | null> {
+  return db.transaction(async (tx) => {
+    const [run] = await tx
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, input.companyId),
+          eq(heartbeatRuns.id, input.failedRunId),
+          eq(heartbeatRuns.agentId, input.agentId),
+          eq(heartbeatRuns.nativeIssueId, input.issueId),
+        ),
+      )
+      .for("update");
+    if (!run || run.runtimeMode !== "native" || nativeRunHasStopRequest(run.resultJson)) {
+      return null;
+    }
+
+    const [existing] = await tx
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, input.companyId),
+          eq(heartbeatRuns.retryOfRunId, run.id),
+        ),
+      )
+      .limit(1);
+    if (existing) {
+      return { successorRunId: existing.id, alreadyScheduled: true };
+    }
+
+    const attempt = executionRetryAttemptCount(run, NATIVE_LOSS_CANDIDATE_UNUSABLE) + 1;
+    if (attempt > MIDTURN_RESELECT_MAX_SUCCESSOR_RUNS) {
+      return null;
+    }
+
+    const now = new Date();
+    const successorRunId = randomUUID();
+    const priorContext =
+      run.contextSnapshot && typeof run.contextSnapshot === "object"
+        ? { ...(run.contextSnapshot as Record<string, unknown>) }
+        : {};
+    delete priorContext.forceFreshSession;
+    const contextSnapshot: Record<string, unknown> = {
+      ...priorContext,
+      issueId: input.issueId,
+      taskId: input.issueId,
+      retryOfRunId: run.id,
+      retryReason: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+      wakeReason: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+      midTurnLossReselectLostRunId: input.lostRunId,
+      scheduledRetryAttempt: attempt,
+      scheduledRetryAt: now.toISOString(),
+      executionRetryAccounting: accountingForScheduledRetry(run, NATIVE_LOSS_CANDIDATE_UNUSABLE, attempt),
+    };
+
+    await notifyIssueAttentionRetentionWork(tx as unknown as Db, {
+      companyId: input.companyId,
+      issueId: input.issueId,
+      runId: run.id,
+    });
+    await notifyScheduledRetryDispatch(tx as unknown as Db, {
+      companyId: input.companyId,
+      runId: run.id,
+    });
+
+    const [wake] = await tx
+      .insert(agentWakeupRequests)
+      .values({
+        companyId: run.companyId,
+        agentId: run.agentId,
+        source: "automation",
+        triggerDetail: "system",
+        reason: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+        status: "queued",
+        runId: successorRunId,
+        idempotencyKey: `midturn-loss-reselect:${run.companyId}:${run.id}`,
+        requestedByActorType: "system",
+        requestedByActorId: "native_midturn_recovery",
+        payload: contextSnapshot,
+      })
+      .returning({ id: agentWakeupRequests.id });
+
+    await tx.insert(heartbeatRuns).values({
+      id: successorRunId,
+      companyId: run.companyId,
+      agentId: run.agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "scheduled_retry",
+      responsibleUserId: run.responsibleUserId,
+      wakeupRequestId: wake!.id,
+      retryOfRunId: run.id,
+      scheduledRetryReason: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+      scheduledRetryAttempt: attempt,
+      scheduledRetryAt: now,
+      error: "Previous mid-turn recovery candidate was unusable; retrying with newly elected save.",
+      errorCode: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+      contextSnapshot,
+    });
+
+    return { successorRunId, alreadyScheduled: false };
   });
 }
 

@@ -34,7 +34,12 @@ import {
   nativeToolContractFingerprintForTarget,
 } from "./native-session-resume.js";
 import { resolveNativeControllerRecovery } from "./native-controller-recovery.js";
-import { isHarnessBackupIntegrityError, nativeHarnessBackupCursorConflict } from "./native-session-executor.js";
+import {
+  isHarnessBackupIntegrityError,
+  nativeHarnessBackupCursorConflict,
+  nativeSessionFailureDisposition,
+  nativeSessionFailureSourceCode,
+} from "./native-session-executor.js";
 import { retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 import {
   insertMigratedNativeRunnerCheckpoint,
@@ -48,6 +53,8 @@ import {
 } from "./native-harness-backup-storage.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import {
+  NATIVE_LOSS_CANDIDATE_UNUSABLE,
+  NativeLossCandidateUnusableError,
   PI_HISTORY_BRANCH_BINDING_KEY,
   PI_HISTORY_BRANCH_BINDING_SCHEMA,
   buildPiHistoryBranchBinding,
@@ -59,6 +66,7 @@ import {
   resolveResumeAfterLoss,
 } from "./native-midturn-loss.js";
 import {
+  materializeMidTurnReselectedSuccessorRun,
   quarantineRetiredMidTurnControllerRoot,
   reselectMidTurnLossAfterCandidateUnusable,
   settleMidTurnBoxLoss,
@@ -710,5 +718,204 @@ describeEmbeddedPostgres("Slice 3: end-to-end RED->GREEN across §1, §4.1-§4.5
     expect(isHarnessBackupIntegrityError(new Error("NoSuchKey: not_found for sha256:abcd"))).toBe(false);
     expect(isHarnessBackupIntegrityError(new Error("AccessDenied: bucket permission changed"))).toBe(false);
     expect(isHarnessBackupIntegrityError(new Error("ECONNRESET during decrypt stream"))).toBe(false);
+  }, 60_000);
+
+  it("candidate-unusable on C is terminal (no same-run retry) and schedules a new successor run C2 with fresh binding for R2", async () => {
+    const f = await environment.seedRun(randomUUID());
+    const { db, issueId } = f;
+    const { companyId, agentId } = environment.current;
+    await db.update(heartbeatRuns)
+      .set({ status: "failed", finishedAt: new Date(Date.now() - 600_000) })
+      .where(eq(heartbeatRuns.id, f.runId));
+
+    const envId = randomUUID();
+    const sessionId = randomUUID();
+    const runnerId = randomUUID();
+    const piSessionId = randomUUID();
+    const runR2Id = randomUUID();
+    const runR1Id = randomUUID();
+    const runBId = randomUUID();
+    const runCId = randomUUID();
+    const leaseR2Id = randomUUID();
+    const leaseR1Id = randomUUID();
+    const leaseBId = randomUUID();
+    const boxR2 = `bx_r2_${randomUUID().slice(0, 8)}`;
+    const boxR1 = `bx_r1_${randomUUID().slice(0, 8)}`;
+    const boxB = `bx_b_${randomUUID().slice(0, 8)}`;
+    const remoteRoot = `/home/user/paperclip-workspace/.paperclip-workspaces/${randomUUID()}-1-${leaseR2Id}`;
+    const scopeDigest = createHash("sha256").update(`${companyId}:${issueId}:${sessionId}`).digest("hex");
+    const manifestR2 = `sha256:${"2".repeat(64)}`;
+    const manifestR1 = `sha256:${"1".repeat(64)}`;
+    const now = Date.now();
+    const at = (s: number) => new Date(now + s * 1000);
+
+    await db.insert(environments).values({
+      id: envId, name: `env-${envId.slice(0, 8)}`, driver: "sandbox", status: "active", config: {},
+    });
+    await db.insert(heartbeatRuns).values([
+      {
+        id: runR2Id, companyId, agentId, status: "succeeded", runtimeMode: "native", driverKind: "pi_rpc",
+        nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId, sessionIdAfter: piSessionId,
+        contextSnapshot: { issueId, conversationSessionGeneration: 0 },
+        createdAt: at(-400), finishedAt: at(-350),
+        runnerProfileJson: {
+          sessionCheckpoint: {
+            schema: "paperclip.native-session-checkpoint.v1", driverKind: "pi_rpc",
+            sessionId: piSessionId, providerSessionId: piSessionId, workingDirectory: remoteRoot,
+            identity: { companyId, issueId, agentId, runId: runR2Id, sessionId },
+          },
+        },
+      },
+      {
+        id: runR1Id, companyId, agentId, status: "succeeded", runtimeMode: "native", driverKind: "pi_rpc",
+        nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId, sessionIdAfter: piSessionId,
+        contextSnapshot: { issueId, conversationSessionGeneration: 0 },
+        createdAt: at(-300), finishedAt: at(-250),
+        runnerProfileJson: {
+          sessionCheckpoint: {
+            schema: "paperclip.native-session-checkpoint.v1", driverKind: "pi_rpc",
+            sessionId: piSessionId, providerSessionId: piSessionId, workingDirectory: remoteRoot,
+            identity: { companyId, issueId, agentId, runId: runR1Id, sessionId },
+          },
+        },
+      },
+      {
+        id: runBId, companyId, agentId, status: "failed", errorCode: "native_runner_process_exited",
+        runtimeMode: "native", driverKind: "pi_rpc",
+        nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId,
+        contextSnapshot: { issueId, conversationSessionGeneration: 0, wakeCommentId: "cmt-b" },
+        createdAt: at(-120), finishedAt: at(-60),
+        runnerProfileJson: {},
+      },
+      {
+        id: runCId, companyId, agentId, status: "failed", errorCode: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+        runtimeMode: "native", driverKind: "pi_rpc",
+        nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId,
+        contextSnapshot: { issueId, conversationSessionGeneration: 0, wakeCommentId: "cmt-c-saved" },
+        createdAt: at(-30), finishedAt: at(-20),
+        runnerProfileJson: {},
+      },
+    ]);
+
+    const makeStamp = (manifestSha256: string, box: string, finishedAt: Date) => ({
+      schema: "paperclip.native-harness-backup-stamp.v2",
+      sessionScopeSha256: scopeDigest, normalizedSessionId: sessionId, runnerInstanceId: runnerId,
+      manifestSha256, sourceProviderLeaseId: box, authorizedProviderLeaseId: box,
+      completedAt: finishedAt.toISOString(),
+    });
+    await db.insert(environmentLeases).values([
+      {
+        id: leaseR2Id, companyId, environmentId: envId, issueId, heartbeatRunId: runR2Id,
+        provider: "sandbox", providerLeaseId: boxR2, leasePolicy: "ephemeral",
+        status: "released", acquiredAt: at(-395), releasedAt: at(-345), cleanupStatus: "success",
+        metadata: { agentId, nativeHarnessBackup: makeStamp(manifestR2, boxR2, at(-350)) },
+      },
+      {
+        id: leaseR1Id, companyId, environmentId: envId, issueId, heartbeatRunId: runR1Id,
+        provider: "sandbox", providerLeaseId: boxR1, leasePolicy: "ephemeral",
+        status: "released", acquiredAt: at(-295), releasedAt: at(-245), cleanupStatus: "success",
+        metadata: { agentId, nativeHarnessBackup: makeStamp(manifestR1, boxR1, at(-250)) },
+      },
+      {
+        id: leaseBId, companyId, environmentId: envId, issueId, heartbeatRunId: runBId,
+        provider: "sandbox", providerLeaseId: boxB, leasePolicy: "ephemeral",
+        status: "expired", acquiredAt: at(-118), releasedAt: at(-60), cleanupStatus: "success",
+        metadata: {
+          agentId,
+          remoteExecutionTermination: {
+            schema: "paperclip.remote-termination.v1",
+            companyId, runId: runBId, leaseId: leaseBId,
+            provider: "sandbox", providerLeaseId: boxB, state: "destroyed", confirmedAt: at(-65).toISOString(),
+          },
+        },
+      },
+    ]);
+    await db.insert(nativeHarnessBackups).values([
+      {
+        companyId, issueId, runId: runR2Id, scopeDigest, manifestSha256: manifestR2,
+        status: "superseded", reference: { objectKey: "test/m-r2.enc" },
+      },
+      {
+        companyId, issueId, runId: runR1Id, scopeDigest, manifestSha256: manifestR1,
+        status: "current", reference: { objectKey: "test/m-r1.enc" },
+      },
+    ]);
+    await db.insert(heartbeatRunEvents).values({
+      companyId, runId: runBId, agentId, seq: 1, eventType: "turn.started", stream: "system", level: "info", createdAt: at(-110),
+    });
+
+    // 1. Initial settlement elects exact(R1), and C writes its immutable branch binding for base R1.
+    const initial = await settleMidTurnBoxLoss(db, { companyId, issueId, lostRunId: runBId });
+    expect(initial.settled).toBe(true);
+    if (!initial.settled) return;
+    expect(initial.disposition.outcome).toMatchObject({ kind: "exact", targetRunId: runR1Id });
+    const bindingC = buildPiHistoryBranchBinding({ disposition: initial.disposition, successorRunId: runCId });
+    await persistPiHistoryBranchBinding(db, bindingC!);
+
+    // 2. NativeLossCandidateUnusableError MUST be classified as non-retryable terminal on C (no same-run retry).
+    const err = new NativeLossCandidateUnusableError(runR1Id, "backup_bytes", "durable_backup_integrity_failed");
+    const sourceCode = nativeSessionFailureSourceCode(err);
+    expect(sourceCode).toBe(NATIVE_LOSS_CANDIDATE_UNUSABLE);
+    expect(nativeSessionFailureDisposition(1, new Date(now), sourceCode)).toEqual({
+      phase: "terminal_failure",
+      failureCode: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+      nextAttemptAt: null,
+    });
+
+    // 3. Reselection advances to rewind(R2), and materializeMidTurnReselectedSuccessorRun schedules a NEW run C2.
+    const reselected = await reselectMidTurnLossAfterCandidateUnusable(db, {
+      companyId, issueId, lostRunId: runBId, failedCandidateRunId: runR1Id,
+      component: "backup_bytes", reason: "corrupt", nextMessageAlreadySaved: true,
+    });
+    expect(reselected.settled).toBe(true);
+    if (!reselected.settled) return;
+    expect(reselected.disposition.outcome).toMatchObject({
+      kind: "rewind",
+      targetRunId: runR2Id,
+      skippedCompletedRunIds: [runR1Id],
+    });
+
+    const scheduled = await materializeMidTurnReselectedSuccessorRun(db, {
+      companyId, issueId, agentId, failedRunId: runCId, lostRunId: runBId,
+    });
+    expect(scheduled).not.toBeNull();
+    expect(scheduled!.alreadyScheduled).toBe(false);
+    const runC2Id = scheduled!.successorRunId;
+    expect(runC2Id).not.toBe(runCId);
+
+    // Idempotent on replay: second call returns the same C2 without creating a duplicate row.
+    expect(await materializeMidTurnReselectedSuccessorRun(db, {
+      companyId, issueId, agentId, failedRunId: runCId, lostRunId: runBId,
+    })).toEqual({ successorRunId: runC2Id, alreadyScheduled: true });
+
+    // 4. Verify C2 preserves the saved input without forceFreshSession, and gets a fresh binding for R2
+    //    while C retains its immutable write-once binding for R1!
+    const [rowC2] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runC2Id));
+    expect(rowC2!.status).toBe("scheduled_retry");
+    expect(rowC2!.retryOfRunId).toBe(runCId);
+    expect((rowC2!.contextSnapshot as Record<string, unknown>).wakeCommentId).toBe("cmt-c-saved");
+    expect((rowC2!.contextSnapshot as Record<string, unknown>).forceFreshSession).toBeUndefined();
+
+    const decisionForC2 = await resolveResumeAfterLoss(db, {
+      companyId, issueId, agentId, conversationSessionGeneration: 0, currentRunId: runC2Id,
+    });
+    expect(decisionForC2.kind).toBe("rewind");
+    if (decisionForC2.kind !== "rewind") return;
+    const bindingC2 = buildPiHistoryBranchBinding({ disposition: decisionForC2.disposition, successorRunId: runC2Id });
+    await persistPiHistoryBranchBinding(db, bindingC2!);
+
+    const [reloadedC] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runCId));
+    const [reloadedC2] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runC2Id));
+    expect((reloadedC!.profile as Record<string, unknown>)[PI_HISTORY_BRANCH_BINDING_KEY]).toMatchObject({
+      successorRunId: runCId,
+      decision: "exact",
+      baseRunId: runR1Id,
+    });
+    expect((reloadedC2!.profile as Record<string, unknown>)[PI_HISTORY_BRANCH_BINDING_KEY]).toMatchObject({
+      successorRunId: runC2Id,
+      decision: "rewind",
+      baseRunId: runR2Id,
+      skippedCompletedRunIds: [runR1Id],
+    });
   }, 60_000);
 });

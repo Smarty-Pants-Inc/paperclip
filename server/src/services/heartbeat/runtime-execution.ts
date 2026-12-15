@@ -64,7 +64,10 @@ import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
 import { reserveLiveNativeFinalization } from "../native-runtime/live-native-finalization.js";
 import { NATIVE_LOSS_CANDIDATE_UNUSABLE } from "../native-runtime/native-midturn-loss.js";
-import { reselectMidTurnLossAfterCandidateUnusable } from "../native-runtime/native-midturn-settlement.js";
+import {
+  materializeMidTurnReselectedSuccessorRun,
+  reselectMidTurnLossAfterCandidateUnusable,
+} from "../native-runtime/native-midturn-settlement.js";
 import { isNativeLossCandidateUnusableProviderFailure } from "../native-runtime/native-provider-failure.js";
 import type { NativeMidTurnLossExecutionBinding } from "../native-runtime/native-session-executor.js";
 import {
@@ -1223,7 +1226,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           : msg.includes("checkpoint")
             ? "checkpoint"
             : "backup_bytes";
-      await reselectMidTurnLossAfterCandidateUnusable(db, {
+      const reselected = await reselectMidTurnLossAfterCandidateUnusable(db, {
         companyId: run.companyId,
         issueId: issueRef.id,
         lostRunId: input.session.midTurnLoss.lostRunId,
@@ -1231,7 +1234,19 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         component,
         reason: "corrupt",
         nextMessageAlreadySaved: true,
-      }).catch(() => undefined);
+      }).catch(() => null);
+      // Since C ends terminally (no same-run retry) and holds a write-once branch binding for the
+      // rejected candidate, enqueue a clean successor run C2 so C2 gets a fresh binding for the
+      // newly elected save R2 (or history/first) for the same saved input.
+      if (reselected?.settled) {
+        await materializeMidTurnReselectedSuccessorRun(db, {
+          companyId: run.companyId,
+          issueId: issueRef.id,
+          agentId: run.agentId,
+          failedRunId: run.id,
+          lostRunId: input.session.midTurnLoss.lostRunId,
+        }).catch(() => undefined);
+      }
     }
     if (nativeRuntimeResolution.kind === "native" && (nativeWorkspaceSync?.reference.state === "prepared" || remoteWorkspaceAuthority?.dirty)
       && !(nativeExecution && "access" in nativeExecution.workspace && nativeExecution.workspace.access === "none")) {
