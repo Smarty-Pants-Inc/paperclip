@@ -5663,6 +5663,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     requestedAt: receiptRequest.requestedAt,
                   }
                 : undefined,
+              resumedReceipt: Boolean(receiptRequest && executionWaitRequestId === receiptRequest.id),
               reason,
               liveRunExecutions,
               wakeCommentId,
