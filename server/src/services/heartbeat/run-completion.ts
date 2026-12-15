@@ -77,6 +77,7 @@ import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { onRunRetryCommitted } from "../run-attempt-owner.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
@@ -134,6 +135,8 @@ export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
   Pick<HeartbeatRetryDependencies, "finalizeAgentStatus">,
   Pick<ReturnType<typeof createHeartbeatQueue>, "enqueueWakeup"> {
   issuesSvc: Pick<ReturnType<typeof issueService>, "addComment">;
+  /** Ends a terminal wake held for a retry handoff (withRunCompletionHandoff) once no retry will follow. */
+  endHeldWake?: () => Promise<void>;
   recovery: Pick<ReturnType<typeof recoveryService>, "reconcileLegacyContinuation" | "reconcileResolvedDependencyWakeBackstop">;
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   budgetHooks: BudgetServiceHooks;
@@ -501,25 +504,38 @@ export async function withRunCompletionHandoff(
   db: Db,
   deps: HeartbeatRunCompletionDependencies,
   execute: (completion: ReturnType<typeof createHeartbeatRunCompletion>) => Promise<void>,
+  runId?: string,
 ) {
   let failure: Parameters<typeof deps.setWakeupStatus> | undefined;
+  let handedOff = false;
+  const flush = async () => {
+    const held = failure;
+    failure = undefined;
+    if (!held) return;
+    const [wakeupRequestId] = held;
+    await deps.setWakeupStatus(...held).catch(err => {
+      logger.warn({ err, wakeupRequestId }, "failed wake left to claimed-wake recovery after run completion");
+    });
+  };
+  // End the held wake at the retry decision, as before the hold: once the run's retry has committed (the
+  // successor holds the work), or where completion has decided there is no retry at all (endHeldWake). A
+  // case handoff or a native retirement Retry deferred to cleanup keeps the hold to attempt end.
+  const decided = async () => { handedOff = true; await flush(); };
+  const stopListening = runId ? onRunRetryCommitted(runId, decided) : undefined;
   const completion = createHeartbeatRunCompletion(db, {
     ...deps,
+    endHeldWake: decided,
     setWakeupStatus: async (...args) => {
       const [id, status] = args;
-      if (id && (status === "failed" || status === "timed_out")) failure = args;
+      if (id && !handedOff && (status === "failed" || status === "timed_out")) failure = args;
       else await deps.setWakeupStatus(...args);
     },
   });
   try {
     await execute(completion);
   } finally {
-    if (failure) {
-      const [wakeupRequestId] = failure;
-      await deps.setWakeupStatus(...failure).catch(err => {
-        logger.warn({ err, wakeupRequestId }, "failed wake left to claimed-wake recovery after run completion");
-      });
-    }
+    stopListening?.();
+    await flush();
   }
 }
 
@@ -549,6 +565,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     timerClaimWasFirstHeartbeat,
     releaseIssueExecutionAndPromote,
+    endHeldWake,
     finalizeAgentStatus,
     enqueueWakeup,
     issuesSvc,
@@ -1337,6 +1354,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           agent,
         );
       }
+      // Every retry this outcome can get has been scheduled or refused above (a scheduled one has already
+      // ended the held wake at its commit; a case handoff returned earlier).
+      await endHeldWake?.();
       const issueCommentPolicyResult = await finalizeIssueCommentPolicy(
         livenessRun,
         agent,
@@ -1950,7 +1970,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
         // Another retry that took over after a failed storage wait keeps the promise.
         await settleStorageWaitMessage(livenessRun, fallbackRetry?.outcome === "scheduled" ? fallbackRetry : storageWait, err);
-        if (nativePreDispatchRetry?.outcome !== "deferred_until_cleanup") await releaseClaim(nativePreDispatchRetry);
+        // Decided here unless a native retirement Retry was deferred to cleanup (a case handoff returned above).
+        if (nativePreDispatchRetry?.outcome !== "deferred_until_cleanup") {
+          await endHeldWake?.();
+          await releaseClaim(nativePreDispatchRetry);
+        }
 
         await updateRuntimeState(
           agent,
@@ -2403,6 +2427,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           nativePreDispatchRetryScheduled = retry?.outcome === "scheduled" && isNativePreDispatchTransientFailure(livenessRun);
         }
       }
+      // The setup failure's retry is scheduled or refused above. A pending case handoff still owns a successor.
+      if (!(await pendingCaseHandoffForRun(db, livenessRun.id, livenessRun.companyId).catch(() => true))) await endHeldWake?.();
       await settleStorageWaitMessage(livenessRun, storageWait, outerErr);
       await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||

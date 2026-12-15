@@ -2021,7 +2021,7 @@ export function heartbeatService(
   ) {
     const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(() =>
       runInRunAttemptScope(runId, () => withRunCompletionHandoff(db, completionDeps,
-        completion => executeRunAttempt(runId, runOptions, completion)))));
+        completion => executeRunAttempt(runId, runOptions, completion), runId))));
     return localDispatch ? execution.finally(localDispatch.settled) : execution;
   }
 
@@ -4983,7 +4983,9 @@ export function heartbeatService(
       const intervalMs = options.intervalMs ?? 25;
       const deadline = Date.now() + timeoutMs;
 
-      while (liveRunExecutions.has(runId)) {
+      // The run's attempt scope outlives the executor's own cleanup: a failed run's wake is written when
+      // the attempt's retry handoff ends (withRunCompletionHandoff). The drain covers that write too.
+      while (liveRunExecutions.has(runId) || hasLocalRunAttempt(runId)) {
         if (Date.now() >= deadline) {
           throw new Error(
             `Timed out waiting for heartbeat run ${runId} execution to drain`,

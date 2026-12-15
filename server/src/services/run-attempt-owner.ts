@@ -22,6 +22,19 @@ export function hasLocalRunAttempt(runId: string) {
   return activeRunEntryScopes.has(runId);
 }
 
+// A run's retry successor has committed: the attempt's held terminal wake no longer needs to wait for the
+// rest of the attempt (run-completion.ts withRunCompletionHandoff).
+const retryCommittedHooks = new Map<string, () => Promise<void>>();
+
+export function onRunRetryCommitted(runId: string, hook: () => Promise<void>) {
+  retryCommittedHooks.set(runId, hook);
+  return () => { if (retryCommittedHooks.get(runId) === hook) retryCommittedHooks.delete(runId); };
+}
+
+export async function runRetryCommitted(runId: string) {
+  await retryCommittedHooks.get(runId)?.();
+}
+
 /**
  * Runs one execution attempt in its own scope. Once the attempt claims a remote run with cross-process work,
  * writes for that run made inside the scope (run events, instruction copy saves) require that the run's

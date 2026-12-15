@@ -103,6 +103,7 @@ import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
+import { runRetryCommitted } from "../run-attempt-owner.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -1497,6 +1498,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
 
     const retryRun = scheduleResult.run;
+    // The successor is committed: an attempt holding this run's terminal wake may end it now.
+    await runRetryCommitted(run.id);
     const dueAt = retryRun.scheduledRetryAt
       ? new Date(retryRun.scheduledRetryAt)
       : schedule.dueAt;

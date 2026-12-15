@@ -200,6 +200,17 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
         status: "running", runtimeMode: "native", contextSnapshot: current!.contextSnapshot }).returning();
       session = { ...session, runId: run!.id };
     };
+    /** A new request on the same pull request: a person's real mention, and the run it wakes on the task. */
+    const requestAgain = async (providerMessageId: string) => {
+      const thread = makeThread({ channelId: "paperclipai/paperclip", id: "github:paperclipai/paperclip:418" }).thread;
+      await h.deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread, trigger: "mention",
+        message: makeMessage({ id: providerMessageId, text: "Please review again", userId: "42", userName: "octocat", mentioned: true }) });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, session.runId));
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id,
+          issueId: session.issueId, provider: "github", providerMessageId }) }).returning();
+      session = { ...session, runId: run!.id };
+    };
     const publishPass = async (commit = head, key = "pass", score = 5, as = session) => {
       await reviews.execute(as, "begin_review", { reviewedCommit: commit });
       return reviews.execute(as, "submit_review", assessment(commit, score), key);
@@ -245,7 +256,7 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
     };
     /** Runs the release work, making each saved backoff due, until nothing is left. */
     const settle = async (rounds = 12) => { for (let i = 0; i < rounds; i++) { await f2.elapse(); await drain(); } };
-    const f2 = { ...f, nextRun, endpoint: endpoint!, appId, github, head, reviews, releases, publishPass, drain, live, intents, alarms,
+    const f2 = { ...f, nextRun, requestAgain, endpoint: endpoint!, appId, github, head, reviews, releases, publishPass, drain, live, intents, alarms,
       elapse, assessment, reviewTaskFor, wake, claims, settle };
     return f2;
   }
@@ -403,7 +414,8 @@ describeEmbeddedPostgres("chat channels: github review release step", () => {
       // A later Paperclip Review write on the head may have landed: its reply is lost.
       f.github.fail((method, url) => method !== "GET" && /\/check-runs(\/[0-9]+)?$/.test(url),
         () => Response.json({ message: "bad gateway" }, { status: 502 }));
-      await f.nextRun();
+      // A new request (another delivery) reviews the same head again; the same input is never re-assessed.
+      await f.requestAgain("41890");
       await f.publishPass(f.head, "lost-reply").catch(() => null);
       const unknown = (await db.select().from(chatGitHubReleaseEdges).where(eq(chatGitHubReleaseEdges.endpointId, f.endpoint.id)))
         .find(edge => edge.kind === "pcr_unknown");
