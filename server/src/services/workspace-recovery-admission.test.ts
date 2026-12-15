@@ -798,6 +798,13 @@ describe("automatic retained workspace recovery", () => {
     const presentation = await taskInterruptionPresentation(db, issueRow!);
     expect(presentation?.retryWait, JSON.stringify(presentation)).toMatchObject({ reason: "remote_cleanup",
       message: "Retry is waiting for the previous environment to stop. Your message is saved." });
+    // Past the presentation's in-flight window (10 s), the task still names what the Retry waits for.
+    await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - 11_000) })
+      .where(eq(agentWakeupRequests.id, receipt!.id));
+    const [olderIssue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const older = await taskInterruptionPresentation(db, olderIssue!);
+    expect(older, JSON.stringify(older)).toMatchObject({ canRetry: false, retryWait: { reason: "remote_cleanup",
+      message: "Retry is waiting for the previous environment to stop. Your message is saved." } });
     // The same Try again again (a double click or a retried request) replays: one receipt, still waiting.
     const replayed = await tryAgain();
     expect(replayed.status, JSON.stringify(replayed.body)).toBe(200);
