@@ -37,12 +37,14 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     !source.resource.enabled ||
     source.resource.availability !== "available" ||
     String(source.resource.metadata?.providerRepositoryId) !==
-      event.repositoryId ||
-    ((source.endpoint.setup as { runtimeGeneration?: number })
-      .runtimeGeneration ?? 0) !== action.payload.runtimeGeneration
+      event.repositoryId
   ) {
     return { disposition: "connection_changed" as const };
   }
+  // A reconnect (for example to replace the App's private key) starts a new
+  // connection generation. The endpoint still serves this repository, so the
+  // check continues in the current generation and does not end with the old one.
+  const generation = (source.endpoint.setup as { runtimeGeneration?: number }).runtimeGeneration ?? 0;
   const [review] = await db
     .select()
     .from(chatGitHubReviews)
@@ -136,5 +138,5 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       : state === "queued"
         ? "queued"
         : "completed";
-  return { disposition: "publish" as const, source, review, run, terminal, state, status };
+  return { disposition: "publish" as const, source, review, run, terminal, state, status, generation };
 }

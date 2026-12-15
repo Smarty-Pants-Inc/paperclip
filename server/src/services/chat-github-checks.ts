@@ -148,7 +148,12 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
             return;
           }
-          const { source, review, run, terminal, state, status } = currentState;
+          const { source, review, run, terminal, state, status, generation } = currentState;
+          if (generation !== fresh.payload.runtimeGeneration)
+            await lease.commit(async tx => {
+              await tx.update(chatActions).set({ payload: { ...fresh.payload, runtimeGeneration: generation }, updatedAt: new Date() })
+                .where(eq(chatActions.id, id));
+            });
           const policy = review?.policySnapshot ?? {
             ...source.configuration.defaults,
             ...source.configuration.repositories[event.repositoryId],

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -102,6 +102,40 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     expect(f.checks.at(-1)).toMatchObject({ status: "completed", conclusion: "action_required",
       title: "Agent finished without a complete assessment" });
     expect(await f.action()).toMatchObject({ status: "processed" });
+  });
+
+  it("settles the review with the new key after the App is reconnected during the outage", async () => {
+    const f = await admittedReview();
+    f.setOutage(401);
+    await f.startRun("succeeded");
+    for (let attempt = 0; attempt < 8; attempt++) await f.pass();
+    expect((await f.read()).state).toBe("queued");
+    // The person replaces the App's private key through Reconnect, which starts a new connection generation.
+    f.setOutage(null);
+    const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
+      .privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    await f.service.configure(f.endpoint.id, { action: "reconnect",
+      credentials: { appId: String(f.endpoint.botExternalId), privateKey } }, "owner-user");
+    await f.pass();
+    expect(await f.read()).toMatchObject({ state: "incomplete", assessment: null });
+    expect(f.checks.at(-1)).toMatchObject({ status: "completed", conclusion: "action_required",
+      title: "Agent finished without a complete assessment" });
+    expect(await f.action()).toMatchObject({ status: "processed" });
+  });
+
+  it("still ends the check when the connection stops serving the repository", async () => {
+    const f = await admittedReview();
+    f.setOutage(401);
+    await f.startRun("succeeded");
+    for (let attempt = 0; attempt < 8; attempt++) await f.pass();
+    f.setOutage(null);
+    const saved = await f.management.configuration(f.endpoint.id, "owner-user");
+    await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: saved.revision,
+      configuration: { ...saved.configuration, toolsEnabled: false } }, "owner-user");
+    const calls = f.calls.length;
+    await f.pass();
+    expect(await f.action()).toMatchObject({ status: "cancelled", result: { code: "connection_changed" } });
+    expect(f.calls).toHaveLength(calls);
   });
 
   it("retires a review whose head moved during the outage through the stale-head path", async () => {
