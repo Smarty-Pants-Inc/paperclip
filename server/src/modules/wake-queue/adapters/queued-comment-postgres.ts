@@ -118,11 +118,12 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       return toWakeRow(row);
     },
 
-    async updateQueueRunCommentIds({ queueRunId, contextSnapshot, ids, updatedAt }) {
+    async updateQueueRunCommentIds({ queueRunId, contextSnapshot, ids, updatedAt, resetResponsibleUser }) {
       await notifyChatRunMilestones(tx, { companyId, issueId });
       const row = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withQueuedCommentIdsInRunContext(contextSnapshot, ids), updatedAt })
+        .set({ contextSnapshot: withQueuedCommentIdsInRunContext(contextSnapshot, ids), updatedAt,
+          ...(resetResponsibleUser ? { responsibleUserId: null } : {}) })
         .where(and(eq(heartbeatRuns.id, queueRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")))
         .returning()
         .then((rows) => rows[0] ?? null);

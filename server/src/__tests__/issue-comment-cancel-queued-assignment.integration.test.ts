@@ -19,6 +19,7 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     wakeStatus?: "queued" | "claimed" | "deferred_issue_execution";
     wakeContext?: Record<string, unknown>;
     runContext?: Record<string, unknown>;
+    runResponsibleUserId?: string;
     note?: string;
   } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), holderId = randomUUID(), taskId = randomUUID();
@@ -47,7 +48,7 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
       ? { id: runId, companyId, agentId, invocationSource: "on_demand", status: "running", runtimeMode: "native",
         startedAt: new Date(), contextSnapshot: { issueId: taskId } }
       : { id: runId, companyId, agentId, invocationSource: "assignment", triggerDetail: "system", status: "queued",
-        wakeupRequestId: wakeId, contextSnapshot: runContext });
+        wakeupRequestId: wakeId, contextSnapshot: runContext, responsibleUserId: options.runResponsibleUserId ?? null });
     await db.insert(issues).values({ id: taskId, companyId, identifier: "CAN-2", title: "Task", status: "todo",
       priority: "medium", assigneeAgentId: agentId, executionRunId: runId, executionLockedAt: new Date() });
     if (options.note) await db.insert(issueComments).values({ id: noteId, companyId, issueId: taskId, authorType: "user",
@@ -81,11 +82,14 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
   it("keeps the assignment when the last message of a merged assignment wake is discarded", async () => {
     const merged = { wakeReason: "issue_commented", wakeReasons: ["issue_assigned", "issue_commented"], source: "issue.comment",
       wakeCommentId: "NOTE", commentId: "NOTE", wakeCommentIds: ["NOTE"] };
-    const f = await seed(h.db, { wakeContext: merged, note: "TEST merged note" });
+    // The note's author became the run's responsible user when the run was made with the note.
+    const f = await seed(h.db, { wakeContext: merged, note: "TEST merged note", runResponsibleUserId: "queue-owner" });
     const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${f.noteId}?mode=cancel`);
     expect(cancel.status).toBe(200);
     const { run, wake } = await read(f);
-    expect(run).toMatchObject({ status: "queued", contextSnapshot: expect.objectContaining({ wakeReason: "issue_assigned" }) });
+    // The kept run resolves its identity again at claim, as an assignment without the note.
+    expect(run).toMatchObject({ status: "queued", responsibleUserId: null,
+      contextSnapshot: expect.objectContaining({ wakeReason: "issue_assigned" }) });
     expect(JSON.stringify(run.contextSnapshot)).not.toContain(f.noteId);
     expect(wake.status).toBe("queued");
   });

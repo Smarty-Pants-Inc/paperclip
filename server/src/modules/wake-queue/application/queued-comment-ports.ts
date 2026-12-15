@@ -111,6 +111,8 @@ export interface QueuedCommentQueueTransaction {
     contextSnapshot: Record<string, unknown>;
     ids: string[];
     updatedAt: Date;
+    /** Clears the run's stored responsible user, so its claim resolves it again from the run's own work. */
+    resetResponsibleUser?: boolean;
   }): Promise<QueuedCommentRunRow | null>;
   /** Returns the full deleted comment row so the caller can echo it back as the delete route's response body. */
   deleteComment(input: {

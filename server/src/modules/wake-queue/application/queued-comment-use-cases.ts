@@ -133,7 +133,7 @@ export function createSteerQueuedComment<Identity>(steering: QueuedCommentSteeri
 
 async function updateQueueRunCommentIdsGuarded(
   tx: QueuedCommentQueueTransaction,
-  input: { queueRun: QueuedCommentRunRow | null; ids: string[]; updatedAt: Date },
+  input: { queueRun: QueuedCommentRunRow | null; ids: string[]; updatedAt: Date; resetResponsibleUser?: boolean },
 ): Promise<QueuedCommentRunRow | null> {
   if (!input.queueRun) return null;
   const updated = await tx.updateQueueRunCommentIds({
@@ -141,6 +141,7 @@ async function updateQueueRunCommentIdsGuarded(
     contextSnapshot: input.queueRun.contextSnapshot,
     ids: input.ids,
     updatedAt: input.updatedAt,
+    resetResponsibleUser: input.resetResponsibleUser,
   });
   if (!updated) {
     throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The queued message is already being dispatched");
@@ -426,6 +427,9 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
               ? { ...locked.queueRun, contextSnapshot: { ...locked.queueRun.contextSnapshot, ...ownWork } } : locked.queueRun,
             ids: remainingIds,
             updatedAt: input.now,
+            // A discarded message's author may have become the run's responsible user. The kept run
+            // resolves its identity again at claim, as if the message never came.
+            resetResponsibleUser: Boolean(ownWork),
           });
           await tx.touchIssueUpdatedAt({ issueId: input.issue.id, updatedAt: input.now });
         }
