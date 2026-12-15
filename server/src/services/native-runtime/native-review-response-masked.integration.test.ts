@@ -14,6 +14,7 @@ import { redactNativeResultText } from "../../redaction.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { nativeSha256 } from "./canonical.js";
+import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../heartbeat-run-summary.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse, recoverCommittedNativeReviewResponse } from "./native-run-finalizer.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -472,8 +473,8 @@ suite("governed review response from a masked native result", () => {
       turnId: accepted!.turnId })}`;
     await db.update(nativeRunResults).set({ canonicalSha256, serverFingerprint: `sha256:${nativeSha256({ runId: fixture.runId,
       completionContractSha256: bound!.completionContractSha256, canonicalSha256 })}` }).where(eq(nativeRunResults.id, accepted!.id));
-    await db.insert(issueComments).values({ companyId: fixture.companyId, issueId: fixture.issueId, authorType: "agent",
-      authorAgentId: fixture.agentId, createdByRunId: fixture.runId, body: summary });
+    const [note] = await db.insert(issueComments).values({ companyId: fixture.companyId, issueId: fixture.issueId, authorType: "agent",
+      authorAgentId: fixture.agentId, createdByRunId: fixture.runId, body: summary }).returning();
     await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: false });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, fixture.runId));
     const input = { companyId: fixture.companyId, issueId: fixture.issueId, runId: fixture.runId };
@@ -487,5 +488,13 @@ suite("governed review response from a masked native result", () => {
     const delivered = comments.find(comment => comment.id === publications[0]!.commentId)!;
     expect(delivered.body).not.toContain("TOKEN=ab");
     expect(delivered.body.endsWith("I will continue in a fresh session.")).toBe(true);
+    // The delivered comment is the note when it says the same text, and a new masked comment when the note holds a
+    // secret. It alone carries the chat presentation; a note left beside it does not.
+    expect(delivered.id === note!.id).toBe(!summary.includes("TOKEN=ab"));
+    expect(delivered.metadata?.authorizationReason).toBe(CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON);
+    if (delivered.id !== note!.id) {
+      const [left] = await db.select().from(issueComments).where(eq(issueComments.id, note!.id));
+      expect(left!.metadata?.authorizationReason).not.toBe(CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON);
+    }
   }, 120_000);
 });
