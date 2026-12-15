@@ -551,6 +551,58 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     }
   }, 90_000);
 
+  // A project budget Stop is recorded on a run before its agent is paused; its delivery has not
+  // reached the run yet. The Pause's own Stop of that run must not replace the budget's Stop.
+  it("a budget Stop recorded before the Pause keeps its budget scope and receipt", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const companyId = await newCompany();
+    const { agentId, runIds } = await agentWithRuns(companyId, ["pending", "pending"]);
+    const [budgeted, silent] = runIds as [string, string];
+    // Only the budgeted run's task belongs to the project whose hard budget is spent.
+    const [project] = await db.insert(projects).values({ companyId, name: "Over budget" }).returning();
+    await db.update(issues).set({ projectId: project!.id }).where(eq(issues.executionRunId, budgeted));
+    const [policy] = await db.insert(budgetPolicies).values({ companyId, scopeType: "project", scopeId: project!.id,
+      windowKind: "lifetime", amount: 1, hardStopEnabled: true, isActive: true, enforcementVersion: 1 }).returning();
+    await db.insert(costEvents).values({ companyId, agentId, projectId: project!.id, provider: "test", model: "overrun",
+      inputTokens: 1, outputTokens: 1, costCents: 2, occurredAt: new Date() });
+    const scope = { companyId, scopeType: "project" as const, scopeId: project!.id, enforcement: { policyId: policy!.id, version: 1 } };
+    const budgetScope = { companyId, scopeType: "project", scopeId: project!.id, policyId: policy!.id, version: 1 };
+    type Recorded = { cancellation?: Record<string, unknown>; startupCancellation?: { budgetEnforcement?: Record<string, unknown> } };
+    const recorded = () => db.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, budgeted)).then(([row]) => ({ status: row?.status, result: (row?.result ?? {}) as Recorded }));
+
+    // The real budget fence records its Stop on the run; PostgreSQL refuses the delivery's first attempt.
+    const delivery = "(new.result_json #> '{startupCancellation,budgetEnforcement,lastAttemptAt}') is not null";
+    const allowDelivery = await failUpdatesOf("heartbeat_runs", budgeted, "budget delivery not reached", delivery);
+    await expect(heartbeatService(db).cancelBudgetScopeWork(scope)).rejects.toThrow("Budget cancellation delivery remains pending");
+    await allowDelivery();
+    const before = await recorded();
+    expect(before.status).toBe("running");
+    expect(before.result.startupCancellation?.budgetEnforcement).toMatchObject(budgetScope);
+    expect(before.result.startupCancellation?.budgetEnforcement?.deliveredAt).toBeUndefined();
+    const budgetCancellation = before.result.cancellation;
+    expect(budgetCancellation).toMatchObject({ reason: "Cancelled due to budget pause" });
+
+    // Then the agent is paused. The budgeted run's owner takes the Stop; its sibling stays silent.
+    const owner = ownerAcknowledges(companyId, budgeted);
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+    await owner;
+
+    // The Pause answers as before, naming only the silent sibling.
+    expect(pause.status).toBe(202);
+    expect(pause.body.stop).toMatchObject({ state: "pending", runIds: [silent], reason: NOT_CONFIRMED });
+    const paused = await pausedRecords(companyId, agentId);
+    expect(paused).toHaveLength(1);
+    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [silent], runs: [{ runId: silent, reason: "pending" }] });
+    // The run stopped under the budget's Stop: its scope, its cancellation and its delivery receipt.
+    const after = await recorded();
+    expect(after.status).toBe("cancelled");
+    expect(after.result.startupCancellation?.budgetEnforcement).toMatchObject({ ...budgetScope, deliveredAt: expect.any(String) });
+    expect(after.result.cancellation).toMatchObject({ reason: budgetCancellation!.reason, source: budgetCancellation!.source,
+      initiator: budgetCancellation!.initiator, recordedAt: budgetCancellation!.recordedAt });
+    expect(await pendingBudgetRunIdsForScopeQuery(db, scope)).toEqual([]);
+  }, 90_000);
+
   it("a native run whose Stop fails after its owner acknowledged is named failed, without the pending code of its first attempt", async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     const companyId = await newCompany();
