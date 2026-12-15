@@ -4874,7 +4874,15 @@ export function issueRoutes(
       return activeRecoveryAction;
     }
 
-    const resolutionNote = await classifySourceRecoveryRevalidation(input);
+    // A reviewer-boundary action belongs to the stage that refused. Once that
+    // stage is cleared or replaced, Send for review would restore a stage that
+    // no longer exists, so the action ends instead of being offered.
+    const boundaryStageId = activeRecoveryAction.fingerprint?.match(/:missing_low_trust_boundary:([^:]+)$/)?.[1] ?? null;
+    const boundaryStageGone = boundaryStageId !== null && boundaryStageId !== "unknown_stage" && input.trigger !== "read_projection"
+      && parseIssueExecutionState(input.issue.executionState)?.currentStageId !== boundaryStageId;
+    const resolutionNote = boundaryStageGone
+      ? "Recovery action became stale because the review stage it was for was cleared or replaced."
+      : await classifySourceRecoveryRevalidation(input);
     if (!resolutionNote) return activeRecoveryAction;
 
     const resolved = await recoveryActionsSvc.resolveActiveForIssue({
