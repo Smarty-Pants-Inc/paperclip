@@ -2345,9 +2345,67 @@ export function atomicPrivateWrite(path: string, contents: string): void {
   }
 }
 
+/**
+ * Fork: what the controller asks of one committed-event window on every event, answered without walking it.
+ * It is bound to one array object and to the length, first and last entries that array had when the index was
+ * built or moved. Any other array, or the same array edited in place, is rebuilt from scratch at the next read,
+ * so writers that replace or edit the window without a delta (load, compaction, rotation, warm transition,
+ * clones, tests) need no hook.
+ *
+ * `#ids` counts the retained sourceEventIds. It may count more than the window holds, never fewer: a hit still
+ * runs the exact scan, so a replayed id and a reused id are judged exactly as before.
+ */
+class CommittedEventWindowIndex {
+  #events: readonly DurableRecoveryCommittedEvent[];
+  #length: number;
+  #first: DurableRecoveryCommittedEvent | undefined;
+  #last: DurableRecoveryCommittedEvent | undefined;
+  readonly #ids = new Map<string, number>();
+
+  constructor(events: readonly DurableRecoveryCommittedEvent[]) {
+    this.#events = events;
+    this.#length = events.length;
+    this.#first = events[0];
+    this.#last = events[events.length - 1];
+    for (const event of events) this.#ids.set(event.sourceEventId, (this.#ids.get(event.sourceEventId) ?? 0) + 1);
+  }
+
+  isBoundTo(events: readonly DurableRecoveryCommittedEvent[]): boolean {
+    return this.#events === events && this.#length === events.length
+      && this.#first === events[0] && this.#last === events[events.length - 1];
+  }
+
+  /** False only when no retained event can carry this id. */
+  mayContain(sourceEventId: string): boolean {
+    return this.#ids.has(sourceEventId);
+  }
+
+  /** Move to the window that `delta` made from the bound one. False, unchanged, when `next` is not that window. */
+  advance(next: readonly DurableRecoveryCommittedEvent[], delta: StoreEventDelta): boolean {
+    if (delta.kind === "replay") {
+      if (next.length !== this.#length || delta.updated.sourceEventId !== delta.previous.sourceEventId) return false;
+    } else {
+      if (next.length !== this.#length + (delta.evicted ? 0 : 1) || next[next.length - 1] !== delta.added) return false;
+      this.#ids.set(delta.added.sourceEventId, (this.#ids.get(delta.added.sourceEventId) ?? 0) + 1);
+      if (delta.evicted) {
+        const count = this.#ids.get(delta.evicted.sourceEventId) ?? 0;
+        if (count > 1) this.#ids.set(delta.evicted.sourceEventId, count - 1);
+        else this.#ids.delete(delta.evicted.sourceEventId);
+      }
+    }
+    this.#events = next;
+    this.#length = next.length;
+    this.#first = next[0];
+    this.#last = next[next.length - 1];
+    return true;
+  }
+}
+
 class DurableCoreStore {
   readonly path: string;
   #state: StoredCoreState;
+  /** Fork: see CommittedEventWindowIndex. Null until read, and after any write it cannot follow. */
+  #eventIndex: CommittedEventWindowIndex | null = null;
   #writeIndeterminate = false;
   #writeRevision = 0;
   #externallyPersisted = false;
@@ -2398,6 +2456,20 @@ class DurableCoreStore {
 
   get state(): StoredCoreState {
     return this.#state;
+  }
+
+  /** Fork: the index of `events` when it is this store's current window; null for any other array. */
+  eventIndexFor(events: readonly DurableRecoveryCommittedEvent[]): CommittedEventWindowIndex | null {
+    if (events !== this.#state.committedEvents) return null;
+    if (this.#eventIndex === null || !this.#eventIndex.isBoundTo(events)) this.#eventIndex = new CommittedEventWindowIndex(events);
+    return this.#eventIndex;
+  }
+
+  /** Fork: carry the index across one event commit; drop it when the commit is not the delta it describes. */
+  #advanceEventIndex(previous: readonly DurableRecoveryCommittedEvent[], next: readonly DurableRecoveryCommittedEvent[], delta: StoreEventDelta): void {
+    if (this.#eventIndex !== null && (!this.#eventIndex.isBoundTo(previous) || !this.#eventIndex.advance(next, delta))) {
+      this.#eventIndex = null;
+    }
   }
 
   #recordEventDelta(delta: StoreEventDelta): void {
@@ -2466,6 +2538,7 @@ class DurableCoreStore {
     ++this.#writeRevision;
     try {
       const pending = this.#pendingEvent;
+      const previousEvents = this.#state.committedEvents;
       const withEvent = pending && !pending.committed && pending.isCurrentOwner()
         ? pending.buildCandidate(this.#state) : null;
       const candidate = withEvent?.state ?? this.#state;
@@ -2478,9 +2551,12 @@ class DurableCoreStore {
       if (!options?.commandsUnchanged) this.#commandsDirty = true;
       if (withEvent) {
         this.#recordEventDelta(withEvent.delta);
+        this.#advanceEventIndex(previousEvents, candidate.committedEvents, withEvent.delta);
       } else if (!options?.eventsUnchanged) {
         this.#eventsFullRebuild = true;
         this.#eventDeltas = [];
+        // Fork: a save that may follow an in-place edit of the window drops its index.
+        this.#eventIndex = null;
       }
       this.revision += 1;
       this.onChange?.();
@@ -2501,12 +2577,14 @@ class DurableCoreStore {
     try {
       this.assertWritable();
       const revision = this.#writeRevision;
+      const previousEvents = this.#state.committedEvents;
       const built = buildCandidate(this.#state);
       if (built === null) return false;
       if (this.#externallyPersisted) {
         this.#state = built.state;
         ++this.#writeRevision;
         this.#recordEventDelta(built.delta);
+        this.#advanceEventIndex(previousEvents, built.state.committedEvents, built.delta);
         if (checkpointRequired) this.revision += 1;
         this.onChange?.();
         return true;
@@ -2520,6 +2598,7 @@ class DurableCoreStore {
         ++this.#writeRevision;
         pending.committed = true;
         this.#recordEventDelta(built.delta);
+        this.#advanceEventIndex(previousEvents, built.state.committedEvents, built.delta);
         if (checkpointRequired) this.revision += 1;
         this.onChange?.();
       });
@@ -2552,7 +2631,10 @@ class DurableCoreStore {
       this.#state = candidate;
       if (eventDelta !== undefined) {
         this.#recordEventDelta(eventDelta);
+        this.#advanceEventIndex(previous.committedEvents, candidate.committedEvents, eventDelta);
       } else {
+        // Fork: the same state object committed again may carry an in-place edit of its window.
+        if (candidate === previous) this.#eventIndex = null;
         if (candidate === previous || !sameHeaderMetadata(previous, candidate)) this.#headerDirty = true;
         if (candidate === previous || candidate.commands !== previous.commands) this.#commandsDirty = true;
         if (candidate === previous) {
@@ -5708,9 +5790,12 @@ export class DurablePrpControlPlane {
       connection.close();
       return;
     }
-    const existing = this.#store.state.committedEvents.find(
-      (candidate) => candidate.sourceEventId === sourceEventId,
-    );
+    // Fork: an id the window cannot hold is new without a walk; any possible hit runs the same scan as before.
+    const retained = this.#store.eventIndexFor(this.#store.state.committedEvents);
+    const existing = retained !== null && !retained.mayContain(sourceEventId) ? undefined
+      : this.#store.state.committedEvents.find(
+        (candidate) => candidate.sourceEventId === sourceEventId,
+      );
     if (
       existing === undefined
         ? sourceSeq !== this.#store.state.ackedSourceSeq + 1
@@ -5789,10 +5874,12 @@ export class DurablePrpControlPlane {
     }
 
     const buildCandidate = (state: StoredCoreState): { state: StoredCoreState; delta: StoreEventDelta } | null => {
+      const retainedIds = this.#store.eventIndexFor(state.committedEvents);
       const committedEvents = [...state.committedEvents];
-      const replayIndex = committedEvents.findIndex(
-        (candidate) => candidate.sourceEventId === sourceEventId,
-      );
+      const replayIndex = retainedIds !== null && !retainedIds.mayContain(sourceEventId) ? -1
+        : committedEvents.findIndex(
+          (candidate) => candidate.sourceEventId === sourceEventId,
+        );
       if (replayIndex >= 0) {
         const replay = committedEvents[replayIndex]!;
         const updated: DurableRecoveryCommittedEvent = {
