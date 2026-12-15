@@ -22,7 +22,7 @@ import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
-import { readSystemRecovery } from "./system-recovery-state.js";
+import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
@@ -142,6 +142,11 @@ type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | nu
   preparationStatus?: string | null; preparationRetryAt?: number | string | null; preparationUpdatedAt?: Date | null;
   /** When the user pressed Interrupt to deliver this queued message now. */
   queuedInterruptRequestedAt?: string | null;
+  agentId?: string;
+  interruptedRunId?: string | null;
+  handoverRecovery?: unknown;
+  holdCreatedAt?: Date | null;
+  holdUpdatedAt?: Date | null;
   queuedComment?: boolean };
 type ProjectionState = {
   run?: ProjectionRun;
@@ -623,6 +628,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       canRetry: heldRetryOffersRetry(reason, input.cleanupSettling), retryWait: { reason,
       message: retryWaitMessages[reason] ?? "Retry is waiting for execution checks. Your message is saved." } };
   }
+  if (wait?.agentId === issue.assigneeAgentId && wait?.interruptedRunId && !wait.sourceRunId && run.status === "cancelled" &&
+    (run.id === wait.interruptedRunId || (run.agentId === wait.agentId && !run.startedAt && run.errorCode === "execution_reconciliation_required"))) {
+    const recovery = readSystemRecovery({ systemRecovery: wait.handoverRecovery });
+    if (recovery?.sourceRunId === wait.interruptedRunId && wait.holdCreatedAt && wait.holdUpdatedAt) {
+      if (recovery.state === "complete" && now - wait.holdUpdatedAt.getTime() < QUEUED_INPUT_DISPATCH_GRACE_MS)
+        return { ...base, state: "working", recoveryStep: "finishing_recovery" };
+      if (recovery.state !== "complete" && recovery.state !== "exhausted" &&
+        now < (recovery.deadlineAt ?? wait.holdCreatedAt.getTime() + SYSTEM_RECOVERY_WINDOW_MS))
+        return { ...base, state: "working", recoveryStep: "saving_previous_files" };
+    }
+  }
   const queuedDuringRun = Boolean(wait && run.status === "succeeded" && (["todo", "in_progress", "in_review"].includes(issue.status)
       || (issue.status === "blocked" && input.waitingOnOpenSubtasks && !wait.sourceRunId && wait.queuedComment)) && run.finishedAt && wait.requestedAt.getTime() <= run.finishedAt.getTime()
     && now - run.finishedAt.getTime() < QUEUED_INPUT_DISPATCH_GRACE_MS);
@@ -845,6 +861,10 @@ export async function taskInterruptionPresentations(
     // Literal status/kind predicates keep partial indexes eligible under generic plans.
     observe("wave1_waits", () => db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
       requestedByActorId: agentWakeupRequests.requestedByActorId,
+      agentId: agentWakeupRequests.agentId,
+      interruptedRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'runId'`,
+      handoverRecovery: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecovery'`,
+      holdCreatedAt: issueRecoveryActions.createdAt, holdUpdatedAt: issueRecoveryActions.updatedAt,
       sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
       executionWaitReason: boundedJsonString(sql`to_jsonb(${unpricedUsageWait(sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
         sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),
@@ -860,6 +880,14 @@ export async function taskInterruptionPresentations(
         sql`${chatActions.payload}->>'agentId' = ${agentWakeupRequests.agentId}::text`,
         sql`${chatActions.payload}->>'failedRunId' = ${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
         sql`${chatActions.status} in ('issued', 'processing', 'failed', 'cancelled')`))
+      .leftJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId),
+        eq(agentWakeupRequests.reason, "issue_assigned"), isNull(agentWakeupRequests.runId),
+        sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`,
+        sql`jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'`,
+        sql`${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeCommentIds,-1}'`)} is not null`,
+        eq(issueRecoveryActions.id, canonicalExecutionUuid(sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}'`)),
+        sql`${issueRecoveryActions.sourceIssueId}::text = ${wakeIssue}`,
+        sql`${issueRecoveryActions.evidence}->>'runId' = ${agentWakeupRequests.payload}->>'interruptedRunId'`))
       .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, ids),
         sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         // Pre-dispatch handback saves input for the next run; it does not request one.
