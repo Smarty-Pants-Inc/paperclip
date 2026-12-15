@@ -408,10 +408,11 @@ function SortableQueuedMessage({
       {!stopPending && queue.executionWait?.reason === "first_turn_pending" ? <span className="px-1 text-xs text-muted-foreground">Joins this turn when the agent starts</span> : stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : entry.steeringPending ? (
         <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
       ) : entry.automaticHold ? (
-        // Not sent into the live reply: it waits for its own next run. The person can still Steer it in.
+        // Not sent into the live reply: it waits for its own next run. The person can still Steer the held message
+        // in; one queued behind it is not the queue's head, so no delivery action is offered for it.
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-held-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground">Queued for next run</span>
-          {deliveryAction}
+          {entry.automaticHold === "next_run" ? deliveryAction : null}
         </span>
       ) : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"

@@ -195,6 +195,8 @@ export function mergePendingIssueQueuedComments(params: {
   const authoritativeIds = new Set(
     authoritativeEntries.map((entry) => entry.comment.id),
   );
+  // A message sent behind one the server holds for its own run waits behind it, as the server then marks it.
+  const behindHeld = authoritativeEntries.some((entry) => entry.automaticHold);
   const pendingEntries = params.pendingComments
     .filter(({ comment }) => !authoritativeIds.has(comment.id))
     .map(({ comment }, position) => ({
@@ -202,6 +204,7 @@ export function mergePendingIssueQueuedComments(params: {
       position: authoritativeEntries.length + position,
       canEdit: false,
       canDiscard: true,
+      ...(behindHeld ? { automaticHold: "behind_held" as const } : {}),
     }));
   const entries = [...authoritativeEntries, ...pendingEntries].map(
     (entry, position) => ({ ...entry, position }),
