@@ -37,6 +37,8 @@ export {
   deriveCommentId,
   allowsIssueInteractionWake,
   allowsDependencyBlockedWake,
+  STAGE_JOINED_COMMENT_KEY,
+  joinedCommentReplyContext,
   isResolvedInteractionContinuationWakeContext,
 } from "./domain/wake-context.js";
 export type {

@@ -225,7 +225,8 @@ import { shouldUseIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readTaskDirectoryRetention } from "../isolated-task-directory-retention.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { readContinuationAttempt } from "../recovery/index.js";
-import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
+import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, joinedCommentReplyContext,
+  wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, ownerChatRunSql, readOwnerChatRunIds, serverRunAtCapacity } from "./run-slot-admission.js";
@@ -1526,6 +1527,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         contextSnapshot: context,
         wakeupRequestId: run.wakeupRequestId,
       });
+      // A person's comment that joined a stage run is a reply the task takes
+      // while it waits on blockers. The run goes as that reply, as it did
+      // before the stage kept its own reason; the stage waits for the blockers.
+      const reply = unresolvedBlockerCount > 0 ? joinedCommentReplyContext(context) : null;
       if (
         unresolvedBlockerCount > 0 &&
         !allowsDependencyBlockedWake(
@@ -1535,7 +1540,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
             issueId, agentId: run.agentId, context }),
           monitorWakeVerified,
-        )
+        ) &&
+        !(reply && allowsIssueInteractionWake(reply, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)
+          && await runAsJoinedCommentReply(run, context, reply))
       ) {
         await cancelQueuedRunForBlockedDependencies(
           run,
@@ -2264,6 +2271,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return released;
     });
+  }
+
+  /**
+   * Runs a queued stage run as the reply of the person's comment that joined
+   * it, when the task's open blockers hold the stage but admit the comment.
+   */
+  async function runAsJoinedCommentReply(
+    run: typeof heartbeatRuns.$inferSelect,
+    context: Record<string, unknown>,
+    reply: Record<string, unknown>,
+  ) {
+    const [updated] = await db.update(heartbeatRuns).set({ contextSnapshot: reply, updatedAt: new Date() })
+      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"))).returning({ id: heartbeatRuns.id });
+    if (!updated) return false;
+    for (const key of Object.keys(context)) if (!(key in reply)) delete context[key];
+    Object.assign(context, reply);
+    run.contextSnapshot = context;
+    logger.info({ runId: run.id, wakeReason: reply.wakeReason },
+      "claimQueuedRun: stage run goes as the reply of the comment that joined it while blockers are open");
+    return true;
   }
 
   async function cancelQueuedRunForBlockedDependencies(

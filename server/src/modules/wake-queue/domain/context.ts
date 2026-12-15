@@ -4,7 +4,7 @@
 // shape; this file holds only the small pieces that are specific to
 // building the release half's promoted-run snapshot.
 
-import { extractWakeCommentIds, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
+import { extractWakeCommentIds, STAGE_JOINED_COMMENT_KEY, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
 import { parseObject, readNonEmptyString } from "./values.js";
 
 const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
@@ -114,12 +114,20 @@ export function isCommentJoiningExecutionStage(existing: unknown, incoming: unkn
 /**
  * A comment that joins a stage wake adds only its comment ids: the merged wake
  * keeps the stage wake's own source and reason, so every check that reads the
- * latest reason still sees the stage's request. Any other merge is unchanged.
+ * latest reason still sees the stage's request. The comment's own source and
+ * reason are kept beside them, for a gate that admits the comment but not the
+ * stage. Any other merge is unchanged, and drops that record.
  */
 export function withExecutionStageKept(merged: Record<string, unknown>, existing: unknown, incoming: unknown): Record<string, unknown> {
-  if (!isCommentJoiningExecutionStage(existing, incoming)) return merged;
+  if (!isCommentJoiningExecutionStage(existing, incoming)) {
+    if (!(STAGE_JOINED_COMMENT_KEY in merged)) return merged;
+    const { [STAGE_JOINED_COMMENT_KEY]: _dropped, ...rest } = merged;
+    return rest;
+  }
   const own = parseObject(existing);
-  return { ...merged, source: own.source, wakeReason: own.wakeReason };
+  const joined = parseObject(incoming);
+  return { ...merged, source: own.source, wakeReason: own.wakeReason,
+    [STAGE_JOINED_COMMENT_KEY]: { source: joined.source, wakeReason: joined.wakeReason } };
 }
 
 export function withMergedWakeReasons(
