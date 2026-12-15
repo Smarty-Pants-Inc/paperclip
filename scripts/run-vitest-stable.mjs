@@ -31,6 +31,13 @@ const serverRoot = path.join(repoRoot, "server");
 const serverSrcDir = path.join(repoRoot, "server", "src");
 const serverTestsDir = path.join(repoRoot, "server", "src", "__tests__");
 const serverScriptsDir = path.join(repoRoot, "server", "scripts");
+// Fork-only: the trace-search project is listed only where its package is in the
+// checkout. The upstream local-verify fixture (scripts/__tests__/local-verify-fixture.mjs)
+// runs this script in a tree with only ui and cli, where Vitest rejects a
+// --project filter that matches no project.
+const traceSearchProjects = existsSync(path.join(repoRoot, "packages", "trace-search", "package.json"))
+  ? ["@paperclipai/trace-search"]
+  : [];
 const nonServerProjects = [
   "@paperclipai/shared",
   "@paperclipai/skills-catalog",
@@ -50,7 +57,7 @@ const nonServerProjects = [
   "@paperclipai/plugin-daytona",
   "@paperclipai/plugin-sdk",
   "@paperclipai/create-paperclip-plugin",
-  "@paperclipai/trace-search",
+  ...traceSearchProjects,
   "@paperclipai/ui",
   "paperclipai",
 ];
@@ -223,7 +230,7 @@ const generalWorkspacesCGroupName = "general-workspaces-c";
 // split balances adapter-utils (135s) alone against its 16 other projects (133s);
 // any project added there tips that split. workspaces-a is file-sharded, so the
 // package's files spread over its shards.
-const generalWorkspacesAProjects = ["@paperclipai/ui", "paperclipai", "@paperclipai/trace-search"];
+const generalWorkspacesAProjects = ["@paperclipai/ui", "paperclipai", ...traceSearchProjects];
 // The db project runs in its own lane. Its vitest invocation took 168-250s
 // of a 436-513s workspaces-b job (PR runs 38084171761, 38083084276 and
 // 38083020834, 2026-10-10), which made workspaces-b the slowest check once
