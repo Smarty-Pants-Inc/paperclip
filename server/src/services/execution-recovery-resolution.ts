@@ -732,7 +732,11 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
     .where(
       and(
         not(conversationRecoveryActionPredicate()!),
-        sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+        // Saved-work recovery owns its hold until the save is complete. After that nothing else decides the hold:
+        // this pass continues or settles it like any other terminal hold (unless a continuation already handled it).
+        sql`(not (${issueRecoveryActions.evidence} ? 'systemRecovery')
+          or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
+            and ${issueRecoveryActions.evidence}->'freshContinuation' is null))`,
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
         // A fresh continuation that backed off is checked again when due.
@@ -923,7 +927,8 @@ export async function settleUnrecoverableExecutions(
         // Adoption transfers maintenance to the retained-workspace owner.
         // This compatibility resolver must not close its hold or relabel it
         // as a user repair merely because old return-owner metadata is absent.
-        if (readSystemRecovery(action.evidence)) return;
+        const save = readSystemRecovery(action.evidence);
+        if (save && (save.state !== "complete" || action.evidence.freshContinuation)) return;
         // Give durable native recovery its chance; never preempt a resume,
         // replacement, result finalizer, or still-owned execution.
         if (
