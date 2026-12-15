@@ -6,7 +6,7 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
-import { isConnectedTaskRetry, isPersonExplicitStartFresh, readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
+import { isConnectedTaskRetry, isPersonExplicitStartFresh, NativeSessionResumeBlockedError, readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -249,10 +249,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
-  // A person's own explicit start-fresh is the way out of a refused conversation, so it is never held. It is the intent the
-  // wakeup route recorded for this very run's request, not a forceFreshSession flag (a board Retry, a successor and
-  // refreshTools set that flag too); read before refreshTools below can set it.
-  const personFreshAt = await isPersonExplicitStartFresh(db, agent.companyId, run.id, context);
   if (context.refreshTools === true && agent.adapterType !== "paperclip_runner") {
     const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
@@ -265,8 +261,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // explicit start-fresh, /new and a reset session are not held.
   const refusedSessionId = taskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
   const refusal = isNativeSessionId(refusedSessionId) ? await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId) : null;
-  // The person's request lifts only the refusal that already stood when they asked (a request older than the refusal is held).
-  const refusedResume = refusal !== null && !(personFreshAt && refusal.finishedAt && personFreshAt > refusal.finishedAt)
+  // A person's own explicit start-fresh lifts the hold only if it was aimed at THIS saved session and THIS refusal (recorded when the
+  // request was created) and this run is the one that request created; anything newer or different is held.
+  const personFresh = refusal !== null && isNativeSessionId(refusedSessionId)
+    && await isPersonExplicitStartFresh(db, agent.companyId, run.id, context, { sessionId: refusedSessionId, refusedRunId: refusal.runId });
+  const refusedResume = refusal !== null && !personFresh
     && !await isConnectedTaskRetry(db, agent.companyId, issueRef?.id, context);
   const wakeSessionResetReason = refusedResume ? null : describeSessionResetReason(context);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
@@ -315,6 +314,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     managedAiRuntime.sessionIdentity,
     managedAiRuntime.identity,
   );
+  // A refused conversation that cannot be resumed as it is (a real workspace, configuration, credential or content change) stops by
+  // name; it never becomes a new conversation. The checks themselves are kept, not relaxed.
+  if (refusal && refusedResume && (resetTaskSession || !taskSessionCredentialCompatible)) {
+    throw new NativeSessionResumeBlockedError(refusal, sessionResetReasons.join("; ") || "credential identity changed");
+  }
   // A real stored identity change must let stock choose a new native session.
   const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
     !taskSessionCredentialCompatible ? run.id : null;
