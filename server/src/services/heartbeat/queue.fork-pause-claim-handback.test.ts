@@ -16,6 +16,7 @@ import { applyAgentPolicyHoldsInTransaction } from "../../modules/agent-lifecycl
 import { createLifecycleStore } from "../../modules/agent-lifecycle/adapters/postgres.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueTreeControlRoutes } from "../../routes/issue-tree-control.js";
+import { agentRoutes } from "../../routes/agents.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { companyService } from "../companies.js";
 
@@ -313,6 +314,113 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
         .post(`/api/issues/${f.issueId}/tree-holds/${holdId}/release`).send({})).status).toBe(200),
     };
   }
+
+  /** Waits (polling, 10 ms apart) until `sessions` other sessions wait on locks of the given kinds. */
+  async function untilWaitingOn(kinds: string[], sessions = 1) {
+    for (let tries = 0; tries < 1_000; tries += 1) {
+      const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock' and wait_event in (${sql.join(kinds.map(kind => sql`${kind}`), sql`, `)}) and pid <> pg_backend_pid()`);
+      if (Number(row?.waiting) >= sessions) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw new Error(`no session waited on ${kinds.join(", ")}`);
+  }
+
+  /** The agents routes (routes/agents.ts), as a board person of the company. */
+  function agentsApp(f: Chat, userId = f.userId) {
+    return express().use(express.json()).use((req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [f.companyId],
+        source: "session", isInstanceAdmin: false };
+      next();
+    }).use("/api", agentRoutes(db)).use(errorHandler);
+  }
+  /** After Resume: ORIGINAL has no live run and no wake that would start one, even after the bounded retry of the
+   * stopped run is asked for and the Resume's passes run again; NEXT, sent after the Stop, is answered once. */
+  async function expectStoppedOriginalNeverSent(f: Chat) {
+    const nextId = await sendNext(f);
+    await deliverConversationComments(db, f.chat, heartbeat.wakeup);
+    await finishPause(f);
+    await resume(f);
+    await heartbeat.scheduleBoundedRetry((await firstRun(f)).id);
+    await resume(f, { lifecycle: false });
+    await report("stopped while a Pause cancelled it, resumed, NEXT:", f, nextId);
+    expect(await liveRunsCarrying(f, f.originalId)).toEqual([]);
+    expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+    expect((await liveRunsCarrying(f, nextId)).length + (await unboundWakesCarrying(f, nextId)).length).toBe(1);
+    expect(((await firstRun(f)).resultJson as { personStop?: { returned?: unknown[] } } | null)?.personStop?.returned)
+      .toContain(f.originalId);
+  }
+
+  // A person presses Stop on the queued run as a Pause reaches it: the Stop reads the run as queued, and the Pause's
+  // cancel of the same run (the claim's own cancel, or the Pause route's own stop) commits first, so the Stop's own
+  // write finds the run changed. The cancel is held open on the run's row (a test trigger waits on a lock the test
+  // holds) until the Stop's write waits on that row. The Stop still takes ORIGINAL back to the person's input box,
+  // and nothing sends it at Resume.
+  it.each([["the claim's own cancel", true], ["the Pause route's own stop", false]] as const)(
+    "returns ORIGINAL to the person who stopped it when %s cancelled the queued run first, and never sends it", async (_label, viaClaim) => {
+      const f = await seed();
+      const run = await firstRun(f);
+      await db.execute(sql.raw(`create or replace function pause_claim_hold_cancel() returns trigger language plpgsql as $$
+        begin perform pg_advisory_xact_lock_shared(26930); return new; end $$`));
+      await db.execute(sql.raw(`create trigger pause_claim_hold_cancel after update of status on heartbeat_runs
+        for each row when (old.status = 'queued' and new.status = 'cancelled' and new.id = '${run.id}')
+        execute function pause_claim_hold_cancel()`));
+      let release!: () => void, held!: () => void;
+      const released = new Promise<void>(resolve => { release = resolve; });
+      const holding = new Promise<void>(resolve => { held = resolve; });
+      const holder = db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(26930)`);
+        held();
+        await released;
+      });
+      await holding;
+      try {
+        const cancel = viaClaim ? dispatchWith(f, () => pausePerson(f))
+          : pausePerson(f).then(() => heartbeat.cancelActiveForAgent(f.agentId));
+        await untilWaitingOn(["advisory"]);
+        const stop = request(agentsApp(f)).post(`/api/heartbeat-runs/${run.id}/cancel`).send({}).then(response => response);
+        await untilWaitingOn(["transactionid", "tuple"]);
+        release();
+        await holder;
+        await cancel;
+        expect((await stop).status).toBe(200);
+      } finally {
+        release();
+        await db.execute(sql.raw("drop trigger if exists pause_claim_hold_cancel on heartbeat_runs"));
+      }
+      expect(await firstRun(f)).toMatchObject({ status: "cancelled",
+        error: viaClaim ? GATE_CANCEL : "Cancelled due to agent pause" });
+      await expectStoppedOriginalNeverSent(f);
+    }, 60_000);
+
+  // The same Stop pressed just after the Pause's claim cancel, once its hand-back saved ORIGINAL for the Resume:
+  // the Stop withdraws that receipt. Another person's Stop takes nothing of ORIGINAL back, and it is still sent once.
+  it.each([["the person who sent it", true], ["another person", false]] as const)(
+    "withdraws a Pause's saved ORIGINAL only when %s stops the run the Pause cancelled", async (_label, sender) => {
+      const f = await seed();
+      await dispatchWith(f, () => pausePerson(f));
+      expect(await handBacks(f)).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+      let stopper = f.userId;
+      if (!sender) {
+        stopper = `user-${randomUUID()}`;
+        await db.insert(authUsers).values({ id: stopper, name: "Other board person", email: `${stopper}@example.test`,
+          createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: stopper,
+          status: "active", membershipRole: "owner" });
+      }
+      expect((await request(agentsApp(f, stopper)).post(`/api/heartbeat-runs/${(await firstRun(f)).id}/cancel`).send({})).status)
+        .toBe(200);
+      if (sender) {
+        expect(await handBacks(f)).toMatchObject([{ status: "cancelled", runId: null }]);
+        await expectStoppedOriginalNeverSent(f);
+        return;
+      }
+      expect(await handBacks(f)).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+      await finishPause(f);
+      await resume(f);
+      expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
+      expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+    }, 60_000);
 
   // Stacked holds: the agent Pause saved ORIGINAL's hand-back and NEXT is sent while paused. While the agent stays
   // paused, a person applies and releases a task Pause through its routes; applying it cancels the task's unclaimed
