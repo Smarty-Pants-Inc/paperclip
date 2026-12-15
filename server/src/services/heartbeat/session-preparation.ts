@@ -249,6 +249,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
+  // A person's own explicit start-fresh (the board's manual wakeup with forceFreshSession) is the way out of a refused
+  // conversation, so it is never held. Read before refreshTools below can set the flag itself.
+  const personForcedFresh = context.forceFreshSession === true && context.triggeredBy === "board";
   if (context.refreshTools === true && agent.adapterType !== "paperclip_runner") {
     const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
@@ -257,10 +260,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Ours: a conversation whose saved history was refused on resume (a restore the store could not serve, a stale or missing
   // checkpoint) is never replaced because of a WAKE: a forced-fresh request, a recovery or retry successor, a reset wake reason.
   // Its newest settled run says so (native-session-resume-refusal.ts), on the control plane, whichever box saw the refusal.
-  // A real change of the session's config fingerprint, credential or workspace is not a wake and still resets. /new and a
-  // reset session have another id and are not held.
+  // A real change of the session's config fingerprint, credential or workspace is not a wake and still resets. A person's own
+  // explicit start-fresh, /new and a reset session are not held.
   const refusedSessionId = taskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
-  const refusedResume = isNativeSessionId(refusedSessionId) && await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId) !== null;
+  const refusedResume = !personForcedFresh && isNativeSessionId(refusedSessionId) && await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId) !== null;
   const wakeSessionResetReason = refusedResume ? null : describeSessionResetReason(context);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
     && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
