@@ -475,8 +475,6 @@ function RunnerTurnContent({
   const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
-  // A failed run read in compact form has no loaded work (its progress prose may remain): its work
-  // opens from the same disclosure as an answered run's.
   // A settled turn with no answer (it failed, or it yielded to a card) and no loaded work opens its
   // work from the same disclosure as an answered run's.
   const failedWorkDisclosure = terminal && (failed || (!response && !savedResponses?.length)) && !personStopped &&

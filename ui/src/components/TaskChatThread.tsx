@@ -3636,8 +3636,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A finished run that did work keeps that work openable after a reload, even when it failed
       // or has no answer: the compact read leaves its tool activity out.
       const finishedWithWork = isTerminalRunStatus(source.status) && (meta?.workPreview?.length ?? 0) > 0;
-      // A run that yielded to a card (it asked the person) still did its work; that work stays openable.
-      const inspectableHistory = sourceIsPaperclipRunner && (!sourceYielded || finishedWithWork) &&
+      // A run that yielded to a card (it asked the person) without writing an answer still did its
+      // work; that work stays openable. A yielded run with an answer keeps its own drawing.
+      const answerlessYield = sourceYielded && source.status === "succeeded" &&
+        !sourceYieldedResponse && !sourceHasPresentationComment;
+      const inspectableHistory = sourceIsPaperclipRunner && (!sourceYielded || answerlessYield && finishedWithWork) &&
         (source.status === "succeeded" || hasFinalTranscript || finishedWithWork) &&
         (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
       const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
@@ -4163,12 +4166,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const preview = compactReasoningByRun.get(source.id);
         const startMs = segmentIndex === 0 ? -Infinity : segment.startMs;
         const endMs = projectedSegments[segmentIndex + 1]?.segment.startMs ?? Infinity;
-        // A failed run's last segment offers its work even without an answer to carry it.
-        // A failed run, or one that yielded to a card, has no answer to carry its work: its last
-        // segment offers the work on its own.
-        const failedWorkSegment = (failed && !personStopped || sourceYielded && !failed) &&
-          segmentIndex === projectedSegments.length - 1;
-        const segmentWorkHistory = (savedReplySegment || finalResponse || failedWorkSegment) && workHistory ? {
+        // A failed run, or one that yielded to a card without an answer, has no answer to carry its
+        // work: its last segment offers the work on its own.
+        const lastProjectedSegment = segmentIndex === projectedSegments.length - 1;
+        const failedWorkSegment = failed && !personStopped && lastProjectedSegment;
+        const yieldedWorkSegment = answerlessYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
+        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment : savedReplySegment || finalResponse || failedWorkSegment) &&
+          workHistory ? {
           ...workHistory,
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
