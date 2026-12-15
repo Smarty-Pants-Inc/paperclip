@@ -432,9 +432,10 @@ type GatewayLike = {
 };
 
 /** Each Pages call into the gateway answers within this, or fails as gateway_timeout. The gateway bounds the upstream
- * call itself (10 s by default), but not its waits before it, such as a database connection under load. So a box's
- * guard or publication chain always settles, and the runs queued behind it are freed. */
-export const HINDSIGHT_PAGES_GATEWAY_CALL_MS = 30_000;
+ * call itself (a remote MCP response waits at most 30 s), but not its waits before it, such as a database connection
+ * under load; this deadline sits past the gateway's own, so a slow but answering call still lands. A box's guard or
+ * publication chain therefore always settles, and the runs queued behind it are freed. */
+export const HINDSIGHT_PAGES_GATEWAY_CALL_MS = 45_000;
 function withGatewayDeadline<T>(call: Promise<T>, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
@@ -611,7 +612,7 @@ export async function prepareHindsightPagesTurnInput(input: {
   const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(async () => {
     timing.wait_ms = Date.now() - guardStarted;
     if (typeof program === "string") return program;
-    if (scope !== tools?.scope) {
+    if (tools && scope !== tools.scope) { // listed, with no page tools: a box with no record has nothing of ours to wipe
       const readStarted = Date.now(), record = (await store.load()).record;
       timing.read_ms = Date.now() - readStarted;
       if (!record) return null;
