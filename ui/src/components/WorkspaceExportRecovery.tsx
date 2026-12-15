@@ -42,7 +42,7 @@ function refreshTaskDetail(client: QueryClient, issueId: string) {
 }
 
 /** The same task's detail and runs under the page's other route ref (its identifier), which an id-keyed refresh
- *: misses. The refs come from the cached details whose task is this one. */
+ * misses. The refs come from the cached details whose task is this one. */
 function refreshTaskReadsUnderRouteRef(client: QueryClient, issueId: string) {
   const refs = new Set(client.getQueryCache().findAll({ queryKey: ["issues", "detail"] })
     .filter(query => (query.state.data as { id?: unknown } | undefined)?.id === issueId)
