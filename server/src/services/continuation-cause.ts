@@ -169,12 +169,13 @@ export function isRestartClassFailureCode(code: string | null | undefined): bool
 
 const list = (values: readonly string[]) => sql.join(values.map(value => sql`${value}`), sql`, `);
 
-export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
+/** `personStop: false` reads the cause alone, as before a person's Stop was read (the GitHub response's publication timing is unchanged by it). */
+export function continuationCauseIsSystemOwnedSql(alias: string, options: { personStop?: boolean } = {}): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const code = column("error_code");
   return sql`(${column("status")} in (${list(UNFINISHED_RUN_STATUSES)}) and ${code} is not null and ${code} <> ''
     and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES])})
-    and not ${personStoppedResultSql(sql`coalesce(${column("result_json")}, '{}'::jsonb)`)}
+    ${options.personStop === false ? sql`` : sql`and not ${personStoppedResultSql(sql`coalesce(${column("result_json")}, '{}'::jsonb)`)}`}
     and coalesce(${column("error")}, '') !~ ${CHECKPOINT_REFUSAL_TEXT_SQL.join("|")}
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
@@ -199,9 +200,9 @@ export function setupFailureBeforeProviderWorkSql(alias: string): SQL {
     and ${column("result_json")}#>>'{executionRecovery,providerWorkStarted}' = 'false')`;
 }
 
-export function continuesAutomaticallySql(alias: string): SQL {
+export function continuesAutomaticallySql(alias: string, options: { personStop?: boolean } = {}): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
-  return sql`(${continuationCauseIsSystemOwnedSql(alias)} and (${recoveryRunSql(alias)}
+  return sql`(${continuationCauseIsSystemOwnedSql(alias, options)} and (${recoveryRunSql(alias)}
     or ${column("error_code")} in (${list(RESTART_CLASS_FAILURE_CODES)})
     or ${setupFailureBeforeProviderWorkSql(alias)}))`;
 }

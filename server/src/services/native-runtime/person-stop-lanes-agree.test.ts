@@ -105,12 +105,14 @@ describe("every automatic-continuation lane reads a person's Stop the same way (
     await db.update(heartbeatRuns).set({ resultJson, retryOfRunId: null }).where(eq(heartbeatRuns.id, runId));
     const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const [viaSql] = (await db.execute(sql`select ${personStoppedResultSql(sql`coalesce(r.result_json, '{}'::jsonb)`)} as stopped,
-      ${continuesAutomaticallySql("r")} as continues from heartbeat_runs r where r.id = ${runId}`)) as unknown as Array<{ stopped: boolean; continues: boolean }>;
+      ${continuesAutomaticallySql("r")} as continues, ${continuesAutomaticallySql("r", { personStop: false })} as "continuesByCause" from heartbeat_runs r where r.id = ${runId}`)) as unknown as Array<{ stopped: boolean; continues: boolean; continuesByCause: boolean }>;
     // The code reading and the SQL reading agree, and both say what the shape is.
     expect(runStoppedByPerson(row!)).toBe(stopped);
     expect(viaSql!.stopped).toBe(stopped);
     expect(continuesAutomatically(row! as never)).toBe(Boolean(viaSql!.continues));
     expect(continuesAutomatically(row! as never)).toBe(!stopped);
+    // The GitHub response's publication timing reads the cause alone, so a person's Stop does not change when it is published.
+    expect(Boolean(viaSql!.continuesByCause)).toBe(true);
     // The capacity-retry / resume-refused lanes' stop check reads every shape the common reading does.
     if (stopped) expect(nativeRunHasStopRequest(row!.resultJson)).toBe(true);
   });

@@ -477,6 +477,18 @@ async function gitStateRetryReceipt(tx: Db, input: { companyId: string; issueId:
     || (state.intentId === null && activeAt !== null && activeAt > retry.requestedAt.getTime())));
 }
 
+/** A person's message the task has saved and the agent has not received: new input, which a Stop never withholds. */
+async function hasUndeliveredPersonMessage(tx: Db, input: { companyId: string; issueId: string; agentId: string }) {
+  const wakes = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`)).limit(5);
+  for (const wake of wakes) {
+    const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
+    if (commentIds.length && (await undeliveredLegacyUserCommentIds(tx, input.companyId, input.issueId, input.agentId, commentIds)).length) return true;
+  }
+  return false;
+}
+
 export async function continueFreshInTransaction(tx: Db, input: Input): Promise<FreshContinuationResult> {
   const now = input.now && Number.isFinite(input.now.getTime()) ? input.now : new Date();
   const { companyId } = input;
@@ -650,17 +662,21 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (companyPause && !preservedAfterCompanyPause)
     return { kind: "person_owned", reason: await personOwnedTaskWait(tx, { companyId, issue, run }) ?? "execution_reconciliation_required" };
 
-  // (b) Causes that are the person's.
-  if (!preservedAfterCompanyPause && (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run))))
-    return { kind: "person_owned", reason: run.errorCode! };
-  // A Stop a person (or an agent acting on the task) asked for is never undone.
+  // A Stop a person (or an agent acting on the task) asked for is never undone: the stopped turn is never replayed. It still leaves the task a way
+  // forward: the person's own Retry that saved once more and was refused again restores the last saved files and starts no turn, and the person's
+  // undelivered message continues through normal admission. Anything else waits for the person.
   const cancellation = readRunCancellation(run.resultJson);
-  if (runStoppedByPerson(run) || (cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+  const stoppedOnRequest = runStoppedByPerson(run) || Boolean(cancellation && ["user", "agent"].includes(cancellation.initiator.type))
     || object(run.resultJson).operatorInterrupted === true
     || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
     // A cancellation that recorded neither its cause nor a system initiator may
     // be a person's Stop saved by an older release; it is never undone.
-    || (!cancellation && !run.errorCode))))
+    || (!cancellation && !run.errorCode)));
+  // (b) Causes that are the person's. A Stop's own failure code (the runner was unreachable) is judged by the Stop, below.
+  if (!preservedAfterCompanyPause && (isPersonOwnedFailureCode(run.errorCode)
+      || (run.errorCode && !stoppedOnRequest && !continuationCauseIsSystemOwned(run))))
+    return { kind: "person_owned", reason: run.errorCode! };
+  if (stoppedOnRequest && !gitStateRetry && !await hasUndeliveredPersonMessage(tx, { companyId, issueId: issue.id, agentId: run.agentId }))
     return { kind: "person_owned", reason: "stopped_on_request" };
   // A task in review waits for its reviewer.
   if (issue.status === "in_review") return { kind: "person_owned", reason: "in_review" };
@@ -705,6 +721,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // A Git-state Retry restores the last saved files and starts no turn by itself:
     // only a person's undelivered message is input for a new turn (R53).
     if (gitStateRetry && !commentIds.length) continue;
+    // A stopped turn is not re-asked by a bare Retry wake: only a person's undelivered message is input.
+    if (stoppedOnRequest && !commentIds.length) continue;
     if (!commentIds.length || (await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds)).length) {
       savedInput = wake;
       break;
@@ -712,6 +730,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   }
   let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
     : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
+  // A stopped run's turn is never replayed: no continuation is recorded or delivered for it. The restore (and the person's own message,
+  // through normal admission) is all that follows.
+  if (stoppedOnRequest && (delivery === "recorded" || delivery === "caller_owns")) {
+    if (!gitStateRetry) return { kind: "person_owned", reason: "stopped_on_request" };
+    delivery = "restore_only";
+  }
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
@@ -737,7 +761,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     : writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated
       ? "writer_ended"
       : "fresh_isolated_workspace";
-  if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
+  if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = stoppedOnRequest ? "restore_only" : "recorded";
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
