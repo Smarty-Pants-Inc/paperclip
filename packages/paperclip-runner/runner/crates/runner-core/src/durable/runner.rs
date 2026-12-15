@@ -895,7 +895,11 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                     disconnected_since = Some(Instant::now());
                     continue;
                 }
-                complete_warm_activation(&mut state, &store)?;
+                let mut activated = state.clone();
+                activated.warm_transition = None;
+                activated.schema = "paperclip.runner.durable.state.v1".to_owned();
+                store.save(&activated)?;
+                state = activated;
                 executor.rotate_authority(&config);
             } else {
                 let next =
@@ -1415,43 +1419,6 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                         #[cfg(unix)]
                         if let Some(control) = host_control.as_mut() {
                             control.finish_attachment();
-                        }
-                        // A retained connection activates the new authority in band. The
-                        // listener path still moved, so any failure here falls back to
-                        // the reconnect activation of the same durable receipt.
-                        if let Some(receipt) = state
-                            .warm_transition
-                            .as_ref()
-                            .filter(|_| retains_connection(&command))
-                            .map(|transition| transition.receipt.clone())
-                        {
-                            match confirm_warm_activation(
-                                &mut transport,
-                                &state,
-                                &connection,
-                                &receipt,
-                            ) {
-                                Ok(()) => {
-                                    // The same ready state a reconnect reaches: the new
-                                    // authority is serving on this connection.
-                                    state.last_connection_protocol_version =
-                                        Some(connection.protocol_version);
-                                    state.lifecycle = "ready".to_owned();
-                                    state.recoverable_failure = None;
-                                    complete_warm_activation(&mut state, &store)?;
-                                    executor.rotate_authority(&config);
-                                    sent_source_seq = state.acked_source_seq;
-                                    quiet_through_source_seq = state.highest_source_seq();
-                                    ack_persistence = CumulativeAckPersistence::default();
-                                    continue;
-                                }
-                                Err(error) => {
-                                    state.record_diagnostic(format!(
-                                        "in-band warm activation interrupted: {error}"
-                                    ));
-                                    store.save(&state)?;
-                                }
-                            }
                         }
                         disconnected_since = Some(Instant::now());
                         break;
@@ -2025,28 +1992,6 @@ fn require_warm_transition_capability(
             "warm authority attachment requires a negotiated v2 connection",
         ));
     }
-    Ok(())
-}
-
-/// The new authority keeps this connection instead of reconnecting under it.
-fn retains_connection(command: &Command) -> bool {
-    command
-        .payload
-        .pointer("/paperclipNextAuthority/retainConnection")
-        .and_then(Value::as_bool)
-        == Some(true)
-}
-
-/// The controller durably recorded activation: drop the downgrade-fenced receipt.
-fn complete_warm_activation(
-    state: &mut DurableState,
-    store: &DurableStateStore,
-) -> Result<(), DurableRunnerError> {
-    let mut activated = state.clone();
-    activated.warm_transition = None;
-    activated.schema = "paperclip.runner.durable.state.v1".to_owned();
-    store.save(&activated)?;
-    *state = activated;
     Ok(())
 }
 

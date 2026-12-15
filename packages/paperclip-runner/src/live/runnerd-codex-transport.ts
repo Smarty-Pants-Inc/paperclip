@@ -5117,25 +5117,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
-  /** Remote runner ingress already has a bounded reconnect budget. Reuse the
-   * same budget here so a transient tunnel reconnect cannot trip the shorter
-   * generic command timeout and replace an otherwise healthy warm runner. */
-  #warmReconnectGraceMs(): number {
-    return Math.min(this.options.runnerReconnectGraceMs ?? 5_000,
-      this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()));
-  }
-
-  /** Independent evidence of an idle warm return: no pending command and no Runner event for 2 s. */
-  #quietWarmReturn(): boolean {
-    const core = this.#core, quietSince = core?.committedEventProgressAt() ?? null;
-    return core !== null && quietSince !== null && Date.now() - quietSince >= 2_000
-      && !core.store.state.commands.some(command => command.status === "pending");
-  }
-
   async #awaitWarmRunAttachmentReady(): Promise<void> {
+    // Remote runner ingress already has a bounded reconnect budget. Reuse the
+    // same budget here so a transient tunnel reconnect cannot trip the shorter
+    // generic command timeout and replace an otherwise healthy warm runner.
+    const reconnectGraceMs = Math.min(this.options.runnerReconnectGraceMs ?? 5_000,
+      this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()));
+    // Independent evidence of an idle warm return: no pending command and no Runner event for 2 s.
+    const core = this.#core, quietSince = core?.committedEventProgressAt() ?? null;
+    const settledBefore = core !== null && quietSince !== null && Date.now() - quietSince >= 2_000
+      && !core.store.state.commands.some(command => command.status === "pending");
     await waitForWarmAttachmentReadiness({
-      graceMs: this.#warmReconnectGraceMs(),
-      settledBefore: this.#quietWarmReturn(),
+      graceMs: reconnectGraceMs,
+      settledBefore,
       waitForConnection: (deadline) => this.#awaitWarmRunnerConnection(deadline),
       snapshot: (deadline) => this.#commandResult(
         "session.snapshot",
@@ -5484,11 +5478,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
     }
     if (this.#releaseEpisode) await this.#resumeReleasedRunner(input.runId);
-    // An idle, unstaged Pi return goes straight to run.attach: runnerd refuses an unsettled session with a typed
-    // refusal before it changes anything, and that refusal falls back to the readiness wait below.
-    const direct = this.options.provider === "pi_rpc" && this.#quietWarmReturn() && !inspectStagedRunAttachment(core.store.state);
-    if (direct) await this.#awaitWarmRunnerConnection(Date.now() + this.#warmReconnectGraceMs());
-    else await this.#awaitWarmRunAttachmentReady();
+    await this.#awaitWarmRunAttachmentReady();
     if (retainingSource && !core.semanticToolResultsSettled()) {
       throw new NativeRunnerSourceReconciliationRequiredError("semantic");
     }
@@ -5519,7 +5509,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         (registration?.connectUrl
           ? { mode: "connect", connectUrl: registration.connectUrl }
           : { mode: "connect", connectUrl: core.connectUrl });
-      let commandId = `command_attach_${createHash("sha256")
+      const commandId = `command_attach_${createHash("sha256")
         .update(`${prior.runId}:${desired.runId}:${desired.turnId}`)
         .digest("hex")
         .slice(0, 32)}`;
@@ -5580,50 +5570,31 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       this.#assertStartupOpen();
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
-      const stagesNow = !staged && (this.options.provider ?? "codex") === "codex" && !this.options.prepareLaunch && !!this.options.onStagedRunAttachment;
-      if (stagesNow) {
+      if (!staged && (this.options.provider ?? "codex") === "codex" && !this.options.prepareLaunch && this.options.onStagedRunAttachment) {
         // Registration already installed the target writer. Stage and queue
         // share the existing attachment checkpoint; no duplicate owner reads.
         core.stageRunAttachment(desired, runAttachTemplate);
       }
       const payload = {
         ...runAttachTemplate,
-        // A staged attach reads the Runner's pending receipt before activation; an in-band activation would already have erased it.
-        // Decided from this attach's own staging: the published state may not show a new stage until its flush.
         paperclipNextAuthority: { identity: desired, connection,
-          ...(registration?.retainConnection && !((staged || stagesNow) && this.options.readRunnerState) ? { retainConnection: true } : {}),
           ...(this.options.acpxCandidateAdmission?.agent === "kimi"
             ? { candidateAdmission: bindAcpxCandidateAdmission(this.options.acpxCandidateAdmission, desired) } : {}),
         },
       };
-      const attach = async (id: string) => {
-        if (this.options.recordAttachTiming) core.timeCommand(id);
-        core.queueCommand("run.attach", payload, id, true);
-        // ACPX run attachment checkpoints the old sidecar and starts a fresh
-        // provider process. Pi must use the same absolute cold-admission budget
-        // as startup/recovery even though its Runner authority remains warm.
-        // Other providers retain the ordinary command bound.
-        await this.#waitCommand(
-          "run.attach",
-          id,
-          this.#sourceAttachmentDeadline === null ? this.#coldAdmissionDeadline()
-            : Math.min(Date.now() + 30_000, this.#sourceAttachmentDeadline),
-          true,
-        );
-      };
-      try {
-        await attach(commandId);
-      } catch (error) {
-        // Only runnerd's typed refusal of this exact attempt, made before it changed anything, is retried after the wait.
-        const failed = record((error as RunnerCommandFailure).runnerCommandResult), refused = record(failed.result);
-        if (!direct || failed.commandId !== commandId || failed.status !== "failed" || refused.code !== "command_execution_failed"
-          || refused.classification !== "run_attach_unsettled" || refused.providerFailure !== undefined
-          || refused.sidecarRejection !== undefined) throw error;
-        this.#diagnostic(`warm attachment refused before readiness: ${String(refused.message)}`);
-        await this.#awaitWarmRunAttachmentReady();
-        this.#assertStartupOpen();
-        await attach(commandId = `${commandId}_settled`);
-      }
+      if (this.options.recordAttachTiming) core.timeCommand(commandId);
+      core.queueCommand("run.attach", payload, commandId, true);
+      // ACPX run attachment checkpoints the old sidecar and starts a fresh
+      // provider process. Pi must use the same absolute cold-admission budget
+      // as startup/recovery even though its Runner authority remains warm.
+      // Other providers retain the ordinary command bound.
+      await this.#waitCommand(
+        "run.attach",
+        commandId,
+        this.#sourceAttachmentDeadline === null ? this.#coldAdmissionDeadline()
+          : Math.min(Date.now() + 30_000, this.#sourceAttachmentDeadline),
+        true,
+      );
       const attached = core.getCommand(commandId);
       if (attached?.status !== "completed") {
         throw new Error("native_runner_prp_run_rotation_failed");
