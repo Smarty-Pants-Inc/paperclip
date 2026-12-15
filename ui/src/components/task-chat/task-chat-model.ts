@@ -211,6 +211,11 @@ export interface TaskChatMessageItem {
 
 export interface TaskChatWorkHistory {
   label?: string;
+  /**
+   * The settled work split at each context compaction, in order: a span's label, then the divider that
+   * ends it (absent on the last span). Only set when the run's compactions divide this work.
+   */
+  spans?: Array<{ label?: string; divider?: TaskChatMarkerItem }>;
   inspect: () => void;
   message?: string;
   /** Text-free work marks for one settled segment until its full history is available. */

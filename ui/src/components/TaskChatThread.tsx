@@ -109,6 +109,7 @@ import {
   prependIssueBrief,
   providerActivityKey,
   settledCompactionMarkers,
+  compactionMarkerFromWorkMark,
   settledRunChildren,
   splitTranscriptAtAnchors,
   steeringDeliveryPoints,
@@ -4102,10 +4103,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const preview = compactReasoningByRun.get(source.id);
         const startMs = segmentIndex === 0 ? -Infinity : segment.startMs;
         const endMs = projectedSegments[segmentIndex + 1]?.segment.startMs ?? Infinity;
+        // The run's compactions in this segment split its folded work, so a compact read draws each
+        // divider where it happened, as the full read does.
+        const segmentCompactions = (meta?.workPreview ?? []).flatMap(mark => mark.kind === "compaction" &&
+          Date.parse(mark.at) >= startMs && Date.parse(mark.at) < endMs ? [mark] : []);
+        const spanBounds = [startMs, ...segmentCompactions.map(mark => Date.parse(mark.at)), endMs];
         const segmentWorkHistory = (savedReplySegment || finalResponse) && workHistory ? {
           ...workHistory,
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
+          ...(segmentCompactions.length ? {
+            spans: spanBounds.slice(0, -1).map((start, index) => ({
+              label: compactWorkLabel(meta?.workPreview, start, spanBounds[index + 1]),
+              divider: segmentCompactions[index] && compactionMarkerFromWorkMark(segmentCompactions[index]!,
+                `${source.id}:compaction:preview:${segmentCompactions[index]!.eventSeq ?? index}`),
+            })),
+          } : {}),
         } : undefined;
         const continuedAfterSteering = sourceIsPaperclipRunner && segmentIndex > 0 && firstOfSlot(segmentIndex) &&
           !completedSegmentFinals[segmentIndex - 1] &&
