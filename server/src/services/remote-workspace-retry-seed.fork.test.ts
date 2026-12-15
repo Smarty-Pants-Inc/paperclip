@@ -60,7 +60,8 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a fresh Retry after a task 
 
   it.each([
     "reassigned", "same assignee", "automatic handoff", "no save", "shared with another task",
-    "interrupted reservation", "save withdrawn after reservation", "manual Retry after a blocked save was fixed",
+    "interrupted reservation", "save withdrawn after reservation", "newer save after reservation",
+    "manual Retry after a blocked save was fixed",
   ])("prepares the right files: %s", async mode => {
     root = await realpath(await mkdtemp(join(tmpdir(), "retry-task-")));
     const storage = { ...createStorageService(createLocalDiskStorageProvider(join(root, "objects"))), provider: "s3" as const };
@@ -95,6 +96,8 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a fresh Retry after a task 
 
     const runId = randomUUID();
     let saved: { workspaceId: string; snapshotId: string } | undefined;
+    let finishSave: (() => Promise<string>) | undefined;
+    const expected = mode === "newer save after reservation" ? "late final save\n" : "last committed work\n";
     if (mode !== "no save") {
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: sender, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
       const workspace = await reserveRemoteWorkspace({ ...scope, runId, agentId: sender, existingWorkspaceId: null, mode: "shared_workspace" });
@@ -116,8 +119,17 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a fresh Retry after a task 
         await rename(operation, join(root, "retained-rebase-state"));
       }
       await writeFile(marker, "last committed work\n");
-      const snapshot = await save();
+      const snapshot = await save(mode === "newer save after reservation" ? "checkpoint" : "final");
       expect(snapshot.generation).toBe(blocked ? 3 : 2);
+      if (mode === "newer save after reservation") {
+        // The retained writer can still publish its final save after a checkpoint.
+        finishSave = async () => {
+          await writeFile(marker, "late final save\n");
+          const final = await save();
+          expect(final.generation).toBe(3);
+          return final.snapshotId;
+        };
+      }
       saved = { workspaceId: workspace.id, snapshotId: snapshot.snapshotId };
       await writeFile(join(prepared.remoteRoot, "handover.md"), "uncommitted change\n");
       await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: receiver === sender ? "cancelled" : "issue_reassigned",
@@ -174,6 +186,15 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a fresh Retry after a task 
       return { workspace: workspace!, nextId, retry };
     }
     let attempt = await reserveAttempt(refusedId);
+    if (finishSave) {
+      saved!.snapshotId = await finishSave();
+      // An existing attempt cannot switch its selection. A new Retry must see the new save.
+      await expect(prepareRemoteWorkspace({ db, storage, runId: attempt.nextId, workspace: attempt.workspace,
+        ...await sandbox(attempt.nextId) })).rejects.toThrow("remote_workspace_retry_seed_changed");
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "setup_failed", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, attempt.nextId));
+      attempt = await reserveAttempt(attempt.nextId);
+    }
     if (mode === "interrupted reservation") {
       await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", finishedAt: new Date() })
         .where(eq(heartbeatRuns.id, attempt.nextId));
@@ -199,7 +220,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a fresh Retry after a task 
       await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
       return;
     }
-    expect(await readFile(marker, "utf8")).toBe("last committed work\n");
+    expect(await readFile(marker, "utf8")).toBe(expected);
     await expect(stat(join(result.remoteRoot, "source.txt"))).rejects.toMatchObject({ code: "ENOENT" });
     if (retry) {
       expect(current.snapshotId).not.toBe(saved.snapshotId);
@@ -212,7 +233,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a fresh Retry after a task 
       expect(readRemoteWorkspaceAuthority(earlier!.metadata)?.snapshotId).toBe(saved.snapshotId);
     }
     const loaded = await createSavedWorkspaceLoader(db, storage)({ companyId, workspaceId: workspace.id, snapshotId: current.snapshotId! });
-    try { expect(await readFile(join(loaded.root, "handover.md"), "utf8")).toBe("last committed work\n"); }
+    try { expect(await readFile(join(loaded.root, "handover.md"), "utf8")).toBe(expected); }
     finally { await loaded.cleanup(); }
   }, 60_000);
 });

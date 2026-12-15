@@ -219,7 +219,8 @@ export class RemoteWorkspaceWriterActiveError extends HttpError {
 
 /** A Retry can name an attempt stopped before it acquired a workspace. Pin the
  * task's own committed save under the binding lock, never the old allocation.
- * If preparation stopped before the first save, carry the original pin forward. */
+ * A new reservation checks that same workspace's latest save. Preparation
+ * of an admitted reservation must still match its exact pinned version. */
 async function taskRetrySeed(tx: Transaction, issueId: string, boundId: string,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId">) {
   const { companyId } = run;
@@ -231,9 +232,7 @@ async function taskRetrySeed(tx: Transaction, issueId: string, boundId: string,
     ? object(bound.metadata.remoteWorkspaceRetrySeed) : null;
   const previous = typeof pending?.workspaceId === "string" ? await currentWorkspace(tx, companyId, pending.workspaceId) : bound;
   const authority = pending ? readRemoteWorkspaceAuthority(previous.metadata) : current;
-  if (pending && (!authority?.snapshotId || authority.snapshotId !== pending.snapshotId)) {
-    throw new Error("remote_workspace_retry_seed_changed");
-  }
+  if (pending && !authority?.snapshotId) throw new Error("remote_workspace_retry_seed_changed");
   if (!authority?.snapshotId || previous.sourceIssueId !== issueId || isRetiredExecutionWorkspaceStatus(previous.status)
     || (previous.mode === "shared_workspace" && previous.projectWorkspaceId)
     || Object.keys(object(previous.metadata?._issuePrivacySources)).some(id => id !== issueId)) return null;
