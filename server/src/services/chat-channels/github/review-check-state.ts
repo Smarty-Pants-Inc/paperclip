@@ -61,11 +61,13 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       .limit(1)
     : [newest];
   if (!connectionChanged) {
-    if (newest?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: newest.id };
     // A review of another delivery added after this check owns the head's
-    // check now. An older one does not: this check waits for its own review.
+    // check now. An older one does not, even with an assessment: this check
+    // waits for its own review.
     if (newest && newest.id !== review?.id && newest.createdAt > action.createdAt)
-      return { disposition: "superseded" as const, reviewId: newest.id };
+      return newest.assessment ? { disposition: "assessment_owns_check" as const, reviewId: newest.id }
+        : { disposition: "superseded" as const, reviewId: newest.id };
+    if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
   }
   let run = review?.runId
     ? (
@@ -148,6 +150,10 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       : state === "queued"
         ? "queued"
         : "completed";
+  // A check with no review of its own to follow (admission refused or ended)
+  // leaves an assessed review of the head its check, as before.
+  if (!connectionChanged && state === "manual_required" && !review && newest?.assessment)
+    return { disposition: "assessment_owns_check" as const, reviewId: newest.id };
   // The check cannot publish. The caller can still settle its own review
   // locally once that review's run has ended.
   if (connectionChanged || !source) return { disposition: "connection_changed" as const, review, run, terminal, state };

@@ -201,6 +201,48 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     expect(f.checks.at(-1)).toMatchObject({ status: "completed", title: "Agent finished without a complete assessment" });
   });
 
+  it("keeps a reopened head's check for its own review when an older review of the head is assessed", async () => {
+    // An older review of the head has an assessment. A same-head reopen's
+    // check runs before task preparation adds its own review.
+    const f = await admittedReview();
+    const older = await f.startRun("succeeded");
+    await db.update(chatGitHubReviews).set({ runId: older.id, state: "completed", conclusion: "success",
+      assessment: { reviewedCommit: f.review.headSha, score: 5, complete: true, summary: "Reviewed", rationale: "Reviewed",
+        coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] }, findings: [] } })
+      .where(eq(chatGitHubReviews.id, f.review.id));
+    const delivery = randomUUID();
+    const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+    await f.worker.enqueue(endpoint, { ...f.review.event, deliveryId: delivery }, true, "authorized");
+    const newerAction = async () => (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+      eq(chatActions.providerActionId, `github-check:${delivery}`))))[0];
+    await f.worker.processPending();
+    expect(await newerAction()).toMatchObject({ status: "received", result: { state: "queued" } });
+    // Its own review arrives, and its run ends without an assessment.
+    const newer = await f.admit("reopened", delivery);
+    const run = await newer.startRun("succeeded");
+    await newer.pass();
+    expect(await newer.read()).toMatchObject({ state: "incomplete", runId: run.id, assessment: null });
+    expect(await newerAction()).toMatchObject({ status: "processed", result: { state: "incomplete" } });
+    expect(await f.read()).toMatchObject({ state: "completed", runId: older.id });
+  });
+
+  it("leaves an assessed head's check to its assessment when a refused event's check has no review", async () => {
+    const f = await admittedReview();
+    await db.update(chatGitHubReviews).set({ state: "completed", conclusion: "success",
+      assessment: { reviewedCommit: f.review.headSha, score: 5, complete: true, summary: "Reviewed", rationale: "Reviewed",
+        coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] }, findings: [] } })
+      .where(eq(chatGitHubReviews.id, f.review.id));
+    const delivery = randomUUID();
+    const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+    await f.worker.enqueue(endpoint, { ...f.review.event, deliveryId: delivery }, false, "not_authorized");
+    const writes = f.checks.length;
+    await f.worker.processPending();
+    expect((await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+      eq(chatActions.providerActionId, `github-check:${delivery}`))))[0])
+      .toMatchObject({ status: "processed", result: { code: "assessment_owns_check", reviewId: f.review.id } });
+    expect(f.checks).toHaveLength(writes);
+  });
+
   it("never settles a manual review that started after a refused automatic check", async () => {
     // A refused automatic event gets a check but no review. An authorized
     // mention then starts a manual review of the same head.
