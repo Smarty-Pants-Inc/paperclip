@@ -813,6 +813,36 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
   }, 60_000);
 
+  it("a person's message parked behind a hold, on a task cancelled with it, is closed out and never runs", async () => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Also add a heading to count.md.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, {
+      source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] },
+    });
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    const [parked] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+    expect(parked, "the message is parked").toBeDefined();
+    const runsBefore = (await receiverRuns(f)).map(run => run.id);
+    // The files are saved, then the task is cancelled, and its hold with it.
+    await saveFiles(f, hold);
+    const now = new Date();
+    await db.update(issues).set({ status: "cancelled", cancelledAt: now }).where(eq(issues.id, f.issueId));
+    await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: now, updatedAt: now })
+      .where(eq(issueRecoveryActions.id, hold.id));
+    for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    expect((await receiverRuns(f)).filter(run => !runsBefore.includes(run.id)), "no run on a cancelled task").toEqual([]);
+    const [closed] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked!.id));
+    expect(closed, "recorded as closed out").toMatchObject({ status: "cancelled", runId: null,
+      error: "Deferred execution wake no longer applies to a terminal task" });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status, "the task stays cancelled").toBe("cancelled");
+  }, 60_000);
+
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
     const f = await seedHandover();
     const queued = await queueReceiverWake(f);
