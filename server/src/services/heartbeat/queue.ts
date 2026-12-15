@@ -205,6 +205,7 @@ import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
   ISSUE_PAUSED_ERROR_CODE,
   ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+  activeHoldModesCovering,
   classifyIssueTreeControlInteractionWake,
   isVerifiedIssueTreeControlInteractionWake,
   pauseHeldWakeIds,
@@ -3595,14 +3596,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const savedIssueId = issueId!;
       const condition = deferredWorkIntentWait(refusal, `${message} Your message is saved.`, details);
       await db.transaction(async tx => {
-        await tx.execute(sql`select id from issues where id = ${savedIssueId} and company_id = ${agent.companyId} for update`);
-        await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
+        const [locked] = await tx.select({ status: issues.status }).from(issues)
+          .where(and(eq(issues.id, savedIssueId), eq(issues.companyId, agent.companyId))).for("update");
+        // Under the task's lock: a cancel whose sweep ran before this late save cancels the message here, as the
+        // sweep would have. It is settled, never left waiting for a Restore and Resume to send it.
+        const cancelled = refusal === "issue_tree_hold_active" && (locked?.status === "cancelled" ||
+          Boolean((await activeHoldModesCovering(tx, agent.companyId, [savedIssueId])).get(savedIssueId)?.has("cancel")));
+        const now = new Date();
+        if (!cancelled) await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
         await tx.insert(agentWakeupRequests).values({
+          ...(cancelled ? { status: "cancelled", finishedAt: now, error: "Cancelled because a subtree cancel operation was applied" }
+            : { status: "deferred_issue_execution" }),
           companyId: agent.companyId, agentId, source, triggerDetail, reason,
           payload: withQueuedCommentIdsInWakePayload({
             ...payload, issueId: savedIssueId, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot, executionWait: condition,
           }, [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot), wakeCommentId!])]),
-          status: "deferred_issue_execution",
           requestedByActorType: opts.requestedByActorType ?? null,
           requestedByActorId: opts.requestedByActorId ?? null,
           idempotencyKey: opts.idempotencyKey ?? null,

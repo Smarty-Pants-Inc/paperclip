@@ -849,6 +849,33 @@ const support = await getEmbeddedPostgresTestSupport();
     await expectNeverAnswered(f, commentId);
   }, 60_000);
 
+  for (const priorRunFirst of [false, true]) {
+    it(`a comment accepted just before the pause whose wake arrives after a cancel inside the paused tree is never saved or answered, even after Restore and Resume (${priorRunFirst ? "after an earlier run" : "task never ran"})`, async () => {
+      const f = await seedTask();
+      if (priorRunFirst) await priorRun(f);
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "user",
+        authorUserId: "alice", body: "Accepted just before the pause.", createdAt: new Date(Date.now() - 1_000) });
+      const holdId = await pause(f);
+      const cancelId = await cancel(f, f.taskId);
+      // The comment's wake reaches admission only now, after the cancel's sweep.
+      await wakeForComment(f, commentId, "alice");
+      const late = await carried(f.companyId, commentId);
+      expect(late.waiting, late.trace).toEqual([]);
+      expect(late.runs, late.trace).toEqual([]);
+      // Settled as the cancel's sweep settles a waiting message.
+      expect(await personWake(f, commentId)).toMatchObject({ status: "cancelled" });
+      await settle(f);
+      // Restore (the cancel is released), then Resume.
+      await release(f, cancelId, { rootId: f.taskId, wakeFailures: true });
+      await release(f, holdId, { wakeFailures: true });
+      await settle(f, 3);
+      await expectNeverAnswered(f, commentId);
+      const after = await carried(f.companyId, commentId);
+      expect(after.waiting, after.trace).toEqual([]);
+    }, 60_000);
+  }
+
   it("a malformed saved comment id never aborts a pause or a cancel", async () => {
     const f = await seedTask();
     await priorRun(f);
