@@ -108,7 +108,6 @@ import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report
 import { isPublishedGitHubReviewCompletionContinuation, readPublishedGitHubReviewCompletionContinuation, resolveExternalChatResponseWaitAuthorization } from "./chat-attachment-reuse.js";
 import {
   authorizeNativeChatReviewPresentation,
-  nativeChatReviewResponseText,
   hasMaterializedNativeReviewResponse,
   restoreNativeChatReviewPresentationInTransaction,
 } from "./native-chat-review-presentation.js";
@@ -139,7 +138,6 @@ import {
   nativeRunnerOwnershipNotHeldCondition,
 } from "./native-runner-ownership.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
-import { redactNativeResultText } from "../../redaction.js";
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -939,8 +937,7 @@ async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db
     }))
   )
     return null;
-  // The whole accepted summary, masked: the run's stored copy is bounded to the protocol limit.
-  const summary = await nativeChatReviewResponseText(dbOrTx, { companyId: run.companyId, runId, resultJson: run.resultJson });
+  const summary = record(run.resultJson.nativeResult).summary;
   if (
     typeof summary !== "string" ||
     !(await authorizeNativeChatReviewPresentation(dbOrTx, {
@@ -1255,7 +1252,6 @@ async function recoverCommittedNativeChatResponseInScope(
       // presentation contract, including selected attachments. Do not bypass it.
       if (record(decision.decisionJson).externalChatReviewPresentation)
         return false;
-      // The response is chosen from the accepted result as written; resolveHeartbeatRunResponse masks the text it posts.
       const monitorResult = { nativeResult: result, finalizationPhase: "committed", finalizationReasonCode: decision.reasonCode };
       if (!input.steeredRepliesOnly && readAcceptedTaskContinuationSummary(monitorResult) && run.status === "succeeded" &&
           terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" &&
@@ -1265,9 +1261,6 @@ async function recoverCommittedNativeChatResponseInScope(
         const resolved = resolveHeartbeatRunResponse({ resultJson: monitorResult });
         if (!resolved.text) return false;
         await notifyChatRunMilestones(tx, input);
-        // The masked response goes through addComment, which reuses a note of this run with the same text and queues
-        // its chat delivery. A note holding the summary as written with a secret is not reused: its text would be
-        // delivered unmasked, so the masked response is posted beside it.
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id }, { authorizationReason, completionReply: true }, tx);
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
@@ -1357,7 +1350,6 @@ async function recoverCommittedNativeChatResponseInScope(
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
         const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
         const responseInput = {
-          // Chosen from the accepted result as written; the resolver masks the text it posts.
           resultJson: { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
           nativeFinalAnswer: true,
@@ -1374,9 +1366,8 @@ async function recoverCommittedNativeChatResponseInScope(
         // path, over an earlier run comment such as a progress note. A saved
         // copy of the text that answer resolves to, including a deleted one, is
         // reused instead, so recovery never posts the same reply twice.
-        // Compared as written (sourceText): the text to post is masked, and two secrets mask alike.
         const preferredText = externalChatTaskReply || externalChatBlockedReply
-          ? resolveHeartbeatRunResponse({ ...responseInput, existingComment: null, preferFinalResponseOverExistingComment: true }).sourceText
+          ? resolveHeartbeatRunResponse({ ...responseInput, existingComment: null, preferFinalResponseOverExistingComment: true }).text
           : null;
         const resolved = resolveHeartbeatRunResponse({
           ...responseInput,
@@ -1500,7 +1491,6 @@ async function recoverCommittedNativeChatResponseInScope(
       )
         return false;
       const resolved = resolveHeartbeatRunResponse({
-        // Chosen from the accepted result as written; the resolver masks the text it posts.
         resultJson: {
           nativeResult: result,
           finalizationPhase: "committed",
@@ -2295,10 +2285,10 @@ export async function finalizeNativeRun(input: {
           : null,
         ...(record(committed.decision.decisionJson)
           .externalChatReviewPresentation
-          ? { nativeResult: redactNativeResultText(result) }
+          ? { nativeResult: result }
           : {}),
-        verificationCaveats: redactNativeResultText(assessment.verificationCaveats),
-        ignoredAttentionRequests: redactNativeResultText(assessment.ignoredAttentionRequests),
+        verificationCaveats: assessment.verificationCaveats,
+        ignoredAttentionRequests: assessment.ignoredAttentionRequests,
         issueStatusBefore: authoritativeIssue.status,
         issueStatusAfter: committed.issue.status,
         statusVersionBefore: Number(authoritativeIssue.statusVersion),

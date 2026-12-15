@@ -229,7 +229,6 @@ import {
 } from "./durable-chat-wakeup.js";
 import {
   authorizeNativeChatReviewPresentation,
-  nativeChatReviewResponseText,
   retryNativeChatReviewPresentation,
 } from "./native-runtime/native-chat-review-presentation.js";
 import {
@@ -14147,10 +14146,7 @@ export function issueService(db: Db) {
         if (
           presentationRun?.resultJson?.finalizationReasonCode ===
             "governed_response_waiting" &&
-          // The response is the whole accepted summary, masked; a response saved before that is the run's stored copy.
-          (![parseObject(presentationRun.resultJson.nativeResult).summary,
-            await nativeChatReviewResponseText(dbOrTx, { companyId: issue.companyId, runId: createdByRunId,
-              resultJson: presentationRun.resultJson })].includes(body) ||
+          (parseObject(presentationRun.resultJson.nativeResult).summary !== body ||
             !(await authorizeNativeChatReviewPresentation(
               dbOrTx,
               {

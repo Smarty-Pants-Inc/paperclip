@@ -385,7 +385,7 @@ import {
 } from "./status-arbiter.js";
 import { conflict, HttpError } from "../../errors.js";
 import { planReviewConfirmationInput } from "./native-plan-review-card.js";
-import { redactNativeResultText, redactSensitiveText } from "../../redaction.js";
+import { redactSensitiveText } from "../../redaction.js";
 import { classifyRemoteConnectionError } from "../remote-connection-failure.js";
 import { resolvePaperclipRunnerBinary, resolvePaperclipRunnerBinaryAsync, resolveRemotePaperclipRunnerBinary, verifiedBundledRemoteRunnerBinary } from "./native-codex-runner.js";
 import { resolveRemoteOpenCodeArtifacts } from "./remote-opencode-runtime.js";
@@ -16713,11 +16713,9 @@ async function executePaperclipNativeSessionAttempt(
           ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error
           ?? `Native session ${terminal.runTerminalState}`,
     ...(providerFailure ? { errorCode: providerFailure.errorCode } : {}),
-    // result_json and the run summary are read by people and models: their copy of the result is masked as the run's
-    // events are. The accepted result, events and checkpoint stay as received for their digests and replay.
     resultJson: {
-      nativeResult: redactNativeResultText(native.result) as unknown as Record<string, unknown>,
-      nativeTerminal: redactNativeResultText(terminal) as unknown as Record<string, unknown>,
+      nativeResult: native.result as unknown as Record<string, unknown>,
+      nativeTerminal: terminal as unknown as Record<string, unknown>,
       ...((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") ? { providerAccounting: { usage: null, cost: null, externallyBilled: true }, externalStopConfirmed: false } : {}),
       ...(input.execution.provider.kind === "cursor_cloud" ? { providerAccounting: { usage: null, cost: null, externallyBilled: true } } : {}),
       ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
@@ -16728,7 +16726,7 @@ async function executePaperclipNativeSessionAttempt(
       ...(native.goalRolloverRequired ? { goalRolloverRequired: true } : {}),
       planSynchronizations,
     },
-    summary: redactNativeResultText(native.result.summary),
+    summary: native.result.summary,
     sessionId: native.normalizedSessionId,
     sessionDisplayId: native.providerSessionId ?? native.normalizedSessionId,
     ...resolveNativeBilling(input.execution.provider, input.runnerEnvironment, input.billingIdentity),

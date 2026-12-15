@@ -1,4 +1,3 @@
-import { redactNativeReplyText } from "../../redaction.js";
 import type { ObsoletePolicyReviewScope } from "../obsolete-policy-review-notifications.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -66,11 +65,6 @@ function findObsoletePolicyReviews(db: Db, options: { runIds?: string[]; scope?:
       options.id ? eq(issueThreadInteractions.id, options.id) : undefined,
       options.after ? gt(issueThreadInteractions.id, options.after) : undefined,
     )).orderBy(asc(issueThreadInteractions.id)).limit(100);
-}
-
-function maskedUnblockDescriptor<T extends { action?: unknown } | null>(descriptor: T): T {
-  return descriptor && typeof descriptor.action === "string"
-    ? { ...descriptor, action: redactNativeReplyText(descriptor.action) } : descriptor;
 }
 
 export async function dismissObsoleteNativePolicyReviews(db: Db, runIds?: string[]) {
@@ -143,8 +137,7 @@ async function dismissCandidates(db: Db, candidates: Awaited<ReturnType<typeof f
             status: decision.fromStatus,
             // This is an administrative correction, not a replay of the old decision.
             lastStatusDecisionId: null,
-            // The task shows this to people: masked as the run's events are (the decision keeps it as assessed).
-            unblockDescriptor: maskedUnblockDescriptor(priorDecision?.decisionJson.unblockDescriptor as typeof issue.unblockDescriptor ?? null),
+            unblockDescriptor: priorDecision?.decisionJson.unblockDescriptor as typeof issue.unblockDescriptor ?? null,
           }, tx, publications);
         }
         const { publication } = await persistActivity(tx as unknown as Db, {

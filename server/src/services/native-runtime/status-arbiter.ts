@@ -1,4 +1,3 @@
-import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
@@ -10,24 +9,6 @@ import { planNotProducedDecision } from "./plan-mode-status.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS } from "./native-agent-blocker.js";
 
-/** A review request card's prompt limit (requestConfirmationPayloadSchema). */
-export const REVIEW_PROMPT_MAX_CHARS = 1_000;
-/** A review request card's details limit (requestConfirmationPayloadSchema.detailsMarkdown). */
-export const REVIEW_DETAILS_MAX_CHARS = 20_000;
-
-/**
- * The review card for one attention request, masked as the run's events are. The question is the prompt when it fits
- * the card's 1,000 characters once masked. Otherwise the prompt is a short instruction and the whole masked question
- * leads the details, ahead of the run's summary, as a renewed review places its questions (native-review-renewal.ts).
- */
-function attentionReviewCard(question: string, runSummary: string | null | undefined) {
-  const masked = redactNativeReplyText(question);
-  if (masked.length <= REVIEW_PROMPT_MAX_CHARS) return { prompt: masked, detailsMarkdown: runSummary ?? null };
-  return {
-    prompt: "Answer the question in the details, then review the latest submitted work on this task.",
-    detailsMarkdown: boundMaskedText([masked, ...(runSummary ? [runSummary] : [])].join("\n\n"), REVIEW_DETAILS_MAX_CHARS),
-  };
-}
 export const NATIVE_STATUS_ARBITER_POLICY_VERSION = "phase6-v14";
 
 /** The automatic continuation after a failed turn is used once per chain. */
@@ -680,7 +661,8 @@ export function arbitrateNativeStatus(input: {
       effects: input.assessment.attentionRequests.map((request, index) => ({
         kind: "bind_reviewer",
         requestKey: `attention-${index}`,
-        ...attentionReviewCard(request.summary, input.assessment.summary),
+        prompt: request.summary.slice(0, 1_000),
+        detailsMarkdown: input.assessment.summary,
         ownerUserId: request.ownerClass === "agent" ? null : (input.reviewOwnerUserId ?? null),
         ownerAgentId: request.ownerClass === "agent" ? request.targetAgentId : null,
       })),
