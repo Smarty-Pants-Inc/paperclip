@@ -5879,10 +5879,38 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
 
+            // A person's comment never joins a run that has not started while an earlier saved person's message on
+            // this task (a follower held behind a parked request, marked or not) is still owed to the agent: merged into
+            // that run it would be answered first. It is saved behind the earlier message, and the release takes them
+            // in order.
+            let waitsBehindEarlierInput = false;
+            if (activeExecutionRun.status !== "running" && opts.requestedByActorType === "user" && wakeCommentId) {
+              const incomingReceiptId = executionWaitRequestId ?? receiptRequest?.id;
+              const earlier = await tx.select().from(agentWakeupRequests).where(and(
+                eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
+                eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+                eq(agentWakeupRequests.requestedByActorType, "user"),
+                sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                incomingReceiptId
+                  ? wakeDispatchesBeforeIncomingReceipt({ id: incomingReceiptId, requestedAt: incomingRequestedAt }, issue.companyId)
+                  : wakeDispatchesBeforeNewReceipt(incomingRequestedAt),
+                sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+                incomingReceiptId ? ne(agentWakeupRequests.id, incomingReceiptId) : undefined,
+              )).orderBy(...wakeDispatchOrder);
+              for (const wake of earlier) {
+                if (!queuedCommentIdsFromWakePayload(wake.payload).length) continue;
+                if (!await savedPersonRequestOwed(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId,
+                  payload: wake.payload })) continue;
+                waitsBehindEarlierInput = true;
+                break;
+              }
+            }
+
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
               agentId,
+              ...(waitsBehindEarlierInput ? { waitsBehindEarlierInput } : {}),
               agentNameKey,
               issueExecutionAgentNameKey: activeExecutionAgentNameKey,
               activeExecutionRun: {

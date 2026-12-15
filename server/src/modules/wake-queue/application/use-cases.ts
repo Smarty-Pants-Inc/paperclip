@@ -916,6 +916,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   issueExecutionAgentNameKey: string | null;
   activeExecutionRun: WakeAdmissionActiveExecutionRun;
   allowRunCoalescing?: boolean;
+  /** An earlier saved person's message is still owed: the wake is saved behind it, never merged into the run. */
+  waitsBehindEarlierInput?: boolean;
   durableReceipt?: DurableWakeAdmissionReceipt;
   reason?: string | null;
   /** Tracks which runs are still live in this process, for the zombie-run filter. */
@@ -1015,7 +1017,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
 
     if (decision.kind === "proceed") return { kind: "proceed" };
 
-    if (decision.kind === "coalesce") {
+    if (decision.kind === "coalesce" && !input.waitsBehindEarlierInput) {
       const target = availableActiveExecutionRun!;
       const mergedContextSnapshot = deps.helpers.mergeCoalescedContextSnapshot(
         target.contextSnapshot,
