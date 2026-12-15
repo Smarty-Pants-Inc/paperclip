@@ -76,6 +76,26 @@ function readRecords(result: unknown, runId: string): Records {
 /** A handoff takes the task and source-run locks before asking. In the routed
  * path only a live owner can still settle a turn attempt. Once the source is
  * proven released, an orphaned attempt must not pin the handoff forever. */
+/** The person who stopped this run before its first provider turn: the user of its startup press. Null for a run
+ * any other press stopped (a turn, hold or finalization press), for a run with no Stop press (a pause or another
+ * cancellation), and for a press without a user. */
+export function startupPersonStopUserId(result: unknown, runId: string): string | null {
+  const { presses } = readRecords(result, runId);
+  const startup = presses.find(press => press.target === "startup");
+  if (!startup || presses.some(press => press.target !== "startup" && press.target !== "no_op")) return null;
+  return typeof startup.userId === "string" && startup.userId ? startup.userId : null;
+}
+
+/** The person whose Stop ended this run: the user of its startup press, else of the turn press that stopped it
+ * (or the Stop mark of an older record). Null when no person's press is recorded. */
+export function personStopUserId(result: unknown, runId: string): string | null {
+  const startup = startupPersonStopUserId(result, runId);
+  if (startup) return startup;
+  const { mark, presses } = readRecords(result, runId);
+  const turn = presses.find(press => press.target === "turn" && typeof press.userId === "string" && press.userId);
+  return turn?.userId ?? (typeof mark?.userId === "string" && mark.userId ? mark.userId : null);
+}
+
 export async function caseHandoffWaitsForPersonStop(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId" | "resultJson">) {
   const { mark, attempts } = readRecords(run.resultJson, run.id);
   if (Array.isArray(mark?.pending) && mark.pending.length) return true;

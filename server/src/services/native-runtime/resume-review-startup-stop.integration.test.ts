@@ -1,28 +1,34 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, completionContracts, createDb, heartbeatRuns, issueThreadInteractions, issues,
+import { agents, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueThreadInteractions, issues,
   nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
+import { errorHandler } from "../../middleware/index.js";
+import { issueRoutes } from "../../routes/issues.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { requestedRunCancellation } from "../run-cancellation.js";
-import { nativeReviewResumeOffer } from "./resume-native-review.js";
+import { nativeReviewResumeOffer, resumeNativeReview } from "./resume-native-review.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
 // A person presses Stop on an agent reviewer's run. A Stop during a turn settles the run as succeeded with its
 // personStop, and the card offers Resume review. A Stop before the reviewer's first turn cancels the run at
 // startup; the card offered no Resume review then, so the person could only continue the work or approve it.
-(support.supported ? describe : describe.skip)("Resume review after a person's Stop", () => {
+// This proof runs on real Postgres; it fails rather than skips where Postgres is unavailable.
+describe("Resume review after a person's Stop", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
 
   beforeAll(async () => {
+    if (!support.supported) throw new Error(`Embedded Postgres is required: ${support.reason ?? "unsupported"}`);
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-resume-review-stop-");
     db = createDb(temporary.connectionString, { maxConnections: 4 });
   }, 60_000);
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
   /** A task in review by an agent reviewer whose only run a stop ended in the given shape. */
-  async function reviewStopped(stop: "startup_person" | "startup_system" | "turn_person") {
+  async function reviewStopped(stop: "startup_person" | "startup_system" | "turn_person" | "pause" | "queued_message" | "after_dispatch") {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Resume review", issuePrefix: `R${companyId.slice(0, 6)}` });
     const [worker] = await db.insert(agents).values({ companyId, name: "Worker", role: "engineer", adapterType: "process",
@@ -60,14 +66,23 @@ const support = await getEmbeddedPostgresTestSupport();
     }).returning();
     const reviewContext = { issueId, nativeReviewInteractionId: card!.id, nativeReviewDecisionId: decisionId };
     const stopped = new Date(finishedAt.getTime() + 20_000);
+    const press = (target: string) => ({ pressId: randomUUID(), userId: "person-1", pressedAt: stopped.toISOString(),
+      requestId: null, target, attemptId: null });
+    const startupCancelled = { stopReason: "cancelled", startupCancellation: { errorCode: "cancelled", beforeNativeSelection: false } };
     const resultJson = stop === "turn_person"
-      ? { personStop: { state: "settled", target: "turn" } }
-      : {
-          stopReason: "cancelled",
-          startupCancellation: { errorCode: "cancelled", beforeNativeSelection: false },
-          cancellation: requestedRunCancellation(stop === "startup_person" ? { cancelledByUserId: "person-1" } : {},
-            stop === "startup_person" ? "Stopped by a person" : "Stopped by the control plane"),
-        };
+      // A Stop during a turn, as admitPersonStop records it: the mark and the person's turn press.
+      ? { personStop: { state: "settled", requestedAt: stopped.toISOString(), userId: "person-1" }, personStopPresses: [press("turn")] }
+      // The Stop path's own record of a press before the first turn (native-person-stop-delivery.ts settleStartupStop).
+      : stop === "startup_person" ? { ...startupCancelled, personStopPresses: [press("startup")],
+          cancellation: requestedRunCancellation({ cancelledByUserId: "person-1" }, "Stopped by a person") }
+      // A subtree pause cancels as the user who paused, with no Stop press.
+      : stop === "pause" ? { ...startupCancelled, cancellation: requestedRunCancellation({ cancelledByUserId: "person-1" }, "Paused") }
+      : stop === "queued_message" ? { ...startupCancelled,
+          cancellation: requestedRunCancellation({ cancelledByUserId: "person-1", queuedCommentInterruptQueueId: randomUUID() }, "Sent now") }
+      // A Stop pressed after dispatch, against a turn, that ended in a cancellation.
+      : stop === "after_dispatch" ? { stopReason: "cancelled", personStopPresses: [press("turn")],
+          cancellation: requestedRunCancellation({ cancelledByUserId: "person-1" }, "Stopped by a person") }
+      : { ...startupCancelled, cancellation: requestedRunCancellation({}, "Stopped by the control plane") };
     await db.insert(heartbeatRuns).values({ companyId, agentId: reviewer!.id, issueId, nativeIssueId: issueId, runtimeMode: "native",
       status: stop === "turn_person" ? "succeeded" : "cancelled", errorCode: stop === "turn_person" ? null : "cancelled",
       invocationSource: "automation", triggerDetail: "system", startedAt: new Date(stopped.getTime() - 9_000), finishedAt: stopped,
@@ -75,15 +90,71 @@ const support = await getEmbeddedPostgresTestSupport();
     return { companyId, issueId, interactionId: card!.id };
   }
 
+  /** The offer as the signed-in person `userId` sees it. */
+  async function offerFor(stop: Parameters<typeof reviewStopped>[0], userId: string | null) {
+    return nativeReviewResumeOffer(db, { ...(await reviewStopped(stop)), userId });
+  }
+
   it("offers Resume review after a person's Stop before the reviewer's first turn", async () => {
-    expect(await nativeReviewResumeOffer(db, await reviewStopped("startup_person"))).not.toBeNull();
+    expect(await offerFor("startup_person", "person-1")).not.toBeNull();
   }, 60_000);
 
   it("still offers Resume review after a person's Stop during a turn (control)", async () => {
-    expect(await nativeReviewResumeOffer(db, await reviewStopped("turn_person"))).not.toBeNull();
+    expect(await offerFor("turn_person", "person-1")).not.toBeNull();
   }, 60_000);
 
-  it("offers no Resume review for a cancellation the person did not make", async () => {
-    expect(await nativeReviewResumeOffer(db, await reviewStopped("startup_system"))).toBeNull();
+  // Only a recorded Stop press before the first turn counts; a cancellation with any other origin does not.
+  it.each(["startup_system", "pause", "queued_message", "after_dispatch"] as const)(
+    "offers no Resume review for a run that %s ended", async stop => {
+      expect(await offerFor(stop, "person-1")).toBeNull();
+    }, 60_000);
+
+  // On a shared card, only the person who stopped the review may resume it; a missing identity offers nobody.
+  it.each(["startup_person", "turn_person"] as const)("offers another resolver no Resume review after a %s Stop", async stop => {
+    expect(await offerFor(stop, "person-2")).toBeNull();
+    expect(await offerFor(stop, null)).toBeNull();
+  }, 60_000);
+
+  it("refuses another resolver's Resume review action", async () => {
+    const review = await reviewStopped("startup_person");
+    await expect(resumeNativeReview(db, { ...review, userId: "person-2" })).rejects.toThrow(/cannot be resumed/);
+    await expect(resumeNativeReview(db, { ...review, userId: "person-1" })).resolves.toMatchObject({ wakeId: expect.any(String) });
+  }, 60_000);
+
+  // The card as a signed-in board member sees it, and the Resume action, through the real issue routes.
+  it("shows and runs Resume review only for the person who stopped it, and not after their access is revoked", async () => {
+    const review = await reviewStopped("startup_person");
+    for (const userId of ["person-1", "person-2"]) await db.insert(companyMemberships).values({ companyId: review.companyId,
+      principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
+    const app = (userId: string, companyIds: string[]) => {
+      const server = express();
+      server.use(express.json());
+      server.use((req, _res, next) => {
+        req.actor = { type: "board", userId, companyIds, isInstanceAdmin: false, source: "session" };
+        next();
+      });
+      server.use("/api", issueRoutes(db, {} as any));
+      server.use(errorHandler);
+      return server;
+    };
+    const card = async (userId: string, companyIds = [review.companyId]) => {
+      const response = await request(app(userId, companyIds)).get(`/api/issues/${review.issueId}/interactions`);
+      return { status: response.status, card: Array.isArray(response.body)
+        ? response.body.find((row: { id: string }) => row.id === review.interactionId) : undefined };
+    };
+    const stopper = await card("person-1");
+    expect(stopper.status).toBe(200);
+    expect(stopper.card).toMatchObject({ canResumeReview: true });
+    expect((await card("person-2")).card).toMatchObject({ canResumeReview: false, resumeReviewOffer: null });
+    const other = await request(app("person-2", [review.companyId]))
+      .post(`/api/issues/${review.issueId}/interactions/${review.interactionId}/resume_review`).send({});
+    expect(other.status).toBeGreaterThanOrEqual(400);
+    // Access revoked: the stopper neither sees the offer nor can resume.
+    await db.delete(companyMemberships).where((await import("drizzle-orm")).eq(companyMemberships.principalId, "person-1"));
+    const revoked = await card("person-1", []);
+    expect(revoked.card?.canResumeReview ?? false).toBe(false);
+    const action = await request(app("person-1", []))
+      .post(`/api/issues/${review.issueId}/interactions/${review.interactionId}/resume_review`).send({});
+    expect(action.status).toBeGreaterThanOrEqual(400);
   }, 60_000);
 });
