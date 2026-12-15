@@ -1339,6 +1339,12 @@ export const addIssueCommentSchema = z.object({
    */
   nativeCommand: z.literal("swarm").optional(),
   chatDelivery: chatDeliveryChoiceSchema.optional(),
+  /**
+   * The body is exactly what the person entered in the board composer. The
+   * route stores it as sent, without the legacy recovery that turns a literal
+   * `\n` in a single-line body into a line break (`printf '%s\n' x`, `C:\new`).
+   */
+  literalBody: z.literal(true).optional(),
 });
 
 export type AddIssueComment = z.infer<typeof addIssueCommentSchema>;
