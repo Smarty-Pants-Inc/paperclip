@@ -243,18 +243,27 @@ export function agentFileStore(db: Db) {
       throw rollback;
     }).catch(error => { if (error !== rollback) throw error; });
   }
+  /** The read authorization of `locked`, without the row lock. It writes nothing. */
+  async function authorizeRead(companyId: string, agentId: string, actor: AuthorizationActor) {
+    const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    if (!agent) throw notFound("Agent not found");
+    await authorizeInstructionRead(db as unknown as Tx, actor, agent);
+  }
   /**
-   * The save of a run that changed no file. When the locked file-tree step
-   * would change nothing (see `agentFileProjectionCurrent`), only the
-   * read-only authorization runs, without the row lock. Otherwise the locked
-   * write runs as for any save, so it adopts, restores or heals the durable
-   * head exactly as before.
+   * The save of a run that changed no file. It asks only for the authority
+   * of the write it makes. When the locked file-tree step would change
+   * nothing (see `agentFileProjectionCurrent`), it writes nothing at all, so
+   * the run needs only read access to its agent files, checked without the
+   * row lock: a run that may read but not change them (a low-trust run)
+   * keeps an unchanged copy. Otherwise the locked write runs as for any save,
+   * so it adopts, restores or heals the durable head exactly as before, with
+   * commit authority.
    */
   async function saveUnchanged(companyId: string, agentId: string, actor: AuthorizationActor) {
     const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     if (agent && agentInstructionsBundleMode(agent) !== "external"
       && await agentFileProjectionCurrent(db, agent, resolveManagedInstructionsRoot(agent))) {
-      await authorizeSave(companyId, agentId, actor);
+      await authorizeRead(companyId, agentId, actor);
       return;
     }
     await locked(companyId, agentId, actor, true, async () => undefined);

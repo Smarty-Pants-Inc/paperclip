@@ -132,12 +132,18 @@ describe("owner-chat instruction authority", () => {
     await fs.writeFile(path.join(copy.localRoot, copy.entryFile), "Must not be saved");
     await db.update(agentWakeupRequests).set({ requestedByActorType: "agent", requestedByActorId: f.agentId }).where(eq(agentWakeupRequests.id, f.wake.id));
     if (warm) {
-      expect((await copies.checkpointWarm({ companyId: f.companyId, runId: f.run.id }))?.errorMessage)
-        .toContain("Self-edits require a direct message");
+      // A warm copy whose run lost chat authority is now a low-trust run: the refusal is final, the copy goes back to
+      // the saved files (the refused files are kept aside) and the refusal is recorded on the copy.
+      const refused = await copies.checkpointWarm({ companyId: f.companyId, runId: f.run.id });
+      expect(refused).toMatchObject({ state: "warm_saved", errorCode: null, receipt: { checkpointState: "refused",
+        refusal: expect.stringContaining("Self-edits require a direct message") } });
+      expect(await fs.readFile(path.join(copy.localRoot, copy.entryFile), "utf8")).toBe(initial);
+      expect(await copies.collectStopped({ companyId: f.companyId, runId: f.run.id })).toMatchObject({ state: "unchanged", errorCode: null });
+    } else {
+      expect(await copies.collectStopped({ companyId: f.companyId, runId: f.run.id })).toMatchObject({
+        state: "unavailable", errorMessage: expect.stringContaining("Self-edits require a direct message"),
+      });
     }
-    expect(await copies.collectStopped({ companyId: f.companyId, runId: f.run.id })).toMatchObject({
-      state: "unavailable", errorMessage: expect.stringContaining("Self-edits require a direct message"),
-    });
     expect(await fs.readFile(path.join(f.root, "AGENTS.md"), "utf8")).toBe(initial);
   });
 
@@ -280,7 +286,8 @@ describe("owner-chat instruction authority", () => {
       responsibleUserId: f.userId, parentRunId: f.run.id, cause: "continuation" });
     const refused = (await copies.prepare({ companyId: f.companyId, agentId: f.agentId, runId: lowTrust.id, cwd: home, warm: true }))!;
     await fs.writeFile(path.join(refused.localRoot, refused.entryFile), "Low-trust self-edit");
-    expect((await copies.checkpointWarm({ companyId: f.companyId, runId: lowTrust.id }))?.errorMessage)
+    const refusedSave = await copies.checkpointWarm({ companyId: f.companyId, runId: lowTrust.id });
+    expect(`${refusedSave?.errorMessage ?? ""} ${String(refusedSave?.receipt?.refusal ?? "")}`)
       .toContain("This low-trust run cannot change persistent agent instructions");
     expect(await fs.readFile(path.join(f.root, "AGENTS.md"), "utf8")).toBe(initial);
 
