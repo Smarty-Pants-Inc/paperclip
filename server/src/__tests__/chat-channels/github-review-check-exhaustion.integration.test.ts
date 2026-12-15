@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { beforeAll, expect, it } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 import { agentWakeupRequests, chatActions, chatEndpointLeases, chatGitHubReviews, chatMessageLinks, heartbeatRuns,
   issueComments } from "@paperclipai/db";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { registerGitHubReviewProjectionWork, repairSupersededGitHubReviews } from "../../services/chat-channels/github/review-projection-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { notifyChatRunMilestones } from "../../services/chat-run-milestone-notifications.js";
+import { idleWorkSnapshot } from "../../services/task-admission.js";
+import { GITHUB_REVIEW_SETTLEMENT_SWEEP_MS } from "../../services/chat-channels/github/review-projection-work.js";
 import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -100,6 +102,11 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     return { ...f, worker, calls, admit, setOutage: (status: number | null) => { outage = status; } };
   }
 
+  // The projection work has nothing running and nothing scheduled: every wake sent so far has been handled.
+  const settledWork = (coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) =>
+    expect.poll(() => ({ active: idleWorkSnapshot().active, next: coordinator.nextWakeAt() }), { timeout: 10_000 })
+      .toEqual({ active: 0, next: null });
+
   async function exhaust(f: Awaited<ReturnType<typeof admittedReview>>, d: Awaited<ReturnType<typeof f.admit>>) {
     f.setOutage(401);
     for (let attempt = 1; attempt <= 7; attempt++) {
@@ -165,7 +172,7 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     try {
       await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
       await exhaust(f, d);
-      await new Promise(resolve => setTimeout(resolve, 1_000));
+      await settledWork(coordinator);
       expect((await d.read()).state).toBe("queued");
       await end("succeeded");
       await expect.poll(async () => (await d.read()).state, { timeout: 10_000 }).toBe("incomplete");
@@ -173,23 +180,47 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     } finally { await coordinator.stop(); }
   });
 
-  it("a milestone that arrives before the run's wake settles is followed by a bounded re-check that settles it", async () => {
+  it("the periodic sweep settles a review whose task still showed live work when its milestone arrived", async () => {
     const f = await admittedReview();
     const d = await f.admit();
     const { end, settleWake } = await d.startRun();
     const errors: unknown[] = [];
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"], shouldAdvanceTime: true });
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
     try {
       await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
       await exhaust(f, d);
+      // The run ends and its milestone arrives while its wake is still claimed (a separate later commit).
       await end("succeeded", null, { settleWake: false });
-      await new Promise(resolve => setTimeout(resolve, 2_000));
+      await settledWork(coordinator);
       expect((await d.read()).state).toBe("queued");
       await settleWake();
-      await expect.poll(async () => (await d.read()).state, { timeout: 90_000, interval: 1_000 }).toBe("incomplete");
+      await vi.advanceTimersByTimeAsync(GITHUB_REVIEW_SETTLEMENT_SWEEP_MS);
+      await expect.poll(async () => (await d.read()).state, { timeout: 10_000 }).toBe("incomplete");
       expect(errors).toEqual([]);
-    } finally { await coordinator.stop(); }
-  }, 120_000);
+    } finally { await coordinator.stop(); vi.useRealTimers(); }
+  });
+
+  it("the periodic sweep settles a review whose check was cancelled after its run ended", async () => {
+    const f = await admittedReview();
+    const d = await f.admit();
+    const { end } = await d.startRun();
+    const errors: unknown[] = [];
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"], shouldAdvanceTime: true });
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    try {
+      await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
+      await end("failed", "adapter_failed");
+      await settledWork(coordinator);
+      expect((await d.read()).state).toBe("queued");
+      // A reconnect cancels the check (connection_changed) without any wake of the projection.
+      await db.update(chatActions).set({ status: "cancelled", result: { code: "connection_changed" } })
+        .where(eq(chatActions.id, (await d.action()).id));
+      await vi.advanceTimersByTimeAsync(GITHUB_REVIEW_SETTLEMENT_SWEEP_MS);
+      await expect.poll(async () => (await d.read()).state, { timeout: 10_000 }).toBe("error");
+      expect(errors).toEqual([]);
+    } finally { await coordinator.stop(); vi.useRealTimers(); }
+  });
 
   it("never supersedes an older delivery's live unclaimed review when its check is exhausted beside a newer one", async () => {
     const f = await admittedReview();
@@ -199,12 +230,13 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     const errors: unknown[] = [];
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
     try {
+      // The first '*' pass after start runs the supersede repair: it must not supersede A under its live run.
       await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
-      await expect.poll(async () => (await a.read()).state, { timeout: 5_000 }).toBeTypeOf("string");
-      const before = (await a.read()).state;
+      await settledWork(coordinator);
+      expect((await a.read()).state).toBe("queued");
       await exhaust(f, a);
-      await new Promise(resolve => setTimeout(resolve, 1_500));
-      expect((await a.read()).state).toBe(before);
+      await settledWork(coordinator);
+      expect((await a.read()).state).toBe("queued");
       expect(await a.notices()).toHaveLength(0);
       expect((await b.read()).assessment).toBeNull();
     } finally { await coordinator.stop(); }

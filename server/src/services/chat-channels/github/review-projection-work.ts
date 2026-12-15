@@ -3,16 +3,17 @@ import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns, type Db 
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
-import { endedGitHubReviewAwaitingTask, endedGitHubReviewCondition, settleEndedGitHubReviews } from "./review-run-settlement.js";
+import { logger } from "../../../middleware/logger.js";
+import { endedGitHubReviewAwaitingTask, endedGitHubReviewCondition, ownRunId, settleEndedGitHubReviews } from "./review-run-settlement.js";
 
-/** How long, and how often, a settleable row held only by live work on its task is re-checked. */
-const SETTLE_RECHECK_MS = 60_000;
-const SETTLE_RECHECK_FOR_MS = 30 * 60_000;
+/** The bounded sweep that settles review rows nothing will write again, whatever ended their check (exhaustion, a
+ * cancelled check, a run that ended before or after it) and across restarts. Wakes stay the fast path. */
+export const GITHUB_REVIEW_SETTLEMENT_SWEEP_MS = 120_000;
 
 /** `settle` scopes only settle rows that nothing will write again (review-run-settlement.ts), for one endpoint, one
  * task or one run's task; they never run the supersede repair. */
 type Scope = { companyId: string; endpointId?: string; issueId?: string; runId?: string; settle?: true };
-type Entry = { companyId: string; endpointId: string; issueId: string; id: string; dueAt: number; settleOnly: boolean; firstSeenAt: number };
+type Entry = { companyId: string; endpointId: string; issueId: string; id: string; dueAt: number; settleOnly: boolean };
 
 export async function notifyGitHubReviewProjection(tx: object, scope: { companyId: string; endpointId: string }) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubReviewProjection, JSON.stringify(scope));
@@ -51,6 +52,12 @@ function supersededByNewerReview() {
       select 1 from ${heartbeatRuns} own_run
       where own_run.id = ${chatGitHubReviews.runId}
         and own_run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
+    )
+    -- An unclaimed row's own run (woken by its delivery) may be live too: never supersede it under that run.
+    and not exists (
+      select 1 from ${heartbeatRuns} own_woken_run
+      where ${chatGitHubReviews.runId} is null and own_woken_run.id = ${ownRunId()}
+        and own_woken_run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
     )
   )`;
 }
@@ -96,7 +103,14 @@ export function registerGitHubReviewProjectionWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   canRun: () => boolean,
 ) {
-  return registerScopedDeadlineWork(coordinator, {
+  let sweeping = false;
+  const sweep = setInterval(() => {
+    if (sweeping || !canRun()) return;
+    sweeping = true;
+    void settleEndedGitHubReviewSweep(db).catch(() => undefined).finally(() => { sweeping = false; });
+  }, GITHUB_REVIEW_SETTLEMENT_SWEEP_MS);
+  sweep.unref?.();
+  const worker = registerScopedDeadlineWork(coordinator, {
     queue: DELIVERY_QUEUES.chatGitHubReviewProjection,
     decodeScope: (hint: string): Scope | undefined => hint === "*" ? undefined : JSON.parse(hint),
     matches: (entry: Entry, scope?: Scope) => !scope ||
@@ -108,14 +122,14 @@ export function registerGitHubReviewProjectionWork(
       while (canRun() && !signal?.aborted) {
         const rows = await db.select({ id: chatGitHubReviews.id, companyId: chatGitHubReviews.companyId,
           endpointId: chatGitHubReviews.endpointId, issueId: chatGitHubReviews.issueId }).from(chatGitHubReviews).where(and(
-          scope?.settle ? endedGitHubReviewAwaitingTask() : pendingProjection(),
+          scope?.settle ? endedGitHubReviewCondition() : pendingProjection(),
           scope ? eq(chatGitHubReviews.companyId, scope.companyId) : undefined,
           scope?.endpointId ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
           scope?.issueId ? eq(chatGitHubReviews.issueId, scope.issueId) : undefined,
           scope?.runId ? runTask(scope.runId) : undefined,
           cursor ? gt(chatGitHubReviews.id, cursor) : undefined,
         )).orderBy(asc(chatGitHubReviews.id)).limit(100);
-        entries.push(...rows.map(row => ({ ...row, dueAt: 0, settleOnly: scope?.settle === true, firstSeenAt: Date.now() })));
+        entries.push(...rows.map(row => ({ ...row, dueAt: 0, settleOnly: scope?.settle === true })));
         if (rows.length < 100) return entries;
         cursor = rows[rows.length - 1].id;
       }
@@ -123,14 +137,28 @@ export function registerGitHubReviewProjectionWork(
     },
     check: async (entry: Entry, signal?: AbortSignal) => {
       if (!canRun() || signal?.aborted) return entry;
-      if (!entry.settleOnly) { await repairSupersededGitHubReviews(db, entry.id); return null; }
-      if (await settleEndedGitHubReviews(db, { id: entry.id })) return null;
-      // Held only by live work on its task (a run's end and its wake's settlement are separate commits): look again
-      // shortly, for a bounded time; a later run or wake milestone of the task wakes it as well.
-      const [waiting] = await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews)
-        .where(and(eq(chatGitHubReviews.id, entry.id), endedGitHubReviewAwaitingTask()));
-      if (!waiting || Date.now() - entry.firstSeenAt > SETTLE_RECHECK_FOR_MS) return null;
-      return { ...entry, dueAt: Date.now() + SETTLE_RECHECK_MS };
+      if (entry.settleOnly) await settleEndedGitHubReviews(db, { id: entry.id });
+      else await repairSupersededGitHubReviews(db, entry.id);
+      return null;
     },
+    onStop: () => clearInterval(sweep),
   }, canRun);
+  return worker;
+}
+
+const SWEEP_MAX_ROWS = 200;
+const SWEEP_MAX_ROWS_PER_COMPANY = 25;
+
+/** One sweep pass: only rows whose check and own run have ended are read (oldest first, at most 25 per company and
+ * 200 in all), each settled under its own guard. A pass that settles anything logs its count. */
+export async function settleEndedGitHubReviewSweep(db: Db) {
+  const rows = await db.execute<{ id: string }>(sql`select ranked.id::text as id from (
+      select ${chatGitHubReviews.id} as id, ${chatGitHubReviews.updatedAt} as updated_at,
+        row_number() over (partition by ${chatGitHubReviews.companyId} order by ${chatGitHubReviews.updatedAt}) as company_rank
+      from ${chatGitHubReviews} where ${endedGitHubReviewAwaitingTask()}) ranked
+    where ranked.company_rank <= ${SWEEP_MAX_ROWS_PER_COMPANY} order by ranked.updated_at limit ${SWEEP_MAX_ROWS}`);
+  let settled = 0;
+  for (const row of rows) settled += await settleEndedGitHubReviews(db, { id: row.id });
+  if (settled > 0) logger.info({ settled, candidates: rows.length }, "settled GitHub reviews that nothing would write again");
+  return settled;
 }

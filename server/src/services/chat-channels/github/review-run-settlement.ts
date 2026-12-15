@@ -7,7 +7,7 @@ const TERMINAL_RUN = sql.raw(`('succeeded', 'failed', 'cancelled', 'timed_out', 
 
 /** The review's own run: the run that claimed the row, else the run woken by the row's own delivery (the same
  * lookup the check uses for an unclaimed review, review-check-state.ts). */
-function ownRunId(): SQL {
+export function ownRunId(): SQL {
   return sql`coalesce(${chatGitHubReviews.runId}, (
     select own_run.id from heartbeat_runs own_run
     join chat_endpoints own_endpoint on own_endpoint.id = ${chatGitHubReviews.endpointId}
@@ -42,9 +42,8 @@ export function endedGitHubReviewCondition(): SQL {
   return sql`(${endedGitHubReviewAwaitingTask()} and ${quietTask()})`;
 }
 
-/** The same row while live work on its task may still hold it: its check and own run have ended. The projection
- * re-checks such a row every minute for a bounded time, since a run's end and its wake's settlement are separate
- * commits. */
+/** The same row while live work on its task may still hold it: its check and own run have ended. The projection's
+ * periodic sweep looks at such rows again, since a run's end and its wake's settlement are separate commits. */
 export function endedGitHubReviewAwaitingTask(): SQL {
   // Only a webhook row (its chat delivery's UUID): a retry row (run:<run>:<head>) copies the event, GitHub delivery id
   // included, but is another row with its own run.
@@ -71,7 +70,8 @@ function quietTask(): SQL {
     and not exists (select 1 from agent_wakeup_requests pending_wake
       where pending_wake.company_id = ${chatGitHubReviews.companyId}
         and pending_wake.status in ('queued', 'claimed', 'deferred_issue_execution')
-        and pending_wake.payload->>'issueId' = ${chatGitHubReviews.issueId}::text))`;
+        and ${chatGitHubReviews.issueId}::text in (pending_wake.payload->>'issueId', pending_wake.payload->>'taskId',
+          pending_wake.payload->'_paperclipWakeContext'->>'issueId', pending_wake.payload->'_paperclipWakeContext'->>'taskId')))`;
 }
 
 type Settled = { id: string; companyId: string; issueId: string; state: string; runStatus: string; exhausted: boolean };
