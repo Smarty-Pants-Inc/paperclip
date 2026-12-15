@@ -1648,16 +1648,28 @@ export function inspectRetainedRunInstructions(state: unknown, expected: {
     const template = staged && matches(staged.targetIdentity)
       ? stagedAttachmentTemplate(state)
       : matches(state.identity) ? state.runAttachTemplate : null;
-    if (!isRecord(template) || !isRecord(template.provider)) return null;
-    const { instructions, runtimeContext } = template.provider;
-    if (typeof instructions !== "string" || instructions.trim().length === 0 || !isRecord(runtimeContext)) return null;
-    const matchesDigest = runtimeContext.aggregateDigest === expected.runtimeContextDigest
-      || (expected.runtimeContextMcp !== undefined
-        && canonicalNativeRuntimeContextDigest({
-          ...parseNativeRuntimeContext(runtimeContext),
-          mcp: expected.runtimeContextMcp,
-        }) === expected.runtimeContextDigest);
-    return matchesDigest ? instructions : null;
+    // The session's retained template is the one its first run attached with. A later run of the same session attaches
+    // with its own template (the newest run.attach in the journal, tagged with the run it targets), so a run whose
+    // admitted context drifted from the session's first one must be matched against its own attach, not the first.
+    const attachment = state.commands.findLast(command => command.type === "run.attach");
+    const attachTarget = attachment && isRecord(attachment.payload.paperclipNextAuthority)
+      && isRecord(attachment.payload.paperclipNextAuthority.identity)
+      ? attachment.payload.paperclipNextAuthority.identity : undefined;
+    const ownAttachment = attachment && (attachTarget ? attachTarget.runId === expected.runId : matches(state.identity))
+      ? (({ paperclipNextAuthority: _next, ...own }) => own)(attachment.payload) : null;
+    for (const candidate of [template, ownAttachment]) {
+      if (!isRecord(candidate) || !isRecord(candidate.provider)) continue;
+      const { instructions, runtimeContext } = candidate.provider;
+      if (typeof instructions !== "string" || instructions.trim().length === 0 || !isRecord(runtimeContext)) continue;
+      const matchesDigest = runtimeContext.aggregateDigest === expected.runtimeContextDigest
+        || (expected.runtimeContextMcp !== undefined
+          && canonicalNativeRuntimeContextDigest({
+            ...parseNativeRuntimeContext(runtimeContext),
+            mcp: expected.runtimeContextMcp,
+          }) === expected.runtimeContextDigest);
+      if (matchesDigest) return instructions;
+    }
+    return null;
   } catch { return null; }
 }
 
