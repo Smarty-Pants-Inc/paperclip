@@ -2993,8 +2993,9 @@ export async function commitNativeStatusDecision(input: {
     throw error;
   });
 
-  for (const publication of publications) publishActivity(publication);
+  // Wake first: the wake never throws, so a publication failure cannot skip it.
   for (const runId of endedRunningRunIds) await wakeWorkspaceWaitersAfterRunEnded(input.db, runId);
+  for (const publication of publications) publishActivity(publication);
   for (const terminalRun of terminalRunsToEmit)
     await emitAgentTaskRun(input.db, terminalRun);
   if (completedTask && !committed.replayed)

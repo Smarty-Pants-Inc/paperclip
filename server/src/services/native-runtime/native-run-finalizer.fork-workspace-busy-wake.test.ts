@@ -3,7 +3,7 @@
 // the holder ends, not when its fallback re-check comes due.
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, completionContracts, createDb, heartbeatRuns, issues, nativeRunFinalizations,
   nativeRunResults, projectWorkspaces, projects, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -14,18 +14,35 @@ import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { reconcileAbandonedExecutionControl } from "../execution-control-reconciliation.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "../execution-control-deadline.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../heartbeat/run-lifecycle.js";
+import { projectCommittedRun } from "./native-run-projection.js";
+import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
 
-const support = await getEmbeddedPostgresTestSupport();
+// Deferred-work promotion runs as usual unless a test makes it fail: then a
+// held wake is reported under the run lock and its promotion after commit throws.
+const promotion = vi.hoisted(() => ({ fail: false }));
+vi.mock("../work-intent-outbox.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../work-intent-outbox.js")>();
+  return {
+    ...actual,
+    promoteDeferredWorkIntents: (...args: Parameters<typeof actual.promoteDeferredWorkIntents>) =>
+      promotion.fail ? Promise.resolve(true) : actual.promoteDeferredWorkIntents(...args),
+    promoteDeferredWorkIntentsAfterCommit: (...args: Parameters<typeof actual.promoteDeferredWorkIntentsAfterCommit>) =>
+      promotion.fail ? Promise.reject(new Error("deferred promotion failed")) : actual.promoteDeferredWorkIntentsAfterCommit(...args),
+  };
+});
+
+// A private cluster: test 3 gives its own connections a slow deadlock_timeout.
+const support = await getEmbeddedPostgresTestSupport({ localOnly: true });
 describe.skipIf(!support.supported)("a native holder of a shared project workspace ends", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   beforeAll(async () => {
-    temporary = await startEmbeddedPostgresTestDatabase("native-workspace-busy-wake-");
+    temporary = await startEmbeddedPostgresTestDatabase("native-workspace-busy-wake-", { localOnly: true });
     db = createDb(temporary.connectionString);
   }, 60_000);
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
-  async function fixture(options: { finalization?: boolean } = {}) {
+  async function fixture(options: { finalization?: boolean; phase?: "observed" | "committed" } = {}) {
     const companyId = randomUUID(), holderAgentId = randomUUID(), waiterAgentId = randomUUID();
     const projectId = randomUUID(), projectWorkspaceId = randomUUID();
     const holderIssueId = randomUUID(), waiterIssueId = randomUUID(), holderRunId = randomUUID(), waiterRunId = randomUUID();
@@ -65,7 +82,7 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
       completionContractId: contractId, serverFingerprint: randomUUID(), canonicalSha256: randomUUID(),
       schemaStatus: "accepted", resultJson: result });
     if (options.finalization !== false)
-      await db.insert(nativeRunFinalizations).values({ companyId, issueId: holderIssueId, runId: holderRunId, phase: "observed", resultId });
+      await db.insert(nativeRunFinalizations).values({ companyId, issueId: holderIssueId, runId: holderRunId, phase: options.phase ?? "observed", resultId });
 
     // The waiter: a workspace-busy retry behind the holder whose retry time has come.
     await db.insert(heartbeatRuns).values({ id: waiterRunId, companyId, agentId: waiterAgentId, status: "scheduled_retry",
@@ -75,7 +92,7 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
 
     const readRun = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
     const park = async () => db.transaction(async tx => parkWorkspaceBusyRetryInTx(tx as unknown as Db, await readRun(waiterRunId), new Date()));
-    return { holderRunId, waiterRunId, readRun, park };
+    return { holderRunId, holderIssueId, resultId, waiterRunId, readRun, park };
   }
 
   it("makes the parked waiter due when the native finalizer ends the holder", async () => {
@@ -125,17 +142,23 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
     // A deadlock would be detected after deadlock_timeout and the victim's
     // transaction retried, which hides it. Make detection slower than this
     // test's patience, so a lock cycle shows as writers that never finish.
-    await db.execute(sql`alter system set deadlock_timeout = '20s'`);
-    await db.execute(sql`select pg_reload_conf()`);
+    // Only this test's own connections get the setting (a startup parameter
+    // of its private cluster's superuser); the server configuration is unchanged.
+    const url = new URL(temporary.connectionString);
+    url.searchParams.set("deadlock_timeout", "20s");
+    const raceDb = createDb(url.toString());
+    let releaseGate: () => void = () => {};
+    let gate: Promise<void> | undefined;
     try {
+      const [setting] = await raceDb.execute(sql`show deadlock_timeout`) as unknown as Array<{ deadlock_timeout: string }>;
+      expect(setting!.deadlock_timeout).toBe("20s");
       // The generic terminal write (writeRunStatus) locks the waiters and then
       // the holder. Hold the waiter row so both writers queue on it, the generic
       // writer first, then release it and let them run.
-      let releaseGate!: () => void;
       const gateOpen = new Promise<void>((resolve) => { releaseGate = resolve; });
       let gateHeld!: () => void;
       const gateLocked = new Promise<void>((resolve) => { gateHeld = resolve; });
-      const gate = db.transaction(async (tx) => {
+      gate = raceDb.transaction(async (tx) => {
         await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.waiterRunId)).for("update");
         gateHeld();
         await gateOpen;
@@ -151,12 +174,12 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
         }
       };
 
-      const generic = createHeartbeatLifecycle(db, { emitTerminalAgentTaskRun: () => {} } as unknown as HeartbeatLifecycleDependencies)
+      const generic = createHeartbeatLifecycle(raceDb, { emitTerminalAgentTaskRun: () => {} } as unknown as HeartbeatLifecycleDependencies)
         .setRunStatus(f.holderRunId, "cancelled", { finishedAt: new Date(), errorCode: "test_generic_cancel", error: "Generic end" });
       const genericSettled = generic.then(() => "ok", (error: unknown) => error);
       await waitUntil(async () => await lockWaiters() >= 1);
       let nativeDone = false;
-      const native = finalizeNativeRun({ db, runId: f.holderRunId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+      const native = finalizeNativeRun({ db: raceDb, runId: f.holderRunId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
       const nativeSettled = native.then(() => "ok", (error: unknown) => error).finally(() => { nativeDone = true; });
       // The native writer now queues on the waiter row too (or, if it never
       // wakes waiters, has already finished).
@@ -176,8 +199,59 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
       expect(woken.status).toBe("scheduled_retry");
       expect(woken.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
     } finally {
-      await db.execute(sql`alter system reset deadlock_timeout`);
-      await db.execute(sql`select pg_reload_conf()`);
+      // Released here too, so a polling timeout cannot leave the row held.
+      releaseGate();
+      await gate?.catch(() => {});
+      await raceDb.$client.end();
     }
+  }, 60_000);
+
+  it("still wakes the waiter when the deferred-work promotion after a projection fails", async () => {
+    // A committed native result whose run still reads running: the projection
+    // repair (projectCommittedRun) ends it, then promotes held deferred work.
+    const f = await fixture({ phase: "committed" });
+    expect(await f.park()).toBe(true);
+    promotion.fail = true;
+    try {
+      await expect(projectCommittedRun({ db, run: await f.readRun(f.holderRunId),
+        coordinator: { resultId: f.resultId, issueId: f.holderIssueId } })).rejects.toThrow("deferred promotion failed");
+    } finally {
+      promotion.fail = false;
+    }
+    const holder = await f.readRun(f.holderRunId);
+    expect(holder.status).toBe("succeeded");
+
+    // The end committed and the promotion failed; the waiter is still due now.
+    const woken = await f.readRun(f.waiterRunId);
+    expect(woken.status).toBe("scheduled_retry");
+    expect(woken.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(await f.park()).toBe(false);
+  }, 60_000);
+
+  it("wakes after the outermost commit of a savepoint end, and not after a rollback", async () => {
+    const f = await fixture();
+    expect(await f.park()).toBe(true);
+    const parkedAt = (await f.readRun(f.waiterRunId)).scheduledRetryAt!.getTime();
+    // The holder ends in a savepoint that is released, then the outer
+    // transaction scheduling the wake runs it only after the outermost commit.
+    const endInSavepoint = (rollBack: boolean) => db.transaction(async (outer) => {
+      await outer.transaction(async (savepoint) => {
+        await savepoint.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+          .where(eq(heartbeatRuns.id, f.holderRunId));
+        wakeWorkspaceWaitersAfterCommit(db, f.holderRunId);
+      });
+      if (rollBack) throw new Error("rolled back");
+    });
+
+    await expect(endInSavepoint(true)).rejects.toThrow("rolled back");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect((await f.readRun(f.holderRunId)).status).toBe("running");
+    expect((await f.readRun(f.waiterRunId)).scheduledRetryAt!.getTime()).toBe(parkedAt);
+
+    await endInSavepoint(false);
+    expect((await f.readRun(f.holderRunId)).status).toBe("cancelled");
+    await vi.waitFor(async () => {
+      expect((await f.readRun(f.waiterRunId)).scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    }, { timeout: 5_000, interval: 50 });
   }, 60_000);
 });

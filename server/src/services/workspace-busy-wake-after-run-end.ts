@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterTransactionCommit, heartbeatRuns, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/adapters/workspace-busy-wait.js";
@@ -19,11 +19,17 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/run-terminal-status
  * logged, not thrown, because the run's end has already committed. If the
  * wake is lost (an error, or the process stops before it runs), each waiter's
  * own bounded re-check still applies, as it did before.
+ *
+ * Its lock and statement waits are bounded, because callers await it before
+ * their own cleanup. A waiter row held elsewhere ends the wake with a logged
+ * error instead of holding that cleanup up; the re-check then applies.
  */
 export async function wakeWorkspaceWaitersAfterRunEnded(db: Db, runId: string): Promise<number> {
   try {
     return await db.transaction(async (transaction) => {
       const tx = transaction as unknown as Db;
+      await tx.execute(sql`set local lock_timeout = '2s'`);
+      await tx.execute(sql`set local statement_timeout = '5s'`);
       const [run] = await tx
         .select({
           companyId: heartbeatRuns.companyId,
