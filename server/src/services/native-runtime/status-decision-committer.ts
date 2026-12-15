@@ -1,4 +1,5 @@
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
+import { readNativeDependencyResolvedWait, type NativeDependencyResolvedWait } from "./native-dependency-resolved-wait.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
@@ -66,6 +67,7 @@ import {
   type NativeGovernanceGate,
   type NativeStatusDecision,
   type NativeStatusEffect,
+  NATIVE_DEPENDENCY_RESOLVED_IN_TURN_CODE,
 } from "./status-arbiter.js";
 import { nativeSha256 } from "./canonical.js";
 import { getNativeReviewAssignment, type NativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -1824,6 +1826,7 @@ export async function commitNativeStatusDecision(input: {
   requirePreservedMonitorWait?: NativePreservedMonitorWait;
   requireSupersededMonitorWait?: NativeSupersededMonitorWait;
   requireNoPendingChildCompletion?: NativeChildCompletionRecipient;
+  requireDependencyResolvedWait?: NativeDependencyResolvedWait;
   requireReassessmentSource?: {
     phase: string; resultId: string; assessmentId: string; decisionId: string | null; agentId: string;
     retiredAutomaticReview: { contractId: string; governanceGate: NativeGovernanceGate | null; hasUnresolvedIssueBlockers: boolean } | null;
@@ -2125,6 +2128,26 @@ export async function commitNativeStatusDecision(input: {
           issue.executionRunId === input.runId || issue.checkoutRunId === input.runId ||
           input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
           input.decision.effects.length !== 0) throw new NativeStatusRaceError();
+    }
+    if (reasonCode === NATIVE_DEPENDENCY_RESOLVED_IN_TURN_CODE) {
+      // Re-prove the stale wait under the issue lock: the same report, every edge still resolved with one finished
+      // after it, and the same pending continuation the decision was built on (one wake, or one new continuation).
+      const expected = input.requireDependencyResolvedWait;
+      let actual: NativeDependencyResolvedWait | null = null;
+      try {
+        actual = expected ? await readNativeDependencyResolvedWait(tx as unknown as Db, {
+          companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: expected.agentId, lockSources: true,
+        }) : null;
+      } catch (error) {
+        if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
+        throw error;
+      }
+      const effects = input.decision.effects.map(effect => effect.kind);
+      if (!expected || !actual || actual.reportedAt !== expected.reportedAt ||
+          actual.pendingContinuation !== expected.pendingContinuation || input.decision.toStatus !== "in_progress" ||
+          effects.join(",") !== (expected.pendingContinuation ? "release_checkout" : "release_checkout,enqueue_continuation")) {
+        throw new NativeStatusRaceError();
+      }
     }
     if (reasonCode === "monitor_wait_authority_lost" && issue.executionRunId !== input.runId &&
         issue.checkoutRunId !== input.runId && await readNativeMonitorDelivery(tx as unknown as Db, input)) {

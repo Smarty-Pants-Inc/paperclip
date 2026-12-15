@@ -1,4 +1,5 @@
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
+import { readNativeDependencyResolvedWait } from "./native-dependency-resolved-wait.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
@@ -84,6 +85,7 @@ import {
   supersedeStaleOwnerCompletion,
   type NativeAuthoritativeIssueStatus,
   gateDoneOnConfiguredReview,
+  NATIVE_DEPENDENCY_RESOLVED_IN_TURN_CODE,
 } from "./status-arbiter.js";
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import {
@@ -1920,6 +1922,11 @@ export async function finalizeNativeRun(input: {
         : Promise.resolve(null),
     ]);
     const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
+    const dependencyResolvedWait = assessment.reportedDisposition === "blocked" && assessment.blocker?.scope === "current_track" &&
+      assessment.blocker.ownerKind === "agent" && !reviewContext
+      ? await readNativeDependencyResolvedWait(input.db, {
+        companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
+      }) : null;
     const nativeReview = reviewContext ? await getNativeReviewAssignment(input.db, {
       companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId,
       contextSnapshot: reviewContext, allowResolvedByRunId: run.id,
@@ -2011,6 +2018,7 @@ export async function finalizeNativeRun(input: {
         contractRow.completionAuthority === "agent_claim_policy",
       hasUnresolvedIssueBlockers:
         dependencyReadiness.unresolvedBlockerCount > 0,
+      dependencyResolvedInTurn: dependencyResolvedWait ? { pendingContinuation: dependencyResolvedWait.pendingContinuation } : null,
       governanceResolvedForRun: resolvedInteraction !== null,
       externalChatResponseWaitAuthorization,
       hasUnprovenPreservedResultStatus: preservedResultFinalization?.statusRestoration === "unproven",
@@ -2189,6 +2197,8 @@ export async function finalizeNativeRun(input: {
         supersededExternalReviewRequests: supersededReviews.length && !governanceGate &&
           ["completion_claim_policy_accepted", "completion_contract_satisfied", "external_chat_response_waiting", "scheduled_monitor_waiting"].includes(decision.reasonCode ?? "")
           ? { agentId: run.agentId, resultId: resultRow.id, interactionIds: supersededReviews.map(({ interaction }) => interaction.id) } : undefined,
+        requireDependencyResolvedWait: decision.reasonCode === NATIVE_DEPENDENCY_RESOLVED_IN_TURN_CODE
+          ? dependencyResolvedWait ?? undefined : undefined,
         requireMonitorWait: decision.reasonCode === "scheduled_monitor_waiting" && monitorWaitAt
           ? { agentId: run.agentId, nextCheckAt: monitorWaitAt } : undefined,
         requireMonitorDelivery: decision.reasonCode === "scheduled_monitor_dispatched"
