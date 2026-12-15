@@ -168,7 +168,7 @@ import {
   hasIssueReadBody,
   normalizeIssueQueuedCommentQueue,
   queuedCommentHeldFromLiveReply,
-  queuedCommentSteerConfirmed,
+  queuedCommentSteerUnderway,
   startingQueuedCommentIds,
   messagesAfterStop,
   type QueuedStartRun,
@@ -2641,11 +2641,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const expectedSteerRunId = expectedSteerCommentRunIds.get(comment.id);
       const expectedSteer = Boolean(expectedSteerRunId && liveRunIds.has(expectedSteerRunId) &&
         !queuedCommentHeldFromLiveReply(authoritativeQueuedCommentQueue, comment.id));
-      // A plain Send is called "Sending into this reply" only once the server's queue lists it for the live
-      // reply. Before that (the optimistic echo, or a receipt ahead of the queue read) the reply may not take it:
-      // before its first reply the run holds it for its own run. The copy stays neutral until then.
+      // "Sending into this reply" only while a steer is under way: the person's own Steer, or one the server's
+      // queue records for this message. A queue that merely could take a steer is no promise that the reply
+      // will (it can end first), so a plain Send says "Message on its way", as every other screen does, until
+      // the steer lands ("Sent into this reply").
       const steering = localSteeringPlacements.has(comment.id) ||
-        (expectedSteer && queuedCommentSteerConfirmed(authoritativeQueuedCommentQueue, comment.id));
+        (expectedSteer && queuedCommentSteerUnderway(authoritativeQueuedCommentQueue, comment.id));
       const pendingPlacement = stagedSend || expectedSteer || localSteeringPlacements.has(comment.id);
       if (inThread) sentCommentIds.add(comment.id);
       const heldForResume = showPausedQueueInThread && comment.authorType === "user" && !comment.deletedAt && queuedIds.has(comment.id);

@@ -269,10 +269,9 @@ export function queuedCommentHeldFromLiveReply(queue: IssueQueuedCommentQueue | 
 }
 
 /**
- * Whether the server's queue lists this comment for the live reply: steering is available and nothing holds it.
- * Until then a plain Send is not called "Sending into this reply", since the reply may not take it.
+ * Whether a steer of this comment is under way: the server's queue records a Steer waiting for a safe send.
+ * Steering being available is not enough, since the live reply may end before it takes the message.
  */
-export function queuedCommentSteerConfirmed(queue: IssueQueuedCommentQueue | null | undefined, commentId: string): boolean {
-  const entry = queue?.entries.find(item => item.comment.id === commentId);
-  return Boolean(entry && queue!.steeringDisposition === "available" && !entry.automaticHold);
+export function queuedCommentSteerUnderway(queue: IssueQueuedCommentQueue | null | undefined, commentId: string): boolean {
+  return Boolean(queue?.entries.some(item => item.comment.id === commentId && item.steeringPending));
 }
