@@ -230,11 +230,10 @@ export async function claimNativeSessionResumptions(input: {
             await notifyUnsafeWorkspaceExportRunChange(tx, row.run);
           }
           await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now,
-            // The run ends as an interrupted resume (a restart-class system failure that keeps the person's Stop mark), not as "cancelled": the
-            // GitHub response reads the cause alone and so keeps its 30-minute wait before it says anything, as it did while this run waited. The Stop
-            // mark, not the code, is what stops any recovery of it.
-            ...(wasRunning ? { status: "failed", errorCode: "native_session_interrupted", finishedAt: now,
-              error: "A person stopped this run while it waited for its owner to release it." } : {}),
+            // A Stop ends the run as cancelled (every consumer of a stopped run keeps its cancellation semantics). The marker lets the GitHub response
+            // keep its 30-minute wait before it says anything, as it did while this run waited: it reads this marker, not the status.
+            ...(wasRunning ? { status: "cancelled", errorCode: "cancelled", finishedAt: now,
+              resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ stoppedWhileWaitingForOwner: now.toISOString() })}::jsonb` } : {}),
           }).where(eq(heartbeatRuns.id, row.run.id));
         }
         return false;

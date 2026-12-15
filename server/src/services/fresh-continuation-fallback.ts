@@ -148,7 +148,8 @@ const object = (value: unknown): Record<string, unknown> =>
 
 export const SAVED_INPUT_CONTINUATION_KEY = "savedInputFreshContinuation" as const;
 
-async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }) {
+async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
+  /** The continuation record that proves the source's directory is not to be reused (set under fresh_isolated_workspace). */ isolationRecordId?: string }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
   const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
@@ -164,7 +165,9 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   if (!head) return;
   const payload = object(head.payload);
   const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), forceFreshSession: true, previousRunId: input.sourceRunId,
-    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
+    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId },
+    // The message's run prepares a new workspace and never reuses the unverified one, as a recorded continuation's run does.
+    ...(input.isolationRecordId ? { freshContinuationIsolation: input.isolationRecordId } : {}) };
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
 }
@@ -808,9 +811,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
-  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id });
-  if (delivery === "saved_input") await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
-
   let primaryId: string;
   const continuationDelivery = delivery === "recorded" ? "pending" : "not_requested";
   if (ownerHold) {
@@ -857,6 +857,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
   }
+  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id,
+    ...(isolation === "fresh_isolated_workspace" ? { isolationRecordId: primaryId } : {}) });
+  if (delivery === "saved_input") await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
   // The replaced run loses its write authority: its agent may still be alive
   // in an unreachable sandbox, and only the continuation may act on the task.
   await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)

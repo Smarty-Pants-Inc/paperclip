@@ -23,7 +23,8 @@ export const responseRunColumns = {
   createdAt: heartbeatRuns.createdAt,
   updatedAt: heartbeatRuns.updatedAt,
   // The cause alone: a person's Stop does not change when the response is published.
-  continuesAutomatically: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs", { personStop: false })}, false)`,
+  continuesAutomatically: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs", { personStop: false })}
+    or (${heartbeatRuns.status} = 'cancelled' and coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'stoppedWhileWaitingForOwner'), false)`,
   // Terminal execution can precede native presentation commit. Until its
   // durable decision exists, missing output is undecided rather than failure.
   nativePresentationPending: sql<boolean>`coalesce(

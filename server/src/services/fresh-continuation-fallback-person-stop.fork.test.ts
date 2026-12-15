@@ -6,7 +6,7 @@ import {
   agentWakeupRequests, agents, authUsers, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
+import { ensureFreshContinuation, readFreshContinuationReadiness } from "./fresh-continuation-fallback.js";
 import { heartbeatService } from "./heartbeat.js";
 import { createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
 
@@ -101,6 +101,21 @@ suite("fresh-continuation fallback, a run a person stopped", () => {
       } as typeof agentWakeupRequests.$inferInsert);
       expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
         .toMatchObject({ kind: "continued", delivery: "saved_input" });
+      // The message's run must prepare a NEW workspace: the deferred wake carries the isolation record, which proves the source's directory is not reused.
+      const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
+      const carried = (wake!.payload as { _paperclipWakeContext?: { freshContinuationIsolation?: string } })._paperclipWakeContext?.freshContinuationIsolation;
+      expect(typeof carried).toBe("string");
+      expect(await readFreshContinuationReadiness(db, { id: "", companyId, contextSnapshot: { freshContinuationIsolation: carried } }, f.issueId))
+        .toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: f.runId });
+      expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.executionWorkspaceId).toBeNull();
+      // And the run the real queue starts for it carries that isolation into its own context.
+      const heartbeat = heartbeatService(db);
+      const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+      await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+      await heartbeat.resumeQueuedRuns();
+      const started = await db.select().from(heartbeatRuns).where(and(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, sql`${heartbeatRuns.id} <> ${f.runId}`));
+      for (const run of started) expect((run.contextSnapshot as Record<string, unknown>).freshContinuationIsolation).toBe(carried);
       const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
       expect(holds.some(hold => JSON.stringify(hold.evidence).includes("gitStateRestored") || /Retry restored the last saved files/.test(hold.nextAction ?? ""))).toBe(false);
     }, 60_000);
