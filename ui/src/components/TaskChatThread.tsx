@@ -4174,6 +4174,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment : savedReplySegment || finalResponse || failedWorkSegment) &&
           workHistory ? {
           ...workHistory,
+          ...(yieldedWorkSegment ? { withoutAnswer: true } : {}),
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
         } : undefined;

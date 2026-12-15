@@ -477,7 +477,7 @@ function RunnerTurnContent({
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
   // A settled turn with no answer (it failed, or it yielded to a card) and no loaded work opens its
   // work from the same disclosure as an answered run's.
-  const failedWorkDisclosure = terminal && (failed || (!response && !savedResponses?.length)) && !personStopped &&
+  const failedWorkDisclosure = terminal && (failed || workHistory?.withoutAnswer === true) && !personStopped &&
     !carriesTaskCards && Boolean(workHistory?.label) &&
     !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0);
   const workDisclosure = completedDisclosure || failedWorkDisclosure;

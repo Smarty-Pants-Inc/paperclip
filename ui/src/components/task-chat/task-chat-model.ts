@@ -215,6 +215,8 @@ export interface TaskChatWorkHistory {
   label?: string;
   inspect: () => void;
   message?: string;
+  /** The run wrote no answer (it yielded to a card): its work opens from the disclosure on its own. */
+  withoutAnswer?: boolean;
   /** Text-free work marks for one settled segment until its full history is available. */
   compact?: {
     source: NativeRunReasoningSource;
