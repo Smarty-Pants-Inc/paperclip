@@ -31,6 +31,7 @@ import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils
 import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
 import {
   agents,
   environmentLeases,
@@ -1186,8 +1187,9 @@ function namespaceWaitStartedAt(history: unknown, reason: string): number | null
   return since;
 }
 
-async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, now: Date, reason: string) {
+/** `rootDb` is the root handle that wakes the run's workspace-busy waiters after commit. */
+async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">, rootDb: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status">, now: Date, reason: string) {
   const [updated] = await tx.update(heartbeatRuns).set({ status: "failed", nativePhase: "terminal_failure",
     nativePhaseUpdatedAt: now, executionStatusDeliveryId: randomUUID(), finishedAt: now,
     errorCode: "native_restart_recovery_blocked", error: reason, updatedAt: now,
@@ -1214,16 +1216,17 @@ async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">,
       )),
     ),
   )).returning();
+  if (updated && run.status === "running") wakeWorkspaceWaitersAfterCommit(rootDb, run.id);
   return updated ?? null;
 }
 
 /** Ends a run whose lapsed controller cannot be verified, like a blocked
  * restart recovery, and records a system-owned hold for the fallback. */
-async function endNamespaceUnverifiedRun(tx: Db, row: {
+async function endNamespaceUnverifiedRun(tx: Db, rootDb: Db, row: {
   run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect;
   issueAssigneeAgentId: string | null; issueStatus: string;
 }, now: Date, reason: string, event: ReturnType<typeof historyEntry>, recoveryRequestId: string | null) {
-  const updatedRun = await writeBlockedNativeRestartRun(tx, row.run, now, reason);
+  const updatedRun = await writeBlockedNativeRestartRun(tx, rootDb, row.run, now, reason);
   if (!updatedRun) return null;
   // Signal only the winning write, on this transaction before it commits.
   await notifyExecutionRunWork(tx, { companyId: row.run.companyId, runId: row.run.id });
@@ -1712,7 +1715,7 @@ export async function claimNativeRestartRecoveries(input: {
           : starts.length ? Math.min(...starts) : null;
         unverifiedWaitEndsAt = (waitingSince ?? now.getTime()) + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS;
         if (waitingSince !== null && now.getTime() - waitingSince >= NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS) {
-          const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, row, now, takeover.reason, historyEntry({
+          const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, input.db, row, now, takeover.reason, historyEntry({
             now, restartKind: input.restartKind, controller, generation: row.coordinator.controllerGeneration,
             disposition: "blocked", reason: takeover.reason, requestId: input.recoveryRequestId ?? null,
             providerAttempt: row.coordinator.attempt, processPid: row.run.processPid, processStartedAt: row.run.processStartedAt,
@@ -2204,7 +2207,7 @@ export async function claimNativeRestartRecoveries(input: {
           recycledProviderPids: providerProcesses.recycledPids,
           stderrTail: row.run.stderrExcerpt,
         });
-        const updatedRun = await writeBlockedNativeRestartRun(tx, row.run, now, reason);
+        const updatedRun = await writeBlockedNativeRestartRun(tx, input.db, row.run, now, reason);
         // Discard any legacy takeover proof audit recorded earlier in this transaction.
         if (!updatedRun) throw blockedWriteMiss;
         await notifyExecutionRunWork(tx, { companyId: row.run.companyId, runId: row.run.id });
@@ -2632,7 +2635,7 @@ async function boundAwaitingEvidence(db: Db, candidate: { runId: string; company
       if (lapsedFor < NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS && decidedAt.getTime() - since < NATIVE_RESTART_EVIDENCE_HARD_CAP_MS) return waiting;
       const reason = `restart_evidence_timeout:${disposition.reason}`.slice(0, 120);
       const controller = await currentNativeControllerIdentity();
-      const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, row, decidedAt, reason, historyEntry({ now: decidedAt, restartKind, controller,
+      const endedRun = await endNamespaceUnverifiedRun(tx as unknown as Db, db, row, decidedAt, reason, historyEntry({ now: decidedAt, restartKind, controller,
         generation: row.coordinator.controllerGeneration, disposition: "blocked", reason, requestId: null,
         providerAttempt: row.coordinator.attempt, processPid: row.run.processPid, processStartedAt: row.run.processStartedAt,
         hasCheckpoint: false, hasProviderEvidence: false, stderrTail: row.run.stderrExcerpt }), null);
