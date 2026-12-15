@@ -513,6 +513,9 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
  * or, before its first failure sets one, within the recovery window from the hold's creation.
  * That start never moves: a live save marks itself active every 15 s, so its mark cannot bound
  * the wait. Files still owed by a hold that recovery has not adopted yet count the same way. */
+/** Wake keys a unique index holds once across live receipts (migration 0260: answered cards and interactions). */
+const ONCE_ONLY_WAKE_KEY = /^(question-response|interaction):/;
+
 function holdRecoveryInFlight(action: { createdAt: Date; evidence: Record<string, unknown> }, now = Date.now()) {
   const recovery = readSystemRecovery(action.evidence);
   const withinWindow = now < action.createdAt.getTime() + SYSTEM_RECOVERY_WINDOW_MS;
@@ -2511,7 +2514,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           reason: wake.reason ?? undefined, payload: wake.payload ?? undefined,
           contextSnapshot: parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
           requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
-          idempotencyKey: wake.idempotencyKey ?? undefined, allowRunCoalescing: false,
+          // A key that may be held once (an answered card or interaction) stays on this saved request, which the new
+          // run adopts and so claims: a second receipt with the same key would violate that key.
+          idempotencyKey: wake.idempotencyKey && !ONCE_ONLY_WAKE_KEY.test(wake.idempotencyKey) ? wake.idempotencyKey : undefined,
+          allowRunCoalescing: false,
           queuedCommentRequestId: wake.id,
         }, wake.id, wake.payload?.interactionOrigin).catch(err => {
           if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
