@@ -3,7 +3,8 @@ import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
 import { preserveAcceptedRunUsageProjectionSql, runUsageAccountingFields } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { NativeProviderStateIncompatibleError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
+import { NativeProviderStateIncompatibleError, NativeResumeRequirementUnmetError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
 import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
@@ -226,6 +227,9 @@ export interface FailHeartbeatRunSetupInput {
 
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
   if (error instanceof NativeProviderStateIncompatibleError) return error.code;
+  // A refused conversation that the runtime would not open a session for (or that preparation would not turn into a new one) is terminal:
+  // the refusal code, not adapter_failed, so no fresh retry follows and the next run stays held.
+  if (error instanceof NativeResumeRequirementUnmetError || error instanceof NativeSessionResumeBlockedError) return NATIVE_CHECKPOINT_RESUME_REFUSED;
   if (error instanceof ProjectAccessDeniedError) return PROJECT_ACCESS_DENIED;
   if (error instanceof PaperclipRunnerProviderProfileError && error.code === ANTIGRAVITY_SWARM_UNAVAILABLE) return ANTIGRAVITY_SWARM_UNAVAILABLE;
   if (error instanceof ChatControlRecoveryUnresolvedError)
