@@ -1,7 +1,7 @@
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
-import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { PARKED_BEHIND_RECOVERY_HOLD_KEY, notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
@@ -298,6 +298,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+              // A request the gate parked behind a recovery hold is re-admitted through ordinary admission only.
+              sql`not coalesce(${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}, false)`,
               excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
@@ -1113,6 +1115,9 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // A passive handback cannot absorb a newly authorized request:
             // it joins that request's first turn instead of inheriting its start.
             sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+            // A person's request parked behind a recovery hold carries only that person's input; other input waits
+            // on its own (the resumer delivers a person's input only).
+            sql`not coalesce(${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}, false)`,
             // A saved card response (interaction receipt) never absorbs user
             // input. Skip it so a later message joins the existing message
             // wake instead of starting another one behind the receipt.

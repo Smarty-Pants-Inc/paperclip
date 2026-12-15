@@ -11,6 +11,9 @@ export type DeferredReceiptRecoveryOptions = {
 };
 
 const ASSIGNMENT_WAKE_REASON = "issue_assigned";
+/** A person's request the dispatch gate parked behind another agent's recovery hold (its hold id). Such a receipt is
+ * re-admitted only through ordinary admission by the resolved-hold resumer, whatever its later wait reason. */
+export const PARKED_BEHIND_RECOVERY_HOLD_KEY = "parkedBehindRecoveryHoldId";
 
 export const assignmentWakePayloadSql =
   sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = ${ASSIGNMENT_WAKE_REASON}`;

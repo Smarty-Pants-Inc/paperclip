@@ -34,7 +34,7 @@ import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
-  notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
+  notifyDeferredExecutionWork, notifyNativeStatusWakeWork, PARKED_BEHIND_RECOVERY_HOLD_KEY } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
@@ -513,6 +513,9 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
  * or, before its first failure sets one, within the recovery window from the hold's creation.
  * That start never moves: a live save marks itself active every 15 s, so its mark cannot bound
  * the wait. Files still owed by a hold that recovery has not adopted yet count the same way. */
+/** Wake keys a unique index holds once across live receipts (migration 0260: answered cards and interactions). */
+const ONCE_ONLY_WAKE_KEY = /^(question-response|interaction):/;
+
 function holdRecoveryInFlight(action: { createdAt: Date; evidence: Record<string, unknown> }, now = Date.now()) {
   const recovery = readSystemRecovery(action.evidence);
   const withinWindow = now < action.createdAt.getTime() + SYSTEM_RECOVERY_WINDOW_MS;
@@ -2458,13 +2461,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .from(agentWakeupRequests).innerJoin(issueRecoveryActions, and(
         eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId),
         sql`${issueRecoveryActions.sourceIssueId}::text = ${agentWakeupRequests.payload}->>'issueId'`,
-        sql`${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'`,
+        // A receipt the gate parked behind a hold keeps that hold's id: a later refusal can rewrite its wait to
+        // another blocker, or to none. Admission below still rechecks every blocker.
+        sql`${issueRecoveryActions.id}::text = coalesce(${agentWakeupRequests.payload}->>${PARKED_BEHIND_RECOVERY_HOLD_KEY},
+          ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId')`,
         eq(issueRecoveryActions.status, "resolved")))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         eq(agentWakeupRequests.requestedByActorType, "user"),
-        sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'`,
+        // A receipt the gate parked behind this hold stays here when a later refusal rewrote its wait.
+        sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'
+          or ${agentWakeupRequests.payload}->>${PARKED_BEHIND_RECOVERY_HOLD_KEY} = ${issueRecoveryActions.id}::text)`,
         sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
         cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
       .orderBy(...wakeDispatchOrder).limit(50);
@@ -2506,7 +2514,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           reason: wake.reason ?? undefined, payload: wake.payload ?? undefined,
           contextSnapshot: parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
           requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
-          idempotencyKey: wake.idempotencyKey ?? undefined, allowRunCoalescing: false,
+          // A key that may be held once (an answered card or interaction) stays on this saved request, which the new
+          // run adopts and so claims: a second receipt with the same key would violate that key.
+          idempotencyKey: wake.idempotencyKey && !ONCE_ONLY_WAKE_KEY.test(wake.idempotencyKey) ? wake.idempotencyKey : undefined,
+          allowRunCoalescing: false,
           queuedCommentRequestId: wake.id,
         }, wake.id, wake.payload?.interactionOrigin).catch(err => {
           if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
@@ -2527,16 +2538,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // press Retry until it settles.
           if ((parseObject(wake.payload?.executionWait).savedAtPauseStop === true || (source && source.agentId !== wake.agentId))
             && holdRecoveryInFlight(current)) return;
-          const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          const [pending] = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+            .from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
           if (!pending) return;
+          // This hold speaks only while it is what still refuses the message; another blocker has its own notice.
+          if (readNonEmptyString(parseObject(parseObject(pending.payload).executionWait).recoveryActionId) !== current.id) return;
           // Retry belongs to the stopped run's own agent: a request to the agent the task was handed to is not
           // offered Retry there, so its notice names what happened instead of a button the person does not have.
           const handedOver = Boolean(source && source.agentId !== wake.agentId);
+          const savedWorkLost = readSystemRecovery(current.evidence)?.state !== "complete";
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
             body: handedOver
-              ? "Couldn't start your message because the previous agent's saved work could not be recovered. Your message is saved."
+              ? savedWorkLost
+                ? "Couldn't start your message because the previous agent's saved work could not be recovered. Your message is saved."
+                : "Couldn't start your message yet because the previous agent's stopped run still holds this task. Your message is saved."
               : "Couldn't answer your message because execution recovery is still holding this task. Your message is saved; press Retry to continue.",
             presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
           await tx.update(issueRecoveryActions).set({ evidence: {
@@ -2585,6 +2602,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(agentWakeupRequests.status, "deferred_issue_execution"),
         isNull(issues.executionRunId),
         sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+        // Never promoted directly: a receipt the gate parked behind a recovery hold goes through ordinary admission.
+        sql`not coalesce(${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}, false)`,
         or(and(
           sql`jsonb_typeof(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}') = 'array'`,
           sql`${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
@@ -5008,6 +5027,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !monitorWakeVerified
           ) {
             if (caseRequest) waitForCaseAdmission("issue_dependencies_blocked", "Case handoff is waiting for task dependencies to resolve");
+            // A request parked behind a recovery hold is rechecked on every pass once that hold resolves: its saved
+            // receipt records this wait in place instead of adding a skipped row each time.
+            const [parked] = executionWaitRequestId ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+              .where(and(eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.id, executionWaitRequestId),
+                eq(agentWakeupRequests.status, "deferred_issue_execution"),
+                sql`${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}`)) : [];
+            if (parked) {
+              await writeDeferredExecutionWait(tx as unknown as Db, { companyId: agent.companyId, requestId: parked.id }, {
+                reason: "issue_dependencies_blocked",
+                unresolvedBlockerIssueIds: [...dependencyReadiness.unresolvedBlockerIssueIds].sort(),
+                message: "Waiting for the tasks blocking this one to finish. Your message is saved.",
+              }, { replace: true });
+              return { kind: "skipped" as const };
+            }
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,
