@@ -3,6 +3,7 @@ import type { Embedder } from "./embedder.js";
 import { fitsTextField, lineHash, metadataLogicalBytes, parsePassageLine, passageIdHash, storedRecord, type Passage } from "./passage.js";
 import { MIRRORED_PRODUCT_SOURCES_SHA256, PRODUCT_PATTERNS_SHA256 } from "./product-patterns.js";
 import { READER_PATTERNS_SHA256, SECRET_PATTERNS_SHA256 } from "./secret-patterns.js";
+import { SECRET_TOOLS_SHA256 } from "./secret-tools.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, LIMITS, MIN_BILLED_PUT_BYTES, traceIndexName, traceSearchBucket } from "./spec.js";
 
 /** The AWS boundary: an S3VectorsClient, or a recording double in tests. */
@@ -47,7 +48,9 @@ export type IngestReport = {
   /** Lines that are not a valid passage (bad JSON, id, run_id, company_id, seq or text): never written. */
   refusedInvalid: number;
   /** Parity receipt: each list's sha and the sha of what it mirrors (secret-patterns.ts, product-patterns.ts). */
-  secretPatterns: { sha256: string; mirrorsReaderSha256: string; productSha256: string; mirrorsProductSourcesSha256: string };
+  secretPatterns: { sha256: string; mirrorsReaderSha256: string; productSha256: string; mirrorsProductSourcesSha256: string;
+    /** The reader's 1Password tool terms this ingest mirrors (secret-tools.ts). */
+    mirrorsSecretToolsSha256: string };
   droppedClientLines: number;
   emptyLines: number;
   invalid: Record<string, number>;
@@ -91,7 +94,8 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
   const report: IngestReport = {
     lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, refusedSecret: 0, refusedMetadata: 0, refusedInvalid: 0,
     secretPatterns: { sha256: SECRET_PATTERNS_SHA256, mirrorsReaderSha256: READER_PATTERNS_SHA256,
-      productSha256: PRODUCT_PATTERNS_SHA256, mirrorsProductSourcesSha256: MIRRORED_PRODUCT_SOURCES_SHA256 }, droppedClientLines: 0, emptyLines: 0, invalid: {},
+      productSha256: PRODUCT_PATTERNS_SHA256, mirrorsProductSourcesSha256: MIRRORED_PRODUCT_SOURCES_SHA256,
+      mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 }, droppedClientLines: 0, emptyLines: 0, invalid: {},
     puts: 0, logicalBytes: 0, textBytes: 0, putsBelowMinimum: 0, batchBytes: { min: 0, mean: 0, max: 0 }, perIndex: {},
     embedSeconds: 0, vectorsPerSecond: 0, putSeconds: { total: 0, min: 0, mean: 0, max: 0 },
     wallSeconds: 0, wallVectorsPerSecond: 0, dryRun: options.dryRun === true,
