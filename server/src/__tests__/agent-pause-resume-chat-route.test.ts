@@ -70,6 +70,28 @@ const recorded = (placeholder: Placeholder): Script => ({ placeholder, beforeInt
 /** The provider already received the opening (its input item before the interrupt) and the model is still thinking. */
 const received = (placeholder: Placeholder): Script => ({ placeholder, beforeInterrupt: turnId => [...accepted(turnId), ...openingInput(turnId)],
   afterInterrupt: turnId => [...interrupted(turnId), ...stopItem(turnId)] });
+/**
+ * A tool call item the Runner records in the turn, with no tool.execution.* record of it. Each kind as the Runner emits
+ * it: the Codex driver's own dynamic tool call (codex-session-server-requests.ts, item.started before the handler
+ * runs), a Codex ThreadItem passed through as its kind (codex-session-notifications.ts; builtinToolCall from the
+ * OpenCode and Cursor app-server proxies), and the Cursor Cloud driver's `tool`.
+ */
+const toolItem = (eventType: "item.started" | "item.completed", kind: string): Spec => {
+  const id = `call_${kind}`;
+  if (kind === "dynamicToolCall") return [eventType, { kind, item: eventType === "item.started"
+    ? { type: "tool_use", id, name: "paperclip_comment", input: {} }
+    : { type: "tool_result", id, tool_use_id: id, result: { ok: true } } }, id];
+  if (kind === "tool") return [eventType, { kind, item: { id, type: "mcpToolCall", name: "search",
+    status: eventType === "item.started" ? "running" : "completed" } }, id];
+  return [eventType, { kind, text: "", channel: null, item: { type: kind, id } }, id];
+};
+/** The provider had the opening and a tool call item is recorded in its turn before the Pause's interrupt. */
+const toolCalled = (events: Spec[]): Script => ({ placeholder: "identity",
+  beforeInterrupt: turnId => [...accepted(turnId), ...openingInput(turnId), ...events],
+  afterInterrupt: turnId => [...interrupted(turnId), ...stopItem(turnId)] });
+/** The tool call item kinds the Runner and its transports emit on item.started and item.completed. */
+const runnerToolItemKinds = ["dynamicToolCall", "commandExecution", "fileChange", "mcpToolCall", "builtinToolCall",
+  "collabAgentToolCall", "webSearch", "imageView", "imageGeneration", "tool"] as const;
 /** Any later turn (the restart): the model answers. */
 const answers: Script = { placeholder: "identity", beforeInterrupt: turnId => [...accepted(turnId),
   ["item.completed", { item: { id: "msg-1" }, kind: "agentMessage", text: "Answered.", channel: "final", providerPhase: "final_answer" },
@@ -361,4 +383,31 @@ describe.skipIf(!support.supported)("a Board Pause and Resume of a chat agent wh
     expect(await answersOf(f)).toEqual([]);
     expect((await rest(f)).comments).toEqual([]);
   }, 180_000);
+
+  // A tool call item in the turn is work on the input even when no tool.execution.* record of it exists (the Codex
+  // driver records item.started for a dynamic tool call before its handler runs). The carry is only for a turn whose
+  // records prove no tool started: nothing is carried, and the chat's bare restart is what it is without a carry.
+  it.each([
+    ...runnerToolItemKinds.map(kind => [`${kind} item.started`, [toolItem("item.started", kind)]] as const),
+    ["dynamicToolCall item.completed only", [toolItem("item.completed", "dynamicToolCall")]] as const,
+  ])("does not carry the opening when the stopped turn recorded a tool call item without a tool.execution record (%s)",
+    async (_shape, tool) => {
+      const f = await chat(toolCalled([...tool]));
+      await pause(f);
+      const { source, turn } = await stoppedRunShape(f, "identity");
+      const [eventType, payload, itemId] = tool[0]!;
+      expect(source.filter(event => event.item === itemId).map(event => [event.type, event.kind, event.turn]))
+        .toEqual([[eventType, payload.kind, turn]]);
+      expect(source.filter(event => event.type.startsWith("tool.execution."))).toEqual([]);
+      await resume(f);
+      await report(`resumed through the routes (${_shape}):`, f);
+      expect((await runRow(f)).resultJson?.agentPauseResume as Record<string, unknown> | undefined)
+        .not.toMatchObject({ carriedCommentIds: expect.anything() });
+      for (const wake of await restartWakes(f)) {
+        expect(wake.payload as Record<string, unknown> | null).not.toMatchObject({ commentId: expect.anything() });
+        expect(queuedCommentIdsFromWakePayload(wake.payload)).not.toContain(f.openingId);
+      }
+      expect(await answersOf(f)).toEqual([]);
+      expect((await rest(f)).comments).toEqual([]);
+    }, 180_000);
 });
