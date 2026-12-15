@@ -1332,31 +1332,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return map;
   }, [linkedRuns]);
   // A saved answer ends where its native answer ended: the runner's emit time of the item.completed
-  // that produced it, which the run window projects by saved reply (and by native item for steered
-  // replies). The live transcript reads the same event, so every view of an answer has one clock.
+  // that produced it, which the run window projects by saved reply. The live transcript reads the
+  // same event, so every view of an answer has one clock.
   const nativeAnswerEnds = useMemo(() => {
     const byComment = new Map<string, number>();
-    const byItem = new Map<string, number>();
     for (const run of linkedRuns ?? []) {
       for (const completion of run.nativeAnswerCompletions ?? []) {
         const ms = toMs(completion.emittedAt);
-        if (!(ms > 0)) continue;
-        if (completion.commentId) byComment.set(completion.commentId, ms);
-        if (completion.itemId) byItem.set(`${run.runId}:${completion.itemId}`, ms);
+        if (ms > 0 && completion.commentId) byComment.set(completion.commentId, ms);
       }
     }
-    return { byComment, byItem };
+    return { byComment };
   }, [linkedRuns]);
-  const savedAnswerEndMs = (commentId: string | undefined, runId?: string | null, itemId?: string | null) =>
-    (commentId ? nativeAnswerEnds.byComment.get(commentId) : undefined) ??
-    (runId && itemId ? nativeAnswerEnds.byItem.get(`${runId}:${itemId}`) : undefined);
-  // A native saved answer ends only at a proven native time. Until the run has recorded it (a read
-  // between the reply's save and its decision), the footer shows no number rather than a guess
-  // that would change later; the next read fills it.
-  const savedAnswerEnd = (native: boolean, transcriptEndMs: number | undefined, commentId: string | undefined,
-    runId?: string | null, itemId?: string | null): Pick<TaskChatMessageItem, "completedAtMs" | "nativeEndPending"> => {
-    const endMs = transcriptEndMs ?? savedAnswerEndMs(commentId, runId, itemId);
-    return endMs != null ? { completedAtMs: endMs, nativeEndPending: undefined } : native ? { nativeEndPending: true } : {};
+  // A native saved answer ends only at the time the server recorded for that saved reply, in every
+  // view: never a transcript final matched by text (a run can repeat a text), never its save time.
+  // Until the run has recorded it (a read between the reply's save and its decision, or a skewed
+  // clock the server left out), the footer shows no number rather than a guess that could change.
+  const savedAnswerEnd = (native: boolean, commentId: string | undefined): Pick<TaskChatMessageItem, "completedAtMs" | "nativeEndPending"> => {
+    if (!native) return {};
+    const endMs = commentId ? nativeAnswerEnds.byComment.get(commentId) : undefined;
+    return endMs != null ? { completedAtMs: endMs, nativeEndPending: undefined } : { completedAtMs: undefined, nativeEndPending: true };
   };
 
   const statusRelevance = useMemo(
@@ -3501,7 +3496,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? sourcePresentationItem.createdAtIso : meta?.finishedAt);
           // The saved reply's native completion once the run has recorded it; no number before then.
           const replyEndMs = savedReplyCanSeal && sourceHasPresentationComment
-            ? savedAnswerEndMs(sourcePresentationCommentId, source.id) : finishedAtMs;
+            ? sourcePresentationCommentId ? nativeAnswerEnds.byComment.get(sourcePresentationCommentId) : undefined : finishedAtMs;
           const failed = !sourcePendingWait && (source.status !== "succeeded" || personStopped);
           const cancelled = failed && source.status === "cancelled";
           // A saved reply seals its turn at once: the run's later finish
@@ -3777,17 +3772,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // A saved answer ends at its saved time in every view: a compact or cold read has no
         // transcript, so the native completion would give the same answer a second clock.
         if (ownedItem) return { ...ownedItem, nativeItemId: finalItemId,
-          ...savedAnswerEnd(sourceIsPaperclipRunner, final?.completedAtMs, ownedItem.id, source.id, finalItemId),
+          ...savedAnswerEnd(sourceIsPaperclipRunner, ownedItem.id),
           atMs: final?.atMs ?? toMs(ownedItem.createdAtIso) };
         // The server's reply map owns the saved answer even with empty/partial
         // history. A recovered transcript item uses that same question slot.
         if (mappedReply) {
           const nativeItemId = nativeReplyKeysByCommentId.get(mappedReply.id)?.itemId ?? finalItemId;
-          return { ...mappedReply, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, final?.completedAtMs, mappedReply.id, source.id, nativeItemId),
+          return { ...mappedReply, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, mappedReply.id),
             atMs: final?.atMs ?? toMs(mappedReply.createdAtIso) };
         }
         if (deferredAnswer && segmentIndex === projectedSegments.length - 1) return sourcePresentationItem &&
-          { ...sourcePresentationItem, ...savedAnswerEnd(sourceIsPaperclipRunner, sourcePresentationItem.completedAtMs, sourcePresentationItem.id, source.id) };
+          { ...sourcePresentationItem, ...savedAnswerEnd(sourceIsPaperclipRunner, sourcePresentationItem.id) };
         if (openSegments && !final) return undefined;
         const lastSegment = segmentIndex === lastPopulatedSegmentIndex;
         // A Board response-wake can save the completed final and accepted summary
@@ -3817,7 +3812,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // A standalone row retained under a different client key keeps its anchor.
               if ((comment.clientId ?? saved.id) === saved.id) combinedBoardCommentAnchor = saved.id;
               return { ...saved, nativeItemId: final.nativeItemId,
-                ...savedAnswerEnd(sourceIsPaperclipRunner, final.completedAtMs, saved.id, source.id, final.nativeItemId),
+                ...savedAnswerEnd(sourceIsPaperclipRunner, saved.id),
                 atMs: final.atMs ?? toMs(saved.createdAtIso) };
             }
           }
@@ -3840,7 +3835,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // authored final, its whole-run answer below must still render (#26319).
           if (saved || final || !sourceAcceptedResponseWake) {
             const nativeItemId = final?.nativeItemId ?? nativeReplyKeysByCommentId.get(saved?.id ?? "")?.itemId;
-            return saved ? { ...saved, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, final?.completedAtMs, saved.id, source.id, nativeItemId),
+            return saved ? { ...saved, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, saved.id),
               atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
           }
         }
@@ -3851,7 +3846,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? paperclipRunnerFinalResponse(parsed, yieldedOptions)
             : undefined;
         }
-        if (sourceHasPresentationComment) return lastSegment ? sourcePresentationItem : undefined;
+        if (sourceHasPresentationComment) return lastSegment && sourcePresentationItem
+          ? { ...sourcePresentationItem, ...savedAnswerEnd(sourceIsPaperclipRunner, sourcePresentationItem.id) } : undefined;
         // A steering anchor may split acceptance from its terminal. Keep the
         // whole-run proof and render its answer exactly once.
         if (sourceAcceptedResponseWake) {
@@ -3970,10 +3966,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
             const nativeItemId = nativeReplyKeysByCommentId.get(id)?.itemId;
-            const sealed = nativeItemId ? entries.findLast(entry => entry.kind === "assistant" &&
-              entry.itemId === nativeItemId && !entry.delta) : undefined;
-            const sealedEndMs = sealed?.kind === "assistant" ? toMs(sealed.completedAt ?? sealed.ts) || undefined : undefined;
-            return saved ? [{ ...saved, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, sealedEndMs, id, source.id, nativeItemId),
+            return saved ? [{ ...saved, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, id),
               authoredAtMs: atMs }] : [];
           }),
           items: finalResponse && !paperclipRunnerFinalResponse(parsed, yieldedOptions)
