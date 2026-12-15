@@ -48,7 +48,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { extractImageRefs, stripStandaloneImageEmbeds } from "./task-chat-attachments";
+import { extractImageRefs } from "./task-chat-attachments";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
 import {
   queuedMessageAutoSteerDeadline,
@@ -275,7 +275,12 @@ function SortableQueuedMessage({
   const body = queuedMessageLabel(entry);
   const images = extractImageRefs(body).filter(image =>
     /^\/api\/(?:attachments|assets)\/[^/?#\\]+\/content(?:\?[^#\\]*)?$/.test(image.url));
-  const preview = stripStandaloneImageEmbeds(body).replace(/\s+/g, " ").trim();
+  // A standalone image line leaves the text only when a thumbnail below shows
+  // it; any other image keeps its source text, so the preview is never blank.
+  const thumbnails = new Set(images.map(image => image.url));
+  const preview = body.split("\n")
+    .filter((line) => { const refs = extractImageRefs(line); return refs.length === 0 || !refs.every(ref => thumbnails.has(ref.url)); })
+    .join("\n").replace(/\s+/g, " ").trim();
   const label = preview.length > 100 ? `${preview.slice(0, 100)}…` : preview;
   const reorderDisabled = queueMutationDisabled || immutableResponse || !hasReorderPeer;
   const sortable = useSortable({ id: entry.comment.id, disabled: reorderDisabled });
@@ -324,6 +329,7 @@ function SortableQueuedMessage({
           replayContent="work"
           className="w-full min-w-0 line-clamp-2 sm:w-auto sm:flex-1 sm:line-clamp-1 [&_p]:m-0!"
           linkIssueReferences={false}
+          invisibleConstructs={false}
           mediaMode="omit"
         >{label}</MarkdownBody> : null}
         {images.length ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1" role="group" aria-label="Queued images">

@@ -646,8 +646,10 @@ function shouldSuppressRunStatusToastForVisibleIssue(
 
 function runEventMatchesVisibleIssue(context: VisibleIssueRouteContext, payload: Record<string, unknown>): boolean {
   const runId = readString(payload.runId);
+  const issueId = readString(payload.issueId);
   const agentId = readString(payload.agentId);
   return (runId !== null && context.runIds.has(runId)) ||
+    (issueId !== null && context.issueRefs.has(issueId)) ||
     Boolean(agentId && context.assigneeAgentId && agentId === context.assigneeAgentId);
 }
 
