@@ -77,6 +77,7 @@ import {
   arbitrateNativeStatus,
   NATIVE_RESPONSE_WAKE_WAITING_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
+  nativeFinishRefusedContinuationKey,
   supersedeHandedOffDecision,
   supersedeStaleOwnerCompletion,
   type NativeAuthoritativeIssueStatus,
@@ -1970,6 +1971,8 @@ export async function finalizeNativeRun(input: {
       toolCallLoopContinuation: assessment.reportedDisposition === "yielded"
         && assessment.continuation?.idempotencyKey === toolCallLoopContinuationKey(run.id)
         && !stopRequested,
+      finishRefusedReply: assessment.reportedDisposition === "yielded" && !isConversation(authoritativeIssue) && !reviewContext
+        && assessment.continuation?.idempotencyKey === nativeFinishRefusedContinuationKey(run.id),
       ...(reviewContext ? { nativeReviewOutcome: nativeReview
         ? nativeReview.interaction.status === "pending" ? "pending" as const : "resolved" as const
         : "stale" as const } : {}),

@@ -373,6 +373,7 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { documentService } from "../documents.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueService } from "../issues.js";
+import { nativeFinishRefusedReplyResult } from "./native-finish-refused.js";
 import {
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   type NativeAuthoritativeIssueStatus,
@@ -14843,7 +14844,7 @@ async function executePaperclipNativeSessionAttempt(
                   .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
                 if (saved) completedConversationReply = record(record(saved.payload).prpEvent) as unknown as PrpEvent;
               }
-              return nativeConversationReplyResult({
+              const conversationReply = nativeConversationReplyResult({
                 conversation: conversation?.agentId === input.execution.binding.agentId
                   || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
                   || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined,
@@ -14851,6 +14852,18 @@ async function executePaperclipNativeSessionAttempt(
                 replyEvent: completedConversationReply,
                 completionContract: input.execution.completionContract.contract,
               });
+              if (conversationReply || isConversation) return conversationReply;
+              // A task turn that replied but had every completion report refused ends without an accepted
+              // finish, as a non-failure: no same-run disposition retry, no new-session recovery.
+              const refusedFinish = await nativeFinishRefusedReplyResult(input.db, input.execution.binding, terminalEvent,
+                input.execution.completionContract.contract);
+              // The reply stays the agent's own; the Board is told separately that the turn ended without an accepted finish.
+              if (refusedFinish) await appendHeartbeatRunEvent(input.db, { companyId: input.execution.binding.companyId,
+                agentId: input.execution.binding.agentId, runId: input.execution.binding.runId,
+                eventType: "lifecycle", stream: "system", level: "warn",
+                message: "The agent replied but ended without an accepted finish: every completion report it made was refused as a wait this task cannot hold. The task keeps its status and waits for the next input.",
+                payload: { reason: "native_finish_refused", turnId: terminalEvent.turnId ?? null } });
+              return refusedFinish;
             },
             existingSession: existingWarmSession,
             dynamicTools: runnerdBackend?.dynamicTools,
