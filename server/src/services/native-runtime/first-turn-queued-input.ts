@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
@@ -99,6 +99,30 @@ export function firstTurnClaimedCommentIds(run: { id: string; status?: string | 
   const receipt = readFirstTurnQueuedInputReceipt(run);
   return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? []), ...parkedInputOpeningIds(run),
     ...parkedInputTakenIds(run)]);
+}
+
+/**
+ * Whether a run still owes its first reply to a person's message it was started for. Until it posts a
+ * reply, a later message from a person neither joins its first turn nor is steered into it: that message
+ * waits and gets its own turn after the reply, so each message gets its own answer.
+ */
+export async function runAwaitsFirstReply(
+  tx: Pick<Db, "select">,
+  run: { id: string; companyId: string; contextSnapshot?: unknown },
+): Promise<boolean> {
+  const context = record(run.contextSnapshot);
+  const ownInput = [...new Set([...queuedCommentIdsFromWakePayload({ [DEFERRED_WAKE_CONTEXT_KEY]: context }),
+    nonEmptyString(context.wakeCommentId)])].filter((id): id is string => typeof id === "string" && UUID.test(id));
+  if (ownInput.length === 0) return false;
+  const [person] = await tx.select({ issueId: issueComments.issueId }).from(issueComments).where(and(
+    eq(issueComments.companyId, run.companyId), inArray(issueComments.id, ownInput),
+    eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt))).limit(1);
+  if (!person) return false;
+  const [reply] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, person.issueId),
+    eq(issueComments.authorType, "agent"), isNull(issueComments.deletedAt),
+    or(eq(issueComments.createdByRunId, run.id), eq(issueComments.derivedCreatedByRunId, run.id)))).limit(1);
+  return !reply;
 }
 
 export class ParkedOpeningNotSealedError extends Error {
@@ -292,7 +316,9 @@ export async function claimFirstTurnQueuedInput(
       return renderFirstTurnQueuedInput(await redact(messages));
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
-    const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
+    // A run started for a person's message takes no later message before its first reply (runAwaitsFirstReply).
+    const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run) &&
+      !await runAwaitsFirstReply(tx, { ...run, companyId: binding.companyId });
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
     const ownInput = new Set([
@@ -363,6 +389,7 @@ export async function runAcceptsFirstTurnQueuedInput(
   // A swarm run's only instruction is its recorded request: it never takes
   // queued input, so Interrupt must stop it and deliver the message instead.
   if (isAntigravitySwarmRun(run)) return false;
+  if (await runAwaitsFirstReply(tx, run)) return false;
   const [accepted] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
     inArray(heartbeatRunEvents.eventType, [...PROVIDER_TURN_ACCEPTED_EVENT_TYPES]))).limit(1);
@@ -427,6 +454,8 @@ export async function firstTurnQueuedCommentIds(
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
     conversationGeneration: sql<number | null>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
+    wakeCommentIds: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeCommentIds'`,
+    wakeCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeCommentId'`,
     executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
     assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
     conversationSessionGeneration: issues.conversationSessionGeneration,
@@ -436,6 +465,7 @@ export async function firstTurnQueuedCommentIds(
   if (!row || row.status !== "running" || row.agentId !== wake.agentId) return [];
   const run = { ...row, runnerProfileJson: { adapterDispatch: { adapterType: row.dispatchAdapterType } },
     contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt, conversationSessionGeneration: row.conversationGeneration,
+      wakeCommentIds: row.wakeCommentIds, wakeCommentId: row.wakeCommentId,
       ...(row.swarmCommentId == null ? {} : { antigravitySwarmCommentId: row.swarmCommentId }) } };
   const receipt = readFirstTurnQueuedInputReceipt(run);
   if (receipt) {
