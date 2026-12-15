@@ -4,7 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "@/lib/router";
-import { agentQueueConfigureHref } from "@/lib/agent-queue-wait";
 import { TaskChatStatusLine, taskChatLineState } from "./TaskChatStatusLine";
 
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompany: null }) }));
@@ -15,9 +14,9 @@ const execution: ExecutionProjection = { phase: "queued", label: "Queued", cause
   lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 1, recoveryOwner: null,
   nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null, agentQueue: queue };
 
-// Keep: queue-only routing and admission/stopping boundaries must not turn other
-// holds into a concurrency-settings action. Real browser coverage checks layout.
-describe("status-line queue configuration", () => {
+// Keep: a taken run slot reads as plain words; the chat status offers no
+// concurrency-settings action. Real browser coverage checks layout.
+describe("status-line slot wait", () => {
   let container: HTMLDivElement;
   let root: Root;
   beforeEach(() => {
@@ -32,36 +31,13 @@ describe("status-line queue configuration", () => {
         state={taskChatLineState({ status, execution: projection, stopping, reconnecting: false, items: [] })} />
     </MemoryRouter>));
   }
-  it("trails the queue label with Configure, using the existing target and accessible name", () => {
+  it("names a taken run slot in plain words, with no count and no Configure link", () => {
     render();
     const label = container.querySelector('[role="status"]')!;
-    const link = container.querySelector("a")!;
-    expect(label.textContent).toBe("Waiting in line · 2 ahead");
-    expect(link).not.toBeNull();
-    expect(link.textContent).toBe("Configure");
-    expect(link.getAttribute("href")).toBe(`/PAP${agentQueueConfigureHref(queue)}`);
-    expect(link.getAttribute("aria-label")).toBe("Configure Assistant's concurrent run limit");
-    expect(label.nextElementSibling?.textContent).toBe("·Configure");
+    expect(label.textContent).toBe("Waiting: your agent is finishing other tasks");
+    expect(container.querySelector("a")).toBeNull();
+    expect(container.textContent).not.toMatch(/ahead|Configure/);
     expect(label.classList.contains("truncate")).toBe(true);
-    expect(link.parentElement?.classList.contains("shrink-0")).toBe(true);
-    expect(link.parentElement?.classList.contains("whitespace-nowrap")).toBe(true);
     expect(container.querySelector(".task-chat-status-shimmer")).toBeNull();
-  });
-  it.each([
-    ["running", execution, false],
-    ["succeeded", execution, false],
-    ["queued", null, false],
-    ["queued", { ...execution, cause: null }, false],
-    ["queued", { ...execution, agentQueue: null }, false],
-    ["queued", execution, true],
-  ] as const)("omits Configure outside a slot wait (%s, %j, stopping=%s)", (status, projection, stopping) => {
-    render(status, projection, stopping);
-    expect(container.querySelector("a")).toBeNull();
-  });
-  it("removes the action as soon as the queued run starts", () => {
-    render();
-    expect(container.querySelector("a")).not.toBeNull();
-    render("running");
-    expect(container.querySelector("a")).toBeNull();
   });
 });
