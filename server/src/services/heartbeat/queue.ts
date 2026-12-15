@@ -5631,6 +5631,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
+          // A message held behind a cut turn's owed messages waits while the latest of their runs ended
+          // without success: that failure keeps its Retry, and this message runs only once the owed one is
+          // answered, never joined to it.
+          const [heldWake] = executionWaitRequestId && !parseObject(payload).cutRunOwedHeldFor
+            ? await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.id, executionWaitRequestId))) : [];
+          if (parseObject(payload).cutRunOwedHeldFor || parseObject(heldWake?.payload).cutRunOwedHeldFor) {
+            const [latest] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId), isNotNull(heartbeatRuns.finishedAt),
+              or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id)),
+            )).orderBy(desc(heartbeatRuns.finishedAt)).limit(1);
+            if (latest && ["failed", "cancelled", "timed_out"].includes(latest.status)) {
+              continuationWait = { reason: "execution_recovery",
+                message: "Waiting for an earlier message to be answered. Retry it to continue. Your message is saved." };
+              return deferBlockedExecution(continuationHold());
+            }
+          }
           const freshRecovery = await busyRecovery.checkFreshAdmission();
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
