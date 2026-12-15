@@ -704,11 +704,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // agent has not received: a message the cut-off run already took into its
   // turn is settled as delivered when promoted, and then nothing would run.
   let savedInput: { id: string } | undefined;
-  // A person's own message or Retry (not a receipt the system saved for them)
-  // is the person's request: the hourly cap does not pace it.
+  // A person's own message or Retry, not a receipt the system saved for them.
   let personInput = false;
-  // A saved message the continuation would otherwise take in.
-  let savedPersonMessage = false;
   for (const wake of savedWakes) {
     const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
     if (refused && !commentIds.length && object(wake.payload).taskRetry) {
@@ -724,7 +721,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       // Only a message not yet delivered, or a Retry, is a person's request;
       // other saved wakes (an annotation reply, a status change) are not.
       personInput ||= wake.personOwn === true && (undelivered.length > 0 || Boolean(object(wake.payload).taskRetry));
-      savedPersonMessage ||= undelivered.length > 0;
     }
   }
   // A person's Retry that was refused at dispatch is still that person's request.
@@ -741,9 +737,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     personInput = Boolean(retry);
   }
 
-  // (c) Bounded per task: the restart lane's hourly cap, then back off. The cap
-  // paces Paperclip's own attempts; a person's own message or Retry continues now
-  // and is not counted against it.
+  // (c) A person's request can bypass the cap only if the continuation
+  // does not need isolation. Check that after determining the workspace.
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
     ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
@@ -779,11 +774,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     : writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated
       ? "writer_ended"
       : "fresh_isolated_workspace";
-  if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
-  // An isolated continuation is Paperclip's own run, and it takes in saved
-  // messages as its own turn. A person's input doesn't bring that run forward:
-  // while a saved message would ride in it, the hourly cap still applies.
-  if (hourlyBackoff && isolation === "fresh_isolated_workspace" && savedPersonMessage) return hourlyBackoff;
+  if (isolation === "fresh_isolated_workspace") {
+    // Even a commentless Retry can pick up another person's message while
+    // pending or queued. The isolated run inherits the previous run's identity.
+    if (hourlyBackoff) return hourlyBackoff;
+    if (delivery === "saved_input") delivery = "recorded";
+  }
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });

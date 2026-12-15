@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns,
@@ -11,26 +11,28 @@ import { currentProcessSpaceHash } from "../services/controller-process-identity
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { ensureFreshContinuation, FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_SCHEMA } from "../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { QUEUED_RECOVERY_RUNS_PER_AGENT } from "../services/recovery-queue-admission.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 describe("delivery of a person's saved messages during hourly back-off", () => {
-  const companyId = randomUUID(), agentId = randomUUID(), owner = randomUUID(), author = randomUUID();
+  const companyId = randomUUID(), agentId = randomUUID(), owner = randomUUID(), author = randomUUID(), otherAuthor = randomUUID();
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
 
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-shared-recovery-");
     db = createDb(temporary.connectionString);
-    await db.insert(authUsers).values([owner, author].map(id => ({
+    await db.insert(authUsers).values([owner, author, otherAuthor].map(id => ({
       id, name: id === owner ? "Owner" : "Author", email: `${id}@example.test`, emailVerified: true,
       createdAt: new Date(), updatedAt: new Date(),
     })));
     await db.insert(companies).values({ id: companyId, name: "Shared work", issuePrefix: "SHR", defaultResponsibleUserId: owner });
-    await db.insert(companyMemberships).values([owner, author].map(principalId => ({
+    await db.insert(companyMemberships).values([owner, author, otherAuthor].map(principalId => ({
       companyId, principalId, principalType: "user", status: "active", membershipRole: "member",
     })));
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle",
-      adapterType: "process", adapterConfig: { command: "/usr/bin/true" }, runtimeConfig: { heartbeat: { wakeOnDemand: true } } });
+      adapterType: "process", adapterConfig: { command: "/usr/bin/true" }, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
   });
 
   afterAll(async () => {
@@ -124,6 +126,68 @@ describe("delivery of a person's saved messages during hourly back-off", () => {
     const [identity] = await db.select().from(runIdentityContexts).where(and(
       eq(runIdentityContexts.runId, carrying[0]!.id), eq(runIdentityContexts.messageId, commentId)));
     expect(identity).toMatchObject({ responsibleUserId: author, status: "accepted" });
+  }, 60_000);
+
+  // If a Retry could bring an isolated continuation forward, a later member's
+  // message would join it under the retry parent's identity. Exercise both the
+  // pending (full recovery queue) and queued (only the agent slot full) orders.
+  it.each([
+    { queue: "full", members: "A/B", writers: [author] }, { queue: "open", members: "A/B", writers: [author] },
+    { queue: "full", members: "A/B/C", writers: [author, otherAuthor] }, { queue: "open", members: "A/B/C", writers: [author, otherAuthor] },
+  ])("keeps $members Retry and comment receipts separate with the recovery queue $queue", async ({ queue, writers }) => {
+    const { issueId, runId, holdId } = await backedOffTask(true);
+    const heartbeat = heartbeatService(db);
+    const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    const pass = async () => {
+      await settleUnrecoverableExecutions(db);
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+    };
+    const others = await db.insert(issues).values(Array.from({ length: 1 + (queue === "full" ? QUEUED_RECOVERY_RUNS_PER_AGENT : 0) },
+      () => ({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }))).returning();
+    const slots = await db.insert(heartbeatRuns).values(others.map((other, index) => ({ companyId, agentId,
+      issueId: other.id, status: index ? "queued" : "running",
+      contextSnapshot: { issueId: other.id, wakeReason: index ? "issue_recovery_action_restored" : "issue_assigned" } }))).returning();
+    const retry = await requestTaskRetry({ db, companyId, issueId, observedRunId: runId, actorId: owner, idempotencyKey: randomUUID() });
+    expect(retry.accepted).toBe(true);
+    await heartbeat.resumeTaskRetry(companyId, retry.requestId!);
+    await pass();
+    const [afterRetry] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, holdId));
+    const messages = [];
+    for (const userId of writers) {
+      const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+        body: "Please use my new instruction." }).returning();
+      const commentId = message!.id;
+      messages.push({ id: commentId, author: userId });
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, commentId, wakeCommentId: commentId, source: "issue.comment", wakeReason: "issue_commented" } });
+    }
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(inArray(heartbeatRuns.id, slots.map(run => run.id)));
+    await pass();
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(afterRetry!.evidence.freshContinuation).toBeUndefined();
+    expect((await runs()).map(run => run.id)).toEqual([runId]);
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, retry.requestId!));
+    expect(receipt).toMatchObject({ status: "deferred_issue_execution", requestedByActorId: owner, runId: null });
+    expect(await waitingComments(issueId)).toEqual(messages);
+  }, 60_000);
+
+  it("runs a person's Retry now when the prior writer is proven gone", async () => {
+    const { issueId, runId } = await backedOffTask(false);
+    const heartbeat = heartbeatService(db);
+    const retry = await requestTaskRetry({ db, companyId, issueId, observedRunId: runId, actorId: owner, idempotencyKey: randomUUID() });
+    expect(retry.accepted).toBe(true);
+    await heartbeat.resumeTaskRetry(companyId, retry.requestId!);
+    await settleUnrecoverableExecutions(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    const turns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    expect(turns.filter(run => run.contextSnapshot?.wakeReason === "task_retry")).toMatchObject([{
+      status: "succeeded", responsibleUserId: owner, contextSnapshot: { taskRetryRequestId: retry.requestId },
+    }]);
   }, 60_000);
 
   it("keeps the chat reset between two saved messages when the previous writer cannot be verified", async () => {
