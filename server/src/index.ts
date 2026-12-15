@@ -1845,12 +1845,13 @@ async function startServerWithDatabaseTeardown(
       }
     });
     const snapshotRetention = config.remoteWorkspaceSnapshotRetention ?? loadRemoteWorkspaceSnapshotRetention();
-    if (await canRegisterSnapshotRetention(db, snapshotRetention)) {
+    trackHeartbeatSchedulerWork(startupTimeline.background("remote_workspace_snapshot_retention", async () => {
+      if (!await canRegisterSnapshotRetention(db, snapshotRetention) || heartbeatSchedulerStopped) return;
       registerRemoteWorkspaceSnapshotRetentionWork(deliveryWork,
         remoteWorkspaceSnapshotRetentionService(db, { storage: storageService, ...snapshotRetention }), result => {
           if (result.deleted || result.failed) logger.info(result, "remote workspace snapshot retention");
         });
-    }
+    }));
     // Opt-in (PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE=created-seed): the known first version of a new empty folder.
     startStandardInitialSeed();
     if (config.nativeWorkspaceSyncRetentionEnabled) {
