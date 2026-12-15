@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueTreeHolds, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { claimedAdapterType } from "./conversation-continuation.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -12,6 +12,7 @@ import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
+import { pauseOwnsStopSql } from "./conversation-owed-input.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -221,7 +222,14 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     // back to the input box: every person message Pi hands back is held on the run and sent with the
     // Resume's restart of this work (issue-tree-resume.ts), so nobody has to send it again. While the hold
     // is active a saved wake would be cancelled, so the run, not a wake, keeps them.
-    if (typeof stop?.requestedAt === "string" && typeof asRecord(current.resultJson?.treeHoldTurnStop)?.holdId === "string") {
+    // A Pause that found the person's Stop already ending the turn only joined it, and its Resume restarts nothing
+    // (pauseOwnsStopSql, the rule the Resume uses): Pi hands back that Stop's input, settled below as after a Stop alone.
+    const turnStopHoldId = asRecord(current.resultJson?.treeHoldTurnStop)?.holdId;
+    const pauseOwnsStop = typeof stop?.requestedAt === "string" && typeof turnStopHoldId === "string" && isUuidLike(turnStopHoldId)
+      && (await tx.select({ byPause: pauseOwnsStopSql(sql`${heartbeatRuns}`, sql`(select ${issueTreeHolds.createdAt} from ${issueTreeHolds}
+        where ${issueTreeHolds.id} = ${turnStopHoldId} and ${issueTreeHolds.companyId} = ${run.companyId})`) })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.byPause === true;
+    if (pauseOwnsStop) {
       const delivered = await deliveredQueuedCommentIds(tx, { companyId: run.companyId, issueId, agentId: run.agentId,
         commentIds: comments.map(comment => comment.id) });
       const known = new Set(comments.map(comment => comment.id.toLowerCase()));
