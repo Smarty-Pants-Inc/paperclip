@@ -36,7 +36,7 @@ import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDef
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
-import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { notifyQueuedRunDispatch, notifyRunDispatch, notifyRunSlotFreed } from "../run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -228,7 +228,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, CompanyRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, companiesAtRunLimitSql, companyRunLimit,
+import { AgentRunSlotsFull, CompanyRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, companiesAtRunLimitSql, companyRunAtCapacity, companyRunLimit,
   ownerChatRunSql, readOwnerChatRunIds, serverRunAtCapacity } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
@@ -2222,6 +2222,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           : undefined, bootOwned)).for("update");
       if (!candidate) return;
       if (owned) await notifyQueuedRunDispatch(tx, { companyId: owned.companyId, runId });
+      // The release frees a server slot. Under a server limit wake the server-wide pass here, not only
+      // through the chat milestone notices below.
+      else await notifyRunSlotFreed(tx, { companyId: candidate.companyId });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyChatRunMilestones(tx, { companyId: candidate.companyId, runId,
         issueId: readNonEmptyString(parseObject(candidate.contextSnapshot).issueId) ?? undefined });
@@ -2975,7 +2978,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const readPassOwnerChatRunIds = () => readOwnerChatRunIds(db, queuedRuns.map(run => run.id));
       let ownerChatRunIds: Set<string> | null = null;
-      if (await serverRunAtCapacity(db)) {
+      // A company at its own limit can start only owner Chat turns, like a full server. Its ordinary runs
+      // are not tried, so they cannot be refused and wake the server-wide pass that visits this agent again.
+      if (await serverRunAtCapacity(db) || await companyRunAtCapacity(db, agent.companyId)) {
         const ownerChatIds = ownerChatRunIds = await readPassOwnerChatRunIds();
         queuedRuns = queuedRuns.filter(run => ownerChatIds.has(run.id));
         if (queuedRuns.length === 0) return [];
@@ -3059,8 +3064,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await start.release();
           if (slots.refused === "agent") break;
           if (slots.refused === "server" || slots.refused === "company") {
-            // A company at its limit leaves server room that another company may use.
-            // The server-wide pass skips companies at their limit, so this cannot loop.
+            // A company at its limit leaves server room that another company may use. This refusal
+            // comes only from a race, since the pass above tries no ordinary run of a company at its
+            // limit; the next pass sees the company at its limit and tries none, so this cannot loop.
             if (slots.refused === "company") await db.transaction(tx => notifyQueuedRunDispatch(tx)).catch(err =>
               logger.warn({ err, agentId }, "could not wake the server-wide queued-run pass after a company limit refusal"));
             // A capacity miss is not a declined claim; keep looking for owner Chat.

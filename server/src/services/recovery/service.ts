@@ -8,7 +8,7 @@ import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failu
 import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
 import { readRunFailureStage } from "../run-failure-stage.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
-import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
+import { notifyRunSlotFreed, notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
 import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -7212,6 +7212,7 @@ export function recoveryService(
       await notifyExternalAgentSettlement(tx, { companyId: candidate.companyId, runId: candidate.id });
       await notifyNativeEnvironmentSettlement(tx, { companyId: candidate.companyId, runId: candidate.id });
       await notifyCancelledWorkspacePreservation(tx, { companyId: candidate.companyId, runId: candidate.id });
+      if (candidate.status === "running") await notifyRunSlotFreed(tx, { companyId: candidate.companyId });
       const boundIssueId = boundRunIssueId(candidate);
       if (boundIssueId) {
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId: boundIssueId });

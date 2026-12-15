@@ -46,6 +46,20 @@ export function companiesAtRunLimitSql(limit: number) {
     group by ${heartbeatRuns.companyId} having count(*) >= ${limit}::bigint)`;
 }
 
+function companyRunsAtLimitSql(companyId: string, limit: number) {
+  return sql<boolean>`(select count(*) >= ${limit}::bigint from (
+      select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId}::uuid
+        and ${heartbeatRuns.status} = 'running' limit ${limit}::bigint) as company_running)`;
+}
+
+/** Whether the company already runs as many runs as the company limit allows. False with no company limit. */
+export async function companyRunAtCapacity(db: Pick<Db, "execute">, companyId: string) {
+  const limit = companyRunLimit();
+  if (limit === null) return false;
+  const [row] = await db.execute<{ at_capacity: boolean }>(sql`select ${companyRunsAtLimitSql(companyId, limit)} as at_capacity`);
+  return row.at_capacity;
+}
+
 export function serverRunHasRoomSql(limit: number) {
   return sql<boolean>`(select count(*) < ${limit}::bigint from (
     select 1 from ${companies} cross join lateral (
@@ -152,9 +166,7 @@ export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">
   // A separate READ COMMITTED statement sees claims committed while we waited.
   const [row] = await tx.execute<{ server_full: boolean; company_full: boolean }>(sql`select
     not ${serverRunHasRoomSql(limit)} as server_full,
-    ${companyLimit === null ? sql`false` : sql`(select count(*) >= ${companyLimit}::bigint from (
-      select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${run.companyId}::uuid
-        and ${heartbeatRuns.status} = 'running' limit ${companyLimit}::bigint) as company_running)`} as company_full`);
+    ${companyLimit === null ? sql`false` : companyRunsAtLimitSql(run.companyId, companyLimit)} as company_full`);
   if (!row.server_full && !row.company_full) return;
   if ((await readOwnerChatRunIds(tx, [run.id])).has(run.id)) return;
   if (row.server_full) throw new ServerRunSlotsFull("The server has no free run slots.");

@@ -19,6 +19,17 @@ export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDi
 }
 
 /**
+ * A run left `running` by a write that does not go through writeRunStatus.
+ * Under a server run limit that frees a server slot, and maybe a slot of its
+ * company, so it asks for the server-wide pass as writeRunStatus does. Without
+ * a server limit nothing changes.
+ */
+export async function notifyRunSlotFreed(transaction: object, scope: { companyId: string }) {
+  if (serverRunLimit() === null) return;
+  await notifyQueuedRunDispatch(transaction, scope);
+}
+
+/**
  * A newly saved queued run names its agent so a controller claims it at once.
  * Saving a run frees no server run slot, so this holds under a server run
  * limit too: the claim still checks the limit, and a run that does not fit

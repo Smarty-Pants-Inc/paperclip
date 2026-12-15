@@ -7,6 +7,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { listUndispatchedQueuedRuns } from "../queued-run-dispatch-liveness.js";
+import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { createHeartbeatQueue } from "./queue.js";
 // Only symbols the base tree has too, so each case also runs (and fails where it should) without the company limit.
 import { assertServerRunSlotFree } from "./run-slot-admission.js";
@@ -115,18 +116,22 @@ describe.skipIf(!support.supported)("a server run limit shared by two companies,
     return { wakes, stop, broad: () => wakes.filter(hints => hints.includes("*")).length };
   }
 
-  // One TEST run ends with no wake of its own, and the run's end asks for its own
-  // agent's next run, as executeRun's cleanup does.
+  // One TEST run ends. Its end wakes queued-run dispatch in the same transaction, as
+  // writeRunStatus does (a "*" wake under a server limit), and asks for its own agent's
+  // next run, as executeRun's cleanup does.
   async function finishOneTestRun(f: Fixture) {
     const [done] = await db.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, f.test.id), eq(heartbeatRuns.status, "running")))
       .orderBy(asc(heartbeatRuns.startedAt), asc(heartbeatRuns.id)).limit(1);
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, done!.id));
+    await db.transaction(async tx => {
+      await notifyQueuedRunDispatch(tx, { companyId: done!.companyId, runId: done!.id });
+      await tx.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, done!.id));
+    });
     await f.queue.startNextQueuedRunForAgent(done!.agentId);
     await f.settle();
   }
 
-  it("a slot TEST frees goes to the real company: the company-full refusal wakes the server-wide pass", async () => {
+  it("a slot TEST frees goes to the real company: the run's end wakes the server-wide pass, and TEST's own pass takes nothing", async () => {
     const f = await twoCompanies({ testHoldsEverySlot: true });
     expect(await serverRunning()).toBe(4);
     const watch = watchDispatchWakes();
@@ -135,7 +140,8 @@ describe.skipIf(!support.supported)("a server run limit shared by two companies,
       for (let round = 1; round <= 5; round++) {
         const broadBefore = watch.broad();
         await finishOneTestRun(f);
-        // In round 1 TEST still runs 3: its own pass is refused, and that refusal asks for the "*" pass.
+        // In round 1 TEST still runs 3: at its limit, its own pass tries none of its ordinary runs,
+        // and the run's end has asked for the "*" pass.
         if (round === 1) {
           expect(await running(f.test.id)).toBe(3);
           expect(watch.broad()).toBeGreaterThan(broadBefore);
