@@ -497,6 +497,10 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // The debounced draft write that has not run yet.
   const pendingDraftSave = useRef<(() => void) | null>(null);
+  // This form has shown text: restored from the saved draft or typed since it
+  // opened. Only then does an empty form mean the person cleared the draft; an
+  // untouched form (a new sub-task, say) must not erase a saved draft.
+  const formHadText = useRef(false);
   // Drop a pending draft write: the draft was sent, replaced or restored.
   const cancelDraftSave = useCallback(() => {
     if (draftTimer.current) clearTimeout(draftTimer.current);
@@ -868,6 +872,11 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   // Debounced draft saving
   const scheduleSave = useCallback((draft: IssueDraft) => {
     if (draftOwner === undefined && (unboundFormDraft.current || draft.title.trim() || draft.description.trim())) unboundFormDraft.current = draft;
+    if (draft.title.trim() || draft.description.trim()) formHadText.current = true;
+    else if (!formHadText.current) {
+      cancelDraftSave();
+      return;
+    }
     if (draftTimer.current) clearTimeout(draftTimer.current);
     const save = () => {
       const owner = readOwner();
@@ -878,7 +887,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     };
     pendingDraftSave.current = save;
     draftTimer.current = setTimeout(flushDraftSave, DEBOUNCE_MS);
-  }, [draftOwner, readOwner, flushDraftSave]);
+  }, [draftOwner, readOwner, flushDraftSave, cancelDraftSave]);
 
   // A reload or navigation inside the debounce window must not drop the draft.
   useEffect(() => {
@@ -1053,6 +1062,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     if (initializationKeyRef.current === initializationKey) return;
     initializationKeyRef.current = initializationKey;
     cancelDraftSave();
+    formHadText.current = false;
 
     executionWorkspaceDefaultProjectId.current = null;
     // A later explicit launch starts its own draft. A plain reopen restores
@@ -1133,6 +1143,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
           ? defaultProjectId || null
           : null;
     } else if (draft && (draft.title.trim() || draft.description.trim())) {
+      formHadText.current = true;
       restoreSubmittedDraft(draft, newIssueDefaults);
     } else {
       setWorkMode(isIssueWorkMode(newIssueDefaults.workMode) ? newIssueDefaults.workMode : "standard");
