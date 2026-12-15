@@ -119,6 +119,25 @@ describe.skipIf(!support.supported)("a failed-turn retry saved behind its run's 
     expect((await ownerRuns(f)).map(run => run.id), "no run").toEqual([f.runId]);
   }, 60_000);
 
+  it.each([["done", "resolved"], ["done", "cancelled"], ["cancelled", "resolved"], ["cancelled", "cancelled"]] as const)(
+    "a stale native-status retry on a %s task whose hold is %s is closed out: no run, and the task is not reopened",
+    async (closed, holdEnd) => {
+    const f = await seed();
+    // A system wake, not a person's saved input: the hand-over's reopen rule for an owed person's message never applies.
+    expect(f.wake).toMatchObject({ requestedByActorType: "system" });
+    const at = new Date();
+    await db.update(issues).set({ status: closed, ...(closed === "done" ? { completedAt: at } : { cancelledAt: at }) })
+      .where(eq(issues.id, f.issueId));
+    await db.update(issueRecoveryActions).set({ status: holdEnd, outcome: holdEnd === "resolved" ? "restored" : "cancelled",
+      resolvedAt: at, updatedAt: at }).where(eq(issueRecoveryActions.id, f.hold.id));
+    await passes(f.companyId);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake.id));
+    expect(wake, "recorded as closed out").toMatchObject({ status: "cancelled", runId: null,
+      error: "Deferred execution wake no longer applies to a terminal task" });
+    expect((await ownerRuns(f)).map(run => run.id), "no run").toEqual([f.runId]);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status, "not reopened").toBe(closed);
+  }, 60_000);
+
   /** The production deferred-receipt worker, registered as the server registers it, until EXPECTATION holds. */
   async function withRegisteredWorker(expectation: () => Promise<void>) {
     const errors: unknown[] = [];
