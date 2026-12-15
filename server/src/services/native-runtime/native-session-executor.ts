@@ -16580,9 +16580,9 @@ async function executePaperclipNativeSessionAttempt(
   const providerExplanation = acceptedOutcome ? null : providerFailureObservation.providerFailureForTerminal(native.turnId, native.terminal);
   // Keep the generic failure behavior, but record why the turn failed.
   const unclassifiedTurnFailure = providerFailureObservation.unclassifiedTurnFailure(native.turnId, terminal);
-  // Ours: a turn that failed with no provider cause after this attempt's Runner hit a full sandbox disk.
-  const sandboxDiskFull = terminal.runTerminalState === "failed" && !providerFailure
-    && attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
+  // Ours: this attempt's Runner hit a full sandbox disk, and no provider named the cause. It names an unsuccessful
+  // turn only (the errorMessage and errorCode below apply when the run did not succeed).
+  const sandboxDiskFull = !providerFailure && attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
@@ -16591,8 +16591,9 @@ async function executePaperclipNativeSessionAttempt(
       terminal.runTerminalState === "succeeded"
         ? null
         : providerFailure?.errorMessage ?? (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_ACTION : null)
-          ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error ?? `Native session ${terminal.runTerminalState}`,
-    ...(providerFailure ? { errorCode: providerFailure.errorCode } : sandboxDiskFull ? { errorCode: NATIVE_SANDBOX_DISK_FULL } : {}),
+          ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error
+          ?? `Native session ${terminal.runTerminalState}`,
+    ...(providerFailure ? { errorCode: providerFailure.errorCode } : {}),
     resultJson: {
       nativeResult: native.result as unknown as Record<string, unknown>,
       nativeTerminal: terminal as unknown as Record<string, unknown>,
@@ -16624,6 +16625,8 @@ async function executePaperclipNativeSessionAttempt(
       ? { providerRequestId: native.usage.providerRequestId.slice(0, 250) } : {}),
     nativeFinalization: finalization,
   };
+  // Ours: name the full disk on an unsuccessful turn no provider explained (its errorMessage above says so too).
+  if (sandboxDiskFull && adapterResult.exitCode !== 0) adapterResult.errorCode = NATIVE_SANDBOX_DISK_FULL;
   if (taskSettleScope) {
     await trace.end(taskSettleScope, {
       outcome:

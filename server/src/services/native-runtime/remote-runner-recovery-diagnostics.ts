@@ -57,9 +57,11 @@ export const REMOTE_RUNNER_EXIT_EVIDENCE_SCRIPT =
   'if test -f "$file" && test ! -L "$file"; then found=1; printf "== %s\\n" "$name"; tail -c 2048 -- "$file"; printf "\\n"; fi; done; ' +
   'test -z "$found" || break; done; test -n "$first" || exit 0; ' +
   'free_kib=$(df -Pk -- "$first" 2>/dev/null | awk \'NR == 2 { print $4 }\'); ' +
+  // A filesystem that reports no inode counts (btrfs, an unlimited tmpfs) says nothing about inodes.
+  'inodes=$(df -Pi -- "$first" 2>/dev/null | awk \'NR == 2 { print $2 }\'); ' +
   'free_inodes=$(df -Pi -- "$first" 2>/dev/null | awk \'NR == 2 { print $(NF - 2) }\'); ' +
   'case "$free_kib" in ""|*[!0-9]*) free_kib="";; esac; ' +
-  'if { test -n "$free_kib" && test "$free_kib" -lt 1024; } || test "$free_inodes" = 0; then ' +
+  'if { test -n "$free_kib" && test "$free_kib" -lt 1024; } || { test "$free_inodes" = 0 && test "${inodes:-0}" != 0; }; then ' +
   'printf "== runnerd.free-space\\nNo space left on device: %s KiB and %s inodes free beside the runner state\\n" ' +
   '"${free_kib:-unknown}" "${free_inodes:-unknown}"; fi; exit 0';
 

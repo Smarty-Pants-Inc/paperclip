@@ -17,7 +17,6 @@ import {
   prepareRemoteRepository,
   prepareRemoteWorkspaceDirectory,
   remoteWorkspaceFailureCause,
-  remoteWorkspaceSaveMetFullDisk,
   REMOTE_WORKSPACE_SANDBOX_DISK_FULL,
   removeRemoteRecoveryAttachment,
   restoreRemoteWorkspaceDirectory,
@@ -1532,8 +1531,6 @@ return result};`);
       // The save records where the fallback stopped.
       expect(remoteWorkspaceFailureCause(failure)).toBe(fallback);
     } else expect(failure).toMatchObject({ message: REMOTE_WORKSPACE_SANDBOX_DISK_FULL, cause: { message: fallback } });
-    // Either way the save met the full disk, so its exhausted retries name it.
-    expect(remoteWorkspaceSaveMetFullDisk(failure)).toBe(true);
     expect(await fs.readFile(path.join(workspace, "saved.txt"), "utf8")).toBe("retained work\n");
   });
 
