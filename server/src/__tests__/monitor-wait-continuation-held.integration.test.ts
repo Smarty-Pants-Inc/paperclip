@@ -41,17 +41,21 @@ suite("a continuation of a run whose finalization records an error", () => {
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
   /** A run that succeeded, finalized its workspace, and whose applied decision records `cause` as a finalization error. */
-  async function recordedError(cause: string) {
+  async function recordedError(cause: string, monitor: { ownReceipt?: boolean; scheduledBy?: "board" | "assignee" } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), contractId = randomUUID(), resultId = randomUUID();
     const assessmentId = randomUUID(), decisionId = randomUUID();
-    await db.insert(issues).values({ id: issueId, companyId, title: "Check back later", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Check back later", status: "in_progress", assigneeAgentId: agentId,
+      ...(monitor.scheduledBy ? { executionState: { monitor: { status: "cleared", clearReason: "manual", scheduledBy: monitor.scheduledBy,
+        clearedAt: new Date().toISOString(), nextCheckAt: null } } } : {}) } as typeof issues.$inferInsert);
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
       schemaVersion: "paperclip.completion-contract.v1", policyVersion: "fixture", risk: "standard",
       completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: {},
       canonicalSha256: "a".repeat(64), createdByActorType: "system", createdByActorId: "test" });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, status: "succeeded",
       runtimeMode: "native", nativePhase: "retryable_failure", completionContractId: contractId,
-      startedAt: new Date(Date.now() - 60_000), finishedAt: new Date(), contextSnapshot: { issueId } });
+      startedAt: new Date(Date.now() - 60_000), finishedAt: new Date(), contextSnapshot: { issueId },
+      ...(monitor.ownReceipt ? { resultJson: { semanticToolReceipts: { schedule: { operationId: "set_task_monitor",
+        result: { taskId: issueId, monitor: { status: "scheduled", nextCheckAt: new Date(Date.now() + 600_000).toISOString() } } } } } } : {}) });
     await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
       serverFingerprint: resultId, schemaStatus: "accepted", resultJson: { terminal: { runTerminalState: "succeeded" } },
       canonicalSha256: "b".repeat(64) });
@@ -74,7 +78,15 @@ suite("a continuation of a run whose finalization records an error", () => {
     (await pendingRunCleanupRunIds(db, companyId, [runId], { ignoreHeldReusableLease: true })).has(runId);
 
   it("holds a continuation while the run's lost monitor wait is still settling", async () => {
-    expect(await holdsContinuation(await recordedError("monitor_wait_authority_lost"))).toBe(true);
+    // The run scheduled the check itself, or the board did: its finalization retry can settle it.
+    expect(await holdsContinuation(await recordedError("monitor_wait_authority_lost", { ownReceipt: true }))).toBe(true);
+    expect(await holdsContinuation(await recordedError("monitor_wait_authority_lost", { scheduledBy: "board" }))).toBe(true);
+  }, 60_000);
+
+  it("lets the continuation start when the cleared check was scheduled by an earlier run", async () => {
+    // This run only yielded to a check an earlier run saved: its finalization retry can't prove
+    // the wait, so holding the continuation would strand the task and every later message.
+    expect(await holdsContinuation(await recordedError("monitor_wait_authority_lost", { scheduledBy: "assignee" }))).toBe(false);
   }, 60_000);
 
   async function lostWait(scheduler: "board" | "agent") {

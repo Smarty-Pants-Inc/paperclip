@@ -174,8 +174,20 @@ function recordedFinalizationErrorOnlyCondition(): SQL {
     -- A lost monitor wait settles on its finalization retry only while recovery's
     -- continuation is still queued and never started (native-monitor-delivery.ts),
     -- and a continuation that starts first restores the run's sandbox before its
-    -- phase is committed. So that continuation keeps waiting here.
-    AND ${nativeRunFinalizations.failureCode} <> 'monitor_wait_authority_lost'
+    -- phase is committed. So that continuation keeps waiting here, but only when
+    -- that settlement can prove the wait: the run scheduled the check itself, or
+    -- the board did. Otherwise holding it would strand the task, so it starts.
+    AND NOT (${nativeRunFinalizations.failureCode} = 'monitor_wait_authority_lost' AND (
+      EXISTS (SELECT 1 FROM ${heartbeatRuns} own_run, jsonb_each(CASE WHEN jsonb_typeof(own_run.result_json->'semanticToolReceipts') = 'object'
+          THEN own_run.result_json->'semanticToolReceipts' ELSE '{}'::jsonb END) receipt
+        WHERE own_run.company_id = ${nativeRunFinalizations.companyId} AND own_run.id = ${nativeRunFinalizations.runId}
+          AND receipt.value->>'operationId' = 'set_task_monitor'
+          AND receipt.value->'result'->>'taskId' = ${nativeRunFinalizations.issueId}::text
+          AND receipt.value->'result'->'monitor'->>'status' = 'scheduled'
+          AND jsonb_typeof(receipt.value->'result'->'monitor'->'nextCheckAt') = 'string')
+      OR EXISTS (SELECT 1 FROM ${issues} monitored
+        WHERE monitored.company_id = ${nativeRunFinalizations.companyId} AND monitored.id = ${nativeRunFinalizations.issueId}
+          AND monitored.execution_state#>>'{monitor,scheduledBy}' = 'board')))
     AND EXISTS (SELECT 1 FROM ${statusDecisions}
       WHERE ${statusDecisions.id} = ${nativeRunFinalizations.decisionId}
         AND ${statusDecisions.companyId} = ${nativeRunFinalizations.companyId}
