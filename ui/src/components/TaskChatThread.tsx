@@ -4744,7 +4744,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
     clockScope={stoppingTurnClock ? "turn" : "run"}
-    startedAtMs={statusLineClock?.startedAtMs ?? null}
+    startedAtMs={conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply
+      ? null : statusLineClock?.startedAtMs ?? null}
     finishedAtMs={statusLineClock?.finishedAtMs}
     state={taskChatLineState({
       status: statusLineFreshTurn ? "queued" : statusLineRun.status,
@@ -5226,7 +5227,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const answeredInputOwnsStatus = statusInputSealed && !runnerSubmissionPending && statusLineRun &&
     (statusLineRun.id === statusInputRunId ||
       (statusInputAnswerAt != null && toMs(statusLineRun.createdAt) <= statusInputAnswerAt));
-  const statusLine = (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending ? <TaskChatStatusLine
+  const queuedBehindFinish = conversationMode && tailEnded && liveRun && !isUserStop(liveRun.id) &&
+    queuedMessageQueue?.state === "deferred" && queuedMessageQueue.queueId && queuedMessageQueue.targetRunId === liveRun.id &&
+    !queuedMessageQueue.executionWait && !composerPause && issueStatus !== "blocked" && hasAgentAssignee && !startupBlocked &&
+    latestUserComment && currentUserId && latestUserComment.authorUserId === currentUserId &&
+    !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId && !statusInputSealed &&
+    toMs(latestUserComment.serverCreatedAt ?? latestUserComment.createdAt) > toMs(liveRun.createdAt) &&
+    queuedMessageQueue.entries.some(entry => !entry.source && entry.comment.id === latestUserComment.id);
+  const statusLine = (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending || queuedBehindFinish ? <TaskChatStatusLine
     clockKey={`send:${latestUserComment!.id}`}
     startedAtMs={null}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
