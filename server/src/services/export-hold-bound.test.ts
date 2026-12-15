@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -100,6 +101,43 @@ describe("an export-repair hold whose saving gave up", () => {
     expect(String(settled.nextAction)).toMatch(/could not save the previous run's unsaved files, so the task continues from the last saved version/);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId), "nothing holds the task").toBeNull();
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe("todo");
+  }, 60_000);
+
+  it("saving gave up on a rebase stopped in the sandbox: the unsaved files are captured without the repository metadata, then it continues", async () => {
+    const f = await exhaustedExportHold(Date.now() - 60_000);
+    // A real Git rebase stopped on a conflict in the sandbox: the state the save refused.
+    const env = { ...process.env, GIT_AUTHOR_NAME: "Worker", GIT_AUTHOR_EMAIL: "worker@example.test", GIT_COMMITTER_NAME: "Worker",
+      GIT_COMMITTER_EMAIL: "worker@example.test", GIT_CONFIG_NOSYSTEM: "1", HOME: f.remote };
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: f.remote, env, stdio: "pipe" });
+    git("init", "-q");
+    await writeFile(path.join(f.remote, "count.md"), "1\n"); git("add", "count.md"); git("commit", "-q", "-m", "base");
+    const base = git("rev-parse", "--abbrev-ref", "HEAD").toString().trim();
+    git("checkout", "-q", "-b", "topic");
+    await writeFile(path.join(f.remote, "count.md"), "1\n2 from topic\n"); git("commit", "-q", "-am", "topic");
+    git("checkout", "-q", base);
+    await writeFile(path.join(f.remote, "count.md"), "1\n2 from base\n"); git("commit", "-q", "-am", "base 2");
+    git("checkout", "-q", "topic");
+    expect(() => git("rebase", base), "the rebase stops on its conflict").toThrow();
+    expect(execFileSync("git", ["rev-parse", "--git-path", "rebase-merge"], { cwd: f.remote, env }).toString().trim()).toBe(".git/rebase-merge");
+    await worker(f);
+    const settled = await action(f.actionId);
+    expect(settled).toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: RETAINED_SOURCE_FALLBACK_OUTCOME });
+    expect(settled.evidence.executionReconciliation, "the unsaved files are attached")
+      .toMatchObject({ retainedSourceFallback: { quarantine: { state: "captured" } } });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId), "nothing holds the task").toBeNull();
+  }, 60_000);
+
+  it("saving gave up and the unsaved files cannot be read: it keeps waiting, never continued without them", async () => {
+    const f = await exhaustedExportHold(Date.now() - 60_000);
+    // The sandbox's files are gone, so they cannot be read and attached.
+    await rm(f.remote, { recursive: true, force: true });
+    await worker(f);
+    const held = await action(f.actionId);
+    expect(held.status, "not continued from the last save without the unsaved files").toBe("active");
+    expect(held.evidence.executionReconciliation, "not continued").toBeUndefined();
+    expect(held.evidence.retainedSourceFallbackCheck, "checked again later").toMatchObject({ reason: "unsaved_files_unreadable",
+      nextCheckAt: expect.any(Number) });
+    expect((await getExecutionBlocker(db, f.companyId, f.issueId))?.recoveryActionId).toBe(f.actionId);
   }, 60_000);
 
   it("keeps waiting before its bound, and the worker is due again exactly at the bound", async () => {
