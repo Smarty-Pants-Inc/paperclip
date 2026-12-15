@@ -458,6 +458,38 @@ function threadOwnsPlanPreview(
   return runnerTurnOwnsPlanPreview(interaction, renderedRunIds, tailRunId);
 }
 
+type RunnerTimeSegment = ReturnType<typeof splitTranscriptAtAnchors>[number];
+
+/**
+ * A runner turn also splits at the run's own saved notes, so the activity written before a note stays above it and
+ * the rest below it, live and settled alike (#26942). A note splits only where the turn has activity on both sides
+ * of it and before the turn's final, so a slot's last part always holds its final and its saved replies.
+ * `slotOf` keeps each part's steering slot (every slot-keyed lookup reads it); `idSuffix` names a part before a note.
+ */
+function splitRunnerAtOwnNotes(slotSegments: readonly RunnerTimeSegment[], noteMs: readonly number[]) {
+  const segments: RunnerTimeSegment[] = [];
+  const slotOf: number[] = [];
+  const idSuffix: string[] = [];
+  for (const [slot, segment] of slotSegments.entries()) {
+    const at = (entry: TranscriptEntry) => Date.parse(entry.ts);
+    const times = segment.entries.map(at).filter(Number.isFinite);
+    const finalMs = Math.min(...segment.entries.filter(entry => entry.kind === "assistant" && entry.channel === "final")
+      .map(at).filter(Number.isFinite));
+    const inside = noteMs.filter(ms => ms > segment.startMs && ms < segment.endMs && ms < finalMs &&
+      times.some(time => time < ms) && times.some(time => time > ms));
+    const parts = inside.length ? splitTranscriptAtAnchors(segment.entries, segment.startMs, inside) : [segment];
+    const kept = parts.filter((part, index) => index === 0 || part.entries.length > 0);
+    for (const [index, part] of kept.entries()) {
+      // A part after a note sorts just after that note.
+      segments.push({ ...part, startMs: index === 0 ? part.startMs : part.startMs + 1,
+        endMs: index + 1 < kept.length ? kept[index + 1]!.startMs : segment.endMs });
+      slotOf.push(slot);
+      idSuffix.push(index + 1 < kept.length ? `:before-note:${index}` : "");
+    }
+  }
+  return { segments, slotOf, idSuffix };
+}
+
 function replyRunId(comment: TaskChatThreadProps["comments"][number] | undefined): string | null | undefined {
   return comment?.runId ?? comment?.createdByRunId ?? comment?.derivedCreatedByRunId;
 }
@@ -2534,6 +2566,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [linkedRuns, steeringSlotByQuestionId, steeringSlotsByRun, nativeReplyKeysByCommentId, transcriptByRun, projectedComments,
     comments, commentsById, linkedRunMetaById, runs, requestCommentByRun, openingInputsByRun]);
 
+  // The run's own saved notes: its agent comments that are not a reply to the person (no native reply key or
+  // placement, not the text of an authored final). They split its turn (splitRunnerAtOwnNotes).
+  const ownNoteMs = useCallback((runId: string, runEntries: readonly TranscriptEntry[]) => {
+    const finals = new Set(runEntries.flatMap(entry => entry.kind === "assistant" && entry.channel === "final"
+      ? [normalizedMessageText(entry.text)] : []));
+    return (replyCommentsByRun.get(runId) ?? []).filter(comment => !replyPlacementByCommentId.has(comment.id) &&
+      !nativeReplyKeysByCommentId.has(comment.id) && !comment.clientRequestId?.startsWith(`native-final:${runId}:`) &&
+      !finals.has(normalizedMessageText(comment.body)))
+      .map(comment => toMs(comment.createdAt)).filter(Number.isFinite).sort((a, b) => a - b);
+  }, [replyCommentsByRun, replyPlacementByCommentId, nativeReplyKeysByCommentId]);
+
   // Execution time belongs to the run, not to any message or steering segment.
   const runClocksById = useMemo(() => new Map(runs.flatMap(run => {
     const meta = linkedRunMetaById.get(run.id);
@@ -3693,14 +3736,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const timelineAnchors = sourceIsPaperclipRunner
         ? (steeringAnchorsByRun.get(source.id) ?? [])
         : (legacyTimelineAnchorsByRun.get(source.id) ?? []);
-      const segments = splitTranscriptAtAnchors(
+      const slotSegments = splitTranscriptAtAnchors(
         entries,
         startSlotMs,
         timelineAnchors,
         steeringSlotsByRun.get(source.id)?.map(slot => slot.afterEventSeq),
       );
+      const { segments, slotOf, idSuffix } = sourceIsPaperclipRunner
+        ? splitRunnerAtOwnNotes(slotSegments, ownNoteMs(source.id, entries))
+        : { segments: slotSegments, slotOf: slotSegments.map((_, index) => index), idSuffix: slotSegments.map(() => "") };
+      const firstOfSlot = (index: number) => index === 0 || slotOf[index - 1] !== slotOf[index];
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
-        segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(source.id)?.bySegment.has(index)));
+        segment.entries.some(entry => entry.kind !== "run_terminal") ||
+        (index === segments.length - 1 || slotOf[index + 1] !== slotOf[index]) &&
+          continuousReplyPlacements.get(source.id)?.bySegment.has(slotOf[index]!)));
       const runtimeRequests = runtimeRequestSegmentContext(entries, {
         runId: source.id, agentName: meta?.agentName, running: false,
       });
@@ -3773,6 +3822,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         paperclipRunnerFinalResponse(parsed, { ...yieldedOptions, yielded: sourceYielded }));
       const authoredFinalEntries = authoredFinals.map((final, index) =>
         final?.transcriptIndex == null ? undefined : segments[index]!.entries[final.transcriptIndex]);
+      // A slot's last part holds its final and owns its saved replies.
+      const ownsSlotReplies = (index: number) => idSuffix[index] === "";
+      const slotReplies = (index: number) => ownsSlotReplies(index)
+        ? continuousReplyPlacements.get(source.id)?.bySegment.get(slotOf[index]!) : undefined;
       const nativeStopMarkers = sourceIsPaperclipRunner ? authoredFinalEntries.map(entry => nativeStopMarker(entry, entries)) : [];
       // The compact run receipt needs the selected native completion. It is
       // not interchangeable with a layout match or a native reply key.
@@ -3832,7 +3885,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         parsed: readonly TaskChatItem[],
       ): TaskChatMessageItem | undefined => {
         if (!sourceIsPaperclipRunner) return undefined;
-        const mappedReplyId = continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.at(-1);
+        const mappedReplyId = slotReplies(segmentIndex)?.at(-1);
         const mappedReply = mappedReplyId ? messageItemsById.get(mappedReplyId) : undefined;
         const final = authoredFinals[segmentIndex];
         const finalEntry = authoredFinalEntries[segmentIndex];
@@ -3890,7 +3943,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           const reply = (final ? repliesByText.get(normalizedMessageText(final.text)) ?? [] : sourceReplies).filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
             comment.presentation?.kind !== "system_notice" && replyRunId(comment) === source.id &&
             !progressCommentIds.has(comment.id) &&
-            (!replyPlacementByCommentId.has(comment.id) || replyPlacementByCommentId.get(comment.id)!.segmentIndex === segmentIndex) &&
+            (!replyPlacementByCommentId.has(comment.id) || ownsSlotReplies(segmentIndex) &&
+              replyPlacementByCommentId.get(comment.id)!.segmentIndex === slotOf[segmentIndex]) &&
             (final ? sameText(comment.body) : !authoredFinalTexts.has(normalizedMessageText(comment.body)) &&
               (replyPlacementByCommentId.has(comment.id) ||
                 (toMs(comment.createdAt) >= segment.startMs && toMs(comment.createdAt) < segment.endMs))))
@@ -3932,7 +3986,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const openingMs = openingInputsByRun.get(source.id)?.placementMs || toMs(meta?.createdAt ?? source.createdAt) || segments[0]!.startMs;
       for (const [segmentIndex, projected] of projectedSegments.entries()) {
         const { segment, parsed } = projected;
-        const questionSlot = steeringSlotsByRun.get(source.id)?.[segmentIndex - 1];
+        const questionSlot = firstOfSlot(segmentIndex) ? steeringSlotsByRun.get(source.id)?.[slotOf[segmentIndex]! - 1] : undefined;
         const finalResponse = segmentFinalResponses[segmentIndex];
         const savedFinalIsStopMarker = Boolean(finalResponse && stopMarkerCommentIds.has(finalResponse.id));
         const personStopped = (isUserStop(source.id) || savedFinalIsStopMarker) && segmentIndex === activeSegmentIndex;
@@ -3976,7 +4030,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         settledRunIds.add(source.id);
         if (finalResponse) settledReplyRunIds.add(source.id);
         const segmented = sourceIsPaperclipRunner || timelineAnchors.length > 0;
-        const turnId = sourceIsPaperclipRunner ? runnerSegmentId(source.id, segmentIndex)
+        // The part that owns the slot's replies keeps the slot's id; a part before one of the run's notes is its own.
+        const turnId = sourceIsPaperclipRunner ? `${runnerSegmentId(source.id, slotOf[segmentIndex]!)}${idSuffix[segmentIndex]}`
           : segmented ? `${source.id}:turn:${segmentIndex}` : `${source.id}:turn`;
         const answerComplete = finalResponse && !finalStreaming;
         // A successful answer owns its end. A failed/stopped run ends only
@@ -3995,7 +4050,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               ?? finalResponse.atMs
             : undefined) ?? (Number.isFinite(segment.endMs) ? segment.endMs : Number.isFinite(finished) ? finished :
               markerEnd ? toMs(markerEnd.ts) : NaN);
-        const answerStartMs = answerClocksByRun.get(source.id)?.[segmentIndex]?.startedAtMs ?? NaN;
+        const answerStartMs = ownsSlotReplies(segmentIndex) ? answerClocksByRun.get(source.id)?.[slotOf[segmentIndex]!]?.startedAtMs ?? NaN : NaN;
         const segmentDurationMs =
           Number.isFinite(answerStartMs) && Number.isFinite(segmentFinishedMs)
             ? Math.max(0, segmentFinishedMs - answerStartMs)
@@ -4009,7 +4064,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
         } : undefined;
-        const continuedAfterSteering = sourceIsPaperclipRunner && segmentIndex > 0 &&
+        const continuedAfterSteering = sourceIsPaperclipRunner && segmentIndex > 0 && firstOfSlot(segmentIndex) &&
           !completedSegmentFinals[segmentIndex - 1] &&
           Boolean(questionSlot);
         if (stableRunnerSegment) runnerSegmentsById.set(turnId, {
@@ -4019,15 +4074,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           finalResponse: finalResponse ?? null,
           savedFinalIsStopMarker,
           nativeStopMarkerId,
-          savedStopMarkerId: continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
+          savedStopMarkerId: slotReplies(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
           // A saved reply drawn here leaves the standalone thread (responseIds
           // below), and with it its comment permalink; the turn keeps the
           // anchor unless a row under a different client key still has it.
           finalCommentAnchorId: combinedBoardCommentAnchor ??
             (savedFinal && keepsCommentAnchor(finalResponse.id) ? finalResponse.id : undefined),
-          savedResponseAnchorIds: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? [])
+          savedResponseAnchorIds: (slotReplies(segmentIndex) ?? [])
             .filter(keepsCommentAnchor),
-          savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
+          savedResponses: (slotReplies(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
             return saved ? [{ ...saved, nativeItemId: nativeReplyKeysByCommentId.get(id)?.itemId, authoredAtMs: atMs }] : [];
@@ -4099,7 +4154,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // Provider startup must not move an admitted slot past newer input.
           // Later slots follow the question's send, independently of late ACKs.
           startMs: sourceIsPaperclipRunner
-            ? Math.max(openingMs, segmentIndex === 0 ? openingMs : questionSlot?.atMs ??
+            ? Math.max(openingMs, segmentIndex === 0 ? openingMs : !firstOfSlot(segmentIndex) ? segment.startMs : questionSlot?.atMs ??
               (finalResponse ? replyPlacementByCommentId.get(finalResponse.id)?.atMs : undefined) ?? openingMs,
               // A tool-authored saved comment has its own send position. It is
               // not a native-final receipt and must not inherit the run's
@@ -4313,6 +4368,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     runClocksById,
     openingInputsByRun,
     runnerSegmentId,
+    ownNoteMs,
     continuousReplyPlacements,
     replyPlacementByCommentId,
     nativeReplyKeysByCommentId,
@@ -4455,21 +4511,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? (steeringAnchorsByRun.get(tailRunId) ?? [])
       : (legacyTimelineAnchorsByRun.get(tailRunId) ?? [])
     : [];
-  const tailSegments = splitTranscriptAtAnchors(tailRunId ? (transcriptByRun.get(tailRunId) ?? []) : [],
+  const tailSlotSegments = splitTranscriptAtAnchors(tailRunId ? (transcriptByRun.get(tailRunId) ?? []) : [],
     (paperclipRunnerTail ? openingInputsByRun.get(tailRunId ?? "")?.atMs : undefined) ??
       toMs(linkedRunMetaById.get(tailRunId ?? "")?.startedAt ?? tailRunSource?.createdAt), tailTimelineAnchors,
     steeringSlotsByRun.get(tailRunId ?? "")?.map(slot => slot.afterEventSeq));
+  // The same parts as the settled turn: split at the run's own notes too (#26942).
+  const { segments: tailSegments, slotOf: tailSlotOf, idSuffix: tailIdSuffix } = paperclipRunnerTail
+    ? splitRunnerAtOwnNotes(tailSlotSegments, ownNoteMs(tailRunId ?? "", transcriptByRun.get(tailRunId ?? "") ?? []))
+    : { segments: tailSlotSegments, slotOf: tailSlotSegments.map((_, index) => index), idSuffix: tailSlotSegments.map(() => "") };
+  const tailPartId = (index: number) => `${runnerSegmentId(tailRunId ?? "", tailSlotOf[index] ?? index)}${tailIdSuffix[index] ?? ""}`;
   const tailSegmentIndex = Math.max(0, tailSegments.findLastIndex((segment, index) =>
-    segment.entries.some(entry => entry.kind !== "run_terminal") || continuousReplyPlacements.get(tailRunId ?? "")?.bySegment.has(index)));
+    segment.entries.some(entry => entry.kind !== "run_terminal") ||
+    tailIdSuffix[index] === "" && continuousReplyPlacements.get(tailRunId ?? "")?.bySegment.has(tailSlotOf[index]!)));
   const tailSegment = tailSegments[tailSegmentIndex]!;
   const tailSegmentSettled = (paperclipRunnerTail && threadItems.some(item =>
-    item.kind === "turn" && item.id === runnerSegmentId(tailRunId ?? "", tailSegmentIndex))) ||
+    item.kind === "turn" && item.id === tailPartId(tailSegmentIndex))) ||
     emptyStoppedRunIds.has(tailRunId ?? "");
   const tailEntries = paperclipRunnerTail ? tailSegment.entries : (tailRunId ? (transcriptByRun.get(tailRunId) ?? []) : []);
   const tailContinued = paperclipRunnerTail && tailSegmentIndex > 0 &&
-    !messageItemsById.has(runnerSegmentsById.get(runnerSegmentId(tailRunId ?? "", tailSegmentIndex - 1))?.finalResponse?.id ?? "") &&
+    tailIdSuffix[tailSegmentIndex - 1] === "" &&
+    !messageItemsById.has(runnerSegmentsById.get(tailPartId(tailSegmentIndex - 1))?.finalResponse?.id ?? "") &&
     !tailSegments[tailSegmentIndex - 1]?.entries.some(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
-  const tailSegmentKey = paperclipRunnerTail ? runnerSegmentId(tailRunId ?? "", tailSegmentIndex) : tailRunId;
+  const tailSegmentKey = paperclipRunnerTail ? tailPartId(tailSegmentIndex) : tailRunId;
   // A reply that has ended (its terminal event is in) is finishing, not stoppable.
   // The interruption projection can still say "working" for a run whose end the page
   // already has (its status event or its terminal entry); that run is not starting again.
@@ -4630,7 +4693,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           .map((item) => item.kind === "message" ? { ...item, channel: "progress" as const, interstitial: true } : item),
       ));
       const tailCardSource = runnerSegmentsById.has(tailSegmentKey ?? "") ? tailSegments.flatMap((_, index) =>
-        runnerSegmentsById.get(runnerSegmentId(tailRunId, index))?.items ?? []) : threadItems;
+        runnerSegmentsById.get(tailPartId(index))?.items ?? []) : threadItems;
       const cardSegments = embedTaskHandoffsAtCreateBoundaries(
         tailSegments.map((segment, index) => index === tailSegmentIndex || !paperclipRunnerTail
           ? parsed : transcriptToTaskChatItems(segment.entries, { runId: tailRunId, running: false })),
@@ -4927,7 +4990,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const renderRunnerSegment = (item: TaskChatTurnItem) => {
     const segment = runnerSegmentsById.get(item.id);
     if (!segment) return undefined;
-    const current = segment.runId === tailRunId && item.id === runnerSegmentId(tailRunId ?? "", tailSegmentIndex);
+    const current = segment.runId === tailRunId && item.id === tailPartId(tailSegmentIndex);
     const presentation = current ? {
       ...segment,
       items: item.finalResponse && !tailFinalResponse ? segment.items : tailItems,
