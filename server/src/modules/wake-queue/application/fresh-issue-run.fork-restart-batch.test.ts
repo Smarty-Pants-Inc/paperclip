@@ -2,8 +2,9 @@
 // Fork-only. A task Pause stops A's live Pi turn on #1. The agent is paused too and the task is resumed first, so
 // #1's restart waits for the agent. A restart acts for one person, its run's principal: it carries only that person's
 // direct messages. Another person's message sent meanwhile must not join it, neither when the restart is admitted
-// and takes in saved messages, nor when it arrives while the restart is queued. That message stays saved and runs on
-// its own, under its author. Each message is the input of exactly one run.
+// and takes in saved messages, nor when it arrives while the restart is queued, nor by a merge of saved messages while
+// the restart waits behind a running turn. That message stays saved and runs on its own, under its author. Each
+// message is the input of exactly one run.
 //
 // The hold, its release, the queue, the sweep and the admission are the production code on a real database.
 // Pi and the runner are outside this process: each run's end is saved as the server stored it.
@@ -180,6 +181,32 @@ describe.skipIf(!support.supported)("a Resume's restart batches only its own per
     return runs.map(run => ({ ids: queuedCommentIdsFromRunContext(run.contextSnapshot ?? {}), responsibleUserId: run.responsibleUserId }));
   }
 
+  /** A's own #2, sent while the agent was paused, is released first by the agent's resume, and its turn starts. */
+  async function startOwnNewerTurn(f: Restart, second: string) {
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+    await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      eq(heartbeatRuns.status, "queued")));
+    expect(queuedCommentIdsFromRunContext(run?.contextSnapshot ?? {})).toEqual([second]);
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
+    return run!;
+  }
+
+  const savedRestart = async (f: Restart) => (await db.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.idempotencyKey, `tree-hold-resume:${f.runId}`),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"))))[0];
+
+  /** The running turn ends, then each queued run in turn, so every saved message gets its run. */
+  async function drainRuns(f: Restart, runningId: string) {
+    await finishRun(f, runningId);
+    for (let turn = 0; turn < 3; turn += 1) {
+      const [queued] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        eq(heartbeatRuns.status, "queued")));
+      if (!queued) break;
+      await finishRun(f, queued.id);
+    }
+  }
+
   it("admitted while another person's #2 waits, the restart takes only #1; #2 runs on its own, under its author", async () => {
     const f = await seedWaitingRestart();
     const second = await send(f, f.other, "#2: also reply TWO.");
@@ -226,6 +253,43 @@ describe.skipIf(!support.supported)("a Resume's restart batches only its own per
       { ids: [f.first], responsibleUserId: f.owner },
       { ids: [second], responsibleUserId: f.other },
     ]);
+  }, 60_000);
+
+  it("saved behind A's newer running turn, the restart takes in no message another person sends then", async () => {
+    const f = await seedWaitingRestart();
+    const second = await send(f, f.owner, "#2: also reply TWO.");
+    const running = await startOwnNewerTurn(f, second);
+    // The sweep sends #1's restart, which is saved behind the running turn. Then another person sends #3.
+    await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 120_000));
+    const saved = await savedRestart(f);
+    expect(saved, "the restart waits, saved").toBeTruthy();
+    const third = await send(f, f.other, "#3: and reply THREE.");
+    expect(await savedHolding(f, third), "#3 is saved apart, not into the restart").toEqual([{ actor: f.other, ids: [third] }]);
+
+    await drainRuns(f, running.id);
+    const restartRun = await readRun((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id)))[0]!.runId!);
+    expect(queuedCommentIdsFromRunContext(restartRun.contextSnapshot ?? {}), "the restart never holds #3").not.toContain(third);
+    expect(restartRun.responsibleUserId, "the restart acts for its own person").toBe(f.owner);
+    expect((await laterRuns(f)).filter(run => run.ids.includes(third)), "#3 runs once, on its own, under its author")
+      .toEqual([{ ids: [third], responsibleUserId: f.other }]);
+  }, 60_000);
+
+  it("saved behind A's newer running turn, the restart joins no message another person had saved there", async () => {
+    const f = await seedWaitingRestart();
+    const second = await send(f, f.owner, "#2: also reply TWO.");
+    const running = await startOwnNewerTurn(f, second);
+    // Another person's #3 is saved behind the running turn first; then the sweep sends #1's restart.
+    const third = await send(f, f.other, "#3: and reply THREE.");
+    await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 120_000));
+    expect(await savedHolding(f, third), "#3's saved message holds only #3").toEqual([{ actor: f.other, ids: [third] }]);
+    const saved = await savedRestart(f);
+    expect(saved, "the restart is saved as its own receipt").toBeTruthy();
+
+    await drainRuns(f, running.id);
+    const restartRun = await readRun((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id)))[0]!.runId!);
+    expect(queuedCommentIdsFromRunContext(restartRun.contextSnapshot ?? {}), "the restart never holds #3").not.toContain(third);
+    expect((await laterRuns(f)).filter(run => run.ids.includes(third)), "#3 runs once, on its own, under its author")
+      .toEqual([{ ids: [third], responsibleUserId: f.other }]);
   }, 60_000);
 
   it("unchanged: the same person's #2 sent while the restart is queued joins it, after #1", async () => {

@@ -34,6 +34,7 @@ import type {
   WakeQueueHost,
   WakeQueueTransaction,
 } from "./ports.js";
+import { isPauseRestartContext } from "./fresh-issue-run.js";
 import type { PostCommitEffect, ReleaseOutcome } from "./types.js";
 import { WakeQueueApplicationError } from "./types.js";
 
@@ -1026,8 +1027,9 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       if (run) return { kind: "coalesced", run };
     }
 
+    // A restart acts for one person: it is saved as its own receipt, never into another saved message.
     const existingDeferred =
-      (interactionReceipt || input.allowRunCoalescing === false)
+      (interactionReceipt || input.allowRunCoalescing === false || isPauseRestartContext(input.contextSnapshot))
         ? null
         : await deps.reader.findExistingDeferredWake({
             companyId: input.companyId,
