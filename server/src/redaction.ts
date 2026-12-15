@@ -1089,6 +1089,27 @@ export function sanitizeRecord(
   return redacted;
 }
 
+/**
+ * A native run's structured result, with its text masked as run-event text is (sanitizeValue's string rule). Only
+ * string leaves change; keys, numbers, booleans and every subtree without a masked string are returned as they were,
+ * so an ordinary result is the same object.
+ */
+export function redactNativeResultText<T>(value: T): T {
+  if (typeof value === "string") {
+    const masked = looksLikeCredentialJwt(value) && !isPublicExecutorToolSelector(value)
+      ? REDACTED_EVENT_VALUE : redactSensitiveText(value);
+    return (masked === value ? value : masked) as T;
+  }
+  if (Array.isArray(value)) {
+    const items = value.map((item) => redactNativeResultText(item));
+    return (items.some((item, index) => item !== value[index]) ? items : value) as T;
+  }
+  if (!isPlainObject(value)) return value;
+  const entries = Object.entries(value).map(([key, item]) => [key, item, redactNativeResultText(item)] as const);
+  return (entries.some(([, item, masked]) => item !== masked)
+    ? Object.fromEntries(entries.map(([key, , masked]) => [key, masked])) : value) as T;
+}
+
 export function redactEventPayload(
   payload: Record<string, unknown> | null,
   options?: RedactionOptions,

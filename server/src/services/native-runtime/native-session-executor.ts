@@ -383,7 +383,7 @@ import {
 } from "./status-arbiter.js";
 import { conflict, HttpError } from "../../errors.js";
 import { planReviewConfirmationInput } from "./native-plan-review-card.js";
-import { redactSensitiveText } from "../../redaction.js";
+import { redactNativeResultText, redactSensitiveText } from "../../redaction.js";
 import { classifyRemoteConnectionError } from "../remote-connection-failure.js";
 import { resolvePaperclipRunnerBinary, resolvePaperclipRunnerBinaryAsync, resolveRemotePaperclipRunnerBinary, verifiedBundledRemoteRunnerBinary } from "./native-codex-runner.js";
 import { resolveRemoteOpenCodeArtifacts } from "./remote-opencode-runtime.js";
@@ -15386,7 +15386,8 @@ async function executePaperclipNativeSessionAttempt(
       nativeAccountingComplete = snapshot.complete && snapshot.turnId === native.turnId;
     } else nativeAccountingComplete = observedAccountingUsage !== null
       && observedAccountingTurn !== undefined && observedAccountingTurn === native.turnId;
-    native = { ...native, usage: observedAccountingUsage };
+    // As the port stores it: the result and terminal text masked as the run's events are.
+    native = { ...native, usage: observedAccountingUsage, result: redactNativeResultText(native.result), terminal: redactNativeResultText(native.terminal) };
     await persistAccountingUsage(native.usage, nativeAccountingComplete);
     postResultThrowSite = "completeManagedNativeCredentialTurn";
     try {
