@@ -54,7 +54,7 @@ import { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_BACK
   recoveryContinuationHeldSince } from "./recovery-continuation-pacing.js";
 import { emitSystemTaskBlockedAfterCommit } from "./product-telemetry.js";
 import { parseObject } from "../adapters/utils.js";
-import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
@@ -599,8 +599,6 @@ export async function deliverReconciledExecutions(
         const returned = parseObject(result.personStop).returned;
         const settled = new Set([...answered, ...(Array.isArray(returned) ? returned : [])]);
         const wakeId = retried?.contextSnapshot?.wakeCommentId;
-        const boundPersonInput = (action.evidence.freshContinuation as { personInputCommentIds?: unknown } | undefined)?.personInputCommentIds;
-        const personInputIds = Array.isArray(boundPersonInput) ? boundPersonInput.filter((id): id is string => typeof id === "string") : [];
         const inherited = parseObject(result.continuedSessionInput);
         const inheritedIds = inherited.runId === retried?.id && inherited.sessionId === retried?.nativeSessionId && Array.isArray(inherited.commentIds)
           ? inherited.commentIds.filter((id): id is string => typeof id === "string") : [];
@@ -611,8 +609,6 @@ export async function deliverReconciledExecutions(
           ...Object.entries(parseObject(result.queuedSteeringAcknowledgements))
             .filter(([, receipt]) => parseObject(receipt).status === "acknowledged").map(([id]) => id),
           ...inheritedIds,
-          // A person's messages bound to this continuation when it skipped the hourly cap for them.
-          ...personInputIds,
         ])].filter(id => !settled.has(id));
         const uuids = owedIds.filter(id => UUID.test(id));
         const cardIds = new Set(uuids.length ? (await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
@@ -675,22 +671,6 @@ export async function deliverReconciledExecutions(
             .where(pendingDecision);
           await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: action.companyId, primaryId: action.id,
             delivery: "delivered", continuationRunId: run.id });
-          // This run carries a person's bound messages: their saved wakes are
-          // consumed here, with the run, and nowhere else.
-          if (personInputIds.length) {
-            const carried = new Set(inputIds);
-            const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
-              .where(and(eq(agentWakeupRequests.companyId, action.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-                eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`));
-            const consumed = saved.filter(wake => {
-              const ids = queuedCommentIdsFromWakePayload(wake.payload);
-              return ids.length > 0 && ids.every(id => carried.has(id));
-            }).map(wake => wake.id);
-            if (consumed.length) await tx.update(agentWakeupRequests).set({ status: "coalesced", finishedAt: new Date(), updatedAt: new Date(),
-              payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ coalescedIntoContinuationRun: run.id })}::jsonb` })
-              .where(and(eq(agentWakeupRequests.companyId, action.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-                inArray(agentWakeupRequests.id, consumed)));
-          }
           if (fresh)
             await foldWaitingRetriesIntoContinuation(tx as unknown as Db, { companyId: action.companyId, issueId: task.id, runId: run.id,
               sourceRunId: decision.runId });

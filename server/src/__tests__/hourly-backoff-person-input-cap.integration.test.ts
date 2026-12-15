@@ -139,7 +139,7 @@ suite("hourly back-off and a person's own input", () => {
       .toMatchObject({ kind: "backoff" });
   }, 60_000);
 
-  it("gives the person's chat message to the isolated continuation that skipped the cap for it", async () => {
+  it("leaves the person's chat message to run as itself after the isolated continuation that skipped the cap for it", async () => {
     // A chat's run does not adopt its other saved messages by itself.
     const f = await failedRun(undefined, true);
     await automaticContinuations(f.issueId, FRESH_CONTINUATIONS_PER_HOUR);
@@ -153,8 +153,7 @@ suite("hourly back-off and a person's own input", () => {
       payload: withQueuedCommentIdsInWakePayload({ issueId: f.issueId, commentId: message!.id }, [message!.id]) });
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
       .toMatchObject({ kind: "continued", isolation: "fresh_isolated_workspace", delivery: "recorded" });
-    // Recorded is not delivered: until a run carries the message, its saved wake keeps waiting,
-    // so any other path that starts the task still leaves the message to run.
+    // The person's saved wake keeps waiting, whatever starts the task first.
     expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)))
       .toHaveLength(1);
@@ -164,11 +163,13 @@ suite("hourly back-off and a person's own input", () => {
     await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
     const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
     expect(next).toBeDefined();
-    expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).toContain(message!.id);
-    // Its saved wake went with it: no stale receipt stays waiting on the board.
-    expect(await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(and(
+    // The system continuation is not the person's turn: it carries none of their
+    // messages, which run afterwards as the person's own wake, with its own author
+    // and its own reset boundary.
+    expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).not.toContain(message!.id);
+    expect(await db.select({ actor: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)))
-      .toHaveLength(0);
+      .toEqual([{ actor: userId }]);
   }, 60_000);
 
 
@@ -198,7 +199,7 @@ suite("hourly back-off and a person's own input", () => {
     await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
   }
 
-  it("hands a person's isolated continuation to the owning controller's person-input pass, which delivers it with the message", async () => {
+  it("hands a person's isolated continuation to the owning controller's person-input pass, and keeps the message as the person's", async () => {
     const f = await failedRun(undefined, true);
     await backedOff(f, true);
     const signals: number[] = [];
@@ -212,11 +213,11 @@ suite("hourly back-off and a person's own input", () => {
     } finally { unsubscribe(); }
     await personInputPass();
     const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
-    expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).toContain(message.id);
-    // The message's own saved wake was consumed with the continuation: nothing waits on the board.
-    expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    expect(next).toBeDefined();
+    expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).not.toContain(message.id);
+    expect(await db.select({ actor: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)))
-      .toHaveLength(0);
+      .toEqual([{ actor: userId }]);
   }, 60_000);
 
   it("continues a settled, replay-blocked back-off at once for a person's message, on the person-input pass", async () => {

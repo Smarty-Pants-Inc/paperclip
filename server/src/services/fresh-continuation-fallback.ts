@@ -700,7 +700,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // A person's own message or Retry (not a receipt the system saved for them)
   // is the person's request: the hourly cap does not pace it.
   let personInput = false;
-  const personCommentIds: string[] = [];
   for (const wake of savedWakes) {
     const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
     if (refused && !commentIds.length && object(wake.payload).taskRetry) {
@@ -716,7 +715,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       // Only a message not yet delivered, or a Retry, is a person's request;
       // other saved wakes (an annotation reply, a status change) are not.
       personInput ||= wake.personOwn === true && (undelivered.length > 0 || Boolean(object(wake.payload).taskRetry));
-      if (wake.personOwn === true) personCommentIds.push(...undelivered);
     }
   }
   // A person's Retry that was refused at dispatch is still that person's request.
@@ -770,9 +768,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       ? "writer_ended"
       : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
-  // An isolated continuation is recorded, not the saved wake: it carries the
-  // person's exact messages, so the run that skips the cap is the one that answers them.
-  const boundPersonInput = delivery === "recorded" && personCommentIds.length ? [...new Set(personCommentIds)] : [];
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -792,7 +787,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     failureCode: run.errorCode ?? null, delivery, ...(personInput ? { personInput: true } : {}),
-    ...(boundPersonInput.length ? { personInputCommentIds: boundPersonInput } : {}), recordedAt: now.toISOString(), isolation,
+    recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
   const reconciliation = { ...decision, actorId: FRESH_CONTINUATION_ACTOR, recordedAt: now.toISOString() };
@@ -804,8 +799,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     reason: "exact_resumption_unavailable", isolation, unverifiedActions: unverified, recordedAt: now.toISOString(),
     ...(owned.some(isRestoreHold) ? { heldFiles: "kept_not_applied" } : {}),
     ...(refused ? { refusedAtDispatchRunId: refused.id, requestedBy: personAsked ? "person_retry" : "system" } : {}) };
-  // The person's saved wakes stay deferred until a run actually carries their
-  // messages: the delivery that creates that run consumes them (execution-recovery-resolution.ts).
+  // An isolated continuation carries no person's messages: each person's saved
+  // wake stays deferred and runs as itself (its own author and reset boundary)
+  // once this continuation has settled the run.
   // A person's continuation is delivered by the person-input pass, not after the system's spacing.
   if (personInput && delivery === "recorded") await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionPersonInput);
   if ((refused && delivery === "recorded") || delivery === "restore_only") {
