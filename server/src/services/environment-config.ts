@@ -144,7 +144,7 @@ export const ENVIRONMENT_CONFIG_SCHEMA_KEYS = {
   pluginSandbox: Object.keys(pluginSandboxEnvironmentConfigSchema.shape),
   /**
    * Provider-owned keys a plugin sandbox config carries through the schema's catchall (the Boat sandbox provider's
-   * pool and source settings). Declared so the session fingerprint classifies them (#26029) instead of hashing them
+   * pool and source settings). Declared so the session fingerprint classifies them instead of hashing them
    * as unknown keys; validation is unchanged.
    */
   pluginSandboxProvider: ["spares", "spareCreateCapPerHour", "skipFreshCreateHydration", "ttlSeconds", "apiKey", "from"],

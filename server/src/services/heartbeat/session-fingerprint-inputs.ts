@@ -100,7 +100,7 @@ export const ENVIRONMENT_CONFIG_SESSION_INPUTS = {
   archiveOnRelease: excluded("What happens to a released sandbox; lease reuse decisions already ignore it."),
   streamRunLogs: excluded("Host log streaming during a run."),
   timeoutMs: excluded("Sandbox provider RPC timeout."),
-  // #26029: an operator tuning the sandbox pool rotated every conversation on the environment.
+  // An operator tuning the sandbox pool rotated every conversation on the environment.
   spares: excluded("Warm spare sandboxes kept ready for new runs; none of them holds this conversation."),
   spareCreateCapPerHour: excluded("Rate limit on creating spare sandboxes."),
   skipFreshCreateHydration: excluded("How a freshly created sandbox is prepared; the run's workspace is restored either way."),
@@ -342,11 +342,11 @@ export function sessionAgentRuntimeConfig(runtimeConfig: unknown): unknown {
 export const PI_REATTACH_ENVIRONMENT_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease", "from"] as const;
 
 /**
- * Environment config keys that sessions saved before #26029 still hashed: the sandbox pool keys now excluded, and
+ * Environment config keys that sessions saved before the pool-key exclusion still hashed: the sandbox pool keys now excluded, and
  * `from`, which a Pi session now re-attaches across. A saved session matches one more compatible candidate built
  * with these keys put back, so this change itself does not start new sessions.
  */
-export const ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_26029 =
+export const ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION =
   ["spares", "spareCreateCapPerHour", "skipFreshCreateHydration", "ttlSeconds", "apiKey", "from"] as const;
 
 export function sessionEnvironment(environment: unknown, options: {

@@ -18,7 +18,7 @@ import {
   readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
   stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
-import { canSwitchPiSessionModel, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_26029, isQualifiedPiSessionModel } from "./session-fingerprint-inputs.js";
+import { canSwitchPiSessionModel, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION, isQualifiedPiSessionModel } from "./session-fingerprint-inputs.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
@@ -228,10 +228,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       .map(candidate => ({ ...candidate, retainPiEnvironmentLifecycle: true })));
   }
   // A session saved while the sandbox pool keys (and, for Pi, `from`) were still hashed in the environment
-  // category (#26029): the same inputs, every earlier candidate included, with those keys put back.
+  // category: the same inputs, every earlier candidate included, with those keys put back.
   if (storedFingerprintDiffers) {
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
-      .map(candidate => ({ ...candidate, retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_26029 })));
+      .map(candidate => ({ ...candidate, retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION })));
   }
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))

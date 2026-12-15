@@ -2806,7 +2806,7 @@ export function buildSessionConfigCategoryValues(input: {
   retainPiModel?: boolean;
   /** Hash a Pi session's Runner lifecycle keys as sessions saved before they left the fingerprint did. */
   retainPiEnvironmentLifecycle?: boolean;
-  /** Hash these environment config keys as sessions saved before #26029 did (ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_26029). */
+  /** Hash these environment config keys as sessions saved before the pool-key exclusion did (ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION). */
   retainEnvironmentConfigKeys?: readonly string[];
 }) {
   const sanitizedSecretManifest = sanitizeSecretManifestForConfigFingerprint(
