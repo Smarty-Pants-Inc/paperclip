@@ -56,7 +56,9 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
     for (const [id, name] of [[senderId, "Sender"], [receiverId, "Receiver"]] as const)
       await db.insert(agents).values({ id, companyId, name, role: "engineer", status: "idle",
-        adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" },
+        // A configured Pi model, so a run that starts gets past model selection to the task's continuation.
+        adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol", piRpcThinkingLevel: "medium",
+          sessionContinuity: "continuous" },
         runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
     const startedAt = new Date(Date.now() - 90_000), stoppedAt = new Date(Date.now() - 20_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Build count.md in five verified append steps",
@@ -314,16 +316,24 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
       expect({ task: observed.task, runs: observed.runs, waiting: observed.waiting },
         `the Cancel stands and withdraws both saved requests; observed ${JSON.stringify(observed)}`)
         .toEqual({ task: "cancelled", runs: 0, waiting: 0 });
-      // The run admitted before the Cancel ends without provider work. (This fixture's agent has no model, so its
-      // preparation stops at pi_model_provider_required; with one, the continuation refuses the Cancelled task.)
+      // The run admitted before the Cancel ends without provider work: its preparation reaches the task's continuation,
+      // which refuses the Cancelled task before any environment, runner or provider step.
       const turns = queuedBefore.length ? await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
         .where(and(inArray(heartbeatRunEvents.runId, queuedBefore), sql`${heartbeatRunEvents.eventType} like 'turn.%'`)) : [];
-      expect({ ended: ended.map(run => ({ terminal: ["failed", "cancelled"].includes(run.status), pid: run.processPid ?? null })),
-        turns: turns.length }, `the early run ends without provider work; observed ${JSON.stringify(observed)}`)
-        .toEqual({ ended: queuedBefore.map(() => ({ terminal: true, pid: null })), turns: 0 });
-      // The follower is closed out as terminal-task input, not run and not left saved.
-      expect({ status: followerAfter!.status, error: followerAfter!.error }, `the follower is closed out; observed ${JSON.stringify(observed)}`)
-        .toEqual({ status: "cancelled", error: TERMINAL_TASK_DEFERRED_WAKE_REASON });
+      const leases = queuedBefore.length ? await db.select({ id: environmentLeases.id }).from(environmentLeases)
+        .where(inArray(environmentLeases.heartbeatRunId, queuedBefore)) : [];
+      expect({ ended: ended.map(run => ({ status: run.status, errorCode: run.errorCode, pid: run.processPid ?? null,
+        processStartedAt: run.processStartedAt ?? null, nativeSession: run.nativeSessionId ?? null, runner: run.runnerInstanceId ?? null,
+        providerWorkStarted: (run.resultJson?.executionRecovery as Record<string, unknown> | undefined)?.providerWorkStarted })),
+        turns: turns.length, leases: leases.length },
+        `the early run is refused at the continuation; observed ${JSON.stringify(observed)}`)
+        .toEqual({ ended: queuedBefore.map(() => ({ status: "cancelled", errorCode: "continuation_task_ownership_changed", pid: null,
+          processStartedAt: null, nativeSession: null, runner: null, providerWorkStarted: false })), turns: 0, leases: 0 });
+      // The follower is closed out, never run and not left saved: either the release closes it as terminal-task input, or
+      // the chat owner withdraws it as a closed task's source, whichever reaches it first.
+      expect([{ status: "cancelled", error: TERMINAL_TASK_DEFERRED_WAKE_REASON }, { status: "skipped", error: "task_closed" }],
+        `the follower is closed out; observed ${JSON.stringify(observed)}`)
+        .toContainEqual({ status: followerAfter!.status, error: followerAfter!.error });
     } finally { await service.shutdown(); }
   }, 60_000);
 
