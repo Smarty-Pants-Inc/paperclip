@@ -134,6 +134,7 @@ import {
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
@@ -859,8 +860,9 @@ export function classifyContinuationFailure(
       errorCode,
     };
   }
+  // A process that exited with an error code by itself would fail the same way again.
   if (isAiAuthenticationBlocked(latestRun) || isProviderQuotaActionRequired(latestRun)
-      || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode))) {
+      || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode)) || (latestRun && isUnclassifiedExitFailure(latestRun))) {
     return {
       kind: "non_retryable",
       maxAttempts: 0,
