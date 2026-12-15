@@ -36,6 +36,7 @@ function skipUnverifiedRecoverySource(input: { companyId: string; issueId?: stri
 export async function attachPreservedRemoteWorkspaceSnapshots(input: {
   db: Db; companyId: string; issueId: string; runId: string; workspaceId: string;
   sourceRunIds: string[]; cwd: string; storage?: StorageService; retiredOperationIds?: ReadonlySet<string>;
+  restored?: { workspaceId?: unknown; snapshotId?: unknown };
 }) {
   const [writer] = await input.db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
@@ -80,6 +81,9 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
         skipUnverifiedRecoverySource(input, source.id, "receipt_unverified");
       continue;
     }
+    // The Retry already put this exact version at the root. A different
+    // historical save of the same workspace is still a distinct attachment.
+    if (proof.workspaceId === input.restored?.workspaceId && proof.snapshotId === input.restored.snapshotId) continue;
     candidates.push({ source, remote, proof });
   }
   // A run that restores a save and then fails can save the same version again,

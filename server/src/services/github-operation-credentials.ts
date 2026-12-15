@@ -91,6 +91,10 @@ async function loadRunTrustContext(
       : [];
   if (issueId !== undefined && issueId !== null && !issue) return null;
   if (isLowTrustQuarantined(issue?.sourceTrust)) return null;
+  // A saved checkout is not a grant. Recheck the current run before each
+  // broker operation, including controller-only repository preparation.
+  const { assertSeededRepositoryOperation } = await import("./execution-workspace-repositories.js");
+  await assertSeededRepositoryOperation(db, run);
   const projectId = issue?.projectId ?? run.contextSnapshot?.projectId;
   if (
     projectId !== undefined &&

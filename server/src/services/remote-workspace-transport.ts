@@ -1162,6 +1162,8 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   allocationFiles?: Array<{ relativePath: string; sha256: string }>;
   /** The server proved this sandbox's root is the workspace's own earlier allocation, fully saved. */
   replaceRetiredRoot?: boolean;
+  /** Recheck the receiver after staging the helper, immediately before sending any archive bytes. */
+  beforeUpload?: () => Promise<void>;
 }) {
   if (input.replaceRetiredRoot && input.allowEmptyRoot) throw new Error("remote_workspace_restore_mode_invalid");
   if (input.restorationEpoch !== undefined && (!Number.isSafeInteger(input.restorationEpoch) || input.restorationEpoch < 1))
@@ -1399,8 +1401,9 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   });
   if (staged.directory !== directory) throw new Error("remote_workspace_operation_identity_invalid");
   let archiveBytes: number | null = null;
-  await measureRunPhase("workspace.snapshot.sandbox_upload", () => stat(input.archivePath).then(source => {
+  await measureRunPhase("workspace.snapshot.sandbox_upload", () => stat(input.archivePath).then(async source => {
     archiveBytes = source.size;
+    await input.beforeUpload?.();
     return transferArchive(input.target, "syncIn", [{ operationId,
       files: [{ kind: "file", sourcePath: input.archivePath, targetPath: archive }],
     }], source.size);

@@ -19,7 +19,9 @@ export async function workspaceArchive(input: {
    * bodies or writing anything, so an agent can repair its workspace before the
    * save runs. It accepts and refuses exactly what capture does for these rules.
    */
-  kind: "capture" | "restore" | "check";
+  kind: "capture" | "restore" | "check" | "inspect";
+  /** Controller only: match an authenticated restore manifest without extracting it. */
+  repositoryPaths?: string[];
   cwd?: string;
   archivePath: string;
   manifestPath?: string;
@@ -782,7 +784,7 @@ export async function workspaceArchive(input: {
       await fs.rm(scratch, { recursive: true, force: true });
     }
   }
-  if (!input.targetDir || !/^[a-f0-9]{64}$/.test(input.expectedManifestDigest ?? "")) fail("restore_binding_invalid");
+  if ((!input.targetDir && input.kind !== "inspect") || !/^[a-f0-9]{64}$/.test(input.expectedManifestDigest ?? "")) fail("restore_binding_invalid");
   if (input.maxEntries !== undefined && (!Number.isSafeInteger(input.maxEntries) || input.maxEntries < 0)) fail("restore_binding_invalid");
   if (input.maxManifestBytes !== undefined && (!Number.isSafeInteger(input.maxManifestBytes) || input.maxManifestBytes < 0)) fail("restore_binding_invalid");
   const archive = await fs.open(input.archivePath, input.consumeArchive === true ? "r+" : "r");
@@ -816,6 +818,22 @@ export async function workspaceArchive(input: {
     }
     if (!Number.isSafeInteger(bodySize) || (await archive.stat()).size !== prefix.length + manifestSize + bodySize) fail("size_mismatch");
     const archiveSize = prefix.length + manifestSize + bodySize;
+    if (input.kind === "inspect") {
+      const roots = new Set(input.repositoryPaths);
+      const checkout = (name: string) => /^\.paperclip-repositories\/[^/]+/u.exec(name)?.[0];
+      for (const root of roots) if (kinds.get(root) !== "directory" || kinds.get(`${root}/.git`) !== "directory") fail("repository_missing");
+      for (const entry of manifest.entries) {
+        const name = entry.path, root = checkout(name);
+        // A nested checkout (including one inside a recovery copy) has no
+        // independent authorization in this task's saved inventory.
+        if ((root && !roots.has(root)) || name.endsWith("/.paperclip-repositories")
+          || (name === ".paperclip-repositories" && entry.type !== "directory")
+          || (path.posix.basename(name) === ".git" && (entry.type !== "directory" || (name !== ".git" && !roots.has(path.posix.dirname(name)))))
+          || /(?:^|\/)\.git\/(?:modules|worktrees|objects\/info\/(?:http-)?alternates)(?:\/|$)/u.test(name)) fail("repository_unverified");
+        if (entry.type === "symlink" && checkout(path.posix.join(path.posix.dirname(name), entry.target!)) !== root) fail("unsafe_symlink");
+      }
+      return { schema, manifestDigest: input.expectedManifestDigest!, byteSize: archiveSize, sha256: "", entries: manifest.entries.length };
+    }
     const parent = await fs.realpath(path.dirname(input.targetDir!));
     const existing = await fs.lstat(input.targetDir!).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
     if (existing && (!existing.isDirectory() || existing.isSymbolicLink() || (await fs.readdir(input.targetDir!)).length)) fail("target_not_empty");
@@ -977,6 +995,10 @@ export function remoteWorkspaceGitSettingRefusal(value: unknown): string | null 
 
 export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePath: string; manifestPath?: string; exclude?: string[]; requireNoGit?: boolean; gitSourceRoots?: string[]; signal?: AbortSignal; singlePass?: boolean }) {
   return runArchiveWorker({ ...input, kind: "capture" });
+}
+
+export async function verifyRemoteWorkspaceInventory(archivePath: string, expectedManifestDigest: string, paths: ReadonlySet<string>) {
+  await runArchiveWorker({ kind: "inspect", archivePath, expectedManifestDigest, repositoryPaths: [...paths] });
 }
 
 export async function readRemoteWorkspaceArchiveDirectories(archivePath: string, expectedManifestDigest: string) {
