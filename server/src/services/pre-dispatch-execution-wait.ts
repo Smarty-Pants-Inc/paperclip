@@ -20,9 +20,15 @@ function preDispatchExecutionWaitPredicate() {
     AND (${canonicalExecutionUuid(sql`${heartbeatRuns.resultJson}->'executionWait'->>'recoveryActionId'`)} IS NOT NULL
       -- Refused only because the previous run's cleanup still owned the task: no recovery action exists, and the
       -- gate names that owner instead.
-      OR (${heartbeatRuns.resultJson}->'executionWait'->>'cause' = 'execution_owner_active'
-        AND ${canonicalExecutionUuid(sql`${heartbeatRuns.resultJson}->'executionWait'->>'ownerRunId'`)} IS NOT NULL
-        AND ${canonicalExecutionUuid(sql`${heartbeatRuns.resultJson}->'executionWait'->>'ownerRunId'`)} <> ${heartbeatRuns.id}))
+      OR (${heartbeatRuns.resultJson}->'executionWait'->'recoveryActionId' = 'null'::jsonb
+        AND ${heartbeatRuns.resultJson}->'executionWait'->>'cause' = 'execution_owner_active'
+        AND EXISTS (SELECT 1 FROM heartbeat_runs owner
+          WHERE owner.company_id = ${heartbeatRuns.companyId}
+            AND owner.id = ${canonicalExecutionUuid(sql`${heartbeatRuns.resultJson}->'executionWait'->>'ownerRunId'`)}
+            AND owner.id <> ${heartbeatRuns.id}
+            AND coalesce(owner.native_issue_id, owner.issue_id,
+              ${canonicalExecutionUuid(sql`owner.context_snapshot->>'issueId'`)})
+              = ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)})))
     AND ${noRetainedExecutionPredicate()}, false)`;
 }
 

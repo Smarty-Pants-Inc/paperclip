@@ -90,6 +90,42 @@ describe.skipIf(!support.supported)("a person's message refused at the gate whil
       "the message runs once").toHaveLength(1);
   }, 60_000);
 
+  it("control: a refused run with contradictory evidence of a start is not kept as never started", async () => {
+    const f = await seed();
+    await db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 5_000) }).where(eq(heartbeatRuns.id, f.runId));
+    await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ runId: f.runId, companyId: f.companyId,
+      now: new Date(), expectedStatus: "queued" });
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));
+    expect(wake?.status).not.toBe("deferred_issue_execution");
+    const { isPreDispatchExecutionWaitVerified } = await import("../services/pre-dispatch-execution-wait.js");
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(await isPreDispatchExecutionWaitVerified(db, run!)).toBe(false);
+  }, 60_000);
+
+  it("control: only a wait naming the task's own previous run, with an explicit null recovery action, is verified", async () => {
+    const f = await seed();
+    await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ runId: f.runId, companyId: f.companyId,
+      now: new Date(), expectedStatus: "queued" });
+    const { isPreDispatchExecutionWaitVerified } = await import("../services/pre-dispatch-execution-wait.js");
+    const [refused] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(await isPreDispatchExecutionWaitVerified(db, refused!)).toBe(true);
+    const [other] = await db.insert(issues).values({ companyId: f.companyId, title: "Another task", status: "todo", priority: "medium" }).returning();
+    const [foreign] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "on_demand",
+      status: "failed", finishedAt: new Date(), contextSnapshot: { issueId: other!.id } }).returning();
+    const wait = refused!.resultJson!.executionWait as Record<string, unknown>;
+    const withWait = (executionWait: Record<string, unknown>) => db.update(heartbeatRuns)
+      .set({ resultJson: { ...refused!.resultJson, executionWait } }).where(eq(heartbeatRuns.id, f.runId));
+    await withWait({ ...wait, ownerRunId: foreign!.id });
+    expect(await isPreDispatchExecutionWaitVerified(db, refused!), "owner of another task").toBe(false);
+    const { recoveryActionId: _absent, ...withoutAction } = wait;
+    await withWait(withoutAction);
+    expect(await isPreDispatchExecutionWaitVerified(db, refused!), "no explicit null recovery action").toBe(false);
+    await withWait({ ...wait, ownerRunId: f.runId });
+    expect(await isPreDispatchExecutionWaitVerified(db, refused!), "names itself").toBe(false);
+    await withWait(wait);
+    expect(await isPreDispatchExecutionWaitVerified(db, refused!)).toBe(true);
+  }, 60_000);
+
   it("a system wake refused the same way keeps today's skip, and the sweep retries it instead of escalating it", async () => {
     const f = await seed();
     await db.update(agentWakeupRequests).set({ requestedByActorType: "system", requestedByActorId: null, source: "automation",
