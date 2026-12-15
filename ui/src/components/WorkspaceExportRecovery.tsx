@@ -65,11 +65,13 @@ export function isPreviousServerStopCause(cause: string | null | undefined) {
 }
 
 /** Requests preservation; the existing worker owns stop, copyback and verification. */
-export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange, retryHeld = false }: {
+export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange, retryHeld = false, settleOnOwnRead = false }: {
   className?: string; action: IssueRecoveryAction | null; issueId?: string; companyId?: string; showStatus?: boolean;
   onRecoveryControlChange?: (owns: boolean) => void;
   /** A board hold refuses Retry (the task's notice names it): never say Retry is the way on. */
   retryHeld?: boolean;
+  /** A caller with no task detail to follow (the run page's one-off inspection) lets this panel's own read settle it. */
+  settleOnOwnRead?: boolean;
 }) {
   // The task detail that draws the restored notice carries this action, so both change in the same paint.
   if (restoredSavedFiles(action)) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
@@ -85,7 +87,7 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
   if (action && issueId && companyId && isRetainedExport(action, issueId, companyId)) {
     return <RetainedFilesRecovery key={`${companyId}:${issueId}:${action.id}:${action.evidence.runId}`}
       action={action} issueId={issueId} companyId={companyId} className={className}
-      onRecoveryControlChange={onRecoveryControlChange} retryHeld={retryHeld} />;
+      onRecoveryControlChange={onRecoveryControlChange} retryHeld={retryHeld} settleOnOwnRead={settleOnOwnRead} />;
   }
   // An ephemeral server cannot judge a pre-upgrade controller row by PID.
   if (action?.cause === CONTROLLER_HOST_UNVERIFIED && issueId && companyId
@@ -258,9 +260,9 @@ function unverifiedSourceText(inspected: WorkspaceSourceInspection | undefined):
     : `Paperclip can’t verify the saved files’ recorded source (${code}).`;
 }
 
-function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange, retryHeld }: {
+function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange, retryHeld, settleOnOwnRead }: {
   action: IssueRecoveryAction; issueId: string; companyId: string; className?: string;
-  onRecoveryControlChange?: (owns: boolean) => void; retryHeld: boolean;
+  onRecoveryControlChange?: (owns: boolean) => void; retryHeld: boolean; settleOnOwnRead: boolean;
 }) {
   const runId = action.evidence.runId as string;
   const owner = useDraftOwner();
@@ -401,6 +403,8 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // `waiting` already excludes a failed accepted request, so the reason stays
   // visible after a failed attempt and hides only while recovery is running.
   const unverified = Boolean(current && !verified && !saved && !waiting);
+  // With no task detail to follow, this panel's own read of the restore settles it (the run page).
+  if (settleOnOwnRead && sourceSawRestore) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
   return <div className={cn("flex flex-col gap-2 text-sm", className)} data-testid="retained-file-recovery">
     <ReportRecoveryControl owns={ownsRecoveryControl} onChange={onRecoveryControlChange} />
     <p role="status">{saved ? "Saved files recovered. Task recovery is still being checked."
