@@ -7,7 +7,7 @@ import {
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { stopTaskPauseTurn } from "../services/pause-turn-before-cancel.js";
-import { hasPendingHoldCarry, resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
+import { resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
 import { conflict } from "../errors.js";
 import {
@@ -116,6 +116,8 @@ export function issueTreeControlRoutes(
       suppressedByHoldId: hold.id,
       excludeIssueIds: options.skipMembers ? (hold.members ?? []).map((member) => member.issueId)
         .filter((issueId) => !options.owedMembers?.includes(issueId)) : [],
+      // The operator asked to wake these tasks; the pass keeps that wake when it has no carried message to send.
+      explicitWakeIssueIds: options.skipMembers ? options.owedMembers : undefined,
       rootIssueId: root.id,
       actor,
       wakeup: (agentId, opts) => heartbeat.wakeup(agentId, opts),
@@ -256,10 +258,9 @@ export function issueTreeControlRoutes(
         result.hold.mode === "pause"
           ? "Cancelled because an active subtree pause hold was created"
           : "Cancelled because a subtree cancel operation was applied",
-        // A person's messages in the cancelled wakes are owed to the pause's release.
-        { carryForPauseHoldId: result.hold.mode === "pause" ? result.hold.id : null },
       );
-      for (const wakeup of cancelledWakeups) {
+      // A pause's start already cancelled the person's waiting wakes it carries (createHold).
+      for (const wakeup of [...(result.carriedWakeups ?? []), ...cancelledWakeups]) {
         await logActivity(db, {
           companyId: root.companyId,
           actorType: actor.actorType,
@@ -531,7 +532,8 @@ export function issueTreeControlRoutes(
 
       const wakeFailures: Array<{ issueId: string; message: string }> = [];
       // A task whose live turn this pause stopped is restarted by the resume pass below, once, with the
-      // messages its turn stop held; a plain wake here would start it without them.
+      // messages its turn stop held; a plain wake here would start it without them. So is a task that holds
+      // a person's messages this pause carried: the pass sends them as its wake.
       const turnStopMembers: string[] = [];
       if (hold.mode === "pause" && req.body.metadata?.wakeAgents === true) {
         for (const member of hold.members ?? []) {
@@ -547,9 +549,8 @@ export function issueTreeControlRoutes(
             // The snapshot may predate reopening a task or releasing another
             // pause. Current task state and remaining holds govern execution.
             if (await treeControlSvc.getActivePauseHoldGate(root.companyId, issue.id)) continue;
-            // So is a task holding a person's messages this pause cancelled: the pass sends them with its wake.
-            if ((await treeControlSvc.findOwedPauseResume(root.companyId, issue.id))?.turnStopped
-              || await hasPendingHoldCarry(db, root.companyId, issue.id)) {
+            const owed = await treeControlSvc.findOwedPauseResume(root.companyId, issue.id);
+            if (owed?.turnStopped || owed?.messagesOwed) {
               turnStopMembers.push(issue.id);
               continue;
             }

@@ -254,6 +254,24 @@ function historyReadSql(companyId: string, agentId: string, binding: SQL, condit
         and reading_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt}) offset 0)`;
 }
 
+/**
+ * The comment ids whose current revision a succeeded run of this agent on this task read in its task
+ * history. Such a run answered from history even when the comment was not its input (a resume run
+ * started with no message ids), so sending the comment again would answer it twice.
+ */
+export async function historyReadBySucceededRunCommentIds(tx: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; commentIds: string[];
+}): Promise<Set<string>> {
+  if (input.commentIds.length === 0) return new Set();
+  const { companyId, issueId, agentId } = input;
+  const succeeded = sql`and reading_run.status = 'succeeded'`;
+  const rows = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, input.commentIds),
+    sql`(${historyReadSql(companyId, agentId, sql`reading_run.native_issue_id = ${issueId}`, succeeded)}
+      or ${historyReadSql(companyId, agentId, sql`reading_run.context_snapshot->>'issueId' = ${issueId}`, succeeded)})`));
+  return new Set(rows.map(row => row.id));
+}
+
 export async function readByEarlierTurnCommentIds(tx: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[]; currentRunId?: string | null;
   retainedGeneration?: { nativeSessionId: string | null; providerSessionId: string | null };

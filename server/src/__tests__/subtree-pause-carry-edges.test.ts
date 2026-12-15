@@ -371,8 +371,12 @@ const support = await getEmbeddedPostgresTestSupport();
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, live!.id));
         await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.taskId));
       }
+      // The pause's member row is the one carry: the stopped run keeps only its own turn's returns.
       const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, live!.id));
-      expect.soft(ended!.resultJson?.treeHoldReturned).toEqual([commentId]);
+      expect(ended!.resultJson?.treeHoldReturned).toBeUndefined();
+      const [carrying] = await db.select().from(issueTreeHoldMembers).where(and(eq(issueTreeHoldMembers.holdId, holdId),
+        eq(issueTreeHoldMembers.issueId, f.taskId)));
+      expect(carrying!.returnedCommentIds).toEqual({ commentIds: [commentId] });
       await release(f, holdId);
       if (runEnd === "stopped by the pause") {
         // A stopped legacy run waits for its reconciliation; the executor's settlement then resumes the task

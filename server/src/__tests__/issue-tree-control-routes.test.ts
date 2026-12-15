@@ -26,11 +26,6 @@ const mockReplayBlocks = vi.hoisted(() => vi.fn());
 const mockReplayWhere = vi.hoisted(() => vi.fn());
 const mockExecutionBlocker = vi.hoisted(() => vi.fn());
 vi.mock("../services/execution-blocker.js", () => ({ getExecutionBlocker: mockExecutionBlocker }));
-// The carry of a person's messages a pause cancelled reads the database; these route tests have none.
-vi.mock("../services/issue-tree-resume.js", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../services/issue-tree-resume.js")>(),
-  hasPendingHoldCarry: vi.fn(async () => false),
-}));
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
 const mockHeartbeatService = vi.hoisted(() => ({
@@ -454,7 +449,6 @@ describe("issue tree control routes", () => {
       "company-2",
       "11111111-1111-4111-8111-111111111111",
       "Cancelled because an active subtree pause hold was created",
-      { carryForPauseHoldId: expect.any(String) },
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),

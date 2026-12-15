@@ -37,7 +37,7 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import type { IssuePostCommitAction } from "./issues.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { readRunCancellation } from "./run-cancellation.js";
-import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "./queued-comment-delivery.js";
 
 type IssueRow = typeof issues.$inferSelect;
@@ -90,6 +90,8 @@ export const ISSUE_TREE_RESUME_EXECUTABLE_STATUSES = ["todo", "in_progress", "in
 
 /** The error code a dispatch gate records when an active pause hold refuses a run. */
 export const ISSUE_PAUSED_ERROR_CODE = "issue_paused";
+/** The route's reason for the wakes a pause's start cancels (routes/issue-tree-control.ts). */
+const PAUSE_HOLD_WAKE_CANCEL_REASON = "Cancelled because an active subtree pause hold was created";
 
 /**
  * Recorded on a run a dispatch gate refused because a pause hold covered its
@@ -819,6 +821,8 @@ export function issueTreeControlService(db: Db) {
     hold: IssueTreeHold;
     preview: IssueTreeControlPreview;
     resumedPauseHoldIds?: string[];
+    /** A pause's start: the person's waiting wakes it cancelled and owes to its release (recordPauseCarry). */
+    carriedWakeups?: Array<{ id: string; agentId: string; reason: string | null; payload: Record<string, unknown> | null }>;
   }> {
     if (input.mode === "cancel") {
       const [conversation] = await db.select({ id: issues.id }).from(issues).where(and(
@@ -920,7 +924,7 @@ export function issueTreeControlService(db: Db) {
       };
     }
 
-    const { hold, members } = await db.transaction(async (tx) => {
+    const { hold, members, carriedWakeups } = await db.transaction(async (tx) => {
       await notifyIssueRecovery(tx, { companyId, everyTask: true });
       await notifyDeferredExecutionEligibility(tx, { companyId });
       const [createdHold] = await tx
@@ -959,13 +963,20 @@ export function issueTreeControlService(db: Db) {
       const createdMembers = memberRows.length > 0
         ? await tx.insert(issueTreeHoldMembers).values(memberRows).returning()
         : [];
+      const carried = input.mode === "pause"
+        ? await recordPauseCarry(tx, companyId, createdHold.id, createdMembers, PAUSE_HOLD_WAKE_CANCEL_REASON) : [];
+      // The carry is written on the member rows after they are returned; read them again so the hold shows it.
+      const members = input.mode === "pause"
+        ? await tx.select().from(issueTreeHoldMembers).where(eq(issueTreeHoldMembers.holdId, createdHold.id))
+        : createdMembers;
 
-      return { hold: createdHold, members: createdMembers };
+      return { hold: createdHold, members, carriedWakeups: carried };
     });
 
     return {
       hold: toHold(hold, members),
       preview: holdPreview,
+      ...(carriedWakeups.length ? { carriedWakeups } : {}),
     };
   }
 
@@ -1269,6 +1280,13 @@ export function issueTreeControlService(db: Db) {
 
     const [updated] = await db.transaction(async tx => {
       await promoteDeferredWorkIntents(tx, { companyId, trigger: "tree_hold_released" });
+      // A person's messages this pause carries are sent by the resume pass, and retried by the continuation
+      // worker while they stay pending (issue-tree-resume.ts): arm it in the release's own commit.
+      const [carry] = await tx.select({ id: issueTreeHoldMembers.id }).from(issueTreeHoldMembers).where(and(
+        eq(issueTreeHoldMembers.companyId, companyId), eq(issueTreeHoldMembers.holdId, holdId),
+        sql`${issueTreeHoldMembers.returnedCommentIds} is not null`,
+        sql`not (${issueTreeHoldMembers.returnedCommentIds} ? 'settled')`)).limit(1);
+      if (carry) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
       return tx
       .update(issueTreeHolds)
       .set({
@@ -1313,7 +1331,7 @@ export function issueTreeControlService(db: Db) {
    * must be executable by the same agent, and the claim marker makes the
    * resume happen at most once. Execution blockers are the caller's.
    */
-  async function findOwedPauseResume(companyId: string, issueId: string) {
+  async function findOwedInterruptedRun(companyId: string, issueId: string) {
     const [issue] = await db.select({
       status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
     }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
@@ -1371,77 +1389,114 @@ export function issueTreeControlService(db: Db) {
   }
 
   /**
-   * A pause cancels the task's waiting wakes, so nothing runs while it holds. A person's message in a
-   * cancelled wake is owed, not dropped: its comment ids are recorded on the pause, and the pause's
-   * release sends them once as the system resume wake (issue-tree-resume.ts). When the pause stops the
-   * member's own run, the ids also go on that run's `treeHoldReturned`, which its restart carries.
-   * Only the member's assignee's wakes are carried (the release wakes the current assignee). A task
-   * outside the hold's snapshot has no member row and is not carried. A chat-inbound wake is not
-   * carried: it resumes through its own live authorization (queue.ts), so carrying it would send it twice.
-   * Nor is an Agent Chat conversation's message (a task with a conversation agent, or a
-   * `conversation-comment:` wake): its own delivery re-sends every undelivered message
-   * (agent-conversations.ts), so carrying it too would deliver it twice.
+   * What a released pause still owes the task: the restart of a run it interrupted (`interruptedRunId`),
+   * and whether a person's messages it carried are still to be sent (`messagesOwed`). With no run owed,
+   * a pending carry alone is owed too (`interruptedRunId: null`): the resume pass sends it, so the
+   * release's "Wake affected agents" leaves that task to the pass instead of sending a wake without it.
    */
-  async function recordPauseCarriedMessages(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string,
-    holdId: string, cancelled: Array<{ agentId: string; reason: string | null; payload: Record<string, unknown> | null;
-      requestedByActorType: string | null; idempotencyKey: string | null }>, conversationIssueIds: Set<string>) {
-    const byIssue = new Map<string, Array<{ agentId: string; ids: string[] }>>();
-    const runCarries: Array<{ runId: string; agentId: string; ids: string[] }> = [];
-    for (const wake of cancelled) {
-      const issueId = wake.payload?.issueId;
-      const ids = queuedCommentIdsFromWakePayload(wake.payload);
-      const key = wake.idempotencyKey ?? "";
-      if (wake.requestedByActorType !== "user" || typeof issueId !== "string" || !ids.length
-        || key.startsWith("chat-inbound:") || key.startsWith("conversation-comment:")
-        || wake.reason === EXTERNAL_CHAT_MESSAGE_WAKE_REASON || conversationIssueIds.has(issueId)) continue;
-      byIssue.set(issueId, [...(byIssue.get(issueId) ?? []), { agentId: wake.agentId, ids }]);
-    }
-    for (const [issueId, wakes] of byIssue) {
-      const [member] = await tx.select().from(issueTreeHoldMembers).where(and(eq(issueTreeHoldMembers.companyId, companyId),
-        eq(issueTreeHoldMembers.holdId, holdId), eq(issueTreeHoldMembers.issueId, issueId))).for("update");
-      if (!member?.assigneeAgentId || member.skipped) continue;
-      const ids = [...new Set(wakes.filter(wake => wake.agentId === member.assigneeAgentId).flatMap(wake => wake.ids))];
-      if (!ids.length) continue;
-      const saved = Array.isArray(member.returnedCommentIds?.commentIds)
-        ? (member.returnedCommentIds.commentIds as unknown[]).filter((id): id is string => typeof id === "string") : [];
-      await tx.update(issueTreeHoldMembers).set({ returnedCommentIds: { commentIds: [...new Set([...saved, ...ids])] } })
-        .where(eq(issueTreeHoldMembers.id, member.id));
-      if (member.activeRunId) runCarries.push({ runId: member.activeRunId, agentId: member.assigneeAgentId, ids });
-    }
-    return runCarries;
-  }
-
-  /** The run the pause stops carries the ids too (its restart's `treeHoldReturned`). Taken after the cancel
-   * commits, so the run is never locked while the subtree's wakes are; the member row already holds them. */
-  async function appendRunCarries(companyId: string, runCarries: Array<{ runId: string; agentId: string; ids: string[] }>) {
-    for (const carry of runCarries) {
-      await db.transaction(async tx => {
-        const [run] = await tx.select({ agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, carry.runId))).for("update");
-        if (run?.agentId !== carry.agentId) return;
-        const held = Array.isArray(run.resultJson?.treeHoldReturned)
-          ? (run.resultJson.treeHoldReturned as unknown[]).filter((id): id is string => typeof id === "string") : [];
-        const merged = [...new Set([...held, ...carry.ids])];
-        if (merged.length > held.length) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
-          jsonb_build_object('treeHoldReturned', ${JSON.stringify(merged)}::jsonb)` }).where(eq(heartbeatRuns.id, carry.runId));
-      });
-    }
+  async function findOwedPauseResume(companyId: string, issueId: string): Promise<
+    | (NonNullable<Awaited<ReturnType<typeof findOwedInterruptedRun>>> & { messagesOwed: boolean })
+    | { issueId: string; agentId: null; interruptedRunId: null; holdId: null; unfinished: false; turnStopped: false; messagesOwed: true }
+    | null> {
+    const run = await findOwedInterruptedRun(companyId, issueId);
+    if (run) return { ...run, messagesOwed: await hasPendingPauseCarry(companyId, issueId) };
+    const [issue] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId })
+      .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    if (!issue?.assigneeAgentId || issue.assigneeUserId || !ISSUE_TREE_RESUME_EXECUTABLE_STATUSES.includes(issue.status)
+      || !await hasPendingPauseCarry(companyId, issueId) || await getActivePauseHoldGate(companyId, issueId)) return null;
+    return { issueId, agentId: null, interruptedRunId: null, holdId: null, unfinished: false, turnStopped: false, messagesOwed: true };
   }
 
   /**
-   * `carryForPauseHoldId` names the pause whose start this is (the route passes the hold it just created).
-   * Null or not given records nothing: a cancel, or any caller that does not name its pause.
+   * The pause that `createHold` just created owes its members a person's message it stops (the release
+   * sends it once, issue-tree-resume.ts). Taken in the hold's own transaction, so the link to the pause
+   * is the new hold's id itself: no other pause, and no cancel operation, ever records here.
+   * - A person's waiting wake (user-requested, carrying queued comment ids, no run) for the member's
+   *   assignee is cancelled now and its ids recorded, in dispatch order. Other wakes are left to the
+   *   route's cancelUnclaimedWakeupsForTree, as before.
+   * - A run the snapshot names that is still queued and never started is about to be stopped by the route;
+   *   the person's messages it was to deliver are recorded too (a resume run a previous release queued).
+   * Not carried: a skipped member or one without an agent assignee; a chat-inbound wake (it resumes through
+   * its own live authorization, heartbeat queue); an Agent Chat conversation task or a
+   * `conversation-comment:` wake (the conversation keeps its own delivery; see the PR notes); a person's
+   * Retry (`task-retry:`), which is not a message and keeps its own handling under a hold.
    */
-  async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string,
-    options: { carryForPauseHoldId?: string | null } = {}) {
+  async function recordPauseCarry(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string, holdId: string,
+    members: Array<typeof issueTreeHoldMembers.$inferSelect>, reason: string) {
+    const eligible = members.filter(member => !member.skipped && member.assigneeAgentId);
+    if (!eligible.length) return [];
+    const conversations = new Set((await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId),
+      inArray(issues.id, eligible.map(member => member.issueId)), sql`${issues.conversationAgentId} is not null`))).map(row => row.id));
+    const byIssue = new Map(eligible.filter(member => !conversations.has(member.issueId)).map(member => [member.issueId, member]));
+    if (!byIssue.size) return [];
+    // Locked in a routed Stop's order (by id), like the tree's wake cancellation.
+    const wakes = await tx.select({ id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId,
+      reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload, requestedAt: agentWakeupRequests.requestedAt,
+      idempotencyKey: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+      isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.requestedByActorType, "user"),
+      inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, [...byIssue.keys()]),
+    )).orderBy(agentWakeupRequests.id).for("update");
+    const carriedWakes = wakes.filter(wake => {
+      const issueId = wake.payload?.issueId;
+      const key = wake.idempotencyKey ?? "";
+      return typeof issueId === "string" && byIssue.get(issueId)?.assigneeAgentId === wake.agentId
+        && queuedCommentIdsFromWakePayload(wake.payload).length > 0
+        && !key.startsWith("chat-inbound:") && !key.startsWith("conversation-comment:") && !key.startsWith("task-retry:")
+        && wake.reason !== EXTERNAL_CHAT_MESSAGE_WAKE_REASON && wake.reason !== "task_retry";
+    }).sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime() || a.id.localeCompare(b.id));
+    const ids = new Map<string, string[]>();
+    const add = (issueId: string, commentIds: string[]) => ids.set(issueId, [...new Set([...(ids.get(issueId) ?? []), ...commentIds])]);
+    // A queued run the snapshot names went first: its messages were dispatched before any still waiting.
+    for (const member of byIssue.values()) {
+      if (member.activeRunStatus !== "queued" || !member.activeRunId) continue;
+      const [run] = await tx.select({ agentId: heartbeatRuns.agentId, startedAt: heartbeatRuns.startedAt,
+        contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, member.activeRunId)));
+      const runIds = run && !run.startedAt && run.agentId === member.assigneeAgentId
+        ? queuedCommentIdsFromRunContext(run.contextSnapshot) : [];
+      if (!runIds.length) continue;
+      const people = new Set((await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, companyId), eq(issueComments.issueId, member.issueId), inArray(issueComments.id, runIds),
+        eq(issueComments.authorType, "user")))).map(row => row.id));
+      add(member.issueId, runIds.filter(id => people.has(id)));
+    }
+    for (const wake of carriedWakes) add(wake.payload!.issueId as string, queuedCommentIdsFromWakePayload(wake.payload));
+    let cancelled: Array<{ id: string; agentId: string; reason: string | null; payload: Record<string, unknown> | null }> = [];
+    if (carriedWakes.length) {
+      const now = new Date();
+      for (const agentId of new Set(carriedWakes.map(wake => wake.agentId))) await notifyStrandedAgentStatus(tx, { companyId, agentId });
+      cancelled = await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, error: reason, updatedAt: now })
+        .where(and(inArray(agentWakeupRequests.id, carriedWakes.map(wake => wake.id)), isNull(agentWakeupRequests.runId),
+          inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"])))
+        .returning({ id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId, reason: agentWakeupRequests.reason,
+          payload: agentWakeupRequests.payload });
+    }
+    for (const [issueId, commentIds] of ids) {
+      if (!commentIds.length) continue;
+      await tx.update(issueTreeHoldMembers).set({ returnedCommentIds: { commentIds } })
+        .where(and(eq(issueTreeHoldMembers.holdId, holdId), eq(issueTreeHoldMembers.id, byIssue.get(issueId)!.id)));
+    }
+    return cancelled;
+  }
+
+  /** A released pause whose member still owes a person's carried messages. */
+  async function hasPendingPauseCarry(companyId: string, issueId: string) {
+    const rows = await db.select({ id: issueTreeHoldMembers.id }).from(issueTreeHoldMembers)
+      .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId))
+      .where(and(eq(issueTreeHoldMembers.companyId, companyId), eq(issueTreeHoldMembers.issueId, issueId),
+        eq(issueTreeHolds.mode, "pause"), eq(issueTreeHolds.status, "released"),
+        sql`${issueTreeHoldMembers.returnedCommentIds} is not null`,
+        sql`not (${issueTreeHoldMembers.returnedCommentIds} ? 'settled')`));
+    return rows.length > 0;
+  }
+
+  async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string) {
     const treeIssues = await listTreeIssues(companyId, rootIssueId);
     const issueIds = treeIssues.map((issue) => issue.id);
     if (issueIds.length === 0) return [];
     const now = new Date();
-    const carryForPauseHoldId = options.carryForPauseHoldId ?? null;
-    const conversationIssueIds = new Set(treeIssues.filter(issue => issue.conversationAgentId).map(issue => issue.id));
-    let runCarries: Array<{ runId: string; agentId: string; ids: string[] }> = [];
-    const result = await db.transaction(async tx => {
+    return db.transaction(async tx => {
       const unclaimed = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
@@ -1460,7 +1515,7 @@ export function issueTreeControlService(db: Db) {
       }
       for (const agentId of new Set(affected.map(wake => wake.agentId))) await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId });
-      const cancelled = await tx
+      return tx
         .update(agentWakeupRequests)
         .set({
           status: "cancelled",
@@ -1474,16 +1529,8 @@ export function issueTreeControlService(db: Db) {
           agentId: agentWakeupRequests.agentId,
           reason: agentWakeupRequests.reason,
           payload: agentWakeupRequests.payload,
-          requestedByActorType: agentWakeupRequests.requestedByActorType,
-          idempotencyKey: agentWakeupRequests.idempotencyKey,
         });
-      if (carryForPauseHoldId) runCarries = await recordPauseCarriedMessages(tx, companyId, carryForPauseHoldId, cancelled,
-        conversationIssueIds);
-      return cancelled;
     });
-    // The member row is the durable carry (the restart's dispatch reads it too), so a failed append loses nothing.
-    await appendRunCarries(companyId, runCarries).catch(() => undefined);
-    return result;
   }
 
   return {
