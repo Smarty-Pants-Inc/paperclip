@@ -22,7 +22,7 @@ suite("a task's final answer after the agent's earlier comment", () => {
   }, 30_000);
   afterAll(async () => { await temporary?.cleanup(); });
 
-  async function finishedRun(earlierComment: string, finalAnswer: string) {
+  async function finishedRun(earlierComments: string | string[], finalAnswer: string) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Answers", issuePrefix: `A${companyId.slice(0, 7)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Receiver", adapterType: "paperclip_runner", status: "active" });
@@ -30,9 +30,10 @@ suite("a task's final answer after the agent's earlier comment", () => {
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
       status: "running", contextSnapshot: { issueId } });
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
-    // The agent's progress comment, saved while the run worked.
-    await db.insert(issueComments).values({ companyId, issueId, authorAgentId: agentId, authorType: "agent",
-      createdByRunId: runId, body: earlierComment, createdAt: new Date(Date.now() - 60_000) });
+    // The agent's comments, oldest first, saved while the run worked.
+    const earlier = [earlierComments].flat();
+    await db.insert(issueComments).values(earlier.map((body, index) => ({ companyId, issueId, authorAgentId: agentId,
+      authorType: "agent" as const, createdByRunId: runId, body, createdAt: new Date(Date.now() - 60_000 + index * 1_000) })));
     // The turn's completed final answer.
     await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "item.completed", stream: "system",
       level: "info", sourceEventId: `${runId}:final`, protocolSchemaVersion: 1,
@@ -64,7 +65,8 @@ suite("a task's final answer after the agent's earlier comment", () => {
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))
       .orderBy(asc(issueComments.createdAt));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    return { bodies: comments.map(comment => comment.body), decision: (run!.resultJson as Record<string, unknown> | null)?.presentationDecision };
+    return { bodies: comments.map(comment => comment.body), ids: comments.map(comment => comment.id),
+      decision: (run!.resultJson as Record<string, unknown> | null)?.presentationDecision };
   }
 
   it.each([
@@ -86,5 +88,17 @@ suite("a task's final answer after the agent's earlier comment", () => {
     const settled = await finishedRun("Done. The count is:\n\n41 42 43 44 45 46 47 48 49 50", "41 42 43 44 45 46 47 48 49 50");
     expect(settled.bodies).toEqual(["Done. The count is:\n\n41 42 43 44 45 46 47 48 49 50"]);
     expect(settled.decision).toMatchObject({ chosenSource: "existing_issue_comment", commentAction: "reuse" });
+  }, 60_000);
+
+  it.each([
+    { shape: "the same text", answer: "41 42 43 44 45 46 47 48 49 50", note: "Checking the file once more before I finish.",
+      final: "41 42 43 44 45 46 47 48 49 50" },
+    { shape: "whole lines in longer prose", answer: "Here is the count you asked for:\n\n41 42 43 44 45 46 47 48 49 50\n\nIt is also in count.md.",
+      note: "Checking the file once more before I finish.", final: "41 42 43 44 45 46 47 48 49 50" },
+    { shape: "a labelled line", answer: "Done. The count is:\n41 42 43", note: "I saved count.md.", final: "41 42 43" },
+  ])("keeps an earlier comment holding the final answer ($shape) when a later note follows it", async ({ answer, note, final }) => {
+    const settled = await finishedRun([answer, note], final);
+    expect(settled.bodies).toEqual([answer, note]);
+    expect(settled.decision).toMatchObject({ chosenSource: "existing_issue_comment", commentAction: "reuse", commentId: settled.ids[0] });
   }, 60_000);
 });

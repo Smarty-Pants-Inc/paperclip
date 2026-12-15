@@ -1076,6 +1076,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             })),
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
+          runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
+            ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
+              clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
+              eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
+              eq(issueComments.createdByRunId, livenessRun.id))).orderBy(sql`${issueComments.createdAt} desc`, sql`${issueComments.id} desc`)
+            : null,
           existingComment: existingRunComment,
           finalAgentMessage,
           preferFinalResponseOverExistingComment:

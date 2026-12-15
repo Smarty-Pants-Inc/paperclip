@@ -535,6 +535,9 @@ export function resolveHeartbeatRunResponse(input: {
   nativeConversationFinalResponse?: boolean;
   /** A native run: its completed final answer is saved even after an earlier, different explicit comment. */
   nativeFinalAnswer?: boolean;
+  /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
+   * answer stands for it, not only `existingComment`. */
+  runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null }> | null;
   externalChatResponseWakeSummaryAuthorized?: boolean;
   /** Server-only proof of the exact accepted response after durable status
    * finalization. Never read this capability from provider/context JSON. */
@@ -752,6 +755,20 @@ export function resolveHeartbeatRunResponse(input: {
   const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
     !isStructuredSemanticResultText(finalAgentText) && !holdsWholeLines(existingText, finalAgentText) &&
     !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
+  // An earlier comment of the same run may already hold the final answer, with a later note after it.
+  const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
+    .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", finalAgentText!)), input.resultJson) : null;
+  const answerText = readCommentText(answerComment?.body);
+  if (answerComment && answerText) {
+    return {
+      text: answerText,
+      decision: decision("existing_issue_comment", {
+        commentAction: "reuse",
+        commentId: answerComment.id,
+        reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
+      }),
+    };
+  }
   if (input.existingComment && existingText && !finalOutsideExisting) {
     return {
       text: existingText,
