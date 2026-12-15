@@ -2,7 +2,8 @@ import { createUuid } from "@/lib/uuid";
 import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { IssueRecoveryActionCard, NativeControllerContainmentRecovery, isReviewerBoundaryRecovery } from "../components/IssueRecoveryActionCard";
+import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
+import { reviewerBoundaryRecoveryAction } from "@/lib/reviewer-boundary-recovery";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hooks/useConversationHistoryPages";
@@ -9014,19 +9015,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ) : null;
 
   const activeRecoveryAction = issue.activeRecoveryAction;
-  // A review stage blocked because its low-trust reviewer has no boundary
-  // returns through Send for review once the boundary is set; a task Retry
-  // would not restore the stage. Other review stalls keep the usual controls.
-  const reviewStageRecovery = !issue.conversationAgentId && issue.status === "blocked"
-    && activeRecoveryAction && isReviewerBoundaryRecovery(activeRecoveryAction) && activeRecoveryAction.ownerType === "board"
-    // Only for the refused stage, still current, and while the latest attempt
-    // is that refusal (or the same refusal again): a replaced stage or a run
-    // that failed differently keeps the usual controls.
-    && !!issue.executionState?.currentStageId
-    && activeRecoveryAction.fingerprint.endsWith(`:missing_low_trust_boundary:${issue.executionState.currentStageId}`)
-    && (!issue.interruption?.observedRunId || activeRecoveryAction.evidence?.latestRunId === issue.interruption.observedRunId
-      || issue.interruption.retryWait?.reason === "missing_low_trust_boundary_scope")
-    && (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") ? activeRecoveryAction : null;
+  const reviewStageRecovery = reviewerBoundaryRecoveryAction(issue);
   const reviewStageRecoveryCard = reviewStageRecovery ? (
     <IssueRecoveryActionCard key={reviewStageRecovery.id} variant="compact" action={reviewStageRecovery} agentMap={agentMap}
       onResolve={canResolveBoardRecoveryAction ? handleResolveRecoveryAction : undefined} />
