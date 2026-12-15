@@ -416,6 +416,12 @@ export async function admitExplicitNativeContinuation(input: {
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
     if (adapterExecutionControls.has(run.id)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
+    // The in-process control above is visible only on the server that runs the executor. A legacy run whose controller
+    // still holds its lease has not finished unwinding (it settles a never-started Stop, then marks the run settled), so
+    // its hold is not a verdict yet on any server.
+    if (run.runtimeMode === "legacy" && run.executionStage !== "settled" && run.controllerLeaseExpiresAt
+        && run.controllerLeaseExpiresAt > new Date())
+      return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
     const { busy, coordinator } = await lockSourceCoordinator(db, companyId, run.id);
     if (busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
     const [lockedRun] = await db.select(continuationRunFields).from(heartbeatRuns).where(and(
