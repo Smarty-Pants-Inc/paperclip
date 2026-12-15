@@ -3,9 +3,10 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { environmentLeases, executionWorkspaces, issueRecoveryActions, issues } from "@paperclipai/db";
+import { environmentLeases, environments, executionWorkspaces, issueRecoveryActions, issues } from "@paperclipai/db";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { EnvironmentLease } from "@paperclipai/shared";
+import { classifyEnvironmentCapabilities, environmentRuntimeService } from "./environment-runtime.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
 import { exhaustedSystemRecoveryAction, readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "./system-recovery-state.js";
@@ -14,14 +15,8 @@ import { RETAINED_SOURCE_FALLBACK_OUTCOME } from "./workspace-recovery-fallback.
 import { reconcileRetainedWorkspaces } from "./workspace-recovery.js";
 import { acceptedRemoteExport, action, connectionString, db, run, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
 
-// The sandbox execution target is the provider boundary: tests reach the
-// retained sandbox's files through a local target, as the other recovery tests do.
-const targets = vi.hoisted(() => new Map<string, AdapterSandboxExecutionTarget>());
-vi.mock("./environment-execution-target.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("./environment-execution-target.js")>();
-  return { ...actual, resolveEnvironmentExecutionTarget: async (input: Parameters<typeof actual.resolveEnvironmentExecutionTarget>[0]) =>
-    (input.leaseId ? targets.get(input.leaseId) : undefined) ?? actual.resolveEnvironmentExecutionTarget(input) };
-});
+// The fixture's local sandbox targets, by lease: they run the sandbox's commands in its local directory.
+const targets = new Map<string, AdapterSandboxExecutionTarget>();
 
 const workspace = async (id: string) => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id)))[0]!;
 
@@ -71,8 +66,24 @@ describe("an export-repair hold whose saving gave up", () => {
       .where(eq(issueRecoveryActions.id, f.actionId));
     return { ...f, snapshotId: checkpoint.snapshotId };
   }
+  /** The provider boundary only: a sandbox environment driver that runs the sandbox's commands locally. The real
+   * execution-target resolver builds the target and reaches the sandbox through it. */
+  const sandboxRuntime = async (f: Awaited<ReturnType<typeof exhaustedExportHold>>) => {
+    await db.update(environments).set({ config: { provider: "fake" } }).where(eq(environments.id, f.lease.environmentId!));
+    return environmentRuntimeService(db, { drivers: [{ driver: "sandbox",
+      acquireRunLease: async () => { throw new Error("no new lease in recovery"); }, releaseRunLease: async () => null,
+      resumeRunLease: f.runtime.resumeRunLease, retryPendingSandboxTeardown: f.runtime.retryPendingSandboxTeardown,
+      resolveCapabilities: async () => classifyEnvironmentCapabilities({ verifiedMethods: ["environmentSyncIn", "environmentSyncOut"],
+        declared: null, narrowing: null }),
+      supportsSync: () => true,
+      execute: async input => targets.get(input.lease.id)!.runner!.execute({ command: input.command, args: input.args, cwd: input.cwd,
+        env: input.env, stdin: input.stdin, timeoutMs: input.timeoutMs }),
+      syncIn: async input => targets.get(input.lease.id)!.runner!.syncIn!(input.operations, { minimumTimeoutMs: input.minimumTimeoutMs }),
+      syncOut: async input => targets.get(input.lease.id)!.runner!.syncOut!(input.operations, { minimumTimeoutMs: input.minimumTimeoutMs }),
+    }] });
+  };
   const worker = async (f: Awaited<ReturnType<typeof exhaustedExportHold>>) => {
-    const work = await reconcileRetainedWorkspaces(db, f.environmentRuntime, vi.fn(async () => undefined), true);
+    const work = await reconcileRetainedWorkspaces(db, await sandboxRuntime(f), async () => undefined, true);
     await Promise.all(work ?? []);
   };
 
