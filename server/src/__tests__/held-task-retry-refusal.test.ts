@@ -89,7 +89,7 @@ async function withFailure(
       if (externalDatabaseUrl) {
         const cleanup = createDb(databaseUrl, { maxConnections: 1 });
         try {
-          await cleanup.$client.unsafe(`drop trigger if exists retry_completion_gate on agent_wakeup_requests;
+          await cleanup.$client.unsafe(`drop trigger if exists retry_completion_gate on heartbeat_run_events;
             drop trigger if exists retry_dispatch_gate on agent_wakeup_requests;
             drop trigger if exists retry_release_gate on activity_log;
             drop trigger if exists retry_expedite_gate on heartbeat_runs;
@@ -145,7 +145,8 @@ async function failProcess(
   const [task] = await db.insert(issues).values({ companyId: company.id, title: "Task", status: "todo", parentId: parent!.id,
     assigneeAgentId: agent!.id, responsibleUserId: "local-board" }).returning();
 
-  // Completion publishes the failure before settling its wake and releasing the issue.
+  // Gate the failed lifecycle event after the terminal write but before issue
+  // release. The wake itself can stay claimed until after the retry handoff.
   const gate = async (key: number) => {
     const lock = await sql.reserve();
     await lock`select pg_advisory_lock(${key})`;
@@ -159,8 +160,8 @@ async function failProcess(
   const open = await gate(13680444);
   await sql.unsafe(`create function held_retry_gate() returns trigger language plpgsql as $$begin
     perform pg_advisory_xact_lock(tg_argv[0]::bigint); return new; end$$;
-    create trigger retry_completion_gate before update on agent_wakeup_requests
-    for each row when (new.status = 'failed') execute function held_retry_gate('13680444')`);
+    create trigger retry_completion_gate before insert on heartbeat_run_events
+    for each row when (new.event_type = 'lifecycle' and new.message = 'run failed') execute function held_retry_gate('13680444')`);
   const source = await server.api<{ id: string }>("POST", `/agents/${agent!.id}/heartbeat/invoke`, { payload: { issueId: task!.id } });
   let deferredCommentId: string | undefined;
   if (deferComment) {
@@ -181,12 +182,27 @@ async function failProcess(
     : { status: "failed", recovery: null, cause: "exit_code_1" });
   if (failure === "bootstrap") await symlink(process.execPath, command);
   if (failure === "second bootstrap") await unlink(temporaryCommand);
-  const finish = async () => {
+  // Allocating a lifecycle event locks its run. Let the scheduler take the
+  // issue lock and wait for this exact event before releasing the gate.
+  const claimAtCompletion = async (id: string, resume: () => Promise<void>) => {
+    const [claim] = await Promise.all([
+      heartbeatService(db).scheduleBoundedRetry(id),
+      until("scheduler waiting on failed run", async () => (await sql`select 1 from pg_locks event
+        join pg_stat_activity waiter on event.pid = any(pg_blocking_pids(waiter.pid))
+        where event.locktype='advisory' and event.objid=13680444 and not event.granted
+          and waiter.datname=current_database() and waiter.query like 'select id from heartbeat_runs%for update%'`).length > 0)
+        .then(resume),
+    ]);
+    return claim;
+  };
+  const waitForFailedWake = () => until("failed wake settled", async () => (await sql`select 1 from agent_wakeup_requests
+    where id=(select wakeup_request_id from heartbeat_runs where id=${source.id}) and status='failed'`).length > 0);
+  const finish = async ({ waitForWake = true } = {}) => {
     await open();
-    await until("source completion", async () => (await sql`select 1 from agents a, issues i, agent_wakeup_requests w
+    await until("source completion", async () => (await sql`select 1 from agents a, issues i
       where a.id=${agent!.id} and (a.status <> 'running' or exists (select 1 from heartbeat_runs where retry_of_run_id=${source.id}))
-        and i.id=${task!.id} and i.execution_run_id is distinct from ${source.id}::uuid
-        and w.id=(select wakeup_request_id from heartbeat_runs where id=${source.id}) and w.status='failed'`).length > 0);
+        and i.id=${task!.id} and i.execution_run_id is distinct from ${source.id}::uuid`).length > 0);
+    if (waitForWake) await waitForFailedWake();
   };
   const retry = async ({ observedRunId = source.id, asOriginal = false, idempotencyKey = randomUUID() }:
     { observedRunId?: string; asOriginal?: boolean; idempotencyKey?: string } = {}) => {
@@ -242,7 +258,8 @@ async function failProcess(
     return (await scheduled())!.id as string;
   };
   return { db, sql, server, restart, source, parent: parent!, task: task!, retry, read, runs,
-    finish, succeeded, hold, release, gate, waiting, backoff, temporaryCommand, deferredCommentId, releaseCompletion: open };
+    finish, waitForFailedWake, succeeded, hold, release, gate, waiting, backoff, temporaryCommand,
+    deferredCommentId, releaseCompletion: open, claimAtCompletion };
 }
 
 describeDatabase("Retry on a held task", () => {
@@ -252,18 +269,21 @@ describeDatabase("Retry on a held task", () => {
 
   for (const failure of ["bootstrap", "exit"] as const) {
     heldTest(`reserves an unheld Retry through the ${failure} recovery tail`, async ({ databaseUrl }) => {
-      await withFailure(databaseUrl, failure, async ({ sql, retry, read, finish, succeeded, runs }) => {
+      await withFailure(databaseUrl, failure, async ({ sql, retry, read, finish, waitForFailedWake, succeeded, runs }) => {
         // Stop dispatch at the admission budget read, before it takes the issue lock.
         const parked = await sql.begin(async tx => {
           await tx`lock table budget_policies in access exclusive mode`;
           const id = await retry();
           expect(await read(id)).toMatchObject({ status: "deferred_issue_execution", run_id: null, issue: "todo" });
           await until("dispatch waiting on budget read", async () => (await sql`select 1 from pg_locks where relation='budget_policies'::regclass and not granted`).length > 0);
-          await finish();
+          // The cleanup that settles the original wake can itself need a
+          // budget read. Check issue release here and settlement after unlock.
+          await finish({ waitForWake: false });
           expect(await runs()).toHaveLength(1);
           return read(id);
         });
         expect(parked).toMatchObject({ status: "deferred_issue_execution", run_id: null, issue: "todo" });
+        await waitForFailedWake();
         await succeeded(parked.id);
       });
     }, 150_000);
@@ -290,13 +310,12 @@ describeDatabase("Retry on a held task", () => {
   }, 150_000);
 
   heldTest("refuses a late automatic claim after a manual Retry binds", async ({ databaseUrl }) => {
-    await withFailure(databaseUrl, "exit", async ({ db, finish, retry, read, source, succeeded }) => {
+    await withFailure(databaseUrl, "exit", async ({ claimAtCompletion, finish, retry, read, source, succeeded }) => {
       const id = await retry();
       expect(await read(id)).toMatchObject({ status: "coalesced", run_id: expect.any(String) });
       // Give the actual scheduler the failure the sweep saw, after dispatch won the lock.
-      const claim = await heartbeatService(db).scheduleBoundedRetry(source.id);
+      const claim = await claimAtCompletion(source.id, finish);
       expect(claim).toMatchObject({ outcome: "not_scheduled", errorCode: "task_retry_pending" });
-      await finish();
       const rows = await succeeded(id);
       expect(rows.filter(row => row.retry_of_run_id === source.id)).toHaveLength(0);
     });
@@ -544,7 +563,7 @@ describeDatabase("Retry on a held task", () => {
   }, 150_000);
 
   heldTest("backoff: replaces a previous generation's inherited Retry with the new request", async ({ databaseUrl }) => {
-    await withFailure(databaseUrl, "second bootstrap", async ({ db, gate, waiting, temporaryCommand,
+    await withFailure(databaseUrl, "second bootstrap", async ({ claimAtCompletion, gate, waiting, temporaryCommand,
       hold, retry, finish, release, runs, read, succeeded }) => {
       const pause = await hold();
       const first = await retry({ asOriginal: true });
@@ -556,11 +575,10 @@ describeDatabase("Retry on a held task", () => {
       expect(failedRetry).toMatchObject({ status: "failed", actor: "local-board",
         recovery: { kind: "bootstrap", providerWorkStarted: false } });
       await symlink(process.execPath, temporaryCommand);
-      const claim = await heartbeatService(db).scheduleBoundedRetry(failedRetry.id);
+      const claim = await claimAtCompletion(failedRetry.id, settle);
       expect(claim.outcome).toBe("scheduled");
       const child = (await runs()).find(row => row.retry_of_run_id === failedRetry.id)!;
       expect(child).toMatchObject({ status: "scheduled_retry", retry: first });
-      await settle();
       const id = await retry({ observedRunId: failedRetry.id });
       expect(id).not.toBe(first);
       expect(await read(id)).toMatchObject({ status: "coalesced", run_id: child.id });
