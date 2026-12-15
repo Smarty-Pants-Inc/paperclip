@@ -1159,11 +1159,72 @@ export function redactAgentAdapterConfig(
 // Credential shapes the rules above leave in clear: a secret-named assignment, the value after any other
 // Authorization scheme, a URL password, a token-like line that continues a masked Authorization value, the value
 // after a secret flag in a JSON argv, and a secret field's nested {"value": ...}.
-// The value is a complete escaped quoted span first (serialized JSON text: \"...\" at any depth, closed by the same
-// backslashes and quote), then a quoted value, then a bare one; a bare value never ends on the backslash of an escaped
-// quote, so a serialized record keeps both delimiters and stays parseable.
+// The value opens with an escaped quote first (serialized JSON text: \"...\" at any depth). That opener is indivisible:
+// its value is found by escapedValueEnd, never retried as bare text. Then a quoted value, then a bare one; a bare value
+// never ends on the backslash of an escaped quote, so a serialized record keeps both delimiters and stays parseable.
 const ENV_SECRET_ASSIGNMENT_RE =
-  /(?<![A-Za-z0-9_])([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?:(\\+)(["'])([^\r\n]{0,4096}?)\2\3|("[^"]*"|'[^']*'|(?:[^\s"'`;&|)\\]|\\(?!["']))+))/g;
+  /(?<![A-Za-z0-9_])([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?:(\\+)(["'])|("[^"]*"|'[^']*'|(?:[^\s"'`;&|)\\]|\\(?!["']))+))/g;
+// A value longer than this is masked whole without being classified as a public setting.
+const SECRET_ASSIGNMENT_CLASSIFY_MAX = 4096;
+
+function lineEndFrom(input: string, from: number): number {
+  const lf = input.indexOf("\n", from);
+  const cr = input.indexOf("\r", from);
+  const ends = [lf, cr].filter((index) => index !== -1);
+  return ends.length > 0 ? Math.min(...ends) : input.length;
+}
+
+// The start of the escaped quote that closes a value opened at this depth: the first quote on the line preceded by
+// exactly as many backslashes as the opener, so a deeper escaped quote inside the value never closes it. -1 if none.
+function escapedValueEnd(input: string, from: number, lineEnd: number, slashes: number, quote: string): number {
+  for (let q = input.indexOf(quote, from); q !== -1 && q < lineEnd; q = input.indexOf(quote, q + 1)) {
+    let start = q;
+    while (start > from && input[start - 1] === "\\") start -= 1;
+    if (q - start === slashes) return start;
+  }
+  return -1;
+}
+
+// Linear time: matching resumes after each consumed value; the line end is found once per line, and a failed search
+// for a closing delimiter is not repeated on the same line.
+function redactSecretAssignments(input: string): string {
+  const re = new RegExp(ENV_SECRET_ASSIGNMENT_RE.source, ENV_SECRET_ASSIGNMENT_RE.flags);
+  const publicValue = (name: string, value: string) =>
+    value.length === 0 || value.startsWith("$") || /^[0-9]+$/.test(value)
+    || isOrdinaryDiagnosticEnvSetting(name.replace(/[ \t]*=[ \t]*$/, ""), value);
+  let out = "";
+  let copied = 0;
+  let lineEnd = -1;
+  const unclosed = new Map<string, number>(); // delimiter -> the line end it has no close before
+  for (let match = re.exec(input); match !== null; match = re.exec(input)) {
+    const [whole, name, slashes, quote, plain] = match as unknown as [string, string, string?, string?, string?];
+    let replacement: string;
+    let end = match.index + whole.length;
+    if (slashes !== undefined && quote !== undefined) {
+      const delimiter = `${slashes}${quote}`;
+      if (end > lineEnd) lineEnd = lineEndFrom(input, end);
+      const close = unclosed.get(delimiter) === lineEnd ? -1 : escapedValueEnd(input, end, lineEnd, slashes.length, quote);
+      if (close === -1) unclosed.set(delimiter, lineEnd);
+      const valueEnd = close === -1 ? lineEnd : close;
+      const value = input.slice(end, valueEnd);
+      const keep = value === REDACTED_EVENT_VALUE
+        || (value.length <= SECRET_ASSIGNMENT_CLASSIFY_MAX && publicValue(name, value));
+      // An unclosed value (a truncated record) is masked to the line end, never left in clear.
+      replacement = `${name}${delimiter}${keep ? value : REDACTED_EVENT_VALUE}${close === -1 ? "" : delimiter}`;
+      end = close === -1 ? lineEnd : close + delimiter.length;
+      re.lastIndex = end;
+    } else {
+      const value = plain ?? "";
+      const bare = value.replace(/^["']|["']$/g, "");
+      const quoteChar = /^["']/.test(value) ? value[0] : "";
+      replacement = value.includes(REDACTED_EVENT_VALUE) || publicValue(name, bare)
+        ? whole : `${name}${quoteChar}${REDACTED_EVENT_VALUE}${quoteChar}`;
+    }
+    out += input.slice(copied, match.index) + replacement;
+    copied = end;
+  }
+  return copied === 0 ? input : out + input.slice(copied);
+}
 const AUTHORIZATION_OTHER_SCHEME_RE =
   /((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?[A-Za-z][A-Za-z0-9_-]{0,32}[ \t]+)([^\s"'`,;]{6,})/gi;
 // A scheme starts only where no scheme character precedes it, and every part is bounded, so a long run of scheme
@@ -1198,22 +1259,7 @@ function characterClasses(text: string): number {
 function redactCredentialShapes(input: string): string {
   const masked = (value: string) => value.includes(REDACTED_EVENT_VALUE);
   const plainWord = (value: string) => /^[A-Za-z]+[.!?,:;]?$/.test(value); // "denied", "Finished."
-  return input
-    .replace(ENV_SECRET_ASSIGNMENT_RE, (whole, name: string, slashes: string | undefined, escapedQuote: string | undefined,
-      escapedValue: string | undefined, plainValue: string | undefined) => {
-      if (slashes !== undefined && escapedQuote !== undefined && escapedValue !== undefined) {
-        const delimiter = `${slashes}${escapedQuote}`;
-        if (masked(escapedValue) || escapedValue.length === 0 || escapedValue.startsWith("$") || /^[0-9]+$/.test(escapedValue)) return whole;
-        if (isOrdinaryDiagnosticEnvSetting(name.replace(/[ \t]*=[ \t]*$/, ""), escapedValue)) return whole;
-        return `${name}${delimiter}${REDACTED_EVENT_VALUE}${delimiter}`;
-      }
-      const value = plainValue ?? "";
-      const bare = value.replace(/^["']|["']$/g, "");
-      if (masked(value) || bare.length === 0 || bare.startsWith("$") || /^[0-9]+$/.test(bare)) return whole;
-      if (isOrdinaryDiagnosticEnvSetting(name.replace(/[ \t]*=[ \t]*$/, ""), bare)) return whole; // a documented public setting
-      const quote = /^["']/.test(value) ? value[0] : "";
-      return `${name}${quote}${REDACTED_EVENT_VALUE}${quote}`;
-    })
+  return redactSecretAssignments(input)
     // After a real scheme any value is masked; after any other word, only a credential-shaped one ("access denied" stays).
     .replace(AUTHORIZATION_OTHER_SCHEME_RE, (whole, head: string, value: string) =>
       masked(value) || (!AUTH_SCHEME_RE.test(/([A-Za-z][A-Za-z0-9_-]*)[ \t]+$/.exec(head)?.[1] ?? "") && plainWord(value))
