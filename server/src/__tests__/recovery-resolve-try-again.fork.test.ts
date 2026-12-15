@@ -4,7 +4,7 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns,
-  issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+  issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -35,7 +35,7 @@ describe.skipIf(!support.supported)("Try again on a still-held task", () => {
   /** Seeds the captured rows under fresh ids. The run was cancelled by the system after provider work, its
    * retained files were recovered, the no-replay hold keeps the task for a person, and the active hold is
    * the agent's interrupted-session hold. */
-  async function seedHeldTask(options: { stopReceipt: boolean; stoppedBy?: "system" | "person" }) {
+  async function seedHeldTask(options: { stopReceipt: boolean; stoppedBy?: "system" | "person"; strandedRunId?: "stopped" | "other" }) {
     const fresh = new Map<string, string>();
     const remap = (text: string) => text.replace(UUID, id => fresh.get(id) ?? (fresh.set(id, randomUUID()), fresh.get(id)!));
     const ids = JSON.parse(remap(JSON.stringify(TRY_AGAIN_HELD_TASK_IDS))) as Record<keyof typeof TRY_AGAIN_HELD_TASK_IDS, string>;
@@ -56,6 +56,15 @@ describe.skipIf(!support.supported)("Try again on a still-held task", () => {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, ids.runId));
       await db.update(heartbeatRuns).set({ errorCode: "operator_interrupted", resultJson: { ...run!.resultJson,
         operatorInterrupted: true, interruptionSource: "issue_comment_interrupt" } }).where(eq(heartbeatRuns.id, ids.runId));
+    }
+    if (options.strandedRunId) {
+      // A stranded-issue hold as buildStrandedRecoveryActionEvidence writes it: only latestRunId names a run.
+      const latestRunId = options.strandedRunId === "stopped" ? ids.runId : randomUUID();
+      await db.update(issueRecoveryActions).set({ kind: "stranded_assigned_issue", cause: "stranded_assigned_issue",
+        ownerType: "board", ownerAgentId: null, evidence: { sourceIssueId: ids.issueId, previousStatus: "in_progress",
+          latestIssueStatus: "blocked", latestRunId, latestRunStatus: "cancelled", latestRunErrorCode: "cancelled",
+          retryReason: null, recoveryCause: "stranded_assigned_issue", sourceRunId: null, correctiveRunId: null } })
+        .where(eq(issueRecoveryActions.id, ids.holdId));
     }
     const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, ids.leaseId));
     const cleanup = lease!.metadata!.workspaceRecoveryCleanup as Record<string, unknown>;
@@ -178,6 +187,29 @@ describe.skipIf(!support.supported)("Try again on a still-held task", () => {
     expect(wakes.filter(wake => wake.status === "skipped"), seen).toEqual([]);
     expect(newRuns, seen).toHaveLength(1);
     expect(wakes.filter(wake => wake.idempotencyKey === `task-retry:recovery-restore:${ids.holdId}`), seen).toHaveLength(1);
+    await runsEnded();
+  }, 40_000);
+  it("takes a board user's Try again on a stranded hold that names the stopped run only as latestRunId as their Retry", async () => {
+    const { ids, read, runsEnded } = await seedHeldTask({ stopReceipt: true, strandedRunId: "stopped" });
+    await vi.waitFor(async () => { const now = await read(); expect(now.newRuns.length, now.seen).toBeGreaterThan(0); },
+      { timeout: 10_000, interval: 50 });
+    const { wakes, newRuns, seen } = await read();
+    expect(wakes.filter(wake => wake.status === "skipped"), seen).toEqual([]);
+    expect(newRuns, seen).toHaveLength(1);
+    const reserved = wakes.filter(wake => wake.idempotencyKey === `task-retry:recovery-restore:${ids.holdId}`);
+    expect(reserved, seen).toHaveLength(1);
+    expect((reserved[0]!.payload as { taskRetry: { sourceRunId: string } }).taskRetry.sourceRunId, seen).toBe(ids.runId);
+    await runsEnded();
+  }, 40_000);
+
+  it("keeps the ordinary wake for a stranded hold whose latestRunId is not the run the remaining hold keeps", async () => {
+    // Control: the stranded hold names another run, so the remaining hold is not its run's; no Retry is reserved.
+    const { ids, read, runsEnded } = await seedHeldTask({ stopReceipt: true, strandedRunId: "other" });
+    await vi.waitFor(async () => { const now = await read(); expect(now.wakes.length, now.seen).toBeGreaterThan(0); },
+      { timeout: 10_000, interval: 50 });
+    const { wakes, seen } = await read();
+    expect(wakes.filter(wake => wake.idempotencyKey === `task-retry:recovery-restore:${ids.holdId}`), seen).toEqual([]);
+    expect(wakes.some(wake => wake.reason === "execution_reconciliation_required"), seen).toBe(true);
     await runsEnded();
   }, 40_000);
 });
