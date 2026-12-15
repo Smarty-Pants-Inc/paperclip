@@ -10061,8 +10061,14 @@ function loadWarmNativeCheckpoint(
  * attempt's observed row or one an earlier attempt left retryable: terminal native_checkpoint_resume_refused, no next
  * attempt, so no scheduled resume restarts the run. Opens no owner; a coordinator another holder leases is left alone.
  * The run row is settled by run completion. */
-export async function settleHeldResumeRequirement(db: Db, runId: string, error: Error): Promise<Error> {
+export async function settleHeldResumeRequirement(db: Db, runId: string, error: Error,
+  ownResume?: { runnerInstanceId: string; controllerBootId: string }): Promise<Error> {
   const now = new Date();
+  const evidence = nativeCheckpointResumeRefusalEvidence(error);
+  // The run row keeps the authoritative refusal (with the bound provider session) for the refusal reader, which reads
+  // it before any checkpoint, so a conflicting inherited checkpoint is never read as a second owner.
+  if (evidence) await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+    || ${JSON.stringify({ checkpointResumeRefusal: evidence })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
   await db.update(nativeRunFinalizations).set({
     phase: "terminal_failure", recoveryState: "blocked", failureCode: NATIVE_CHECKPOINT_RESUME_REFUSED, nextAttemptAt: null,
     controlDeadlineAt: null, failureDetail: { message: error.message, originalFailureCode: NATIVE_CHECKPOINT_RESUME_REFUSED,
@@ -10073,7 +10079,11 @@ export async function settleHeldResumeRequirement(db: Db, runId: string, error: 
       isNull(nativeRunFinalizations.leaseExpiresAt), sql`${nativeRunFinalizations.leaseExpiresAt} <= clock_timestamp()`)),
     // Runtime selection's unclaimed row of a first attempt (the guard run completion uses for an unclaimed coordinator).
     and(eq(nativeRunFinalizations.phase, "observed"), eq(nativeRunFinalizations.attempt, 0), isNull(nativeRunFinalizations.leaseOwner),
-      isNull(nativeRunFinalizations.controllerBootId)))));
+      isNull(nativeRunFinalizations.controllerBootId)),
+    // This run's own scheduled resume: the reconciler leased it to this process for exactly this execution.
+    ...(ownResume ? [and(eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.failureCode),
+      eq(nativeRunFinalizations.controllerBootId, ownResume.controllerBootId),
+      sql`${nativeRunFinalizations.leaseOwner} like ${`${ownResume.runnerInstanceId}:resume:%`}`)] : []))));
   return error;
 }
 
@@ -12777,13 +12787,15 @@ async function executePaperclipNativeSessionAttempt(
   // run holds here, before any recovery, attach or replay. Never a wildcard.
   if (resumeRequirement && !resumeRequirement.providerSessionId) {
     throw await settleHeldResumeRequirement(input.db, input.execution.binding.runId,
-      new NativeResumeRequirementUnmetError(resumeRequirement, "no trusted provider session is recorded for it"));
+      new NativeResumeRequirementUnmetError(resumeRequirement, "no trusted provider session is recorded for it"),
+      { runnerInstanceId: input.runnerInstanceId, controllerBootId: currentControllerProcessStamp().bootId });
   }
   let heldByKeptWarmOwner: Error | undefined;
   const supersededWarmOwner = warmNativeSessions.get(restartedOwnerScope);
   if (resumeRequirement && supersededWarmOwner) {
     throw await settleHeldResumeRequirement(input.db, input.execution.binding.runId,
-      new NativeResumeRequirementUnmetError(resumeRequirement, "a kept warm session of this conversation is held; it was not closed or attached"));
+      new NativeResumeRequirementUnmetError(resumeRequirement, "a kept warm session of this conversation is held; it was not closed or attached"),
+      { runnerInstanceId: input.runnerInstanceId, controllerBootId: currentControllerProcessStamp().bootId });
   }
   if (canRecoverWarmOwner && input.execution.session.lifecyclePolicy.mode !== "warm"
     && input.execution.provider.kind === "pi_rpc"
