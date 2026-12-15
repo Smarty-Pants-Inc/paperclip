@@ -213,10 +213,16 @@ export async function historyReadDeliveredCommentIds(tx: Pick<Db, "select">, inp
 
 export const COMMENT_EVIDENCE_REF_PREFIX = "comment:";
 
+/** The run's accepted result cited the comment as evidence. Only a person's comment that arrived while the
+ * run was working counts: the run found it in its task history and handled it there. A request the run
+ * started with, or one saved before it, is answered by a reply, never by being cited. */
 function acceptedResultCitesCommentSql(companyId: string | SQLWrapper, runId: SQLWrapper) {
   return sql`exists (select 1 from ${heartbeatRunEvents} handled
         where handled.company_id = ${companyId} and handled.run_id = ${runId}
           and handled.event_type = 'run.result.accepted'
+          and exists (select 1 from ${heartbeatRuns} citing_run where citing_run.company_id = ${companyId}
+            and citing_run.id = ${runId} and citing_run.started_at is not null
+            and ${issueComments.createdAt} > citing_run.started_at)
           and (jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.evidence[*].ref ? (@ starts with $ref)',
               jsonb_build_object('ref', ${COMMENT_EVIDENCE_REF_PREFIX} || ${issueComments.id}::text))
             or jsonb_path_exists(handled.payload, '$.prpEvent.payload.result.completionClaim.criteria[*].evidenceRefs[*] ? (@ starts with $ref)',
