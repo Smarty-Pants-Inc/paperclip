@@ -581,7 +581,8 @@ import {
 } from "./agent-invokability.js";
 
 
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
 import { environmentService } from "./environments.js";
@@ -3597,7 +3598,7 @@ export function heartbeatService(
       await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: context,
+          contextSnapshot: runContextWithRedactionHistory(context),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
@@ -3725,7 +3726,7 @@ export function heartbeatService(
             startedAt,
             sessionIdBefore:
               runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-            contextSnapshot: context,
+            contextSnapshot: runContextWithRedactionHistory(context),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id))
@@ -3795,6 +3796,8 @@ export function heartbeatService(
           message: "run started",
         }));
 
+        // The run's log redactor takes the tool values stored for the run before the log and its services start.
+        await registerStoredRunProtectedText(db, currentRun.companyId, currentRun.id);
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onSpanEvent, onDeferredSpanEvents } =
           await timePreparation("run_output", () => runOutput.begin(currentRun));
         if (runScopedMentionedSkillKeys.length > 0) {
@@ -4220,6 +4223,9 @@ export function heartbeatService(
             .where(eq(nativeRunFinalizations.runId, run.id))
             .limit(1)
             .then((rows) => rows[0] ?? null);
+          // Masked again with the run's CURRENT registered values; a failed read drops the detail.
+          const failureDetail = coordinator?.failureDetail
+            ? await createRunSecretRedactionRegistry(db).redactForRun(run.companyId, run.id, coordinator.failureDetail).catch(() => null) : null;
           await appendRunEvent(run, {
             eventType: "lifecycle",
             stream: "system",
@@ -4240,11 +4246,11 @@ export function heartbeatService(
               // event as well: a same-run retry reopens the log stream, so the
               // first attempt's stderr must not be the only explanation for
               // why a live warm runner was replaced.
-              failureDetail: coordinator?.failureDetail ?? null,
+              failureDetail,
             },
           }).catch(() => undefined);
           const failedAttachment = describeFailedAttachment(
-            (coordinator?.failureDetail as { message?: unknown } | null)?.message,
+            (failureDetail as { message?: unknown } | null)?.message,
           );
           if (failedAttachment) {
             await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message: failedAttachment,
@@ -4280,7 +4286,9 @@ export function heartbeatService(
             eventType: "lifecycle",
             stream: "system",
             level: err.terminalFailure ? "error" : "warn",
-            message: err.terminalFailure
+            message: err.reasonCode === "run_secret_protection_failed"
+              ? "native result withheld: the run's registered secrets could not be read"
+              : err.terminalFailure
               ? err.reasonCode === "workspace_sync_out_failed"
                   ? "native result is durable; automatic workspace copy-back retries stopped and saved work is retained for export repair"
                   : "native result is durable, but the sandbox containing unexported workspace changes is unrecoverable"
