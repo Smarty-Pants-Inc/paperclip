@@ -6,7 +6,7 @@ import { adapterExecutionTargetEnablesSandboxDuplexBridge } from "@paperclipai/a
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AgentDirectoryReuseInvalidatedError, isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
-import { collectStoppedInstructionCopyWithRetries, instructionWorkingCopyGuidance, type agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
+import { collectStoppedInstructionCopyWithRetries, instructionWorkingCopyGuidance, REFUSED_AGENT_FILES_NOTICE, type agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { claimWarmNativeInstructionCopy, nativeSessionWorkspaceScope, reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { supportsNativeWarmFiles } from "../native-runtime/native-warm-capability.js";
@@ -232,6 +232,11 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         const guidance = instructionWorkingCopyGuidance(instructionCopy);
         for (const key of ["paperclipTaskMarkdown", "paperclipTaskMarkdownCompact"]) {
           context[key] = [readNonEmptyString(context[key]), guidance].filter(Boolean).join("\n\n");
+        }
+        // A warm copy taken over after the previous turn's change was refused and put back: tell this turn once,
+        // through the wake, which reaches a fresh and a resumed session alike.
+        if (isAgentDirectoryCopy(instructionCopy) && instructionCopy.receipt?.checkpointState === "refused") {
+          context.paperclipWake = { ...parseObject(context.paperclipWake), agentFilesNotice: REFUSED_AGENT_FILES_NOTICE };
         }
       }
     }
