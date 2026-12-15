@@ -9,6 +9,9 @@ import { planNotProducedDecision } from "./plan-mode-status.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS } from "./native-agent-blocker.js";
 
+export const NATIVE_DEPENDENCY_RESOLVED_IN_TURN_CODE = "current_track_dependency_resolved";
+export const NATIVE_DEPENDENCY_RESOLVED_IN_TURN_SUMMARY =
+  "The task this turn waited on is done. Continue from its result; do not repeat finished work or an answer already given.";
 export const NATIVE_STATUS_ARBITER_POLICY_VERSION = "phase6-v14";
 
 /** The automatic continuation after a failed turn is used once per chain. */
@@ -232,10 +235,10 @@ export function arbitrateNativeStatus(input: {
    */
   hasUnresolvedIssueBlockers?: boolean;
   /**
-   * True when the issue has durable dependency edges and every one is resolved now. An accepted
-   * report that waits on another agent's dependency task is stale once that task is done.
+   * Set only when the accepted wait is stale: every dependency edge is resolved now and one of its blockers reached
+   * done after the wait was reported. `pendingContinuation` says whether a wake for this agent and task is pending.
    */
-  allIssueBlockersResolved?: boolean;
+  dependencyResolvedInTurn?: { pendingContinuation: boolean } | null;
   /** A newer native child result still has an undelivered parent wake. */
   hasPendingChildCompletion?: boolean;
   /** A governance interaction created by this run was accepted before the run settled. */
@@ -751,18 +754,22 @@ export function arbitrateNativeStatus(input: {
   if (
     input.assessment.reportedDisposition === "blocked" &&
     blocker?.scope === "current_track" && blocker.ownerKind === "agent" && namedOtherAgent &&
-    input.allIssueBlockersResolved === true && !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold
+    input.dependencyResolvedInTurn && !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold
   ) {
-    // A turn's first report is final, so a wait reported while a dependency task was open stays the turn's
-    // result even when that task finished before the turn ended. Its dependency edges are all resolved now:
-    // do not mark the task blocked on finished work. The dependency's own completion wake continues it.
+    // A turn's first report is final, so a wait reported while a dependency was open stays the turn's result even
+    // when that dependency finished before the turn ended. Do not mark the task blocked on finished work. Continue
+    // it once: through the wake already pending for this agent and task, or else through one new continuation.
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: "in_progress",
       toStatus: "in_progress",
-      reasonCode: "current_track_dependency_resolved",
+      reasonCode: NATIVE_DEPENDENCY_RESOLVED_IN_TURN_CODE,
       unblockDescriptor: null,
-      effects: [{ kind: "release_checkout" }],
+      effects: [{ kind: "release_checkout" }, ...(input.dependencyResolvedInTurn.pendingContinuation ? [] : [{
+        kind: "enqueue_continuation" as const, continuationKind: "same_agent" as const,
+        summary: NATIVE_DEPENDENCY_RESOLVED_IN_TURN_SUMMARY, idempotencyKey: NATIVE_DEPENDENCY_RESOLVED_IN_TURN_CODE,
+        agentId: input.agentId,
+      }])],
     };
   }
   if (
