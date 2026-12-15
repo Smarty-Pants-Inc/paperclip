@@ -1736,4 +1736,139 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
     expect(ptOrdinaryClaims).toHaveLength(1);
     expect(ptOrdinaryClaims[0]!.runId).toBe(ptRunBId);
   }, 60_000);
+
+  it("REAL SWEEP LIVENESS: pid-less B deferred by ordinary path while A is alive is claimed by restart recovery on the real heartbeat sweep once A releases (no manual claimNativeRestartRecoveries)", async () => {
+    const pred = await seedSettledWarmPredecessor({ label: "REAL-SWEEP-PIDLESS-LIVENESS" });
+    const { db, issueId, runAId, normalizedSessionId, runnerInstanceId, providerSessionId, environmentId, providerLeaseId, localCwd, remoteCwd, checkpointA, hostHash } = pred;
+
+    const processStartedAtMs = await currentProcessStartedAtMs();
+    await db
+      .update(nativeRunFinalizations)
+      .set({
+        controllerBootId: randomUUID(),
+        controllerPid: process.pid,
+        controllerProcessStartedAt: new Date(processStartedAtMs ?? Date.now() - 30_000),
+        controllerHostHash: hostHash,
+        updatedAt: new Date(),
+      })
+      .where(eq(nativeRunFinalizations.runId, runAId));
+
+    const runBId = randomUUID();
+    const leaseBId = randomUUID();
+    const execB = await buildWarmExecution({
+      db,
+      issueId,
+      runId: runBId,
+      normalizedSessionId,
+      cwd: localCwd,
+      prompt: "PID-less B deferred by ordinary path, then claimed by real periodic sweep once A releases.",
+    });
+    const past = new Date(Date.now() - 10_000);
+    await db.insert(heartbeatRuns).values({
+      id: runBId,
+      companyId,
+      agentId,
+      status: "failed",
+      runtimeMode: "native",
+      driverKind: "codex_app_server",
+      nativeIssueId: issueId,
+      nativeSessionId: normalizedSessionId,
+      runnerInstanceId,
+      sessionIdBefore: providerSessionId,
+      sessionIdAfter: null,
+      processPid: null,
+      processGroupId: null,
+      processStartedAt: null,
+      processHostHash: "remote",
+      errorCode: "local_runtime_api_listener_unavailable",
+      finishedAt: past,
+      contextSnapshot: { issueId, conversationSessionGeneration: 0 },
+      runnerProfileJson: {
+        nativeExecutionInput: execB,
+        sessionCheckpoint: { ...checkpointA, identity: { ...checkpointA.identity, runId: runBId } },
+        nativePreparationFencingVersion: 1,
+        nativeWorkspaceSync: { ...remotePreparedWorkspace(), workspaceId: runBId, leaseId: leaseBId, providerLeaseId, remoteCwd },
+      },
+    });
+    await db.update(issues).set({ status: "in_progress", executionRunId: runBId, assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+    await db.insert(environmentLeases).values({
+      id: leaseBId,
+      companyId,
+      environmentId,
+      heartbeatRunId: runBId,
+      issueId,
+      status: "active",
+      provider: "sandbox",
+      providerLeaseId,
+      leasePolicy: "reuse_by_environment",
+      metadata: { remoteCwd },
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: runBId,
+      companyId,
+      issueId,
+      phase: "retryable_failure",
+      attempt: 1,
+      controllerGeneration: 1,
+      controllerBootId: randomUUID(),
+      controllerPid: 2_000_000_001,
+      controllerProcessStartedAt: new Date(Date.now() - 120_000),
+      controllerHostHash: hostHash,
+      leaseOwner: null,
+      leaseExpiresAt: past,
+      nextAttemptAt: past,
+      failureCode: "local_runtime_api_listener_unavailable",
+      failureDetail: {
+        originalFailureCode: "local_runtime_api_listener_unavailable",
+        recoveryMode: "bootstrap_retry",
+        providerSessionEstablished: false,
+        providerEventsExist: false,
+        checkpointExists: true,
+        message: "local_runtime_api_listener_unavailable",
+      },
+      recoveryState: "awaiting_runner_reattach",
+      recoveryHistory: [],
+    });
+
+    // 1. Ordinary path reaches PID-less B first while A is alive -> writes restartOnlyRouting and defers.
+    const hb = heartbeatService(db, {
+      nativeSessionBackendFactory: () => {
+        throw new Error("sweep_test_stop_at_dispatch");
+      },
+    });
+    await hb.reapOrphanedRuns();
+    await hb.drainActiveRunExecutions();
+
+    const [coordAfterDefer] = await db
+      .select()
+      .from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runBId));
+    expect((coordAfterDefer!.failureDetail as Record<string, unknown>)?.restartOnlyRouting).toBe(
+      PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
+    );
+    expect(coordAfterDefer!.phase).toBe("retryable_failure");
+
+    // 2. Release A and advance B's deadline into the past so the next REAL sweep sees B as due.
+    await db
+      .update(nativeRunFinalizations)
+      .set({ controllerPid: 2_000_000_001 })
+      .where(eq(nativeRunFinalizations.runId, runAId));
+    await db
+      .update(nativeRunFinalizations)
+      .set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+      .where(eq(nativeRunFinalizations.runId, runBId));
+
+    // 3. Drive the REAL periodic sweep (NO manual claimNativeRestartRecoveries call!).
+    await hb.reapOrphanedRuns();
+    await hb.drainActiveRunExecutions();
+
+    // B MUST have been claimed by restart recovery (bootstrap_incomplete), NOT stranded in retryable_failure!
+    const [coordAfterSweep] = await db
+      .select()
+      .from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runBId));
+    const history = (coordAfterSweep!.recoveryHistory ?? []) as Array<{ disposition?: string; reason?: string }>;
+    expect(history.some((e) => e.disposition === "bootstrap_incomplete")).toBe(true);
+    expect((coordAfterSweep!.failureDetail as Record<string, unknown>)?.restartOnlyRouting).toBeUndefined();
+  }, 60_000);
 });

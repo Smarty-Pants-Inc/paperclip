@@ -98,6 +98,7 @@ import {
   detachNativeSessionsForRestart,
   isNativeSessionId,
   NATIVE_RESTART_RECOVERY_FAILED,
+  PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
   readNativeWorkspaceSyncReference,
   type NativeRestartRecoveryClaim,
   reconcileNativeFinalizations,
@@ -1059,6 +1060,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .select({
         runId: nativeRunFinalizations.runId,
         nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+        failureDetail: nativeRunFinalizations.failureDetail,
       })
       .from(nativeRunFinalizations)
       .innerJoin(
@@ -1081,6 +1083,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         scheduleNativeSessionResumeDispatch(
           scheduled.runId,
           scheduled.nextAttemptAt,
+          parseObject(scheduled.failureDetail).restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING
+            ? "restart"
+            : undefined,
         );
       }
     }
@@ -2439,7 +2444,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     // Due remote retries re-enter the existing restart-recovery owner, which
     // verifies the saved checkpoint, controller lease, and remote target.
     const retryableNativeProcesses = await db
-      .select({ run: heartbeatRuns, nextAttemptAt: nativeRunFinalizations.nextAttemptAt })
+      .select({
+        run: heartbeatRuns,
+        nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+        failureDetail: nativeRunFinalizations.failureDetail,
+      })
       .from(heartbeatRuns)
       .innerJoin(
         nativeRunFinalizations,
@@ -2459,8 +2468,20 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     const claimableNativeRunIds = new Set<string>();
     const remoteRetryRunIds: string[] = [];
-    for (const { run, nextAttemptAt } of retryableNativeProcesses) {
+    for (const { run, nextAttemptAt, failureDetail } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
+      // Runs routed to restart-only while waiting on a live warm predecessor belong
+      // exclusively to restart recovery, even when they have no PID/PGID.
+      if (parseObject(failureDetail).restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING) {
+        if (nextAttemptAt && nextAttemptAt > now) {
+          scope.onDeferredDeadline?.(nextAttemptAt.getTime());
+          scheduleNativeSessionResumeDispatch(run.id, nextAttemptAt, "restart");
+          continue;
+        }
+        if (activeRunExecutions.has(run.id) || runningProcesses.has(run.id)) continue;
+        remoteRetryRunIds.push(run.id);
+        continue;
+      }
       if (!run.processPid && !run.processGroupId) {
         claimableNativeRunIds.add(run.id);
         continue;
