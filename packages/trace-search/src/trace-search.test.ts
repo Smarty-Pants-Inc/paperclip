@@ -23,9 +23,9 @@ const COMPANY = "0b7e2c1a-4d3f-4a8e-9c21-5f6a7b8c9d0e";
 const BUCKET = "example-trace-search";
 const RUN = "6f1d2e3c-8a9b-4c5d-9e0f-1a2b3c4d5e6f";
 const passage = (seq: number, text: string, extra: Partial<Passage> = {}): Passage => ({
-  run_id: RUN, session_id: "s1", company_id: COMPANY, agent_id: "agent-1", agent_name: "A1", seq,
+  id: `${RUN}#${seq}`, run_id: RUN, session_id: "s1", company_id: COMPANY, agent_id: "agent-1", agent_name: "A1", seq,
   entry_type: "message", ts: new Date(Date.UTC(2026, 11, 14, 21, 29, seq)).toISOString(), role: "assistant", tool: null,
-  text, link: `/TST/agents/agent-1/runs/${RUN}`, source: { key: `traces/${RUN}.jsonl`, range: [seq * 100, seq * 100 + 99] },
+  text, link: `/TST/agents/agent-1/runs/${RUN}`, source: `s3://bucket/prefix/${RUN}/receipt.json#${seq * 100}-${seq * 100 + 99}`,
   sealed: true, ...extra,
 });
 const line = (value: unknown) => JSON.stringify(value);
@@ -41,6 +41,9 @@ describe("passages", () => {
     expect(parsePassageLine(line({ ...passage(1, "x"), client: { kind: "browser" } }))).toEqual({ kind: "client" });
     expect(parsePassageLine("{not json")).toEqual({ kind: "invalid", reason: "json" });
     expect(parsePassageLine(line({ ...passage(1, "x"), seq: -1 }))).toEqual({ kind: "invalid", reason: "seq" });
+    // No reader id: refused, never derived (split pieces of one seq would overwrite each other).
+    const { id: _id, ...noId } = passage(1, "x");
+    expect(parsePassageLine(line(noId))).toEqual({ kind: "invalid", reason: "id" });
     expect(parsePassageLine(line(passage(1, "   ")))).toEqual({ kind: "empty" });
     expect(parsePassageLine(line(passage(7, "hello")))).toMatchObject({ kind: "passage", passage: { seq: 7, run_id: RUN } });
   });
@@ -51,7 +54,8 @@ describe("passages", () => {
       ts_start: Date.UTC(2026, 11, 14, 21, 29, 3), ts_end: Date.UTC(2026, 11, 14, 21, 29, 3), seq: 3, agent_name: "A1" });
     expect(passageMetadata({ ...passage(3, "packed"), ts_start: "2026-12-14T21:00:00Z", ts_end: "2026-12-14T21:05:00Z" }))
       .toMatchObject({ ts_start: Date.parse("2026-12-14T21:00:00Z"), ts_end: Date.parse("2026-12-14T21:05:00Z") });
-    expect(typeof metadata.source).toBe("string");
+    expect(metadata.source).toBe("receipt.json#300-399");
+    expect(metadata.link).toBeUndefined();
     for (const key of Object.keys(metadata)) {
       if (!(NON_FILTERABLE_KEYS as readonly string[]).includes(key)) expect(Buffer.byteLength(String(metadata[key]))).toBeLessThanOrEqual(LIMITS.filterableStringBytes);
     }
@@ -85,8 +89,9 @@ describe("ingest", () => {
   it("indexes the reader's passages under the reader's keys and refuses, loudly, any over 512 tokens", async () => {
     const long = Array.from({ length: 150 }, (_, i) => `step ${i} wrote /srv/ci/box-${i}.log and saw error E${2000 + i};`).join(" ");
     const lines = [
-      line({ ...passage(1, "Starting the review of PR 1709.\nReading the stamp module now."), id: `${RUN}#1`, seq_end: 2 }),
-      line(passage(3, "tool output", { role: "tool", tool: "bash", part_index: 0 })),
+      line({ ...passage(1, "Starting the review of PR 1709.\nReading the stamp module now."), seq_end: 2 }),
+      line(passage(3, "tool output", { role: "tool", tool: "bash", id: `${RUN}#3.0`, part_index: 0 })),
+      line(passage(3, "more output", { role: "tool", tool: "bash", id: `${RUN}#3.1`, part_index: 1 })),
       line(passage(4, long)),                                          // the reader failed to split: refused
       line({ ...passage(6, "typing"), client: { kind: "browser" } }),  // client: dropped
       line(passage(7, "still streaming", { sealed: false })),
@@ -95,9 +100,9 @@ describe("ingest", () => {
     const client = new RecordingVectorsClient();
     const report = await ingestPassageLines(lines, { client, embedder, bucket: BUCKET, onRefused: refusal => refused.push(refusal) });
     const vectors = client.sent.flatMap(call => call.input.vectors as Array<{ key: string; metadata: Record<string, any>; data: { float32: number[] } }>);
-    expect(vectors.map(vector => vector.key)).toEqual([`${RUN}#1`, `${RUN}#3.0`, `${RUN}#7`]);
+    expect(vectors.map(vector => vector.key)).toEqual([`${RUN}#1`, `${RUN}#3.0`, `${RUN}#3.1`, `${RUN}#7`]);
     expect(vectors[0]!.metadata).toMatchObject({ seq: 1, seq_end: 2, text: "Starting the review of PR 1709.\nReading the stamp module now." });
-    expect(report).toMatchObject({ passages: 4, vectors: 3, overTokenLimit: 1, droppedClientLines: 1 });
+    expect(report).toMatchObject({ passages: 5, vectors: 4, overTokenLimit: 1, droppedClientLines: 1 });
     expect(refused).toEqual([{ key: `${RUN}#4`, reason: "over_token_limit", tokens: expect.any(Number) }]);
     for (const vector of vectors) expect(vector.data.float32.length).toBe(384);
     for (const call of client.sent) {
@@ -123,10 +128,9 @@ describe("ingest", () => {
     expect(report).toMatchObject({ dryRun: true, vectors: 1, puts: 1 });
   });
 
-  it("keys: the reader's id, else <run_id>#<seq>, with .<k> for a split piece", () => {
-    expect(passageKey({ id: `${RUN}#5`, run_id: RUN, seq: 5 })).toBe(`${RUN}#5`);
-    expect(passageKey({ id: "other#5", run_id: RUN, seq: 5 })).toBe(`${RUN}#5`);
-    expect(passageKey({ run_id: RUN, seq: 5, part_index: 2 })).toBe(`${RUN}#5.2`);
+  it("keys are the reader's id, verbatim, split suffix included", () => {
+    expect(passageKey({ id: `${RUN}#5.2` })).toBe(`${RUN}#5.2`);
+    expect(parsePassageLine(line(passage(5, "x", { id: `other#5` })))).toEqual({ kind: "invalid", reason: "id" });
   });
 });
 

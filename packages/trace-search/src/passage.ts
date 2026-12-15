@@ -2,8 +2,8 @@ import { LIMITS } from "./spec.js";
 
 /** One passage line from the trace reader (the shared NDJSON contract). */
 export type Passage = {
-  /** The reader's vector key when it sends one: <run_id>#<seq_start> or <run_id>#<seq>.<k>. */
-  id?: string | null;
+  /** The reader's vector key, used verbatim: <run_id>#<seq> or <run_id>#<seq>.<k> for a split piece. */
+  id: string;
   run_id: string;
   session_id?: string | null;
   company_id: string;
@@ -22,6 +22,10 @@ export type Passage = {
   role?: string | null;
   tool?: string | null;
   text: string;
+  /** The reader's own bge token count (special tokens included). */
+  tokens?: number | null;
+  /** The packed entries: [{seq, ts, part, bytes}], from the reader. */
+  entries?: unknown;
   link?: string | null;
   source?: unknown;
   part?: unknown;
@@ -48,6 +52,8 @@ export function parsePassageLine(line: string): PassageParse {
   const row = value as Record<string, unknown>;
   if (row.client !== undefined && row.client !== null && row.client !== false) return { kind: "client" };
   if (!str(row.run_id)) return { kind: "invalid", reason: "run_id" };
+  // The key is the reader's full id, split suffix included; never derived here (pieces would overwrite each other).
+  if (typeof row.id !== "string" || !row.id.startsWith(`${row.run_id}#`)) return { kind: "invalid", reason: "id" };
   if (!str(row.company_id)) return { kind: "invalid", reason: "company_id" };
   if (typeof row.seq !== "number" || !Number.isInteger(row.seq) || row.seq < 0) return { kind: "invalid", reason: "seq" };
   if (typeof row.text !== "string") return { kind: "invalid", reason: "text" };
@@ -55,13 +61,9 @@ export function parsePassageLine(line: string): PassageParse {
   return { kind: "passage", passage: row as unknown as Passage };
 }
 
-/**
- * Idempotent key: a re-ingest of the same passage replaces it. The reader's own
- * id wins; otherwise <run_id>#<seq>, with .<part_index> for a split piece.
- */
-export function passageKey(passage: Pick<Passage, "id" | "run_id" | "seq" | "part_index">): string {
-  if (typeof passage.id === "string" && passage.id.startsWith(`${passage.run_id}#`)) return passage.id;
-  return typeof passage.part_index === "number" ? `${passage.run_id}#${passage.seq}.${passage.part_index}` : `${passage.run_id}#${passage.seq}`;
+/** Idempotent key: the reader's id, verbatim. A re-ingest of the same passage replaces it. */
+export function passageKey(passage: Pick<Passage, "id">): string {
+  return passage.id;
 }
 
 /** Cut a string to at most `maxBytes` of UTF-8 without splitting a character. */
@@ -80,6 +82,19 @@ const filterable = (value: unknown) => {
   return text === null ? undefined : truncateUtf8(text, LIMITS.filterableStringBytes);
 };
 
+/**
+ * Compact source for citation only: the part after the run's own path segment
+ * (for example receipt.json#261762-301835). Company, agent and run are already in
+ * the metadata, so the shared prefix is not stored on every vector.
+ */
+export function compactSource(passage: Pick<Passage, "source" | "run_id">): string | undefined {
+  if (passage.source === undefined || passage.source === null) return undefined;
+  const source = typeof passage.source === "string" ? passage.source : JSON.stringify(passage.source);
+  const marker = `/${passage.run_id}/`;
+  const at = source.lastIndexOf(marker);
+  return at >= 0 ? source.slice(at + marker.length) : source;
+}
+
 /** Metadata for one vector. Keys must match the index's non-filterable list (spec.ts). */
 export function passageMetadata(passage: Passage): Record<string, string | number> {
   const epoch = (value: string | null | undefined) => value ? Date.parse(value) : Number.NaN;
@@ -97,9 +112,8 @@ export function passageMetadata(passage: Passage): Record<string, string | numbe
     ts_end: Number.isFinite(end) ? end : undefined,
     // Non-filterable (text is the BM25 field).
     text: truncateUtf8(passage.text, LIMITS.fullTextFieldBytes),
-    link: str(passage.link) ?? undefined,
-    source: passage.source === undefined || passage.source === null ? undefined
-      : typeof passage.source === "string" ? passage.source : JSON.stringify(passage.source),
+    // Citation only; never returned to agents.
+    source: compactSource(passage),
     ts: str(passage.ts) ?? undefined,
     agent_name: str(passage.agent_name) ?? undefined,
     seq: passage.seq,

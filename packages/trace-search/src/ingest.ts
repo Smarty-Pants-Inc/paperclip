@@ -27,6 +27,8 @@ export type IngestReport = {
   vectors: number;
   /** Passages over the model's 512-token limit. The reader must split them; they are never truncated here. */
   overTokenLimit: number;
+  /** Passages whose reader-side token count differs from this tokenizer's count (indexed, but reported). */
+  tokenCountMismatch: number;
   droppedClientLines: number;
   emptyLines: number;
   invalid: Record<string, number>;
@@ -60,7 +62,7 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
   const target = Math.max(options.batchBytes ?? 1024 * 1024, MIN_BILLED_PUT_BYTES);
   if (!options.dryRun && !options.client) throw new Error("trace_search_client_required");
   const report: IngestReport = {
-    lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, droppedClientLines: 0, emptyLines: 0, invalid: {},
+    lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, droppedClientLines: 0, emptyLines: 0, invalid: {},
     puts: 0, logicalBytes: 0, textBytes: 0, putsBelowMinimum: 0, batchBytes: { min: 0, mean: 0, max: 0 }, perIndex: {},
     embedSeconds: 0, vectorsPerSecond: 0, dryRun: options.dryRun === true,
   };
@@ -96,6 +98,10 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
     const metadata = passageMetadata(passage);
     const text = String(metadata.text);
     const tokens = await options.embedder.countTokens(text);
+    if (typeof passage.tokens === "number" && passage.tokens !== tokens) {
+      report.tokenCountMismatch += 1;
+      options.onRefused?.({ key, reason: "token_count_mismatch", tokens });
+    }
     if (tokens > EMBEDDING_MAX_TOKENS || text.length !== passage.text.length) {
       report.overTokenLimit += 1;
       options.onRefused?.({ key, reason: tokens > EMBEDDING_MAX_TOKENS ? "over_token_limit" : "over_field_size", tokens });

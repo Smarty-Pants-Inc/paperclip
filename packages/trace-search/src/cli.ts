@@ -4,6 +4,7 @@
  *
  *   provision --company <uuid>... [--create-bucket] [--execute]   (dry run unless --execute)
  *   ingest [--execute] [--threads N] [--batch-bytes N] < passages.ndjson
+ *     exit 3: disk guard (nothing read or written); exit 4: a passage was refused (over 512 tokens)
  *   search --company <uuid> --query "..." [--mode hybrid|bm25|vector] [--top-k N] [--json]
  *   measure [--session-prefix p]... < passages.ndjson   (tokens, over-limit, bytes per vector; no AWS)
  *
@@ -53,7 +54,12 @@ async function main() {
     // Disk guard: ingest streams stdin and keeps no large local state, and refuses to start on a nearly full disk.
     const minFreeBytes = Number(process.env.PAPERCLIP_TRACE_SEARCH_MIN_FREE_BYTES || 10 * 1024 ** 3);
     const disk = await statfs(cacheDir ?? process.cwd());
-    if (disk.bavail * disk.bsize < minFreeBytes) throw new Error(`trace_search_disk_low: ${Math.floor(disk.bavail * disk.bsize / 1024 ** 3)} GiB free, need ${Math.ceil(minFreeBytes / 1024 ** 3)} GiB`);
+    if (disk.bavail * disk.bsize < minFreeBytes) {
+      // Exit 3 before reading any input: nothing of the run is written.
+      process.stderr.write(`trace_search_disk_low: ${Math.floor(disk.bavail * disk.bsize / 1024 ** 3)} GiB free, need ${Math.ceil(minFreeBytes / 1024 ** 3)} GiB\n`);
+      process.exitCode = 3;
+      return;
+    }
     const execute = f.has("execute");
     const report = await ingestPassageLines(stdinLines(), {
       embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket(), dryRun: !execute,
@@ -64,7 +70,7 @@ async function main() {
     });
     print(report);
     // Loud: a passage the reader did not fit is an error for the job runner, never a silent truncation.
-    if (report.overTokenLimit > 0) process.exitCode = 3;
+    if (report.overTokenLimit > 0) process.exitCode = 4;
     return;
   }
   if (command === "search") {
@@ -84,7 +90,7 @@ async function main() {
     const embedder = createLocalEmbedder({ threads, cacheDir });
     const prefixes = f.all("session-prefix");
     const nonFilterable = new Set<string>(NON_FILTERABLE_KEYS);
-    const empty = () => ({ passages: 0, over: 0, textBytes: 0, filterableBytes: 0, nonFilterableBytes: 0, keyBytes: 0, tokens: [] as number[], sessions: new Set<string>() });
+    const empty = () => ({ passages: 0, over: 0, mismatch: 0, textBytes: 0, filterableBytes: 0, nonFilterableBytes: 0, keyBytes: 0, tokens: [] as number[], sessions: new Set<string>() });
     const all = empty(), subset = empty();
     for await (const line of stdinLines()) {
       const parsed = parsePassageLine(line);
@@ -97,6 +103,7 @@ async function main() {
         t.passages += 1;
         t.tokens.push(count);
         if (count > EMBEDDING_MAX_TOKENS) t.over += 1;
+        if (typeof parsed.passage.tokens === "number" && parsed.passage.tokens !== count) t.mismatch += 1;
         t.textBytes += Buffer.byteLength(String(metadata.text));
         t.keyBytes += Buffer.byteLength(passageKey(parsed.passage));
         t.sessions.add(session);
@@ -113,7 +120,7 @@ async function main() {
       const n = t.passages || 1;
       const vectorBytes = EMBEDDING_DIMENSION * 4;
       const perVector = Math.round(vectorBytes + (t.keyBytes + t.filterableBytes + t.nonFilterableBytes) / n);
-      return { sessions: t.sessions.size, passages: t.passages, overTokenLimit: t.over,
+      return { sessions: t.sessions.size, passages: t.passages, overTokenLimit: t.over, readerTokenCountMismatch: t.mismatch,
         tokens: { p50: at(0.5), p90: at(0.9), p99: at(0.99), max: tokens.at(-1) ?? 0 },
         totals: { textBytes: t.textBytes, keyBytes: t.keyBytes, filterableBytes: t.filterableBytes, nonFilterableBytes: t.nonFilterableBytes,
           vectorDataBytes: t.passages * vectorBytes },
