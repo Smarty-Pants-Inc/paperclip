@@ -15,7 +15,7 @@ export type IngestOptions = {
   embedder: Embedder;
   /** Record the requests without sending them. */
   dryRun?: boolean;
-  /** Check every line (parse, stored fields, credentials) without counting tokens, embedding or writing. */
+  /** Check every line (parse, stored fields, credentials, token count, field size) without embedding or writing. */
   checkOnly?: boolean;
   /** Flush a batch once its logical size reaches this many bytes (at least the 128 KiB PUT minimum). */
   batchBytes?: number;
@@ -87,13 +87,14 @@ function logicalBytes(item: Pending): number {
 }
 
 /**
- * Index the reader's passage NDJSON into one S3 Vectors index per company. The
+ * One pass over the reader's passage NDJSON into one S3 Vectors index per company (private: every
+ * write goes through ingestPassagesAllOrNothing, which checks the whole input first). The
  * reader packs and splits: each passage must fit
  * the model's 512 tokens, special tokens included. This verifies that with the
  * same tokenizer and refuses, counts and reports any passage that does not; it
  * never truncates, packs or splits. Same keys overwrite, so a re-ingest is idempotent.
  */
-export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable<string>, options: IngestOptions): Promise<IngestReport> {
+async function ingestPass(lines: AsyncIterable<string> | Iterable<string>, options: IngestOptions): Promise<IngestReport> {
   const bucket = options.bucket ?? traceSearchBucket();
   const target = Math.max(options.batchBytes ?? 1024 * 1024, MIN_BILLED_PUT_BYTES);
   if (!options.dryRun && !options.checkOnly && !options.client) throw new Error("trace_search_client_required");
@@ -149,7 +150,6 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
       options.onRefused?.({ idHash, reason: built.reason });
       return;
     }
-    if (options.checkOnly) return;
     const { key, metadata } = built.record;
     const text = passage.text;
     const tokens = await options.embedder.countTokens(text);
@@ -162,6 +162,7 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
       options.onRefused?.({ idHash, reason: tokens > EMBEDDING_MAX_TOKENS ? "over_token_limit" : "over_field_size", tokens });
       return;
     }
+    if (options.checkOnly) return;
     const item = { key, text, metadata };
     const buffer = buffers.get(indexName) ?? { items: [], bytes: 0 };
     buffers.set(indexName, buffer);
@@ -210,8 +211,9 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
 }
 
 /**
- * All or nothing for one input: check every line first (parse, stored fields, credentials and
- * secret tools, with refusal notices), and only when none is refused, index the input. A refused
+ * All or nothing for one input, and the ONLY way this package writes: check every line first
+ * (parse, stored fields, credentials and secret tools, token count and field size, with refusal
+ * notices), and only when none is refused, index the input. A refused
  * line therefore stops the whole input before any PutVectors of it. `open` is called once per
  * pass and must yield the same lines both times (the CLI spools stdin to a file for this).
  */
@@ -219,10 +221,10 @@ export async function ingestPassagesAllOrNothing(
   open: () => AsyncIterable<string> | Iterable<string>,
   options: IngestOptions,
 ): Promise<IngestReport> {
-  const check = await ingestPassageLines(open(), { ...options, checkOnly: true, onPut: undefined, onWarning: undefined });
-  if (check.refusedSecret > 0 || check.refusedMetadata > 0 || check.refusedInvalid > 0) {
+  const check = await ingestPass(open(), { ...options, checkOnly: true, onPut: undefined, onWarning: undefined });
+  if (check.refusedSecret > 0 || check.refusedMetadata > 0 || check.refusedInvalid > 0 || check.overTokenLimit > 0) {
     return { ...check, dryRun: options.dryRun === true, stoppedBeforeWrite: true };
   }
-  return ingestPassageLines(open(), options);
+  return ingestPass(open(), options);
 }
 
