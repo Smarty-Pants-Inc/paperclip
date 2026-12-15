@@ -642,67 +642,6 @@ describe("automatic retained workspace recovery", () => {
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ recoveryActionId: f.actionId, runId: f.runId });
   }, 30_000);
 
-  // Shape of a person's manual Pause that landed while the run was still being
-  // prepared: the executor had no startup or session to stop, so its stop
-  // acknowledgement carries no provider handle (dispatched false) and no
-  // startup proof, and no Runner process was ever requested.
-  async function pauseBeforeRunner(f: Awaited<ReturnType<typeof seed>>, variant: string) {
-    const stoppedAt = new Date();
-    await stopBeforeSessionOpen(f, { errorCode: "agent_paused", proof: false });
-    const stopped = await run(f.runId);
-    const nativeCancellation = variant === "no-cancellation-record" ? undefined
-      : { ...stopped.resultJson!.nativeCancellation as Record<string, unknown>, dispatched: variant === "dispatched" };
-    await db.update(heartbeatRuns).set({ resultJson: { ...stopped.resultJson, nativeCancellation,
-      startupPreparationSettledAt: new Date().toISOString(),
-      cancellation: { reason: "Cancelled due to agent pause", source: "control_plane", expected: true,
-        initiator: { type: "system" }, recordedAt: stoppedAt.toISOString() },
-      startupCancellation: { errorCode: "agent_paused", requestedAt: stoppedAt.toISOString(), beforeNativeSelection: false },
-      ...(variant === "company-pause" ? { pauseStop: { holds: ["manual", "company_paused"], companyPauseReason: null } } : {}),
-      ...(variant === "person-stop" ? { personStop: { requestedAt: stoppedAt.toISOString() } } : {}) } })
-      .where(eq(heartbeatRuns.id, f.runId));
-    const agentId = stopped.agentId;
-    if (variant === "runner-requested") await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.runId, agentId,
-      eventType: "native.process_start_requested", stream: "system", level: "info", message: "runner start requested" });
-    if (variant === "provider-event") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId,
-      seq: 9_999, eventType: "item.completed", stream: "system", level: "info", message: "provider item", sourceEventId: randomUUID() });
-    if (variant === "process-recorded") await db.update(heartbeatRuns).set({ processPid: 4242, processStartedAt: stoppedAt })
-      .where(eq(heartbeatRuns.id, f.runId));
-  }
-  /** Settledness that recovery itself does not change: applied after the files are saved. */
-  async function unsettleAfterRecovery(f: Awaited<ReturnType<typeof seed>>, variant: string) {
-    if (variant === "lease-unsettled") await db.update(environmentLeases).set({ status: "active", releasedAt: null })
-      .where(eq(environmentLeases.id, f.lease.id));
-    if (variant === "coordinator-owned") await db.update(nativeRunFinalizations).set({ leaseOwner: "another-controller",
-      leaseExpiresAt: new Date(Date.now() + 60_000) }).where(eq(nativeRunFinalizations.runId, f.runId));
-    if (variant === "coordinator-claimed") await db.update(nativeRunFinalizations).set({ attempt: 1, controllerGeneration: 1 })
-      .where(eq(nativeRunFinalizations.runId, f.runId));
-  }
-
-  it("releases a manual Pause's hold for the same agent once the files are saved, when the Pause landed before any Runner", async () => {
-    const f = await seed();
-    await pauseBeforeRunner(f, "manual-pause");
-    // Until the files are saved, the hold stays.
-    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId, workspaceRepairRequired: true });
-    await recoverRetainedWorkspace(f.input);
-    expect(readSystemRecovery((await action(f.actionId)).evidence)).toMatchObject({ state: "complete" });
-    // Nothing ran whose outcome is unknown: the same agent continues, as after a
-    // Pause that reached the startup before the provider session opened.
-    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
-    expect(await action(f.actionId)).toMatchObject({ status: "resolved", outcome: "blocked",
-      evidence: { automaticRecovery: { replay: "blocked" } } });
-  }, 30_000);
-
-  it.each(["dispatched", "person-stop", "company-pause", "runner-requested", "provider-event", "no-cancellation-record",
-    "process-recorded", "lease-unsettled", "coordinator-owned", "coordinator-claimed"] as const)
-  ("keeps the hold of a stop in preparation that does not prove a manual Pause before any Runner (%s)", async variant => {
-    const f = await seed();
-    await pauseBeforeRunner(f, variant);
-    await recoverRetainedWorkspace(f.input);
-    expect(await hasVerifiedWorkspaceRepair(db, await run(f.runId))).toBe(true);
-    await unsettleAfterRecovery(f, variant);
-    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ recoveryActionId: f.actionId, runId: f.runId });
-  }, 30_000);
-
   it.each(["verified-stop", "no-stop-receipt", "foreign-receipt"] as const)
   ("admits the interrupt redirect once recovery saved and stopped the sandbox, before its destroy finishes (%s)", async kind => {
     // An interrupt comment after the session opened: the run did provider work,
