@@ -477,9 +477,11 @@ function RunnerTurnContent({
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
   // A settled turn with no answer (it failed, or it yielded to a card) and no loaded work opens its
   // work from the same disclosure as an answered run's.
+  // Once the person opens it, the read work stays under this fold (the read settled: no message), so
+  // that one click shows the work and the fold closes again, as an answered run's does.
   const failedWorkDisclosure = terminal && (failed || workHistory?.withoutAnswer === true) && !personStopped &&
     !carriesTaskCards && Boolean(workHistory?.label) &&
-    !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0);
+    (!workHistory?.message || !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0));
   const workDisclosure = completedDisclosure || failedWorkDisclosure;
   const compactWorkDisclosure = workDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
