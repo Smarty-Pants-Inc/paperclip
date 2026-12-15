@@ -215,6 +215,7 @@ import {
   sandboxProviderPluginRemedy,
   buildConfigurationIncompleteRecoveryNoticeSeed,
   REVIEWER_NEEDS_BOUNDARY_NEXT_ACTION,
+  buildExecutionReviewParticipantBoundaryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
@@ -5918,6 +5919,30 @@ export function recoveryService(
             previousStatus: "in_review",
             latestRun: participantLatestRun,
             notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
+            recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+          });
+          if (updated) {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
+          continue;
+        }
+
+        // A reviewer refused for want of a boundary is refused again until a
+        // person sets it. Send for review wakes the reviewer itself; any other
+        // return to review (a title edit, say) is held, as a failed retry is.
+        if (isMissingLowTrustBoundaryFailure(participantLatestRun)) {
+          if (await hasQueuedIssueWake(issue.companyId, issue.id, participantAgentId)) {
+            result.skipped += 1;
+            continue;
+          }
+          const updated = await escalateStrandedAssignedIssue({
+            issue,
+            previousStatus: "in_review",
+            latestRun: participantLatestRun,
+            notice: buildExecutionReviewParticipantBoundaryNoticeSeed(),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {

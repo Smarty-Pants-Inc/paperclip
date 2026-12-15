@@ -9019,6 +9019,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // would not restore the stage. Other review stalls keep the usual controls.
   const reviewStageRecovery = !issue.conversationAgentId && issue.status === "blocked"
     && activeRecoveryAction && isReviewerBoundaryRecovery(activeRecoveryAction) && activeRecoveryAction.ownerType === "board"
+    // Only while the refusal it records is still the task's latest attempt: a
+    // later run that failed differently keeps the usual controls.
+    && (!issue.interruption?.observedRunId || activeRecoveryAction.evidence?.latestRunId === issue.interruption.observedRunId)
     && (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") ? activeRecoveryAction : null;
   const reviewStageRecoveryCard = reviewStageRecovery ? (
     <IssueRecoveryActionCard key={reviewStageRecovery.id} variant="compact" action={reviewStageRecovery} agentMap={agentMap}

@@ -11722,26 +11722,30 @@ export function issueRoutes(
       // review once the boundary is set, asks its reviewer once at that stage.
       // Without this wake the stage waits on the sweep, which may find the old
       // refused run owned elsewhere and leave the stage with no reviewer run.
-      const restoredStage = parseObject(result.issue.executionState);
-      const restoredParticipant = parseObject(restoredStage.currentParticipant);
-      const restoredReviewerId = restoredParticipant.type === "agent" && typeof restoredParticipant.agentId === "string"
-        ? restoredParticipant.agentId : null;
+      const restoredStage = parseIssueExecutionState(result.issue.executionState);
+      const restoredReviewerId = restoredStage?.currentParticipant?.type === "agent"
+        ? (restoredStage.currentParticipant.agentId ?? null) : null;
       if (!result.chatRetry && !executionReconciliation && outcome === "restored" && sourceIssueStatus === "in_review"
         && existing.status !== "in_review" && result.issue.status === "in_review"
         && result.recoveryAction?.cause === "execution_review_participant_recovery"
         && (result.recoveryAction.fingerprint ?? "").endsWith(":missing_low_trust_boundary")
-        && restoredStage.status === "pending" && restoredReviewerId) {
-        const stageContext = {
-          currentStageId: restoredStage.currentStageId ?? null,
-          currentStageType: restoredStage.currentStageType ?? null,
-        };
+        && restoredStage?.status === "pending" && restoredReviewerId) {
+        // The same wake and stage context an ordinary stage hand-off sends, so
+        // the reviewer gets its role, decision directions and review request.
+        const approval = restoredStage.currentStageType === "approval";
+        const reason = approval ? "execution_approval_requested" : "execution_review_requested";
+        const executionStage = buildExecutionStageWakeContext({
+          state: restoredStage,
+          wakeRole: approval ? "approver" : "reviewer",
+          allowedActions: ["approve", "request_changes"],
+        });
         try {
           await enqueueRecoveryActionWakeup(restoredReviewerId, {
-            source: "automation",
+            source: "assignment",
             triggerDetail: "system",
-            reason: "execution_review_participant_recovery",
-            payload: { issueId: result.issue.id, recoveryActionId: result.recoveryAction.id,
-              mutation: "recovery_action_resolution", ...stageContext },
+            reason,
+            payload: { issueId: result.issue.id, mutation: "recovery_action_resolution",
+              recoveryActionId: result.recoveryAction.id, executionStage },
             requestedByActorType: actor.actorType,
             requestedByActorId: actor.actorId,
             issueStateGuard: { statuses: ["in_review"], assigneeAgentId: restoredReviewerId },
@@ -11749,13 +11753,10 @@ export function issueRoutes(
             contextSnapshot: {
               issueId: result.issue.id,
               taskId: result.issue.id,
-              wakeReason: "execution_review_participant_recovery",
-              retryReason: "execution_review_participant_recovery",
-              source: "issue.recovery_action_resolution",
+              wakeReason: reason,
+              source: "issue.execution_stage",
               recoveryActionId: result.recoveryAction.id,
-              ...stageContext,
-              reviewRecoveryInstruction:
-                "A person sent this review stage back to you. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
+              executionStage,
             },
           });
         } catch (err) {
