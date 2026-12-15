@@ -1,0 +1,61 @@
+// @vitest-environment jsdom
+// Fork-only: when a board operator's retained-file panel owns the recovery (a verified source), the panel itself names
+// when the recovery's retry window ends, and never a time already past.
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { IssueRecoveryAction } from "@paperclipai/shared";
+import { queryKeys } from "../lib/queryKeys";
+import { formatTaskChatTimestamp } from "./task-chat/task-chat-adapter";
+import { WorkspaceExportRecovery } from "./WorkspaceExportRecovery";
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const schema = (name: string, version = 1) => `paperclip.${name}.v${version}`;
+
+const recovering = {
+  id: "action-1", companyId: "company-1", sourceIssueId: "issue-1",
+  cause: "native_workspace_sync_out_retry_exhausted", kind: "active_run_watchdog",
+  status: "active", ownerType: "system", wakePolicy: null,
+  evidence: { runId: "run-1", workspaceRecovery: {
+    schema: schema("workspace-recovery"), runId: "run-1", status: "recovering",
+    stage: "restoring_files", attempt: 2, requestIds: [],
+  }, systemRecovery: { state: "running", preservationOperationIds: [] } },
+} as unknown as IssueRecoveryAction;
+
+describe("retained-file panel retry window", () => {
+  let root: Root, container: HTMLDivElement, client: QueryClient;
+  beforeEach(() => {
+    // The panel's reads are already answered: nothing is fetched.
+    client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    client.setQueryData(queryKeys.auth.session, { user: { id: "board-1" } });
+    client.setQueryData(queryKeys.access.currentBoardAccess, {
+      userId: "board-1", companyIds: ["company-1"], source: "session", isInstanceAdmin: false,
+      memberships: [{ companyId: "company-1", membershipRole: "operator", status: "active" }],
+    });
+    client.setQueryData(queryKeys.issues.recoveryActions("issue-1", "action-1", "run-1"), {
+      active: recovering, actions: [recovering], sourceInspection: {
+        schema: schema("workspace-source-inspection"), actionId: "action-1", runId: "run-1",
+        status: "verified", scope: "recorded_source_identity", observedAt: "2026-12-15T12:00:00Z" } });
+    container = document.createElement("div"); document.body.append(container); root = createRoot(container);
+  });
+  afterEach(async () => { await act(async () => root.unmount()); container.remove(); client.clear(); localStorage.clear(); });
+  const status = () => container.querySelector('[data-testid="retained-file-recovery"] [role="status"]')?.textContent ?? "";
+  const mount = (recoveryWaitUntil: string) => act(async () => root.render(<QueryClientProvider client={client}>
+    <WorkspaceExportRecovery action={recovering} issueId="issue-1" companyId="company-1" recoveryWaitUntil={recoveryWaitUntil} />
+  </QueryClientProvider>));
+
+  it("names when the retry window ends while the panel recovers the files", async () => {
+    const waitUntil = new Date(Date.now() + 20 * 60_000).toISOString();
+    await mount(waitUntil);
+    expect(status()).toBe("Recovering saved files. Work remains paused until recovery is verified. "
+      + `Its retry window ends at ${formatTaskChatTimestamp(new Date(waitUntil))}.`);
+  });
+
+  it("never shows a time already past: it says the recovery is taking longer", async () => {
+    const waitUntil = new Date(Date.now() - 5 * 60_000).toISOString();
+    await mount(waitUntil);
+    expect(status()).toBe("Recovering saved files. Work remains paused until recovery is verified. This is taking longer than expected.");
+  });
+});
