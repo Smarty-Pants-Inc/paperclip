@@ -67,6 +67,8 @@ describe("ingest guards", () => {
       ["sensitive_flag", "deploy --api" + "-key " + alnum(6)],
       ["bearer_any", "Bea" + "rer " + alnum(5)],
       ["url_userinfo", "https://user" + ":" + alnum(6) + "@example.com/x"],
+      // A complete credential header goes whole at any length, even with its values redacted.
+      ["credential_header_line", "Coo" + "kie: [redacted]; " + "y".repeat(400)],
       // A short value behind double-escaped JSON quotes (any depth of backslashes before a quote).
       ["sensitive_value", "{" + "\\".repeat(3) + '"pass' + "word" + "\\".repeat(3) + '": ' + "\\".repeat(3) + '"' + alnum(7) + "\\".repeat(3) + '"}'],
       // Case as the reader: "assignment" misses an upper-case plural, the case-insensitive credential line takes it.
@@ -102,8 +104,8 @@ describe("ingest guards", () => {
     const unstored = [line(passage(50, "clean words", { agent_name: token(13), link: token(14), entries: [{ note: token(15) }] }))];
     // The reader's redacted form of a LONG credential line is stored (nothing is left once "[redacted]" is removed);
     // a short one is refused, as the reader drops it whole.
-    const longRedacted = `{"authorization": [redacted], "count": 2, "note": "${"x".repeat(400)}"}`;
-    const redacted = [line(passage(51, longRedacted)), line(passage(52, '{"authorization": [redacted], "count": 2}'))];
+    const longRedacted = `{"pass${"word"}": [redacted], "count": 2, "note": "${"x".repeat(400)}"}`;
+    const redacted = [line(passage(51, longRedacted)), line(passage(52, `{"pass${"word"}": [redacted], "count": 2}`))];
     const lines = [
       line(passage(1, "a clean passage")),
       line({ ...passage(2, `typing ${token(16)}`), client: { kind: "browser" } }),

@@ -3,16 +3,16 @@ import { createHash } from "node:crypto";
 /**
  * Credential and PEM patterns a passage must NOT contain in anything the index stores.
  * The trace reader masks them before it emits a passage: it drops a PEM block whole, every
- * line matching a credential alternative, and every line matching a credential-line
- * alternative (a long line may instead keep its other content with each value replaced by
+ * line matching a credential alternative or carrying a complete credential header (at any
+ * length), and every line matching a credential-line alternative (a long line may instead keep its other content with each value replaced by
  * "[redacted]", if it no longer matches once "[redacted]" is removed). The ingest re-checks
  * every stored field with the same patterns and never writes a passage that still matches.
  *
  * This list mirrors the upstream trace reader's patterns, in the same order and with
  * the same case rules (its scoped (?i:...) groups are inline modifiers here, which
  * Node 24 supports). SECRET_PATTERNS_SHA256 is the sha256 of the pattern sources below,
- * joined by newlines, in order (PEM, credentials, credential lines); the module refuses to
- * load if the list changes without it.
+ * joined by newlines, in order (PEM, credentials, credential lines, credential header); the
+ * module refuses to load if the list changes without it.
  * One known difference: JavaScript's \b is ASCII-only, so next to a non-ASCII letter this
  * check can match where the reader would not. That errs toward refusing.
  */
@@ -50,19 +50,25 @@ const CREDENTIAL_LINE_ALTERNATIVES: Array<[string, string]> = [
   ["url_userinfo", String.raw`[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@`],
 ];
 const CREDENTIAL_LINE = CREDENTIAL_LINE_ALTERNATIVES.map(([name, source]) => ({ name, pattern: new RegExp(source) }));
+/** A complete credential header (a Cookie header holds several values): the whole line goes, at any length. */
+const CREDENTIAL_HEADER_ALTERNATIVES: Array<[string, string]> = [
+  ["credential_header_line", String.raw`(?i:(?<![A-Za-z0-9-])(?:(?:proxy-)?authorization|(?:set-)?cookie|x-[a-z0-9-]*(?:key|token|auth|secret)[a-z0-9-]*))\\*["']?\s*:`],
+];
+const CREDENTIAL_HEADER = CREDENTIAL_HEADER_ALTERNATIVES.map(([name, source]) => ({ name, pattern: new RegExp(source) }));
 /** The reader's long-line limit, in characters (code points): only a longer line can be kept redacted. */
 const LONG_LINE = 400;
 
 /**
  * The upstream reader's own pattern strings this list mirrors: sha256 of its compiled PEM,
- * SECRET and CREDENTIAL_LINE pattern strings (Python's re.Pattern.pattern), joined by
- * newlines, UTF-8. The ingest report records it next to this list's sha, so a reader whose
+ * SECRET, CREDENTIAL_LINE and CREDENTIAL_HEADER pattern strings (Python's re.Pattern.pattern),
+ * in that order, joined by newlines, UTF-8 (the reader's own PATTERNS_SHA256). The ingest report records it next to this list's sha, so a reader whose
  * patterns differ from these is visible to whoever compares the two.
  */
-export const READER_PATTERNS_SHA256 = "00fa973e9160bc53aada326239a9ad9b627f51f5466b46c0d4672bc467e50989";
+export const READER_PATTERNS_SHA256 = "c4235f1d26e019f1e7918c886b22fb25d72b340785c70037e5d40fd62ecfd8af";
 /** sha256 of the pattern sources, in order, joined by newlines (see the header). */
-export const SECRET_PATTERNS_SHA256 = "1c78def55e387276bc7bc07256155fc807739827207f7e2eba0830d6ed7a2a85";
-const patternSources = [PEM.source, ...[...SECRET_ALTERNATIVES, ...CREDENTIAL_LINE_ALTERNATIVES].map(([, source]) => source)].join("\n");
+export const SECRET_PATTERNS_SHA256 = "77c5a0cffe47c245d38eccbb6ffeb533ce6fb2c9c6a76e7afed7b0fc2dd7e795";
+const patternSources = [PEM.source, ...[...SECRET_ALTERNATIVES, ...CREDENTIAL_LINE_ALTERNATIVES, ...CREDENTIAL_HEADER_ALTERNATIVES]
+  .map(([, source]) => source)].join("\n");
 if (createHash("sha256").update(patternSources).digest("hex") !== SECRET_PATTERNS_SHA256) {
   throw new Error("trace_search_secret_patterns_changed: update SECRET_PATTERNS_SHA256 with the list");
 }
@@ -72,7 +78,7 @@ export function secretPatternMatches(text: string): string[] {
   const names = new Set<string>();
   if (PEM.test(text)) names.add("pem");
   for (const line of text.split("\n")) {
-    for (const { name, pattern } of SECRET_LINE) if (pattern.test(line)) names.add(name);
+    for (const { name, pattern } of [...SECRET_LINE, ...CREDENTIAL_HEADER]) if (pattern.test(line)) names.add(name);
     // As the reader: a short line is checked as it is; a long line is checked with "[redacted]" removed.
     const probe = [...line].length > LONG_LINE ? line.replaceAll("[redacted]", "") : line;
     for (const { name, pattern } of CREDENTIAL_LINE) if (pattern.test(probe)) names.add(name);
@@ -81,4 +87,5 @@ export function secretPatternMatches(text: string): string[] {
 }
 
 /** The pattern names, in the reader's order (for tests and reports). */
-export const SECRET_PATTERN_NAMES = ["pem", ...[...SECRET_ALTERNATIVES, ...CREDENTIAL_LINE_ALTERNATIVES].map(([name]) => name)];
+export const SECRET_PATTERN_NAMES = ["pem", ...[...SECRET_ALTERNATIVES, ...CREDENTIAL_LINE_ALTERNATIVES, ...CREDENTIAL_HEADER_ALTERNATIVES]
+  .map(([name]) => name)];
