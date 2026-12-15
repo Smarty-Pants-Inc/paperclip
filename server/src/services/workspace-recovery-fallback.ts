@@ -1,3 +1,4 @@
+import { runLostItsSandbox, SANDBOX_LOST_FALLBACK_TEXT } from "./sandbox-loss.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
@@ -42,6 +43,15 @@ import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspa
  */
 export const RETAINED_SOURCE_FALLBACK_OUTCOME = "retained_source_unverifiable_continued_from_last_saved" as const;
 export const RETAINED_SOURCE_FALLBACK_SCHEMA = "paperclip.retained-source-fallback.v1" as const;
+
+/** The person's text when the task continues from its last save. A lost box (deleted) took the unsaved files with it:
+ * they were not unverifiable, and nothing could be read back. */
+export function retainedSourceFallbackText(input: { could: string; captured: boolean; sandboxLost: boolean }): string {
+  if (input.sandboxLost) return SANDBOX_LOST_FALLBACK_TEXT;
+  return input.captured
+    ? `Paperclip ${input.could} the previous run's unsaved files, so the task continues from the last saved version. Those files are attached to the task, unapplied.`
+    : `Paperclip ${input.could} the previous run's unsaved files, so the task continues from the last saved version. Those files could not be read.`;
+}
 export const SIBLING_WORKSPACE_RECOVERY_SCHEMA = "paperclip.sibling-workspace-recovery.v1" as const;
 export const RETAINED_SOURCE_QUARANTINE_PHASE = "workspace_recovery_quarantine";
 
@@ -350,9 +360,8 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     const dispatchable = issue.status !== "blocked" || ownsBlock;
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
-    const userText = quarantine.state === "captured"
-      ? `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version. Those files are attached to the task, unapplied.`
-      : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version. Those files could not be read.`;
+    const userText = retainedSourceFallbackText({ could, captured: quarantine.state === "captured",
+      sandboxLost: quarantine.state !== "captured" && await runLostItsSandbox(tx as unknown as Db, run) });
     const evidence = { ...action.evidence, automaticRecovery: undefined, [RETAINED_SOURCE_FALLBACK_CHECK_KEY]: undefined,
       retainedSourceFallback: { ...fallback, failureCode: current.system.failure?.code ?? null, recordedAt: now.toISOString() },
       workspaceRecovery: { ...(readWorkspaceRecovery(action.evidence) ?? {}), message: userText, retryable: false },
