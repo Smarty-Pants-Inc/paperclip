@@ -53,7 +53,7 @@ import {
   profileIdsInBindingOrder,
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
-import { canonicalToolArguments, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
+import { canonicalToolArguments, maskProviderSecrets, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
 import {
   compilePolicySelector,
   indexPoliciesBySelector,
@@ -370,7 +370,7 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
     return out;
   };
   const redacted = visit(value ?? {}, "");
-  const text = stableStringify(redacted);
+  const text = stableStringify(maskProviderSecrets(redacted));
   return {
     summary: {
       summary: text.length > 4000 ? `${text.slice(0, 4000)}...[truncated]` : text,

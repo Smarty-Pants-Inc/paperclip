@@ -8524,7 +8524,7 @@ export function createToolGatewayService(
         toolName: entry.toolName, parameters, signal, deadlineAt });
       // Secret values handed to the agent join the run's redaction before the
       // agent sees them, so the run's excerpts, result, errors and reads hide them.
-      const secrets = (nativeProvider.secretValues?.(entry.toolName, data) ?? [])
+      const secrets = [data, parameters].flatMap(value => nativeProvider.secretValues?.(entry.toolName, value) ?? [])
         .filter(value => secretOutputForms([value]).length > 0);
       if (secrets.length > 0 && session.runId) {
         try {

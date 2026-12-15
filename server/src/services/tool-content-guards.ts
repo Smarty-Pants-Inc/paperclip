@@ -391,10 +391,27 @@ function cutWholeCharacters(text: string, max: number): string {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
 }
 
+// A 1Password item's secret-typed field values, and a resolved secret ({ value }), are masked by shape in audit
+// summaries, also inside a JSON string such as a result's `content`. The hash and size still describe the value.
+const PROVIDER_SECRET_FIELD_TYPES = new Set(["Concealed", "Totp", "CreditCardNumber", "SshKey"]);
+export function maskProviderSecrets(value: unknown): unknown {
+  if (typeof value === "string") {
+    if (!/^\s*[[{]/.test(value)) return value;
+    try { const parsed = JSON.parse(value), masked = maskProviderSecrets(parsed); return masked === parsed ? value : JSON.stringify(masked); } catch { return value; }
+  }
+  if (!value || typeof value !== "object" || value instanceof Date) return value;
+  const record = value as Record<string, unknown>, entries = Object.entries(record);
+  const secret = !Array.isArray(value) && typeof record.value === "string"
+    && (PROVIDER_SECRET_FIELD_TYPES.has(String(record.fieldType)) || entries.length === 1);
+  const masked = entries.map(([key, item]) => [key, secret && key === "value" ? REDACTED_EVENT_VALUE : maskProviderSecrets(item)] as const);
+  if (masked.every(([, item], index) => item === entries[index]![1])) return value;
+  return Array.isArray(value) ? masked.map(([, item]) => item) : Object.fromEntries(masked);
+}
+
 export function summarizeToolValue(value: unknown) {
   const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
   const serialized = stableSerialize(redacted);
-  const redactedText = redactSensitiveText(serialized);
+  const redactedText = redactSensitiveText(stableSerialize(maskProviderSecrets(redacted)));
   return {
     summary: redactedText.length > 4000 ? `${cutWholeCharacters(redactedText, 3997)}...` : redactedText,
     sizeBytes: Buffer.byteLength(serialized, "utf8"),
