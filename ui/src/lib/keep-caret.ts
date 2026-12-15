@@ -38,31 +38,45 @@ export function readCaret(editor: LexicalEditor): Caret | null {
   });
 }
 
+/** The text node and offset at a position in the joined text; at a node boundary, the later node if `later`. */
+function $pointAt(nodes: TextNode[], position: number, later: boolean): [TextNode, number] | null {
+  let left = position;
+  for (let i = 0; i < nodes.length; i++) {
+    const size = nodes[i].getTextContentSize();
+    if (left < size || (left === size && !(later && i + 1 < nodes.length))) return [nodes[i], left];
+    left -= size;
+  }
+  return null;
+}
+
 /** Put the caret back with the text around it after the editor's content was replaced. Text
  * added above the caret (a returned message) or below it leaves the caret where it was. */
 export function $restoreCaret({ text, before, atStart, emptyLine }: Caret) {
-  const nodes = $getRoot().getAllTextNodes();
-  const next = textOf(nodes);
-  let suffix = 0;
-  while (suffix < Math.min(text.length, next.length) && text[text.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
+  const root = $getRoot(), nodes = root.getAllTextNodes(), next = textOf(nodes);
+  const min = Math.min(text.length, next.length);
   let prefix = 0;
-  while (prefix < Math.min(text.length, next.length) - suffix && text[prefix] === next[prefix]) prefix++;
-  const afterSame = before >= text.length - suffix, beforeSame = before <= prefix;
-  // Exactly where text was added, the caret stays with the text it touches.
-  const fromEnd = afterSame && (!beforeSame || atStart);
-  let left = fromEnd ? next.length - (text.length - before) : beforeSame ? before : next.length - suffix;
-  for (let i = 0; i < nodes.length; i++) {
-    const size = nodes[i].getTextContentSize();
-    if (left < size || (left === size && !(atStart && i + 1 < nodes.length))) {
-      nodes[i].select(left, left);
-      if (emptyLine) {
-        const line = $createParagraphNode();
-        nodes[i].getTopLevelElementOrThrow().insertAfter(line);
-        line.select();
-      }
-      return;
-    }
-    left -= size;
+  while (prefix < min && text[prefix] === next[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < min && text[text.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
+  const after = text.length - before;
+  // Where the caret is now if the text before it, or the text after it, is unchanged.
+  const fromStart = before <= prefix ? before : null;
+  const fromEnd = after <= suffix ? next.length - after : null;
+  if (emptyLine) {
+    // Stored markdown keeps no empty line: put one back beside the unchanged text it touched.
+    const line = $createParagraphNode();
+    const following = after > 0 && fromEnd !== null ? $pointAt(nodes, fromEnd, true) : null;
+    const preceding = !following && before > 0 && (fromStart ?? fromEnd) !== null ? $pointAt(nodes, (fromStart ?? fromEnd)!, false) : null;
+    if (following) following[0].getTopLevelElementOrThrow().insertBefore(line);
+    else if (preceding) preceding[0].getTopLevelElementOrThrow().insertAfter(line);
+    else root.append(line);
+    line.select();
+    return;
   }
-  $getRoot().selectEnd();
+  // Both fit where text was added between them: stay with the text the caret touched.
+  const position = fromStart !== null && fromEnd !== null ? (atStart ? fromEnd : fromStart)
+    : fromStart ?? fromEnd ?? Math.max(0, next.length - suffix);
+  const point = $pointAt(nodes, position, atStart);
+  if (point) point[0].select(point[1], point[1]);
+  else root.selectEnd();
 }
