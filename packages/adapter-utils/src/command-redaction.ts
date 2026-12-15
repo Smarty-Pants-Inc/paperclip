@@ -41,11 +41,11 @@ const COMMAND_CLI_SECRET_OPTION_RE = new RegExp(
   "gi",
 );
 const COMMAND_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
-  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(?:(\\+["'])([\s\S]*?)\2|(["'])([^"'` +
+  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(?:(\\+["'])([^\r\n]*?)\2|(["'])([^"'` +
     "`" +
     String.raw`\r\n]*)\4|((?:[^\s"'` +
     "`" +
-    String.raw`\\]|\\(?!["']))+))`,
+    String.raw`\\]|\\+(?![\\"'nrt]))+))`,
   "gi",
 );
 const COMMAND_AUTHORIZATION_BEARER_RE =
@@ -274,7 +274,9 @@ export function isOrdinaryDiagnosticEnvSetting(key: string, value: string): bool
     (/(?:^|_)MODE$/.test(name) && /^(?:test|development|production|safe)$/.test(value)) ||
     (name === "PAPERCLIP_SENTRY_RUN_FAILURES" && /^(?:off|unexpected|all)$/.test(value)) ||
     // Paperclip's own CLI prints it (`paperclipai env`); only the known provider names are public.
-    (name === "PAPERCLIP_SECRETS_PROVIDER" && /^(?:local_encrypted|aws_secrets_manager|gcp_secret_manager|vault)$/.test(value));
+    (name === "PAPERCLIP_SECRETS_PROVIDER" && /^(?:local_encrypted|aws_secrets_manager|gcp_secret_manager|vault)$/.test(value)) ||
+    // The AWS provider's documented region setting; only a region-shaped value is public.
+    (name === "PAPERCLIP_SECRETS_AWS_REGION" && /^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(value));
 }
 
 /** In the host process environment, an undeclared value under an

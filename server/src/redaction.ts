@@ -490,18 +490,18 @@ function isTrustedQuotedValueBoundary(input: string, index: number) {
   return boundary === "hard" || boundary === "provisional";
 }
 
+const LINE_BREAK_RE = /[\r\n]/g;
+// One scan that stops at the first line break (CR or LF), so finding each line's end costs only that line.
+function lineEndFrom(input: string, from: number): number {
+  LINE_BREAK_RE.lastIndex = from;
+  return LINE_BREAK_RE.exec(input)?.index ?? input.length;
+}
+
 function startsIndependentCredentialLine(input: string, index: number) {
   if (input[index] !== "\r" && input[index] !== "\n") return false;
   let lineStart = index + 1;
   if (input[index] === "\r" && input[lineStart] === "\n") lineStart += 1;
-  const lineEndCandidates = [
-    input.indexOf("\r", lineStart),
-    input.indexOf("\n", lineStart),
-  ].filter((candidate) => candidate >= 0);
-  const lineEnd =
-    lineEndCandidates.length > 0
-      ? Math.min(...lineEndCandidates)
-      : input.length;
+  const lineEnd = lineEndFrom(input, lineStart);
   const words = input
     .slice(lineStart, lineEnd)
     .trimStart()
@@ -1159,22 +1159,20 @@ export function redactAgentAdapterConfig(
 // Credential shapes the rules above leave in clear: a secret-named assignment, the value after any other
 // Authorization scheme, a URL password, a token-like line that continues a masked Authorization value, the value
 // after a secret flag in a JSON argv, and a secret field's nested {"value": ...}.
-// The value opens with an escaped quote first (serialized JSON text: \"...\" at any depth). That opener is indivisible:
+// A bare value ends at an escaped quote, line break or tab of any depth (a backslash run before a quote, n, r or t
+// is kept whole), so it never takes the next line of a serialized command, and matching resumes there.
+// No value spans a real line break: a quoted value closes on its line, or (a quote that does not close, with no other
+// quote after it on the line and no JSON structure right after it: the first line of a multi-line shell value) is
+// masked to the line end, so one line's value never takes the next record. The value opens with an escaped quote first (serialized JSON text: \"...\" at any depth). That opener is indivisible:
 // its value is found by escapedValueEnd, never retried as bare text. Then a quoted value, then a bare one; a bare value
 // never ends on the backslash of an escaped quote, so a serialized record keeps both delimiters and stays parseable.
 // A name starts after a non-word character, or right after an escaped line break or tab (\n, \r, \t in serialized
 // text: the next line of a multi-line command).
 const ENV_SECRET_ASSIGNMENT_RE =
-  /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?:(\\+)(["'])|("[^"]*"|'[^']*'|(?:[^\s"'`;&|)\\]|\\(?!["']))+))/g;
+  /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?:(\\+)(["'])|("[^"\r\n]*"|'[^'\r\n]*'|"[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|'[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|(?:[^\s"'`;&|)\\]|\\+(?![\\"'nrt]))+))/g;
 // A value longer than this is masked whole without being classified as a public setting.
 const SECRET_ASSIGNMENT_CLASSIFY_MAX = 4096;
 
-function lineEndFrom(input: string, from: number): number {
-  const lf = input.indexOf("\n", from);
-  const cr = input.indexOf("\r", from);
-  const ends = [lf, cr].filter((index) => index !== -1);
-  return ends.length > 0 ? Math.min(...ends) : input.length;
-}
 
 // How many layers of serialized text escape a quote: each layer turns k backslashes before it into 2k + 1, so the
 // odd run is halved until it is even. A quote with an even run (0 layers) ends a string of the outermost layer.
@@ -1258,10 +1256,11 @@ function redactSecretAssignments(input: string): string {
       }
     } else {
       const value = plain ?? "";
-      const bare = value.replace(/^["']|["']$/g, "");
       const quoteChar = /^["']/.test(value) ? value[0] : "";
+      const closed = quoteChar !== "" && value.length >= 2 && value.endsWith(quoteChar);
+      const bare = quoteChar === "" ? value : value.slice(1, closed ? -1 : undefined);
       replacement = value.includes(REDACTED_EVENT_VALUE) || publicValue(name, bare)
-        ? whole : `${name}${quoteChar}${REDACTED_EVENT_VALUE}${quoteChar}`;
+        ? whole : `${name}${quoteChar}${REDACTED_EVENT_VALUE}${closed ? quoteChar : ""}`;
     }
     out += input.slice(copied, match.index) + replacement;
     copied = end;
