@@ -21,24 +21,41 @@ export async function withHumanDirectedWork(
   // Reassignment cancels the old request records in the assignment transaction.
   // Neither those records nor cancelled executions can lend authority to retries.
   // UNION deduplicates rows so a malformed retry cycle terminates without a cap.
-  const runIssueId = textAsUuid(sql`coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')`);
+  // Run snapshots can be large. Read each run's task id once (OFFSET 0 keeps the
+  // read from being inlined into every comparison), look the task up by primary
+  // key, and reach retry parents by primary key before reading their snapshot.
+  // textAsUuid matches exactly the text that uuid::text produces, so results are
+  // the same as comparing i.id::text with the snapshot value.
   const [issue] = await db.execute<{ id: string }>(sql`
-    WITH RECURSIVE current_task AS (
-      SELECT i.id, i.conversation_agent_id, i.conversation_user_id, r.id AS run_id
+    WITH RECURSIVE current_run AS MATERIALIZED (
+      SELECT r.id AS run_id, r.company_id, r.agent_id, ${textAsUuid(sql`run_snapshot.task_id`)} AS task_id
       FROM heartbeat_runs r
-      JOIN issues i ON i.id = ${runIssueId}
-        AND i.company_id = r.company_id AND i.assignee_agent_id = r.agent_id
+      CROSS JOIN LATERAL (
+        SELECT coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') AS task_id OFFSET 0
+      ) run_snapshot
       WHERE r.id = ${input.runId}::uuid AND r.company_id = ${input.companyId}::uuid
         AND r.agent_id = ${input.agentId}::uuid AND r.status = 'running'
+    ), current_task AS MATERIALIZED (
+      SELECT i.id, i.conversation_agent_id, i.conversation_user_id, cr.run_id
+      FROM current_run cr
+      JOIN issues i ON i.id = cr.task_id
+        AND i.company_id = cr.company_id AND i.assignee_agent_id = cr.agent_id
     ), task_runs AS (
       SELECT r.id, r.retry_of_run_id
       FROM heartbeat_runs r JOIN current_task t ON t.run_id = r.id
       UNION
       SELECT parent.id, parent.retry_of_run_id
-      FROM heartbeat_runs parent JOIN task_runs child ON parent.id = child.retry_of_run_id
-      JOIN current_task t ON t.id::text = coalesce(parent.context_snapshot->>'issueId', parent.context_snapshot->>'taskId')
-      WHERE parent.company_id = ${input.companyId}::uuid AND parent.agent_id = ${input.agentId}::uuid
-        AND parent.status <> 'cancelled'
+      FROM task_runs child
+      CROSS JOIN LATERAL (
+        SELECT p.id, p.retry_of_run_id,
+          coalesce(p.context_snapshot->>'issueId', p.context_snapshot->>'taskId') AS task_id
+        FROM heartbeat_runs p
+        WHERE p.id = child.retry_of_run_id
+          AND p.company_id = ${input.companyId}::uuid AND p.agent_id = ${input.agentId}::uuid
+          AND p.status <> 'cancelled'
+        OFFSET 0
+      ) parent
+      JOIN current_task t ON t.id::text = parent.task_id
     )
     SELECT t.id FROM current_task t
     WHERE (t.conversation_agent_id = ${input.agentId}::uuid AND t.conversation_user_id IS NOT NULL)
