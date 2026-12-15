@@ -16,13 +16,13 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { savedInputContinuationSource } from "../fresh-continuation-fallback.js";
+import { continueBackedOffTaskForPersonInput, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
 import type { processRunDispatch } from "./process-run-dispatch.js";
 import type { RunDispatchScope } from "../run-dispatch-notifications.js";
-import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
@@ -85,9 +85,6 @@ import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { createWorkScheduler } from "../work-scheduler.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
-import {
-  undeliveredLegacyUserCommentIds,
-} from "../explicit-native-continuation.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
@@ -2521,12 +2518,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "resolved"))).for("update");
           if (!current || current.evidence.savedPersonWakeNoticeCommentId ||
               !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
-          // A message a Pause saved is sent once its hold clears, and so is a hand-over saved behind
-          // the files of the run its Stop ended (that run is another agent's).
-          // While this hold's saved-work recovery may still clear it, the person is not told to
-          // press Retry until it settles.
-          if ((parseObject(wake.payload?.executionWait).savedAtPauseStop === true || (source && source.agentId !== wake.agentId))
-            && holdRecoveryInFlight(current)) return;
+          // A message a Pause saved is sent once its hold clears. While this hold's saved-work
+          // recovery may still clear it, the person is not told to press Retry until it settles.
+          if (parseObject(wake.payload?.executionWait).savedAtPauseStop === true && holdRecoveryInFlight(current)) return;
           const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
@@ -4524,7 +4518,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) => {
             if (caseRequest) waitForCaseAdmission("execution_reconciliation_required", executionBlocker.nextAction);
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
-            return recovery.defer({
+            const deferred = await recovery.defer({
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
@@ -4539,6 +4533,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 idempotencyKey: opts.idempotencyKey ?? null,
               },
             });
+            // The hourly back-off paces only Paperclip's own attempts: once the
+            // person's own message or Retry is saved, its backed-off task continues now.
+            if (opts.requestedByActorType === "user") {
+              await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
+            }
+            return deferred;
           };
           const explicitContinuationRunId = randomUUID();
           const recovery = await prepareRecovery({

@@ -692,6 +692,11 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
   const active = new Map<string, string>();
   const requests = new Set<string>();
   const seen = new Set<string>();
+  // The agent is writing its answer until it starts other work. A reasoning or tool item that
+  // only completes while the answer streams (a provider seals its thinking late) is not new work:
+  // the line keeps reading 'Writing an answer' instead of falling back to 'Working'.
+  let answering = false;
+  const idle = () => answering ? "Writing an answer" : "Working";
   for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
     const outer = record(event.payload);
     if (event.eventType === "native.runner_connection") {
@@ -718,6 +723,7 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
     // Submitted precedes the provider request; only accepted acknowledges it.
     if (event.eventType === "turn.submitted") {
       active.clear();
+      answering = false;
       stage = 4;
       label = "Sending message…";
     }
@@ -734,16 +740,21 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
         || (event.eventType === "item.completed" && tool?.details.result !== undefined)) active.delete(`tool:${toolId}`);
       else if (["tool.execution.started", "tool.execution.progressed", "item.started", "item.delta"].includes(event.eventType)) {
         active.set(`tool:${toolId}`, payload.operation === "edit" ? "Editing files" : "Running a tool");
+        answering = false;
       }
       stage = 6;
-      label = [...active.values()].at(-1) ?? "Working";
+      label = [...active.values()].at(-1) ?? idle();
     } else if (id && identity.kind === "reasoning" && isItemIdentityEvent(event.eventType)) {
       if (event.eventType === "item.completed") active.delete(`thinking:${id}`);
-      else if (event.eventType === "item.started" || normalizedItemText(payload)) active.set(`thinking:${id}`, "Thinking");
+      else if (event.eventType === "item.started" || normalizedItemText(payload)) {
+        active.set(`thinking:${id}`, "Thinking");
+        answering = false;
+      }
       stage = 6;
-      label = [...active.values()].at(-1) ?? "Working";
+      label = [...active.values()].at(-1) ?? idle();
     } else if (isAssistantItemKind(identity.kind) && ["item.delta", "item.completed"].includes(event.eventType) && normalizedItemText(payload)) {
       stage = 6;
+      answering = event.eventType === "item.delta";
       label = "Writing an answer";
     }
     if (event.eventType.startsWith("runtime_request.")) {
@@ -1385,7 +1396,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
           toolUseId: executionId,
           toolName: presentation.name,
           content,
-          isError: payload.status === "failed" || nativeToolItem?.isError === true,
+          ...(payload.status === "interrupted"
+            ? { toolInterrupted: true, isError: false }
+            : { isError: payload.status === "failed" || nativeToolItem?.isError === true }),
         });
       }
       continue;

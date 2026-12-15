@@ -250,7 +250,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   };
 
   /** After the run started: re-derive from source only; stage N+1 when it changed or the check failed. */
-  const rebuildLater = (force: boolean, built?: Promise<Generation & { pages: Record<string, string> }>) => (async () => {
+  const rebuildLater = (force: boolean, built?: Promise<Generation & { pages: Record<string, string> }>) => withDerivationSlot(async () => {
     let fresh: Generation & { pages: Record<string, string> };
     try { fresh = await (built ?? derive()); } catch (error) {
       return { async: `derive_failed:${reason(error)}` }; // validity is never extended by a failed refresh
@@ -264,17 +264,17 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     if (rec.pending && rec.pending.genDigest === fresh.genDigest && !force) return { async: "already_staged" };
     const staged = await stage(fresh);
     return typeof staged === "string" ? { async: staged } : { async: "staged", pending: staged.gen };
-  })().catch(error => ({ async: `failed:${reason(error)}` }));
+  }).catch(error => ({ async: error instanceof DerivationBusy ? "busy" : `failed:${reason(error)}` }));
 
   /** Derive, stage and publish a new generation now: the first run for this owner, or after a selected one was rejected. */
-  const publishFresh = async (prefix: string): Promise<PagesRunStart> => {
+  const publishFresh = (prefix: string): Promise<PagesRunStart> => withDerivationSlot(async () => {
     let fresh: Generation & { pages: Record<string, string> };
     try { fresh = await derive(); } catch (error) { return finish(null, `${prefix}source:${reason(error)}`, rec); }
     const staged = await stage(fresh);
     if (typeof staged === "string") return finish(null, `${prefix}${staged}`, rec);
     const why = await publishPending(staged);
     return finish(why ? null : rec.accepted, why ? `${prefix}${why}` : null, rec);
-  };
+  }).catch(error => { if (error instanceof DerivationBusy) return finish(null, `${prefix}busy`, rec); throw error; });
 
   if (rec.accepted || rec.pending) { // Existing generation: fast local checks only, never a source fetch while it is accepted.
     const keep = [rec.pending?.gen, rec.previous].filter((g): g is string => typeof g === "string" && GEN.test(g) && g !== rec.accepted?.gen);
@@ -431,6 +431,20 @@ type GatewayLike = {
   executeTool(input: { gatewayPublicId: string; sessionToken: string; tool: string; parameters: unknown }): Promise<{ status: string; result?: unknown }>;
 };
 
+/** Each Pages call into the gateway answers within this, or fails as gateway_timeout. The gateway bounds the upstream
+ * call itself (a remote MCP response waits at most 30 s), but not its waits before it, such as a database connection
+ * under load; this deadline sits past the gateway's own, so a slow but answering call still lands. A box's guard or
+ * publication chain therefore always settles, and the runs queued behind it are freed. */
+export const HINDSIGHT_PAGES_GATEWAY_CALL_MS = 45_000;
+function withGatewayDeadline<T>(call: Promise<T>, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`gateway_timeout:${what.slice(0, 60)}`)), HINDSIGHT_PAGES_GATEWAY_CALL_MS);
+    timer.unref?.();
+  });
+  return Promise.race([call, late]).finally(() => clearTimeout(timer));
+}
+
 const TREE_TOOLS = ["get_knowledge_base_tree", "get_page_tree"] as const;
 const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 
@@ -438,7 +452,7 @@ const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string }) {
   // Match by connection + upstream name: a gateway name "<namespace>:<slug>" turns "_" into "-" and may carry a suffix.
   const byConnection = new Map<string, { tree?: string; page?: string }>(), pageLike: string[] = [];
-  for (const tool of await gateway.listToolsForNamedGateway(binding)) {
+  for (const tool of await withGatewayDeadline(gateway.listToolsForNamedGateway(binding), "tools_list")) {
     const upstream = tool.upstreamToolName ?? tool.name.slice(tool.name.lastIndexOf(":") + 1).replace(/-/g, "_"); // exact when known
     if (/page|base_tree/i.test(upstream)) pageLike.push(tool.name);
     const kind = (TREE_TOOLS as readonly string[]).includes(upstream) ? "tree" : (PAGE_TOOLS as readonly string[]).includes(upstream) ? "page" : null;
@@ -472,7 +486,8 @@ type TreeNode = { id?: string; kind?: string; name?: string; mental_model_id?: s
 export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string },
   toolSets: Array<{ tree: string; page: string }>, now: () => number = Date.now): Promise<PagesSource> {
   const call = async (tool: string, parameters: Record<string, unknown>) => {
-    const result = await gateway.executeTool({ gatewayPublicId: binding.gatewayPublicId, sessionToken: binding.bearerToken, tool, parameters });
+    const result = await withGatewayDeadline(gateway.executeTool({ gatewayPublicId: binding.gatewayPublicId, sessionToken: binding.bearerToken,
+      tool, parameters }), tool);
     if (result.status !== "completed" && result.status !== "replayed") throw new Error(`tool_incomplete:${tool}`);
     const outcome = result.result as ToolResult; if (outcome?.isError || outcome?.data?.isError || outcome?.error) throw new Error(`tool_error:${tool}`);
     return toolPayload(result.result);
@@ -515,6 +530,44 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
 }
 
 const pagesStartsByBox = new Map<string, Promise<void>>(), pagesGuardsByBox = new Map<string, Promise<unknown>>();
+
+/** A per-process cap on derivations, each held from the source read through its staging (page bodies and the stage input
+ * live in that window). Past the slots, a short line waits; past that line, or a wait that runs out, the work is skipped
+ * as busy (fail-closed: unavailable, or no background rebuild; the next run tries again). All of it runs after admission. */
+export const HINDSIGHT_PAGES_DERIVATION_SLOTS = 8, HINDSIGHT_PAGES_DERIVATION_LINE = 32, HINDSIGHT_PAGES_DERIVATION_WAIT_MS = 30_000;
+/** A slot is given back after this long even if its work has not settled (a source that never answers), so one stuck
+ * call cannot shrink the cap for the life of the process. */
+export const HINDSIGHT_PAGES_DERIVATION_HOLD_MS = 120_000;
+class DerivationBusy extends Error { constructor() { super("busy"); } }
+let derivationsRunning = 0;
+const derivationLine: Array<() => void> = [];
+async function withDerivationSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (derivationsRunning < HINDSIGHT_PAGES_DERIVATION_SLOTS) derivationsRunning += 1;
+  else {
+    if (derivationLine.length >= HINDSIGHT_PAGES_DERIVATION_LINE) throw new DerivationBusy();
+    await new Promise<void>((resolve, reject) => { // a released slot passes straight to the first in line
+      const take = () => { clearTimeout(timer); resolve(); };
+      const timer = setTimeout(() => {
+        const at = derivationLine.indexOf(take);
+        if (at >= 0) derivationLine.splice(at, 1);
+        reject(new DerivationBusy());
+      }, HINDSIGHT_PAGES_DERIVATION_WAIT_MS);
+      timer.unref?.();
+      derivationLine.push(take);
+    });
+  }
+  let held = true;
+  const release = () => {
+    if (!held) return;
+    held = false;
+    clearTimeout(hold);
+    const next = derivationLine.shift();
+    if (next) next(); else derivationsRunning -= 1;
+  };
+  const hold = setTimeout(release, HINDSIGHT_PAGES_DERIVATION_HOLD_MS);
+  hold.unref?.();
+  try { return await work(); } finally { release(); }
+}
 
 /** Native executor entry, started at run start. Resolves, before the first input, to HINDSIGHT_PAGES_LINE (or null when Pages do
  * not apply): only after the guard has wiped a box that held another owner's or entitlement's pages. Publication then runs in
@@ -559,7 +612,7 @@ export async function prepareHindsightPagesTurnInput(input: {
   const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(async () => {
     timing.wait_ms = Date.now() - guardStarted;
     if (typeof program === "string") return program;
-    if (scope !== tools?.scope) {
+    if (tools && scope !== tools.scope) { // listed, with no page tools: a box with no record has nothing of ours to wipe
       const readStarted = Date.now(), record = (await store.load()).record;
       timing.read_ms = Date.now() - readStarted;
       if (!record) return null;

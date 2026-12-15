@@ -27,6 +27,7 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
+import { isProcessRunAdmissionClosed } from "../heartbeat/run-admission.js";
 import { providerFailureFromError, providerStartupFailedStage } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
@@ -558,6 +559,10 @@ type NativeSessionStartup = {
   leaseOwner?: string;
   executionLeaseRenewal?: NativeExecutionLeaseRenewal;
   providerPackSourceAbort: AbortController;
+  /** Fork: ends this startup's bootstrap-time assigned-tool discovery wait when startup ends, so no listing outlives it.
+   * Nothing else aborts it: Stop and lease loss keep the pre-existing slow-startup path (Stop waits for startup, then
+   * stays pending and is delivered again after startup ends or publishes). */
+  bootstrapDiscoveryAbort: AbortController;
   /** A fresh claim whose preparation failed before any provider turn. */
   unstartedClaim?: { leaseOwner: string; attempt: number };
   /** A provider session handle was published; a turn may have followed it. */
@@ -8951,9 +8956,17 @@ async function restoreWarmRunnerdController(input: {
   restartRecovery?: NativeRestartRecoveryClaim;
   ignoreWarmOwner?: boolean;
 }): Promise<void> {
-  if (input.restartRecovery || input.runnerExecutionTarget?.kind !== "remote" ||
+  const allowBootstrapWarmRestore =
+    input.restartRecovery?.kind === "bootstrap_incomplete"
+    && input.restartRecovery.predecessorWarmFollowUp === true;
+  if ((input.restartRecovery && !allowBootstrapWarmRestore) ||
+      input.runnerExecutionTarget?.kind !== "remote" ||
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
+  if (allowBootstrapWarmRestore) {
+    const prior = readRunnerdDurableIdentity(root) ?? readRunnerdDurableIdentity(root, true);
+    if (prior?.runId === input.execution.binding.runId) return;
+  }
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
   if (!retiredContinuityBreak) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
@@ -9595,6 +9608,37 @@ async function digestBackupDirectoryStreamed(directory: string): Promise<{
 
 function harnessBackupRoot(root: string): string {
   return resolve(root, "failover-backups");
+}
+
+/** Fork: cancellation for a bootstrap waiting for a tool-discovery slot. A bootstrap inside its run's startup
+ * observes only the startup's discovery abort, which startup end fires. Stop, lease loss and the execution context
+ * never reach the wait, so they keep the pre-wait semantics: Stop waits for startup, then stays pending and is
+ * delivered again after startup ends or publishes. A replacement backend built after startup passes its own signal (its replacement
+ * deadline), which Stop cannot reach. A completed startup's signal is not reused. Exported for the fork's tests. */
+export function nativeBootstrapDiscoverySignal(runId: string, ownSignal?: AbortSignal,
+  /** The signal read when construction began (null: none); read now when omitted. */
+  startupSignal: AbortSignal | null | undefined = nativeStartupDiscoverySignal(runId)) {
+  const signals = [startupSignal, ownSignal]
+    .filter((signal): signal is AbortSignal => signal != null && !nativeStartupCompleted(signal));
+  return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+}
+
+function nativeStartupCompleted(signal: AbortSignal) {
+  return signal.aborted && signal.reason instanceof Error && signal.reason.message === "native_execution_startup_completed";
+}
+
+/** Fork: the discovery signal of the startup that owns a backend construction, read when the construction begins,
+ * before its asynchronous preparation. A construction that begins inside a live startup keeps that signal even if
+ * the startup ends first, so its listing cannot join the queue after the startup's only cancellation has fired. A
+ * construction that begins after its startup completed, or without one, gets none, as before. */
+export function nativeStartupDiscoverySignal(runId: string): AbortSignal | undefined {
+  const signal = nativeSessionStartups.get(runId)?.bootstrapDiscoveryAbort.signal;
+  return signal && !nativeStartupCompleted(signal) ? signal : undefined;
+}
+
+/** Fork: whether a backend construction holds this session scope's initialization reservation. For the fork's tests. */
+export function nativeSessionScopeInitializing(execution: NativeExecutionInput): boolean {
+  return initializingSessionToolAuthorities.has(nativeSessionScopeKey(execution));
 }
 
 async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecutionInput, root: string) {
@@ -12202,6 +12246,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   let settle!: () => void;
   const startup: NativeSessionStartup = {
     providerPackSourceAbort: new AbortController(),
+    bootstrapDiscoveryAbort: new AbortController(),
     priorRestartDetach: nativeRunsDetachingForRestart.get(runId),
     providerWorkMayPrecede: Boolean(input.restartRecovery),
     settled: new Promise<void>(resolve => { settle = resolve; }),
@@ -12424,6 +12469,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   } finally {
     try {
       startup.providerPackSourceAbort.abort(new Error("native_execution_startup_completed"));
+      startup.bootstrapDiscoveryAbort.abort(new Error("native_execution_startup_completed"));
       for (const lease of diagnosticLeases) lease.retire();
       let startupUnsettled = false;
       if (startup.executionContext) {
@@ -12696,7 +12742,12 @@ async function executePaperclipNativeSessionAttempt(
     throw remoteRecoveryLeaseMismatch("runner_verification", "plugin_task");
   }
   const replayPortablePreparation = portablePreparationLeaseId !== undefined;
-  const canRecoverWarmOwner = !input.restartRecovery || replayPortablePreparation;
+  const recoverPreAttachWarmFollowUp =
+    input.restartRecovery?.kind === "bootstrap_incomplete"
+    && input.restartRecovery.predecessorWarmFollowUp === true
+    && input.runnerExecutionTarget?.kind === "remote"
+    && input.execution.session.lifecyclePolicy.mode === "warm";
+  const canRecoverWarmOwner = !input.restartRecovery || replayPortablePreparation || recoverPreAttachWarmFollowUp;
   // A provider reboot preserves the conversation but invalidates the cached
   // process on this same allocation. Different-task released owners go through
   // the scoped released-owner branch below, including its stop-proof check.
@@ -15398,7 +15449,9 @@ async function executePaperclipNativeSessionAttempt(
     // same-run retry. A remote Runner has no process evidence on this host, so
     // it keeps the bootstrap retry below.
     if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)
-      || (error instanceof LocalRuntimeApiListenerClosedError && input.runnerExecutionTarget?.kind !== "remote")) {
+      || (error instanceof LocalRuntimeApiListenerClosedError
+        && (input.runnerExecutionTarget?.kind !== "remote"
+          || (isProcessRunAdmissionClosed() && input.execution.session.lifecyclePolicy.mode === "warm")))) {
       await leaseRenewal.stop().catch(() => undefined);
       liveQuestions.close();
       activeNativeSessions.delete(input.execution.binding.runId);
@@ -19222,6 +19275,8 @@ export async function createRunnerdBackend(input: {
     },
   ) => Promise<unknown>;
 }): Promise<ManagedRunnerdBackend> {
+  // Fork: read before any asynchronous preparation; see nativeStartupDiscoverySignal.
+  const startupDiscoverySignal = nativeStartupDiscoverySignal(input.execution.binding.runId);
   if (input.recoveryPurpose === "stop_cleanup") {
     const [run] = await input.db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
@@ -19277,6 +19332,8 @@ export async function createRunnerdBackend(input: {
       input,
       sessionScopeId,
       retainedTransition,
+      undefined,
+      startupDiscoverySignal,
     );
     input.executionContext?.signal.throwIfAborted();
     return backend;
@@ -19425,6 +19482,10 @@ async function createRunnerdBackendWithinSessionClaim(
   input: Parameters<typeof createRunnerdBackend>[0],
   sessionScopeId: string,
   retainedTransition?: VerifiedWarmTransitionBinding,
+  /** Fork: the replacement bootstrap's own abort (the Runner's replacement deadline), for its discovery wait. */
+  bootstrapSignal?: AbortSignal,
+  /** Fork: the owning startup's discovery signal, read before this construction's asynchronous preparation. */
+  startupDiscoverySignal?: AbortSignal,
 ): Promise<ManagedRunnerdBackend> {
   const timeController = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   if ("runtimeContext" in input.execution) {
@@ -19517,15 +19578,25 @@ async function createRunnerdBackendWithinSessionClaim(
     && input.execution.schema !== "paperclip.native-execution-input.v6"
     && input.execution.schema !== "paperclip.native-execution-input.v8"
     && ["codex", "opencode", "pi_rpc"].includes(input.execution.provider.kind);
+  // Fork: the waiting listing ends with startup, or with a replacement's own deadline; Stop and lease loss do not reach it.
+  // A construction that outlived its startup does not join the queue: it is refused at once, as a full queue refused
+  // it before the wait, and so releases its initialization reservation.
+  const discoverySignal = nativeBootstrapDiscoverySignal(input.execution.binding.runId, bootstrapSignal,
+    startupDiscoverySignal?.aborted ? null : startupDiscoverySignal ?? null);
   const [preparedAssignedMcp, preparedPluginTaskOwner] = await Promise.allSettled([
     Promise.resolve().then(() => !nativeReview && !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
-      ? timeController("assigned_mcp", () => createAssignedMcpTools({
+      ? timeController("assigned_mcp", () => startupDiscoverySignal?.aborted ? Promise.reject(startupDiscoverySignal.reason) : createAssignedMcpTools({
         gateway: getAssignedMcpGateway(input.db),
         gatewayPublicId: assignedGatewayPublicId!,
         bearerToken: assignedMcpToken,
         companyId: input.execution.binding.companyId,
         workMode: input.execution.task.workMode,
         ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
+        // Bootstraps, including reattaches after a controller restart, wait for
+        // a discovery slot; the 503 busy cap is for external listing requests.
+        // Stop does not remove a waiting bootstrap: it takes the pre-existing slow-startup path.
+        discoveryAdmission: { wait: true },
+        ...(discoverySignal ? { signal: discoverySignal } : {}),
       }))
       : undefined),
     earlyPluginTaskOwner,
@@ -22621,6 +22692,7 @@ async function createRunnerdBackendWithinSessionClaim(
       return { providerLeaseId, sandboxStop: "stop_and_retain" as const };
     },
     openReplacementSession: async (sessionInput, previous) => {
+      const replacementStartupDiscoverySignal = nativeStartupDiscoverySignal(input.execution.binding.runId);
       const reattachClaim = input.restartRecovery?.kind === "reattach_remote_runner" ? input.restartRecovery : null;
       if (!reattachClaim && input.remoteWarmRecovery) {
         throw new Error("native_runner_replacement_requires_fresh_launch");
@@ -22644,7 +22716,7 @@ async function createRunnerdBackendWithinSessionClaim(
           ...input,
           remoteWarmRecovery: undefined,
           restartRecovery: { ...claim, kind: "bootstrap_incomplete" },
-        }, sessionScopeId);
+        }, sessionScopeId, undefined, sessionInput.signal, replacementStartupDiscoverySignal);
         replacementBackend = fresh;
         return fresh.openSession(sessionInput);
       }
