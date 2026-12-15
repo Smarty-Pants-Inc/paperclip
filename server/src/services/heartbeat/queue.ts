@@ -503,6 +503,15 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
   return true;
 }
 
+/** A saved receipt a recovery hold refused keeps its Pause marks (deferred-execution-wait.ts).
+ * While that hold still blocks its task, admitting it again would only be refused again,
+ * so it waits for the hold to clear rather than being retried on every pass. */
+async function stillHeldByRecovery(db: Db, wake: { companyId: string; payload: Record<string, unknown> | null },
+  issueId: string) {
+  return Boolean(readNonEmptyString(parseObject(parseObject(wake.payload).executionWait).recoveryActionId)
+    && await getExecutionBlocker(db, wake.companyId, issueId));
+}
+
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
   const {
     setRunStatusFromLive,
@@ -2392,6 +2401,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(agentWakeupRequests.status, "deferred_issue_execution")));
       if (!current) continue;
       wake.payload = current.payload;
+      if (await stillHeldByRecovery(db, wake, issueKeyId)) continue;
       const context = parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]);
       const { executionWait: _wait, [DEFERRED_WAKE_CONTEXT_KEY]: _context, ...payload } = parseObject(wake.payload);
       await enqueueWakeup(wake.agentId, {
@@ -5772,6 +5782,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // its context (especially forceFreshSession), never the new wake's.
             const wake = oldestPersonWake;
             try {
+              if (await stillHeldByRecovery(db, wake, issueId!)) return;
               if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
                 await resumeDeferredChatWake(db, { companyId: wake.companyId, issueId: issueId!,
                   requestId: wake.id, agentId: wake.agentId });

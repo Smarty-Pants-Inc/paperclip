@@ -16,6 +16,10 @@ export class PersistedExecutionWaitRefusal extends HttpError {
   constructor(message: string, details?: unknown) { super(409, message, details); }
 }
 
+/** The wait text of a Pause-saved receipt that a recovery hold refused as older than the stopped run. */
+export const PAUSE_SAVED_RECOVERY_WAIT_MESSAGE =
+  "Saved while the agent was paused. It waits for the previous run's recovery and is sent once recovery allows it.";
+
 /**
  * Save why a deferred request cannot start yet. When the reason changes, the
  * request's task also records an `issue.execution_waiting` activity. Its live
@@ -41,6 +45,12 @@ export async function writeDeferredExecutionWait(db: Db, scope: { companyId: str
     const previousReason = previous && typeof previous === "object" && !Array.isArray(previous)
       ? (previous as Record<string, unknown>).reason : undefined;
     const reasonChanged = !previous || previousReason !== condition.reason;
+    // A receipt that keeps the Resume's claim (savedAtPauseStop) is selected again once nothing
+    // holds it, so it is never told to send a new message because it predates the stopped run.
+    const marks = previous && typeof previous === "object" && !Array.isArray(previous) ? previous as Record<string, unknown> : {};
+    const pauseSaved = marks.savedAtPauseStop === true;
+    const written = pauseSaved && condition.reason === "message_predates_stop"
+      ? { ...condition, message: PAUSE_SAVED_RECOVERY_WAIT_MESSAGE } : condition;
     if (reasonChanged) await notifyDeferredExecutionWork(tx, scope);
     // A replacement drops the previous refusal's details, but never a Pause's marks on
     // the receipt (savedAtPauseStop, its pause_lifted trigger and status): the Resume
@@ -53,7 +63,7 @@ export async function writeDeferredExecutionWait(db: Db, scope: { companyId: str
     const [saved] = await tx.update(agentWakeupRequests).set({
       payload: sql`jsonb_set(coalesce(${agentWakeupRequests.payload}, '{}'::jsonb), '{executionWait}',
         ${options.replace ? pauseMarks : sql`coalesce(${previousWait}, '{}'::jsonb)`}
-          || ${JSON.stringify(condition)}::jsonb)`,
+          || ${JSON.stringify(written)}::jsonb)`,
       updatedAt: new Date(),
     }).where(receipt).returning({ id: agentWakeupRequests.id });
     const issueId = current.payload?.issueId;
