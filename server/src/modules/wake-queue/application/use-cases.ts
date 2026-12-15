@@ -15,6 +15,7 @@ import {
   isWorkspaceValidationFailedRun,
   parseObject,
   readNonEmptyString,
+  TERMINAL_TASK_DEFERRED_WAKE_REASON,
 } from "../domain/values.js";
 import type {
   AdmitWakeBehindIssueExecutionResult,
@@ -497,7 +498,7 @@ async function promoteDeferredWake(
     await ports.transaction.cancelDeferredWake({
       companyId: run.companyId,
       wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
-      reason: "Deferred execution wake no longer applies to a terminal task",
+      reason: TERMINAL_TASK_DEFERRED_WAKE_REASON,
       now: input.now,
     });
     return null;

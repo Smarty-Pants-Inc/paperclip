@@ -2,7 +2,7 @@ import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
-import { QUEUED_MESSAGES_DELIVERED_REASON, WAKE_DISPATCH_SLOT, isAutomaticSteeringWake,
+import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, WAKE_DISPATCH_SLOT, isAutomaticSteeringWake,
   wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
@@ -2554,11 +2554,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
       const predatesStop = source && recordedUserStop(source) && wake.requestedAt <= userStopBoundaryAt(source)!;
       try {
-        // The run that took the hand-over may have finished the task meanwhile without reading this request. The
-        // release drain's own rule for owed person input on a done task applies: an undelivered message reopens
-        // it, an owed answer reopens it to in_progress, and an answer that blockers keep from in_progress is closed
-        // with that reason.
-        if (!predatesStop && await reopenDoneTaskForSavedInput(hinted.companyId, issueId, wake, undelivered) === "cancelled") continue;
+        // The task may have been finished or cancelled meanwhile without this request being read. The release
+        // drain's own rules apply: on a done task an undelivered message reopens it, an owed answer reopens it to
+        // in_progress, and an answer that blockers keep from in_progress is closed with that reason; anything else
+        // on a done or cancelled task is closed out, never run.
+        if (!predatesStop && await settleSavedInputOnClosedTask(hinted.companyId, issueId, wake, undelivered) === "closed") continue;
         if (!predatesStop) await enqueueWakeup(wake.agentId, {
           source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
           reason: wake.reason ?? undefined, payload: wake.payload ?? undefined,
@@ -2770,24 +2770,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   }
 
-  async function reopenDoneTaskForSavedInput(companyId: string, issueId: string,
-    receipt: typeof agentWakeupRequests.$inferSelect, undelivered: ReadonlySet<string>): Promise<"none" | "reopened" | "cancelled"> {
+  async function settleSavedInputOnClosedTask(companyId: string, issueId: string,
+    receipt: typeof agentWakeupRequests.$inferSelect, undelivered: ReadonlySet<string>): Promise<"none" | "reopened" | "closed"> {
     const { issueService: tasks } = await import("../issues.js");
     const outcome = await db.transaction(async tx => {
       const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
         .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
-      if (!task || task.status !== "done" || task.assigneeAgentId !== receipt.agentId) return { kind: "none" as const };
-      const message = queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id));
-      const answer = message ? null : await owedAnswerOnDoneTask(tx as unknown as Db, { companyId, issueId, payload: receipt.payload });
-      if (answer === "blocked") {
+      if (!task || !["done", "cancelled"].includes(task.status) || task.assigneeAgentId !== receipt.agentId) return { kind: "none" as const };
+      const close = async (error: string) => {
         const now = new Date();
-        await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
-          error: "Queued answer cannot continue a task with unresolved blockers" }).where(and(
+        await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now, error }).where(and(
           eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, receipt.id),
           eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
-        return { kind: "cancelled" as const };
-      }
-      if (!message && answer !== "deliver") return { kind: "none" as const };
+        return { kind: "closed" as const };
+      };
+      // A person's input never revives a cancelled task.
+      if (task.status === "cancelled") return close(TERMINAL_TASK_DEFERRED_WAKE_REASON);
+      const message = queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id));
+      const answer = message ? null : await owedAnswerOnDoneTask(tx as unknown as Db, { companyId, issueId, payload: receipt.payload });
+      if (answer === "blocked") return close("Queued answer cannot continue a task with unresolved blockers");
+      if (!message && answer !== "deliver") return close(TERMINAL_TASK_DEFERRED_WAKE_REASON);
       const status = message ? "todo" as const : "in_progress" as const;
       const updated = await tasks(tx as unknown as Db).updateForCompany(issueId, companyId, { status, executionState: null }, tx);
       if (!updated) return { kind: "none" as const };
