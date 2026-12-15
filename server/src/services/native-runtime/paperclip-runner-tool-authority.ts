@@ -9,7 +9,7 @@ import { authorizedRunExecutionContinuation, continuationReviewIssueIds, readabl
 import { resolveTaskWatchdogMutationScope, taskWatchdogScopeAllowsIssueMutation } from "../task-watchdog-scope.js";
 import { resolveNewTaskParent } from "../issue-hierarchy.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
-import { SEARCH_TRACES, SEARCH_TRACES_DEFINITION, callSearchTraces, traceSearchAdvertised } from "./trace-search-tool.js";
+import { SEARCH_TRACES, callSearchTraces, traceSearchDefinition } from "./trace-search-tool.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { createCostEventInTransaction } from "../costs.js";
@@ -539,7 +539,8 @@ export class PaperclipRunnerToolAuthority {
       && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
       && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
-    if (traceSearchAdvertised(this.binding.companyId)) definitions.push(SEARCH_TRACES_DEFINITION);
+    const traceSearchTool = traceSearchDefinition(this.binding.companyId);
+    if (traceSearchTool) definitions.push(traceSearchTool);
     definitions.push(READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION);
     definitions.push(LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION);
     definitions.push(REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION);
@@ -1651,11 +1652,14 @@ export class PaperclipRunnerToolAuthority {
     }
   }
 
-  /** The company is the run's own binding, rechecked against the running run; the agent cannot name one. */
+  /**
+   * The company is the run's own binding, rechecked against the running run; the agent cannot name one.
+   * Hits are kept only from runs this run's actor (its agent and the person it acts for) may read.
+   */
   async #searchTraces(input: unknown) {
-    await this.#boundContext({ tool: SEARCH_TRACES });
+    const { run } = await this.#boundContext({ tool: SEARCH_TRACES });
     if (!this.definitions().some(definition => definition.name === SEARCH_TRACES)) throw forbidden("Tool is not available to this run");
-    return callSearchTraces(this.db, this.binding, input);
+    return callSearchTraces(this.db, this.binding, this.#privacyActor(run), input);
   }
 
   #imageGenerationAdvertised(workMode: string) {
