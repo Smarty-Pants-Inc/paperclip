@@ -39,7 +39,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
   });
   const search = async (limit = 10) => callSearchTraces(db, { companyId, runId: runs.caller },
     actor, { query: "harbor compass notes", mode: "bm25", limit }) as {
-    results?: Array<{ entry_id: string; text: string }>; outcome?: string; code?: string;
+    results?: Array<{ entry_id: string; text: string }>; outcome?: string; code?: string; note?: string;
   };
 
   beforeAll(async () => {
@@ -58,10 +58,13 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     if (!pkg) throw new Error("the trace-search package did not load");
     // The client edge only: the real package builds its real S3 Vectors client; its send() answers from `vectors`.
     const deps = pkg.defaultSearchTracesDeps();
-    // Like the index, it answers at most topK vectors, in rank order.
-    vi.spyOn(deps.client, "send").mockImplementation((async (command: { input?: { indexName?: string; topK?: number } }) => ({
-      vectors: command.input?.indexName === pkg.traceIndexName(companyId) ? vectors.slice(0, command.input.topK ?? 10) : [],
-    })) as never);
+    // Like the index: at most topK vectors in rank order, 100 per page, each page continued by its nextToken.
+    vi.spyOn(deps.client, "send").mockImplementation((async (command: { input?: { indexName?: string; topK?: number; nextToken?: string } }) => {
+      if (command.input?.indexName !== pkg.traceIndexName(companyId)) return { vectors: [] };
+      const last = Math.min(command.input.topK ?? 10, vectors.length), start = Number(command.input.nextToken ?? 0);
+      const end = Math.min(start + 100, last);
+      return { vectors: vectors.slice(start, end), ...(end < last ? { nextToken: String(end) } : {}) };
+    }) as never);
 
     const [company] = await db.insert(schema.companies).values({ name: "TraceSearchCo", issuePrefix: "TSC" }).returning();
     companyId = company.id;
@@ -122,8 +125,8 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
   });
 
   it("reads past a FULL page of withheld hits and returns the next clean passage, with nothing of the withheld ones", async () => {
-    // limit 1 asks for a page of 5. All 5 are withheld: 3 hold the registered value (the tool withholds them) and 2
-    // carry a credential shape (the package withholds them before the tool sees them). The 6th, clean, is behind them.
+    // limit 1. The first 5 are withheld: 3 hold the registered value (the tool withholds them) and 2 carry a
+    // credential shape (the package withholds them before the tool sees them). The 6th, clean, is behind them.
     const fake = `AKIA${"ABCDEFGHIJKLMNOP"}`;
     vectors = [
       ...[11, 12, 13].map(seq => passage(runs.quoting, String(seq), `[seq ${seq} · tool_result · 2026-12-15T12:01:00.000Z]\nharbor note ${OUTPUT_VALUE} ${seq}`)),
@@ -138,6 +141,42 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     expect(served).not.toContain(OUTPUT_VALUE);
     expect(served).not.toContain(fake);
   });
+
+  const behind = async (rank: number) => {
+    // A clean passage at this rank, behind (rank - 1) passages that each hold the registered value.
+    vectors = [
+      ...Array.from({ length: rank - 1 }, (_, i) => passage(runs.quoting, String(1000 + i), `[seq ${1000 + i} · tool_result · 2026-12-15T12:02:00.000Z]\nharbor note ${OUTPUT_VALUE} ${i}`)),
+      passage(runs.quoting, String(1000 + rank - 1), "[seq 9 · assistant · 2026-12-15T12:02:00.000Z]\nthe clean harbor compass passage at the end"),
+    ];
+    return `${runs.quoting}#${1000 + rank - 1}`;
+  };
+
+  it("returns the clean passage at rank 21 for limit 1, behind 20 withheld ones", async () => {
+    const clean = await behind(21);
+    const result = await search(1);
+    expect(Object.keys(result).sort()).toEqual(["mode", "results"]);
+    expect(result.results?.map(hit => hit.entry_id)).toEqual([clean]);
+    expect(JSON.stringify(result)).not.toContain(OUTPUT_VALUE);
+  });
+
+  it("returns the clean passage at rank 150 for limit 1: past the index's first page of 100", async () => {
+    const clean = await behind(150);
+    const result = await search(1);
+    expect(Object.keys(result).sort()).toEqual(["mode", "results"]);
+    expect(result.results?.map(hit => hit.entry_id)).toEqual([clean]);
+    expect(JSON.stringify(result)).not.toContain(OUTPUT_VALUE);
+  });
+
+  it("says coverage was incomplete when every candidate one query can rank (10,000) was withheld", async () => {
+    await behind(10_001);
+    const result = await search(1);
+    expect(Object.keys(result).sort()).toEqual(["mode", "note", "results"]);
+    expect(result.results).toEqual([]);
+    expect(result.note).toMatch(/^Not every match could be checked/);
+    const served = JSON.stringify(result);
+    expect(served).not.toContain(OUTPUT_VALUE);
+    expect(served).not.toMatch(/\d{3,}/);  // no count of what was withheld
+  }, 120_000);
 
   const breakRegistry = (registries: ReturnType<typeof sql>) => db.update(schema.heartbeatRuns)
     .set({ contextSnapshot: registries }).where(eq(schema.heartbeatRuns.id, runs.broken));
