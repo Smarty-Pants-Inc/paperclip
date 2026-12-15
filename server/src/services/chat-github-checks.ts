@@ -1,5 +1,4 @@
-import { notifyGitHubReviewProjection, notifyGitHubReviewSettlement } from "./chat-channels/github/review-projection-notifications.js";
-import { repairSupersededGitHubReviews } from "./chat-channels/github/review-projection-work.js";
+import { notifyGitHubReviewProjection, repairSupersededGitHubReviews } from "./chat-channels/github/review-projection-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { notifyGitHubReviewChecks, registerGitHubReviewCheckWork } from "./chat-channels/github/review-check-work.js";
 import { githubReviewCheckState } from "./chat-channels/github/review-check-state.js";
@@ -7,8 +6,7 @@ import {
   GitHubPublicationLeaseLost,
   withGitHubPublicationLease,
 } from "./chat-github-publication-lease.js";
-import { unresolvedReview } from "./chat-channels/github/review-run-settlement.js";
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import {
   chatActions,
   chatEndpoints,
@@ -98,8 +96,6 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       .limit(1);
     if (!action || ["processed", "cancelled"].includes(action.status)) return;
     const event = action.payload.event as GitHubReviewEventContext;
-    const notifyEnded = (tx: object) => notifyGitHubReviewSettlement(tx, { companyId: action.companyId,
-      endpointId: action.endpointId, deliveryId: event.deliveryId });
     const guardedFetch: typeof fetch = (input, init) => {
       if (!canContinue()) throw new GitHubPublicationLeaseLost();
       return fetchImpl(input, init);
@@ -120,15 +116,12 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           .from(chatActions)
           .where(eq(chatActions.id, id));
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
-        // An exhausted check is final: a stale dequeue never makes a ninth attempt.
-        if (fresh.status === "failed" && fresh.result?.retryable !== true) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
         // A head claimed by another open PR refuses this PR's check writes.
         const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
           repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha });
         if (!guard.allowed) {
           await lease.commit(async tx => {
-            await notifyEnded(tx);
             await tx.update(chatActions).set({ status: "processed",
               result: { code: "head_owned_by_other_pr", owner: guard.owner }, updatedAt: new Date() })
               .where(eq(chatActions.id, id));
@@ -142,7 +135,6 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
             await lease.commit(async tx => {
-              await notifyEnded(tx);
               await tx.update(chatActions).set({
                 status: currentState.disposition === "connection_changed" ? "cancelled" : "processed",
                 result: { code: currentState.disposition,
@@ -153,15 +145,6 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             return;
           }
           const { source, review, run, terminal, state, status } = currentState;
-          // The GitHub check is shared by head. Its local projection belongs
-          // only to this event and must not undo settlement or a new claim.
-          const writableReview = review && and(
-            eq(chatGitHubReviews.id, review.id),
-            eq(chatGitHubReviews.companyId, action.companyId),
-            sql`${chatGitHubReviews.event}->>'deliveryId' = ${event.deliveryId}`,
-            sql`${chatGitHubReviews.runId} is not distinct from ${review.runId}::uuid`,
-            unresolvedReview(),
-          );
           const policy = review?.policySnapshot ?? {
             ...source.configuration.defaults,
             ...source.configuration.repositories[event.repositoryId],
@@ -196,15 +179,19 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             `/pulls/${event.pullNumber}`,
           );
           if (current.head.sha !== event.headSha) {
-            if (writableReview)
+            if (review)
               await lease.commit(async (tx) => {
                 await tx
                   .update(chatGitHubReviews)
                   .set({ state: "superseded", updatedAt: new Date() })
-                  .where(writableReview);
+                  .where(
+                    and(
+                      eq(chatGitHubReviews.id, review.id),
+                      isNull(chatGitHubReviews.assessment),
+                    ),
+                  );
               });
             await lease.commit(async (tx) => {
-              await notifyEnded(tx);
               await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
               await tx
                 .update(chatActions)
@@ -267,7 +254,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               },
             );
             await releaseEdges.outcome(lease.commit, status === "completed" ? conclusion : null);
-            if (review && writableReview)
+            if (review)
               await lease.commit(async (tx) => {
                 await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
                 await tx
@@ -282,7 +269,12 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                       : {}),
                     updatedAt: new Date(),
                   })
-                  .where(writableReview);
+                  .where(
+                    and(
+                      eq(chatGitHubReviews.id, review.id),
+                      isNull(chatGitHubReviews.assessment),
+                    ),
+                  );
               });
           }
           const savedPolls = Number(fresh.result?.unchangedPolls);
@@ -290,7 +282,6 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             ? Math.min(UNCHANGED_HEAD_POLL_LIMIT, (Number.isSafeInteger(savedPolls) && savedPolls > 0 ? savedPolls : 0) + 1)
             : 0;
           await lease.commit(async (tx) => {
-            if (status === "completed") await notifyEnded(tx);
             await tx
               .update(chatActions)
               .set({
@@ -312,7 +303,6 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           if (error instanceof GitHubPublicationLeaseLost || !canContinue()) return;
           if (error instanceof GitHubReleaseHeadOwned) {
             await lease.commit(async tx => {
-              await notifyEnded(tx);
               await tx.update(chatActions).set({ status: "processed",
                 result: { code: "head_owned_by_other_pr", owner: error.owner }, updatedAt: new Date() })
                 .where(eq(chatActions.id, id));
@@ -321,8 +311,6 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           }
           attempts++;
           await lease.commit(async (tx) => {
-            // The last attempt ends the only writer of this delivery's review row: the projection settles it locally.
-            if (attempts >= 8) await notifyEnded(tx);
             await tx
               .update(chatActions)
               .set({
@@ -369,7 +357,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       .limit(limit);
     for (const row of rows) await dispatch(row.id);
   }
-  return { enqueue, dispatch, processPending, repairSupersededReviews,
+  return { enqueue, processPending, repairSupersededReviews,
     registerCheckWork: (coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) =>
       registerGitHubReviewCheckWork(db, coordinator, dispatch, canRun),
   };
