@@ -1,4 +1,4 @@
-import { personStoppedIssueSince, runStoppedByPerson } from "../person-stop-result.js";
+import { personStoppedIssueSince, runStoppedByPerson, systemRecordedContinuation } from "../person-stop-result.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
@@ -4499,8 +4499,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // A Stop a person asked for is never undone: a continuation recorded before the Stop is dropped here too, under the task lock.
             const [stopSource] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sourceRunId)));
-            if ((stopSource && runStoppedByPerson(stopSource)) || await personStoppedIssueSince(tx as unknown as Db,
-              { companyId: issue.companyId, issueId: issue.id, since: new Date(freshRecordedAt ?? action.createdAt) })) {
+            if (systemRecordedContinuation(action.evidence) && ((stopSource && runStoppedByPerson(stopSource)) || await personStoppedIssueSince(tx as unknown as Db,
+              { companyId: issue.companyId, issueId: issue.id, since: new Date(freshRecordedAt ?? action.createdAt) }))) {
               await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} ||
                 '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"stopped_on_request"}'::jsonb` })
                 .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, action.id)));

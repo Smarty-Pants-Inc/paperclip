@@ -50,13 +50,24 @@ export function runStoppedByPerson(run: { resultJson: Record<string, unknown> | 
     (cancellation !== null && (cancellation.initiator.type === "user" || cancellation.initiator.type === "agent"));
 }
 
-/** The same reading in SQL, for a task's runs: any run of this issue that a person stopped at or after `since`. */
+/** The actors that record a continuation on their own. A continuation a person recorded (an operator's decision, saved user input) is not one. */
+const SYSTEM_RECORDERS = new Set(["execution-recovery", "workspace-recovery", "completed-turn-cleanup", "fresh-continuation"]);
+export function systemRecordedContinuation(evidence: Record<string, unknown> | null | undefined): boolean {
+  const reconciliation = evidence?.executionReconciliation as { actorId?: unknown } | undefined;
+  return !evidence?.explicitUserContinuation && typeof reconciliation?.actorId === "string" && SYSTEM_RECORDERS.has(reconciliation.actorId);
+}
+
+/** The same reading in SQL, for a task's runs: any run of this issue that a person stopped at or after `since`, by the Stop's OWN time
+ * (a later write to an old stopped run, a log or a delivery id, is not a new Stop). */
 export async function personStoppedIssueSince(db: Db, input: { companyId: string; issueId: string; since: Date }): Promise<{ id: string } | null> {
   const result = heartbeatRuns.resultJson;
+  const since = input.since.toISOString();
+  const stoppedAt = sql`coalesce(nullif(${result}#>>'{personStop,requestedAt}', '')::timestamptz, nullif(${result}#>>'{cancellation,recordedAt}', '')::timestamptz,
+    nullif(${result}#>>'{startupCancellation,requestedAt}', '')::timestamptz, ${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`;
   const [stopped] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}, nullif(${heartbeatRuns.contextSnapshot}->>'issueId', '')::uuid) = ${input.issueId}`,
-    sql`${heartbeatRuns.updatedAt} >= ${input.since}`,
+    sql`${stoppedAt} >= ${since}::timestamptz`,
     sql`((${result} ? 'personStop' and (${result}#>'{personStop,pending}' is null or jsonb_array_length(coalesce(${result}#>'{personStop,pending}', '[]'::jsonb)) > 0))
       or ${result} ? 'personStopHeld' or ${result} ? 'startupCancellation' or ${result} ? 'retirementRetryStop'
       or ${result}->>'operatorInterrupted' = 'true' or ${result}->>'cancelledByActorType' = 'user'

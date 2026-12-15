@@ -38,7 +38,7 @@ import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
-import { personStoppedIssueSince, runStoppedByPerson } from "./person-stop-result.js";
+import { personStoppedIssueSince, runStoppedByPerson, systemRecordedContinuation } from "./person-stop-result.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
@@ -581,8 +581,8 @@ export async function deliverReconciledExecutions(
         // A Stop a person asked for is never undone: a continuation recorded BEFORE the Stop is dropped at delivery, not run after it.
         const [stopSource] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.id, decision.runId)));
-        if ((stopSource && runStoppedByPerson(stopSource)) || await personStoppedIssueSince(db, { companyId: action.companyId, issueId: task.id,
-          since: new Date(typeof fresh?.recordedAt === "string" ? fresh.recordedAt : action.createdAt) })) {
+        if (systemRecordedContinuation(action.evidence) && ((stopSource && runStoppedByPerson(stopSource)) || await personStoppedIssueSince(db, { companyId: action.companyId, issueId: task.id,
+          since: new Date(typeof fresh?.recordedAt === "string" ? fresh.recordedAt : action.createdAt) }))) {
           await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} ||
             '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"stopped_on_request"}'::jsonb` }).where(pendingDecision);
           await settleCoalescedFreshContinuationHolds(db, { companyId: action.companyId, primaryId: action.id, delivery: "invalidated" });
