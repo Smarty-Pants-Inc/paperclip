@@ -27,7 +27,7 @@ function wakeStatusFor(runStatus: string): string {
  * when it finishes. A path that ends the run without that step leaves the wake
  * `claimed` for good (seen in a K4 wave: native restart recovery blocked the
  * run, and its assignment wake stayed claimed). A terminal row is necessary,
- * but a live attempt can still be handing its failed wake to a retry.
+ * but a live attempt can still be handing a failure or resource wait to a retry.
  *
  * Settle copies the run's outcome onto exactly that claim, the way the other
  * settlement paths do (`wakeStatusFor`). For a native run it waits until the
@@ -46,13 +46,17 @@ export async function settleClaimedWakeRequest(db: Db, record: InProgressRecord,
     const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
       nativePhase: heartbeatRuns.nativePhase, finishedAt: heartbeatRuns.finishedAt, error: heartbeatRuns.error,
-      peerUntil: activeRunOwnerLiveUntil(currentControllerBootId()) })
+      errorCode: heartbeatRuns.errorCode, peerUntil: activeRunOwnerLiveUntil(currentControllerBootId()) })
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status, [...TERMINAL_RUN_STATUSES]),
         isNotNull(heartbeatRuns.finishedAt)))
       .for("update");
     if (!run) return { settled: false, reason: "owner_run_not_finished" };
-    if ((run.status === "failed" || run.status === "timed_out") && (hasLocalRunAttempt(run.id) || run.peerUntil)) {
+    // The executor, not the watch, owns a resource wait's retry decision. Ordinary Stop and
+    // other terminal cancellations still settle immediately.
+    const deferred = run.status === "cancelled" && ["workspace_busy", "agent_directory_busy", "ai_connection_busy",
+      "ai_connection_pool_exhausted", "provider_limit_wait"].includes(run.errorCode ?? "");
+    if ((run.status === "failed" || run.status === "timed_out" || deferred) && (hasLocalRunAttempt(run.id) || run.peerUntil)) {
       return { settled: false, reason: "run_completion_pending" };
     }
     if (run.runtimeMode === "native") {
