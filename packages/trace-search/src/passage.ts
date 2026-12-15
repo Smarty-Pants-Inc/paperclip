@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { credentialMatches } from "./credential-check.js";
+import { secretToolMatches } from "./secret-tools.js";
 import { LIMITS } from "./spec.js";
 
 /** One passage line from the trace reader (the shared NDJSON contract). */
@@ -136,6 +137,9 @@ export type StoredRecordResult =
  * and so does a value outside its shape.
  */
 export function storedRecord(passage: Passage): StoredRecordResult {
+  // The result of a 1Password tool is never stored, whatever its text looks like (secret-tools.ts).
+  const secretTools = secretToolMatches(passage);
+  if (secretTools.length) return { ok: false, secret: true, reason: `secret_tool:${secretTools.join("+")}` };
   const inputs: Record<string, unknown> = {
     key: passage.id, run_id: passage.run_id, session_id: passage.session_id, agent_id: passage.agent_id,
     role: passage.role, tool: passage.tool, entry_type: passage.entry_type,

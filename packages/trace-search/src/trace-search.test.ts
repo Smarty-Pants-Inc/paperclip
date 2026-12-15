@@ -158,6 +158,26 @@ describe("ingest guards", () => {
     expect(JSON.stringify(notices)).not.toContain(RUN);
   });
 
+  it("never stores the result of a 1Password tool, called directly or from a script or shell, and logs no value", async () => {
+    const notices: Notice[] = [];
+    const puts: PutRecord[] = [];
+    const vault = "Vault" + "Item" + "Name";
+    const report = await ingestPassageLines([
+      line(passage(1, "a clean passage")),
+      line(passage(2, `items: ${vault}`, { role: "tool_result", tool: "mcp__one" + "password__list_items" })),
+      line(passage(3, `items: ${vault}`, { role: "tool_result", tool: "mcp__paperclip__app_mcp_app_gallery_1pas_list_vaults_ab12cd34" })),
+      line(passage(4, `await tools.mcp__paperclip__app_mcp_app_gallery_onep_get_item_ab12({ item: "${vault}" })`, { role: "tool_call", tool: "codemode" })),
+      line(passage(5, `$ op item get ${vault} --fields notes`, { role: "tool_result", tool: "bash" })),
+      // Prose that only mentions the product is not a 1Password tool.
+      line(passage(6, "Connect 1Password with a service account", { role: "assistant" })),
+    ], { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => puts.push(put), onRefused: notice => notices.push(notice) });
+    expect(puts.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#1`, `${RUN}#6`]);
+    expect(report).toMatchObject({ refusedSecret: 4, vectors: 2 });
+    expect(notices.map(notice => notice.reason)).toEqual(["secret_tool:onepassword_tool", "secret_tool:onepassword_tool",
+      "secret_tool:onepassword_tool_in_text", "secret_tool:onepassword_cli"]);
+    expect(JSON.stringify({ notices, report })).not.toContain(vault);
+  });
+
   it("refuses a stored field outside its shape even without a credential in it", async () => {
     const puts: PutRecord[] = [];
     const report = await ingestPassageLines([
