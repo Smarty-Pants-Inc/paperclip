@@ -10,6 +10,7 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { settleExhaustedRetainedHold } from "../services/workspace-recovery-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { SUPERSEDED_REVIEW_REPLACEMENT_KEY } from "../services/superseded-review-replacement.js";
 
@@ -173,7 +174,13 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
         contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
           commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } });
     } finally { resetProcessRunAdmissionForTests(); }
-    expect((await runsAfter(f)).map(queued => queued.contextSnapshot?.wakeReason), "the message starts one run").toEqual(["issue_commented"]);
+    const queued = await runsAfter(f);
+    expect(queued.map(run => run.contextSnapshot?.wakeReason), "the message starts one run").toEqual(["issue_commented"]);
+    // The run's own checkout, as the heartbeat does it at run start, takes the task and clears the block and its route.
+    await issueService(db).checkout(f.issueId, run!.agentId, ["todo", "backlog", "blocked"], queued[0]!.id);
+    const [claimed] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect({ status: claimed!.status, unblockDescriptor: claimed!.unblockDescriptor, executionRunId: claimed!.executionRunId },
+      "no stale route once the message run has the task").toEqual({ status: "in_progress", unblockDescriptor: null, executionRunId: queued[0]!.id });
   }, 60_000);
 
   it("guard: an owner boot whose lease is still live keeps the hold waiting", async () => {
