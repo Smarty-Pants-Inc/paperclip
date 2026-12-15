@@ -1,0 +1,245 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { createDurableChatWakeupRequest, registerDeferredChatWakeOwner } from "../services/durable-chat-wakeup.js";
+import { settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
+import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+
+// An agent HELD in "pausing": the Pause's Stop cannot prove its run stopped (the run's process is
+// still alive), so the lifecycle worker retries the Pause, and every retry runs the pause's stop
+// again (agent-lifecycle-driver.ts). A person's message that reaches the agent while it shows
+// "Pausing" must not be cancelled by such a retry: it waits, and is sent once when the pause is
+// lifted. Real PostgreSQL, the real lifecycle worker and driver, the production heartbeat queue.
+// Run admission is closed, so an admitted run stays queued and is read from its row.
+const support = await getEmbeddedPostgresTestSupport();
+describe.skipIf(!support.supported)("a message that reaches an agent while its Pause is still stopping", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let heartbeat: ReturnType<typeof heartbeatService>;
+  const workers: ReturnType<typeof configureAgentLifecycle>[] = [];
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("pausing-keeps-new-");
+    db = createDb(database.connectionString);
+    heartbeat = heartbeatService(db);
+    closeProcessRunAdmission();
+  }, 120_000);
+  afterAll(async () => {
+    for (const work of workers) await work.stop();
+    resetProcessRunAdmissionForTests();
+    await db?.$client.end({ timeout: 5 });
+    await database?.cleanup();
+  });
+
+  /** A task whose run is live, then a manual Pause whose first pass cannot prove the run stopped. */
+  async function pausingAgent() {
+    const companyId = randomUUID(), agentId = randomUUID(), userId = `user-${randomUUID()}`, otherUserId = `user-${randomUUID()}`;
+    for (const id of [userId, otherUserId]) {
+      await db.insert(authUsers).values({ id, name: "Person", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    }
+    await db.insert(companies).values({ id: companyId, name: "Pausing", issuePrefix: `K${companyId.replaceAll("-", "").slice(0, 7)}`,
+      defaultResponsibleUserId: userId, requireBoardApprovalForNewAgents: false });
+    for (const id of [userId, otherUserId]) {
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, status: "active", membershipRole: "owner" });
+    }
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", lifecycleState: "ready",
+      adapterType: "claude_local", adapterConfig: {},
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
+    const [task] = await db.insert(issues).values({ companyId, title: "Task", status: "in_progress", assigneeAgentId: agentId,
+      responsibleUserId: userId }).returning();
+    const startedAt = new Date(Date.now() - 60_000);
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "on_demand",
+      runtimeMode: "legacy", runtimeModeResolvedAt: startedAt, startedAt, processPid: process.pid, responsibleUserId: userId,
+      runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } },
+      contextSnapshot: { issueId: task!.id, taskId: task!.id } }).returning();
+    await db.update(issues).set({ executionRunId: run!.id, executionLockedAt: startedAt }).where(eq(issues.id, task!.id));
+    const lifecycle = createAgentLifecycle(db);
+    const work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
+    workers.push(work);
+    // A wake saved before the Pause (an ordinary queued request of the person's, never started).
+    const [early] = await db.insert(issueComments).values({ companyId, issueId: task!.id, authorType: "user", authorUserId: userId,
+      body: "sent before the Pause", createdAt: new Date(Date.now() - 30_000) }).returning();
+    const [earlyWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_commented", status: "queued", requestedByActorType: "user", requestedByActorId: userId,
+      createdAt: new Date(Date.now() - 30_000), requestedAt: new Date(Date.now() - 30_000),
+      payload: { issueId: task!.id, commentId: early!.id, _paperclipWakeContext: { issueId: task!.id, wakeCommentId: early!.id,
+        wakeCommentIds: [early!.id], source: "issue.comment", wakeReason: "issue_commented" } } }).returning();
+    await lifecycle.pauseAgent(agentId);
+    await work.process(agentId);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect(agent).toMatchObject({ lifecycleState: "pausing", status: "paused" });
+    expect(agent!.lifecycleOperation).toMatchObject({ pendingReason: "run_process_alive" });
+    return { companyId, agentId, userId, otherUserId, task: task!, run: run!, lifecycle, work, earlyWakeId: earlyWake!.id };
+  }
+  type Held = Awaited<ReturnType<typeof pausingAgent>>;
+
+  const current = async (f: Held) => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!;
+  /** One lifecycle retry of the Pause: the worker's own host step for the still-pausing agent. */
+  async function retryPass(f: Held) {
+    const agent = await current(f);
+    expect(agent.lifecycleState).toBe("pausing");
+    expect(await createLifecycleDriver(db, {} as never).runHost(agent as never)).toEqual({ pending: "run_process_alive" });
+  }
+  const wake = async (id: string) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0]!;
+  const runsAfterPause = async (f: Held) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+    .filter(run => run.id !== f.run.id);
+  const runsCarrying = async (f: Held, commentId: string) => (await runsAfterPause(f)).filter(run => run.status !== "cancelled"
+    && ((run.contextSnapshot as { wakeCommentIds?: unknown[] } | null)?.wakeCommentIds ?? []).includes(commentId));
+  /** The run's process ends; the next lifecycle pass proves the stop and the agent is paused. */
+  async function settlePause(f: Held) {
+    await db.update(heartbeatRuns).set({ processPid: null,
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"executionCancellation":{"state":"acknowledged"}}'::jsonb` })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, f.agentId));
+    await f.work.process(f.agentId);
+    expect((await current(f)).lifecycleState).toBe("paused");
+  }
+  /** Resume: the lifecycle reaches ready (its ready step promotes the pause's saved work), then
+   * stranded recovery and worker passes 30 s apart. */
+  async function resume(f: Held) {
+    await f.lifecycle.resumeAgent(f.agentId);
+    await f.work.process(f.agentId);
+    expect(await current(f)).toMatchObject({ lifecycleState: "ready" });
+    for (let pass = 0; pass < 3; pass += 1) {
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      await db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '120 seconds'` })
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    }
+  }
+
+  /** The chat's inbound owner, as the chat service registers it: it re-admits the saved receipt. */
+  function chatOwner(f: Held, commentId: string) {
+    return registerDeferredChatWakeOwner(db, async scope => {
+      await chatIngress(f, scope.requestId, commentId, true);
+    });
+  }
+  /** A person's chat message through the chat path's admission call (issue-assignment-wakeup.ts). */
+  async function chatIngress(f: Held, actionId: string, commentId: string, resumeDeferred = false) {
+    const request = createDurableChatWakeupRequest({ id: actionId, companyId: f.companyId, agentId: f.agentId, issueId: f.task.id,
+      commentId, requestedByActorType: "user", requestedByActorId: f.userId, requestedAt: new Date(),
+      ...(resumeDeferred ? { resumeDeferred: true as const } : {}), authorize: async () => {} });
+    return heartbeat.wakeup(f.agentId, { source: "assignment", triggerDetail: "system", reason: "External chat message received",
+      payload: { issueId: f.task.id, mutation: "chat_message_received", wakeCommentId: commentId },
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.task.id, taskId: f.task.id, wakeCommentId: commentId, commentId, source: "chat:telegram",
+        wakeReason: "External chat message received" },
+      durableChatRequest: request,
+    }).catch(error => error);
+  }
+
+  it("keeps a chat message saved while the agent is pausing, and sends it once after the pause", async () => {
+    const f = await pausingAgent();
+    const [message] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.task.id, authorType: "user",
+      authorUserId: f.userId, body: "chat: are you still there?" }).returning();
+    // The chat's durable receipt, saved behind the task's run (its shape at admission), after the Pause began.
+    const actionId = randomUUID();
+    const { idempotencyKey } = createDurableChatWakeupRequest({ id: actionId, companyId: f.companyId, agentId: f.agentId,
+      issueId: f.task.id, commentId: message!.id, requestedByActorType: "user", requestedByActorId: f.userId,
+      requestedAt: new Date(), authorize: async () => {} });
+    await db.insert(agentWakeupRequests).values({ id: actionId, idempotencyKey, companyId: f.companyId, agentId: f.agentId,
+      source: "assignment", triggerDetail: "system", reason: "External chat message received", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      payload: { issueId: f.task.id, mutation: "chat_message_received", wakeCommentId: message!.id,
+        _paperclipWakeContext: { issueId: f.task.id, taskId: f.task.id, source: "chat:telegram", wakeReason: "External chat message received",
+          commentId: message!.id, wakeCommentId: message!.id, wakeCommentIds: [message!.id] } } });
+
+    await retryPass(f);
+    const kept = await wake(actionId);
+    expect(kept, "the pause's retry must not cancel a message that arrived while pausing").toMatchObject({
+      status: "deferred_issue_execution", runId: null, error: null });
+    // The wake saved before the Pause is handled as before: this stop cancels it.
+    expect(await wake(f.earlyWakeId)).toMatchObject({ status: "cancelled", error: "Agent lifecycle stop requested" });
+    // The person sends it again (the chat path replays the same delivery): no second receipt.
+    await chatIngress(f, actionId, message!.id);
+    await retryPass(f);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .filter(row => queuedCommentIdsFromWakePayload(row.payload).includes(message!.id))).toHaveLength(1);
+    expect(await runsAfterPause(f), "no run starts while the agent is pausing").toEqual([]);
+
+    const unregister = chatOwner(f, message!.id);
+    try {
+      await settlePause(f);
+      await retryPass(f).catch(() => undefined);
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      expect(await runsAfterPause(f), "no run starts while the agent is paused").toEqual([]);
+      expect((await wake(actionId)).status).toBe("deferred_issue_execution");
+      await resume(f);
+      await chatIngress(f, actionId, message!.id);
+      await resume(f);
+    } finally { unregister(); }
+    expect(await runsCarrying(f, message!.id), "the kept chat message is sent exactly once").toHaveLength(1);
+  }, 120_000);
+
+  it("keeps a person's task message re-admitted while the agent is pausing, and still returns the stopper's text", async () => {
+    const f = await pausingAgent();
+    // A person's Stop on the still-running turn, pressed while the agent shows Pausing. Pi hands back
+    // the stopper's own earlier message (back to the input box) and another person's message.
+    const pressedAt = new Date();
+    const [own] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.task.id, authorType: "user",
+      authorUserId: f.userId, body: "the stopper's own text", createdAt: new Date(pressedAt.getTime() - 5_000) }).returning();
+    const [other] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.task.id, authorType: "user",
+      authorUserId: f.otherUserId, body: "another person's task message", createdAt: new Date(pressedAt.getTime() - 4_000) }).returning();
+    await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+      || ${JSON.stringify({ personStop: { requestedAt: pressedAt.toISOString(), userId: f.userId } })}::jsonb` })
+      .where(eq(heartbeatRuns.id, f.run.id));
+    const handBack = async () => settleProviderReturnedStopInput(db,
+      (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)))[0]!, [own!.id, other!.id]);
+    await handBack();
+    const readmitted = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .filter(row => queuedCommentIdsFromWakePayload(row.payload).includes(other!.id));
+    expect(readmitted).toHaveLength(1);
+
+    await retryPass(f);
+    expect(await wake(readmitted[0]!.id), "the pause's retry must not cancel a message that arrived while pausing").toMatchObject({
+      status: "deferred_issue_execution", runId: null });
+    expect(await wake(f.earlyWakeId)).toMatchObject({ status: "cancelled", error: "Agent lifecycle stop requested" });
+    // The Stop still returns the stopper's own text to their input box.
+    const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+    expect(JSON.stringify((stopped!.resultJson as { personStop?: unknown }).personStop)).toContain(own!.id);
+    // The hand-back replays: no second wake for the same message.
+    await handBack();
+    await retryPass(f);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .filter(row => queuedCommentIdsFromWakePayload(row.payload).includes(other!.id))).toHaveLength(1);
+    expect(await runsAfterPause(f), "no run starts while the agent is pausing").toEqual([]);
+
+    await settlePause(f);
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(await runsAfterPause(f), "no run starts while the agent is paused").toEqual([]);
+    await resume(f);
+    await resume(f);
+    expect(await runsCarrying(f, other!.id), "the kept task message is sent exactly once").toHaveLength(1);
+    expect(await runsCarrying(f, own!.id), "the stopper's own text goes back to them, not to a run").toEqual([]);
+  }, 120_000);
+
+  it("keeps a person's queued task message that reached the agent while pausing as a saved message", async () => {
+    const f = await pausingAgent();
+    const [message] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.task.id, authorType: "user",
+      authorUserId: f.userId, body: "queued while pausing" }).returning();
+    const [queued] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      triggerDetail: "system", reason: "issue_commented", status: "queued", requestedByActorType: "user", requestedByActorId: f.userId,
+      idempotencyKey: `conversation-comment:${message!.id}`,
+      payload: { issueId: f.task.id, commentId: message!.id, mutation: "comment", _paperclipWakeContext: { issueId: f.task.id,
+        taskId: f.task.id, commentId: message!.id, wakeCommentId: message!.id, wakeCommentIds: [message!.id], source: "issue.comment",
+        wakeReason: "issue_commented" } } }).returning();
+    await retryPass(f);
+    expect(await wake(queued!.id), "kept as the paused agent's saved message").toMatchObject({
+      status: "deferred_issue_execution", runId: null, error: null,
+      payload: { executionWait: { reason: "agent.not_invokable", trigger: "pause_lifted" } } });
+    await retryPass(f);
+    expect((await wake(queued!.id)).status).toBe("deferred_issue_execution");
+    expect(await runsAfterPause(f)).toEqual([]);
+    await settlePause(f);
+    expect(await runsAfterPause(f)).toEqual([]);
+    await resume(f);
+    await resume(f);
+    expect(await runsCarrying(f, message!.id), "the kept message is sent exactly once").toHaveLength(1);
+  }, 120_000);
+});
