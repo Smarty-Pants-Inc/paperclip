@@ -53,6 +53,11 @@ function mergeStoppedOrder(existing: readonly string[], received: readonly strin
     : [...existing.slice(0, first), ...receivedIds, ...existing.slice(first).filter(id => !receivedIds.has(id))];
 }
 
+/** True when this browser's box took the returned message (its durable per-message record). */
+export function hasStoppedCommentDraft(draftKey: string, id: string): boolean {
+  try { return readStoppedBody(draftKey, id) !== undefined; } catch { return false; }
+}
+
 function readStoppedBody(draftKey: string, id: string): string | undefined {
   const row = JSON.parse(localStorage.getItem(stoppedKey(draftKey, id)) ?? "null");
   return row?.id === id && typeof row.body === "string" ? row.body : undefined;

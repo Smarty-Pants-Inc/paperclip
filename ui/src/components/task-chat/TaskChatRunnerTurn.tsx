@@ -300,6 +300,7 @@ function RunnerTurnContent({
   personStopped = false,
   footerNotice,
   footerRetry,
+  stopReturnNotice = null,
   showHeader = true,
   header,
   turnId = `${runId}:turn`,
@@ -357,6 +358,8 @@ function RunnerTurnContent({
   personStopped?: boolean;
   footerNotice?: TaskChatAnswerNotice;
   footerRetry?: ReactNode;
+  /** After a Stop: the one line that says the person's queued messages are back in the input box. */
+  stopReturnNotice?: string | null;
   /** The task thread keeps a shared header across native and legacy discovery. */
   showHeader?: boolean;
   /** The page's already-computed shared header stays at its base location. */
@@ -658,6 +661,7 @@ function RunnerTurnContent({
         parts={parts} renderParts={renderParts}
       />
       {footer}
+      {stopReturnNotice ? <p className="px-1 pt-1 text-xs text-muted-foreground" data-testid="task-chat-stop-returned">{stopReturnNotice}</p> : null}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope>
