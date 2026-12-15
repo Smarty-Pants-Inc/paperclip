@@ -8013,6 +8013,20 @@ export function issueRoutes(
     return runToInterrupt?.status === "running" ? runToInterrupt : null;
   }
 
+  /**
+   * The running run working this task. The task's binding names the run that checked it out, which may be working
+   * another task (a parent's run that checked out its child): that run is not this task's run, so the assignee's own
+   * running run on this task is looked for instead.
+   */
+  async function resolveRunWorkingIssue(issue: { id: string; assigneeAgentId: string | null; executionRunId?: string | null }) {
+    const bound = await resolveActiveIssueRun(issue);
+    if (!bound) return null;
+    const task = readNonEmptyString(parseObject(bound.contextSnapshot).issueId)
+      ?? ("issueId" in bound ? (bound as { nativeIssueId?: string | null; issueId?: string | null }).nativeIssueId
+        ?? (bound as { issueId?: string | null }).issueId ?? null : null);
+    return !task || task === issue.id ? bound : resolveActiveIssueRun({ ...issue, executionRunId: null });
+  }
+
   async function resolveQueuedOutgoingAssigneeRun(issue: {
     id: string;
     companyId: string;
@@ -16540,7 +16554,7 @@ export function issueRoutes(
 
       const runToCancelForCancelledStatus =
         shouldCancelActiveRunForCancelledStatus
-          ? await resolveActiveIssueRun(existing) ?? await resolvePendingNativeRetryRun(existing)
+          ? await resolveRunWorkingIssue(existing) ?? await resolvePendingNativeRetryRun(existing)
           : null;
 
       if (hiddenAtRaw !== undefined) {
