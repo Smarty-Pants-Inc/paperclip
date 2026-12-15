@@ -1782,15 +1782,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const stopReceiptReads = useRef(new Map<string, { count: number; at: number }>());
   useEffect(() => {
     if (!issueId) return;
-    for (const runId of nativeStopReturnedByRun.keys()) {
-      if (stopReturnedByRun.has(runId)) continue;
+    for (const [runId, receiptIds] of nativeStopReturnedByRun) {
+      // A saved receipt can list an earlier part only: read again until it covers this one.
+      const saved = new Set(stopReturnedByRun.get(runId) ?? []);
+      if (receiptIds.every(id => saved.has(id))) continue;
       const events = nativeTranscriptByRun.get(runId)?.length ?? 0;
       const reads = stopReceiptReads.current.get(runId);
       if (reads && (reads.count >= 3 || reads.at === events)) continue;
       stopReceiptReads.current.set(runId, { count: (reads?.count ?? 0) + 1, at: events });
-      // The page may key its run history by the task's id or by its identifier: read each.
-      const refs = new Set([issueId, ...queryClient.getQueryCache().findAll({ queryKey: ["issues", "runs"] })
-        .map(query => query.queryKey[2]).filter((ref): ref is string => typeof ref === "string")]);
+      // The page may key this task's run history by its id or by its identifier: read each key
+      // whose rows hold this run, never another task's.
+      const refs = new Set([issueId, ...queryClient.getQueryCache().findAll({ queryKey: ["issues", "runs"] }).flatMap(query => {
+        const ref = query.queryKey[2];
+        const data = query.state.data as { runs?: { runId?: string }[] } | { runId?: string }[] | undefined;
+        const rows = Array.isArray(data) ? data : data?.runs;
+        return typeof ref === "string" && rows?.some(row => row?.runId === runId) ? [ref] : [];
+      })]);
       for (const ref of refs) void rereadRunHistory(queryClient, ref);
     }
   }, [issueId, nativeStopReturnedByRun, nativeTranscriptByRun, stopReturnedByRun, queryClient]);
