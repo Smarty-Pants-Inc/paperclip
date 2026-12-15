@@ -6680,7 +6680,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       );
       return { previousVotes };
     },
-    onSuccess: (_savedVote, variables) => {
+    onSuccess: (savedVote, variables) => {
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.feedbackVotes(issueId!),
       });
@@ -6689,8 +6689,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         queryKey: queryKeys.instance.generalSettings,
       });
       pushToast({
-        title:
-          variables.sharingPreferenceAtSubmit === "prompt"
+        // The instance can refuse sharing; the vote is then kept locally only.
+        title: variables.allowSharing && savedVote && !savedVote.sharedWithLabs
+          ? "Feedback saved. Sharing is off on this instance, so it stays local"
+          : variables.sharingPreferenceAtSubmit === "prompt"
             ? variables.allowSharing
               ? "Feedback saved. Future votes will share"
               : "Feedback saved. Future votes will stay local"

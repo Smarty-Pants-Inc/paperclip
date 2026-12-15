@@ -22504,7 +22504,7 @@ export function issueRoutes(
 
       // saveIssueVote has committed the export and notified its worker.
       // Return the saved vote without waiting for an upload or backlog.
-      res.status(201).json(result.vote);
+      res.status(201).json(result.sharingRefused ? { ...result.vote, sharingRefused: true } : result.vote);
     },
   );
 
