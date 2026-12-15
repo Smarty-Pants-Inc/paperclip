@@ -17,6 +17,7 @@ import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.j
 import { deliverConversationComments } from "../services/agent-conversations.js";
 import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { deferredWorkIntentWait, saveUndeliveredUserComments } from "../services/work-intent-outbox.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // A person's message already waiting when a subtree pause starts. Upstream refuses a person's message to a paused
@@ -552,6 +553,41 @@ const support = await getEmbeddedPostgresTestSupport();
     await release(f, holdId);
     for (let pass = 0; pass < 3; pass += 1) await settle(f);
     await expectAnsweredOnceAfterRelease(f, commentId, 3);
+  }, 60_000);
+
+  it("a pause that commits while the worker reconsiders a saved message, after its first check and before the task's admission lock: no run during the pause; answered once after the release", async () => {
+    const f = await seedTask();
+    await priorRun(f);
+    const commentId = randomUUID(), at = new Date(Date.now() - 60_000);
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "user",
+      authorUserId: "alice", body: "A message whose wake was lost.", createdAt: at, updatedAt: at });
+    // Saved as the reconciler saves a message whose wake was lost; the worker's pass sends it again with the
+    // receipt's own id and no queued-comment id.
+    const receiptId = await saveUndeliveredUserComments(db, { companyId: f.companyId, issueId: f.taskId, agentId: f.agentId,
+      commentIds: [commentId], allowedStatuses: ["todo"],
+      executionWait: deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now.") });
+    expect(receiptId).toBeTruthy();
+    // The pause commits after admission's first hold check (no pause yet) and before admission takes the task's lock.
+    let holdId: string | undefined;
+    const racing = heartbeatService(db, { beforeIssueWakeAdmission: async ({ issueId, executionWaitRequestId }) => {
+      if (holdId || issueId !== f.taskId || executionWaitRequestId !== receiptId) return;
+      holdId = await pause(f);
+    } });
+    await db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '120 seconds'` })
+      .where(eq(agentWakeupRequests.id, receiptId!));
+    await racing.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(holdId, "the pause committed inside the reconsidering pass").toBeDefined();
+    // No run was inserted during the pause, and the receipt is kept as it was.
+    const raced = await carried(f.companyId, commentId);
+    expect(raced.runs, raced.trace).toEqual([]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).map(run => run.status))
+      .toEqual(["succeeded"]);
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receiptId!));
+    expect(receipt, JSON.stringify(receipt)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await expectHeldDuringPause(f, commentId);
+    await release(f, holdId!);
+    await settle(f);
+    await expectAnsweredOnceAfterRelease(f, commentId);
   }, 60_000);
 
   it("an agent's comment sent during the pause still runs as an interaction; the person's waiting message waits for the release", async () => {
