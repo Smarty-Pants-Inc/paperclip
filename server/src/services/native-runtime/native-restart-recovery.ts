@@ -30,6 +30,7 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+import { wakeEndedNativeRunWorkspaceWaiters } from "./native-run-projection.js";
 import {
   agents,
   environmentLeases,
@@ -1067,7 +1068,7 @@ function namespaceWaitStartedAt(history: unknown, reason: string): number | null
 }
 
 async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, now: Date, reason: string) {
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status">, now: Date, reason: string) {
   const [updated] = await tx.update(heartbeatRuns).set({ status: "failed", nativePhase: "terminal_failure",
     nativePhaseUpdatedAt: now, executionStatusDeliveryId: randomUUID(), finishedAt: now,
     errorCode: "native_restart_recovery_blocked", error: reason, updatedAt: now,
@@ -1094,6 +1095,7 @@ async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">,
       )),
     ),
   )).returning();
+  if (updated) await wakeEndedNativeRunWorkspaceWaiters(tx as unknown as Db, run.status, updated);
   return updated ?? null;
 }
 

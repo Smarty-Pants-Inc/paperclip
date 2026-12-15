@@ -9,7 +9,7 @@ import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notificat
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
-import { projectCommittedRun, recoveredExecutionFailureMetadata, settleNativeTerminalWake } from "./native-run-projection.js";
+import { projectCommittedRun, recoveredExecutionFailureMetadata, settleNativeTerminalWake, wakeEndedNativeRunWorkspaceWaiters } from "./native-run-projection.js";
 import { promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
@@ -465,6 +465,7 @@ export async function endSupersededNativeFinalizationRuns(db: Db, runIds?: reado
         updatedAt: now,
       }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "running"))).returning();
       if (updated) await settleNativeTerminalWake(tx as unknown as Db, updated);
+      if (updated) await wakeEndedNativeRunWorkspaceWaiters(tx as unknown as Db, run.status, updated);
       return updated ?? null;
     });
     if (!updatedRun) continue;
@@ -743,6 +744,7 @@ async function recordRetryableFailure(input: {
       .where(eq(heartbeatRuns.id, input.run.id))
       .returning();
     if (projectsTerminalStatus && updatedRun) await settleNativeTerminalWake(tx as unknown as Db, updatedRun);
+    if (projectsTerminalStatus && updatedRun) await wakeEndedNativeRunWorkspaceWaiters(tx as unknown as Db, input.run.status, updatedRun);
     if (projectsTerminalStatus) terminalRunToEmit = updatedRun ?? null;
     let workspaceFinalizationBlock: Record<string, unknown> | undefined;
     if (supersededByNewerRun) {
@@ -2365,6 +2367,7 @@ export async function finalizeNativeRun(input: {
         await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId: coordinator.issueId });
         const [after] = await projectRun(tx);
         if (after && input.projectRunStatus) await settleNativeTerminalWake(tx, after);
+        if (after && input.projectRunStatus) await wakeEndedNativeRunWorkspaceWaiters(tx, before.status, after);
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;

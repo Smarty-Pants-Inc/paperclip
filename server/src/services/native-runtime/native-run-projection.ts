@@ -22,6 +22,8 @@ import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { wakeWorkspaceBusyWaitersInTx } from "../../modules/run-dispatch/index.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statuses.js";
 
 
 export function projectNativeTerminalRunStatus(
@@ -58,6 +60,18 @@ export async function settleNativeTerminalWake(tx: Db, run: Pick<typeof heartbea
     status: run.status === "succeeded" ? "completed" : run.status,
     finishedAt: run.finishedAt, error: run.error, updatedAt: new Date(),
   }).where(claim);
+}
+
+/**
+ * A native run that stops running may hold a shared workspace that parked
+ * workspace-busy retries wait for. Called in the transaction that ends it,
+ * after the terminal write, it wakes them as the generic terminal write does.
+ */
+export async function wakeEndedNativeRunWorkspaceWaiters(tx: Db, previousStatus: string | null | undefined,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot" | "scheduledRetryReason">) {
+  if (previousStatus !== "running" || !HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === run.status)) return;
+  await wakeWorkspaceBusyWaitersInTx(tx, { companyId: run.companyId, runId: run.id,
+    contextSnapshot: run.contextSnapshot, scheduledRetryReason: run.scheduledRetryReason, now: new Date() });
 }
 
 export function nativeRunProjectionNeedsRepair(projectedStatus: "succeeded" | "failed" | "cancelled" | SQL) {
@@ -217,6 +231,7 @@ export async function projectCommittedRun(input: {
       .returning();
     if (after) {
       await settleNativeTerminalWake(tx, after);
+      await wakeEndedNativeRunWorkspaceWaiters(tx, before.status, after);
       promotionHeld = await promoteDeferredWorkIntents(tx, { ...promotion, underRunLock: true });
     }
     return after ? { before, after } : null;

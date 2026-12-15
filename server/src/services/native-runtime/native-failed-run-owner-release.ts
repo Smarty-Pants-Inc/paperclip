@@ -2,7 +2,7 @@ import { currentProcessSpaceHash } from "../controller-process-identity.js";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
 import { nativeControllerAuthorityDigest, readNativeRemoteExecutionOwnership, isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
-import { settleNativeTerminalWake } from "./native-run-projection.js";
+import { settleNativeTerminalWake, wakeEndedNativeRunWorkspaceWaiters } from "./native-run-projection.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { activityLog, afterTransactionCommit, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
@@ -377,6 +377,7 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
       }
       await preserveNativeFailedWorkspace(tx, settledRun);
       await settleNativeTerminalWake(tx, settledRun);
+      await wakeEndedNativeRunWorkspaceWaiters(tx, run.status, settledRun);
       await notifyNativeStatusReassessment(tx, scope);
       // Durable activity only: this call may be a savepoint of board resolution,
       // so publishing a live event here would precede the outer commit.

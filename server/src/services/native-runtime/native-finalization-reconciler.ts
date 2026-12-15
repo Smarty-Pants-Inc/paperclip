@@ -6,7 +6,7 @@ import { currentControllerProcessStamp } from "../controller-process-identity.js
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
-import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
+import { pendingNativeRunProjectionCondition, wakeEndedNativeRunWorkspaceWaiters } from "./native-run-projection.js";
 import { answeredConversationStatusCondition, nativeStatusReassessmentSourceIsSuperseded, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
 import { resolveNativeReconciliationStatus } from "./native-reconciliation-status.js";
 export { resolveNativeReconciliationStatus, type NativeReconciliationFacts } from "./native-reconciliation-status.js";
@@ -294,6 +294,7 @@ export async function claimNativeSessionResumptions(input: {
         // A candidate that is already "failed" (the filter above admits
         // both "running" and "failed") must not send a second Sentry event,
         // unless that earlier write was an unreported pending retry.
+        if (updatedRun) await wakeEndedNativeRunWorkspaceWaiters(tx as unknown as Db, row.run.status, updatedRun);
         terminalRunToEmit =
           updatedRun && isNewTerminalRunFailure(row.run, updatedRun) ? updatedRun : null;
         await issueService(tx as unknown as Db).update(

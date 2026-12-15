@@ -40,6 +40,7 @@ import { isConversation } from "../agent-conversations.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
 import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { wakeEndedNativeRunWorkspaceWaiters } from "./native-run-projection.js";
 import type { CreateIssueThreadInteraction } from "@paperclipai/shared";
 import {
   agentWakeupRequests,
@@ -1247,7 +1248,7 @@ async function materializeDecisionEffect(input: {
         );
     }
     const [existingRun] = await input.tx
-      .select({ resultJson: heartbeatRuns.resultJson })
+      .select({ resultJson: heartbeatRuns.resultJson, status: heartbeatRuns.status })
       .from(heartbeatRuns)
       .where(
         and(
@@ -1291,6 +1292,7 @@ async function materializeDecisionEffect(input: {
       )
       .returning();
     if (!run) throw new Error("native_continuation_cancellation_run_missing");
+    await wakeEndedNativeRunWorkspaceWaiters(input.tx, existingRun?.status, run);
     await persistActivity(input.tx, {
       companyId: input.companyId,
       actorType: "system",
