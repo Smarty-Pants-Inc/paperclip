@@ -12,6 +12,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { hasVerifiedWorkspaceRepair } from "../services/workspace-recovery-receipt.js";
+import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
@@ -105,10 +106,11 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
         automaticRecovery: { policy: "preserve_without_replay_v1", runId: f.runId, replay: "blocked", actionOutcome: "unknown",
           recordedAt: now.toISOString() },
         // Saved-work recovery is adopted at once and runs until the files are saved.
-        systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, capturePolicyVersion: 3, phase: "verify_execution",
-          state: "running", sourceRunId: f.runId, generationId: randomUUID(), attemptId: randomUUID(), attempts: 1, retriesUsed: 0,
-          revision: 1, intentId: null, firstFailureAt: null, nextAttemptAt: null, deadlineAt: null, providerCooldownAt: null,
-          failure: null, preservationOperationIds: [], freshAttemptRunId: null } } }).returning();
+        systemRecoveryActiveAt: now.getTime(),
+        systemRecovery: { ...createSystemRecovery(f.runId), state: "running", attemptId: randomUUID(), attempts: 1, revision: 1,
+          capturePolicyVersion: 3 } } }).returning();
+    // The fixture is a state the production reader accepts, not one it ignores.
+    expect(readSystemRecovery(action!.evidence)).toMatchObject({ state: "running" });
     if (options.saved !== false) await saveFiles(f, action!);
     return action!;
   }
@@ -123,11 +125,12 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
       phase: "workspace_finalize", status: "succeeded", finishedAt: now,
       metadata: { owningService: "workspace_recovery", preservationOperationIds: [copyback!.id] } });
     await db.update(issueRecoveryActions).set({ evidence: { ...action.evidence,
-      systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, capturePolicyVersion: 3, phase: "reconcile_effects",
-        state: "complete", sourceRunId: f.runId, generationId: randomUUID(), attemptId: randomUUID(), attempts: 1, retriesUsed: 0,
-        revision: 4, failure: null, preservationOperationIds: [copyback!.id] },
+      systemRecovery: { ...createSystemRecovery(f.runId), phase: "reconcile_effects", state: "complete", attemptId: randomUUID(),
+        attempts: 1, revision: 4, capturePolicyVersion: 3, preservationOperationIds: [copyback!.id] },
       workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: f.runId, status: "recovered", stage: "saving_receipts",
         attempt: 1, attemptLimit: 6, retryable: true, requestIds: [] } } }).where(eq(issueRecoveryActions.id, action.id));
+    const [saved] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(readSystemRecovery(saved!.evidence)).toMatchObject({ state: "complete" });
   }
 
   const handBack = async (f: Chat) => (await db.select().from(agentWakeupRequests).where(and(
@@ -350,7 +353,7 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
 
   // The person is told to press Retry when nothing will send the message on its own: the
   // saved-work recovery gave up, it ran past its own deadline, or the receipt has no Pause claim.
-  it.each(["recovery-exhausted", "recovery-past-deadline", "no-pause-claim"] as const)
+  it.each(["recovery-exhausted", "recovery-past-deadline", "recovery-past-window", "not-adopted-past-window", "no-pause-claim"] as const)
   ("posts the press-Retry notice once while the hold stands (%s)", async shape => {
     const f = await seedPausedChat();
     await requeueNativePreDispatchInput(db, { id: f.runId, companyId: f.companyId });
@@ -362,6 +365,15 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     if (shape === "recovery-past-deadline") await db.update(issueRecoveryActions).set({ evidence: { ...evidence,
       systemRecovery: { ...recovery, firstFailureAt: Date.now() - 600_000, deadlineAt: Date.now() - 1_000 } } })
       .where(eq(issueRecoveryActions.id, action.id));
+    // No first failure yet, so no deadline: the recovery window from its start bounds the wait.
+    if (shape === "recovery-past-window") await db.update(issueRecoveryActions).set({ evidence: { ...evidence,
+      systemRecoveryActiveAt: Date.now() - 31 * 60_000 } }).where(eq(issueRecoveryActions.id, action.id));
+    // Files owed, but recovery never adopted the hold within the window from its creation.
+    if (shape === "not-adopted-past-window") {
+      const { systemRecovery: _recovery, systemRecoveryActiveAt: _activeAt, ...unadopted } = evidence;
+      await db.update(issueRecoveryActions).set({ evidence: unadopted, createdAt: new Date(Date.now() - 31 * 60_000) })
+        .where(eq(issueRecoveryActions.id, action.id));
+    }
     if (shape === "no-pause-claim") {
       const saved = await handBack(f);
       const { savedAtPauseStop: _claim, ...wait } = saved!.payload!.executionWait as Record<string, unknown>;
@@ -374,6 +386,39 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     expect(await retryNotices(f)).toHaveLength(1);
     for (let count = 0; count < 2; count += 1) await agedPass(f);
     expect(await retryNotices(f)).toHaveLength(1);
+  }, 60_000);
+
+  it("waits while the hold's owed files are not yet adopted by recovery, within the window", async () => {
+    const f = await seedPausedChat();
+    await requeueNativePreDispatchInput(db, { id: f.runId, companyId: f.companyId });
+    const action = await recordSavedNoReplayHold(f, { saved: false });
+    const { systemRecovery: _recovery, systemRecoveryActiveAt: _activeAt, ...unadopted } = action.evidence as Record<string, unknown>;
+    await db.update(issueRecoveryActions).set({ evidence: unadopted }).where(eq(issueRecoveryActions.id, action.id));
+    await resume(f);
+    for (let count = 0; count < 3; count += 1) await agedPass(f);
+    expect(await runsAfterStop(f)).toEqual([]);
+    expect(await retryNotices(f)).toEqual([]);
+  }, 60_000);
+
+  it("posts the press-Retry notice exactly once when the recovery finishes and the hold still stands", async () => {
+    const f = await seedPausedChat();
+    await requeueNativePreDispatchInput(db, { id: f.runId, companyId: f.companyId });
+    const action = await recordSavedNoReplayHold(f, { saved: false });
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 10,
+      eventType: "native.process_start_requested", stream: "system", level: "info", message: "runner start requested" });
+    await resume(f);
+    await agedPass(f);
+    await agedPass(f);
+    // In flight: nothing tells the person to press Retry yet.
+    expect(await retryNotices(f)).toEqual([]);
+    await saveFiles(f, (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id)))[0]!);
+    // The files are saved, but a Runner had started: the hold stands, so now the person is told, once.
+    expect((await getExecutionBlocker(db, f.companyId, f.issueId))?.recoveryActionId).toBe(action.id);
+    for (let count = 0; count < 2; count += 1) await agedPass(f);
+    expect(await retryNotices(f)).toHaveLength(1);
+    for (let count = 0; count < 2; count += 1) await agedPass(f);
+    expect(await retryNotices(f)).toHaveLength(1);
+    expect(await runsAfterStop(f)).toEqual([]);
   }, 60_000);
 
   // The release leg itself, on the recorded run: before the files are saved the hold

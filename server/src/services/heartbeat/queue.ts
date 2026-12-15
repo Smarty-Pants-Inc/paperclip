@@ -250,7 +250,7 @@ import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
 import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
-import { readSystemRecovery } from "../system-recovery-state.js";
+import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
@@ -502,6 +502,19 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
   if (!waiting) return false;
   await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: run.companyId }));
   return true;
+}
+
+/** A hold's saved-work recovery that may still clear it: in flight within its own deadline,
+ * or, before its first failure sets one, within the recovery window from when it started.
+ * Files still owed by a hold that recovery has not adopted yet count from the hold's creation. */
+function holdRecoveryInFlight(action: { createdAt: Date; evidence: Record<string, unknown> }, now = Date.now()) {
+  const recovery = readSystemRecovery(action.evidence);
+  const activeAt = action.evidence.systemRecoveryActiveAt;
+  const startedAt = typeof activeAt === "number" ? activeAt : action.createdAt.getTime();
+  const withinWindow = now < startedAt + SYSTEM_RECOVERY_WINDOW_MS;
+  if (!recovery) return action.evidence.workspaceRestoreRecovery != null && withinWindow;
+  if (!["scheduled", "running", "awaiting_evidence"].includes(recovery.state)) return false;
+  return recovery.deadlineAt !== null ? now < recovery.deadlineAt : withinWindow;
 }
 
 /** A saved receipt a recovery hold refused keeps its Pause marks (deferred-execution-wait.ts).
@@ -2498,13 +2511,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "resolved"))).for("update");
           if (!current || current.evidence.savedPersonWakeNoticeCommentId ||
               !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
-          // A message a Pause saved is sent once its hold clears. While the hold's saved-work
-          // recovery is still in flight (and within its own deadline), whether the hold clears is
-          // not known yet, so the person is not told to press Retry until it settles.
-          const recovery = readSystemRecovery(current.evidence);
-          const recoveryInFlight = recovery !== null && ["scheduled", "running", "awaiting_evidence"].includes(recovery.state)
-            && (recovery.deadlineAt === null || Date.now() < recovery.deadlineAt);
-          if (parseObject(wake.payload?.executionWait).savedAtPauseStop === true && recoveryInFlight) return;
+          // A message a Pause saved is sent once its hold clears. While this hold's saved-work
+          // recovery may still clear it, the person is not told to press Retry until it settles.
+          if (parseObject(wake.payload?.executionWait).savedAtPauseStop === true && holdRecoveryInFlight(current)) return;
           const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
