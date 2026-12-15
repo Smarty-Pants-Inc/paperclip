@@ -8528,8 +8528,7 @@ export function createToolGatewayService(
         .filter(value => secretOutputForms([value]).length > 0);
       if (secrets.length > 0 && session.runId) {
         try {
-          const registry = createRunSecretRedactionRegistry(db);
-          for (const value of secrets) await registry.register(session.companyId, session.runId, value);
+          await createRunSecretRedactionRegistry(db).registerToolValues(session.companyId, session.runId, secrets);
           await createRunOutputSecretStore(db).registerAll(session.companyId, session.runId, secrets);
         } catch {
           // A failed write can carry its parameters: drop it and withhold the result.

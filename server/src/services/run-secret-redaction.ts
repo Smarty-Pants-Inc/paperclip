@@ -111,7 +111,7 @@ async function scrubRunTaskTitles(
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function registerEncryptedValues(db: Db, key: string, companyId: string, runId: string, values: readonly string[]) {
+async function registerEncryptedValues(db: Db, key: string, companyId: string, runId: string, values: readonly string[], scrubTitles = true) {
   const provider = getSecretProvider("local_encrypted");
   const fingerprints = new Map(values.filter(Boolean).map((value) =>
     [createHash("sha256").update(value).digest("hex"), value] as const));
@@ -146,7 +146,7 @@ async function registerEncryptedValues(db: Db, key: string, companyId: string, r
   });
   // Also on a repeat registration, so a retry after a failed scrub still cleans.
   const target = scrubTarget as { contextSnapshot: unknown; issueId: string | null } | null;
-  if (key === REGISTRY_KEY && target) await scrubRunTaskTitles(db, companyId, target, [...fingerprints.values()]);
+  if (key === REGISTRY_KEY && target && scrubTitles) await scrubRunTaskTitles(db, companyId, target, [...fingerprints.values()]);
 }
 
 export function withRunRedactionHistory<T extends Record<string, unknown>>(next: T, current: unknown): T {
@@ -293,6 +293,9 @@ export function createRunSecretRedactionRegistry(db: Db) {
     redactionValuesForIssue: (companyId: string, issueId: string) => valuesForIssue(companyId, issueId),
     register: (companyId: string, runId: string, value: string) =>
       registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, [value]),
+    /** A value a tool returned to the run: stored encrypted on the run only, never written into a task row. */
+    registerToolValues: (companyId: string, runId: string, values: readonly string[]) =>
+      registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, values, false),
     prepareRedactorForRuns,
     redactForRuns: async <T extends { id: string }>(
       companyId: string,
