@@ -327,7 +327,8 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
     && system.preservationOperationIds.every(id => typeof id === "string" && id.length > 0);
   const retryable = recovery.status === "blocked" && recovery.retryable === true;
   const invalidate = () => {
-    void client.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) });
+    // The task under every address it is open at (its identifier as well as its id).
+    refreshTaskDetail(client, issueId);
     void client.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId) });
     void client.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
   };
@@ -419,9 +420,13 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // `waiting` already excludes a failed accepted request, so the reason stays
   // visible after a failed attempt and hides only while recovery is running.
   const unverified = Boolean(current && !verified && !saved && !waiting);
+  // The window applies only to the recovery it was read for: this action and run, and the generation this panel's own
+  // read shows. A person's later request starts another generation, which has its own window (none until it fails).
+  const window = recoveryWindow && current && recoveryWindow.recoveryActionId === current.id && recoveryWindow.runId === runId
+    && typeof system.generationId === "string" && recoveryWindow.generationId === system.generationId ? recoveryWindow : undefined;
   // While recovery runs here, name when its retry window ends; once passed, say it is taking longer (no past time).
-  const windowEnds = recoveryWindow?.overdue ? undefined : recoveryWindowEnds(recoveryWindow?.waitUntil, windowPassed);
-  const windowOverdue = Boolean(recoveryWindow?.overdue || (!windowEnds && Number.isFinite(Date.parse(recoveryWindow?.waitUntil ?? ""))));
+  const windowEnds = window?.overdue ? undefined : recoveryWindowEnds(window?.waitUntil, windowPassed);
+  const windowOverdue = Boolean(window?.overdue || (!windowEnds && Number.isFinite(Date.parse(window?.waitUntil ?? ""))));
   const recoveryWindowText = !((restoring || waiting) && !saved && !failedReceipt && !userActionSaveRest) ? ""
     : windowEnds ? ` Its retry window ends at ${windowEnds}.` : windowOverdue ? ` ${RECOVERY_TAKING_LONGER}` : "";
   // With no task detail to follow, this panel's own read of the restore settles it (the run page).

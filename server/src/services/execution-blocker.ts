@@ -587,6 +587,13 @@ function recoveryStop(stopAt: number | null): { waitUntil: string } | { message:
   return stopAt > Date.now() ? { waitUntil: new Date(stopAt).toISOString() } : { message: OVERDUE_RECOVERY_MESSAGE, overdue: true };
 }
 
+/** The saved-work recovery generation a retry window belongs to: a person's later request starts another. */
+function recoveryGeneration(evidence: Record<string, unknown>): { generationId: string } | Record<string, never> {
+  const recovery = evidence.systemRecovery;
+  const generationId = recovery && typeof recovery === "object" ? (recovery as Record<string, unknown>).generationId : undefined;
+  return typeof generationId === "string" && generationId ? { generationId } : {};
+}
+
 function projectExecutionBlocker(input: {
   action: BlockerAction; restoreHold: BlockerAction | undefined; conversation: BlockerIssue | undefined;
   run: BlockerRun | undefined; runId: string | null; withoutWorkspace: boolean; workspaceRepairRequired: boolean;
@@ -612,7 +619,7 @@ function projectExecutionBlocker(input: {
     ? { ...workspaceRecoveryState, message: recoveredWorkMessage(run?.status, retryOffered) }
     : workspaceRecoveryState && { ...workspaceRecoveryState, canRetry: workspaceRecoveryState.canRetry && retryOffered,
       ...(workspaceRecoveryState.status === "queued" || workspaceRecoveryState.status === "recovering"
-        ? recoveryStop(heldRecoveryStopAt(action.evidence)) : {}) };
+        ? { ...recoveryStop(heldRecoveryStopAt(action.evidence)), ...recoveryGeneration(action.evidence) } : {}) };
   const workspaceRecovery = recoveryState && !recoveryState.canRetry && !retryOffered
     ? { ...recoveryState, message: withoutRetryAdvice(recoveryState.message) } : recoveryState;
   let nextAction = action.status === "active" && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED

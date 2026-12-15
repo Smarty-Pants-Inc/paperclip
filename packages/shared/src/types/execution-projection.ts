@@ -30,6 +30,9 @@ export interface ExecutionBlocker {
     waitUntil?: string;
     /** While queued or recovering: the retry window has already ended (no time is given then). */
     overdue?: true;
+    /** While queued or recovering: the saved-work recovery generation the window belongs to (a person's later
+     * request starts another, with its own window). */
+    generationId?: string;
   };
 }
 

@@ -3690,8 +3690,12 @@ export function retainedRecoveryDisplay(executionBlocker: ExecutionBlocker | nul
   return {
     noticeBlocker: panelOwnsRetry ? null : executionBlocker ?? null,
     // The window as the server gives it: a time still ahead, or overdue (expired); neither while no deadline is known.
+    // It is bound to the recovery action, run and generation it belongs to, so the panel shows it only for that one.
     panelRecoveryWindow: panelOwnsRetry && recovery && (recovery.waitUntil || recovery.overdue)
-      ? { ...(recovery.waitUntil ? { waitUntil: recovery.waitUntil } : {}), ...(recovery.overdue ? { overdue: true as const } : {}) }
+      ? { ...(recovery.waitUntil ? { waitUntil: recovery.waitUntil } : {}), ...(recovery.overdue ? { overdue: true as const } : {}),
+        ...(executionBlocker!.recoveryActionId ? { recoveryActionId: executionBlocker!.recoveryActionId } : {}),
+        ...(executionBlocker!.runId ? { runId: executionBlocker!.runId } : {}),
+        ...(recovery.generationId ? { generationId: recovery.generationId } : {}) }
       : undefined,
   };
 }
