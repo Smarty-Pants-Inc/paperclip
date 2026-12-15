@@ -49,7 +49,7 @@ export { createQueuedCommentSteeringAdapter, registerBoardQueuedCommentSteering 
 export { reconsiderQueuedCommentSteering, steerCommittedQueuedComment } from "./adapters/automatic-comment-steering.js";
 export { QUEUED_MESSAGE_DISCARD_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON } from "./domain/values.js";
 export { waitedOnSettledHoldSql } from "./adapters/postgres.js";
-export { WAKE_DISPATCH_SLOT, wakeDispatchOrder, wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt } from "./dispatch-order.js";
+export { WAKE_DISPATCH_SLOT, wakeDispatchOrder, wakeDispatchesBefore, wakeDispatchesBeforeIncomingReceipt, wakeDispatchesBeforeNewReceipt } from "./dispatch-order.js";
 export type {
   IssueSnapshot,
   RunSnapshot,

@@ -27,6 +27,19 @@ export function wakeDispatchesBefore(receiptId: string, companyId: string) {
       and ${agentWakeupRequests.companyId} = ${companyId})`;
 }
 
+/**
+ * Wakes ordered before an incoming receipt that has an id. A persisted receipt compares by its saved slot. One not
+ * yet written (a linked chat message's action, for example) compares by the time and id it is written with: a lookup
+ * of its row alone finds none, and the comparison against no row matches no earlier wake.
+ */
+export function wakeDispatchesBeforeIncomingReceipt(receipt: { id: string; requestedAt: Date }, companyId: string) {
+  const saved = (value: typeof dispatchAt) => sql`(select ${value} from ${agentWakeupRequests}
+    where ${agentWakeupRequests.id} = ${receipt.id} and ${agentWakeupRequests.companyId} = ${companyId})`;
+  return sql`${dispatchTuple} < (
+    coalesce(${saved(dispatchAt)}, extract(epoch from ${receipt.requestedAt.toISOString()}::timestamptz)),
+    coalesce(${saved(dispatchId)}, ${receipt.id}::uuid))`;
+}
+
 export function wakeDispatchesBeforeNewReceipt(requestedAt: Date) {
   return sql`${dispatchAt} < extract(epoch from ${requestedAt.toISOString()}::timestamptz)`;
 }
