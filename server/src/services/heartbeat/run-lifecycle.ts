@@ -1,4 +1,5 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { notifyGitHubReviewSettlement } from "../chat-channels/github/review-projection-work.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
@@ -1674,6 +1675,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           ? { companyId: current.companyId, issueId, runId: runId ?? undefined } : { companyId: current.companyId });
       }
       await notifyStrandedAgentStatus(tx, { companyId: current.companyId, agentId: current.agentId });
+      // A wake that stops holding its task lets that task's GitHub reviews with an ended check settle.
+      if (["queued", "claimed", "deferred_issue_execution"].includes(current.status)
+        && !["queued", "claimed", "deferred_issue_execution"].includes(nextStatus) && current.issueId
+        && /^[0-9a-f-]{36}$/i.test(current.issueId))
+        await notifyGitHubReviewSettlement(tx, { companyId: current.companyId, issueId: current.issueId });
       await tx.update(agentWakeupRequests)
         .set({ status, ...patch, updatedAt: new Date() })
         .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));

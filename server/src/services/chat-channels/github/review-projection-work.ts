@@ -3,12 +3,31 @@ import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns, type Db 
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
+import { endedGitHubReviewCondition, ownRunId, settleEndedGitHubReviews } from "./review-run-settlement.js";
 
-type Scope = { companyId: string; endpointId: string };
-type Entry = Scope & { id: string; dueAt: number };
+/** `settle` scopes only settle rows that nothing will write again (review-run-settlement.ts), for one endpoint, one
+ * task or one run's task; they never run the supersede repair. */
+type Scope = { companyId: string; endpointId?: string; issueId?: string; runId?: string; settle?: true };
+type Entry = { companyId: string; endpointId: string; issueId: string; id: string; dueAt: number; settleOnly: boolean };
 
-export async function notifyGitHubReviewProjection(tx: object, scope: Scope) {
+export async function notifyGitHubReviewProjection(tx: object, scope: { companyId: string; endpointId: string }) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubReviewProjection, JSON.stringify(scope));
+}
+
+/** A review whose check already ended is settled once its own run, or the last live work on its task, ends. */
+export async function notifyGitHubReviewSettlement(tx: object,
+  scope: { companyId: string; endpointId?: string; issueId?: string | null; runId?: string | null }) {
+  if (!scope.endpointId && !scope.issueId && !scope.runId) return;
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubReviewProjection, JSON.stringify({ companyId: scope.companyId,
+    ...(scope.endpointId ? { endpointId: scope.endpointId } : {}), ...(scope.issueId ? { issueId: scope.issueId } : {}),
+    ...(!scope.issueId && scope.runId ? { runId: scope.runId } : {}), settle: true }));
+}
+
+function runTask(runId: string) {
+  return sql`${chatGitHubReviews.issueId}::text in (select bound.id from heartbeat_runs scoped_run
+    cross join lateral (values (scoped_run.native_issue_id::text), (scoped_run.issue_id::text),
+      (scoped_run.context_snapshot->>'issueId'), (scoped_run.context_snapshot->>'taskId')) bound(id)
+    where scoped_run.id = ${runId}::uuid and bound.id is not null)`;
 }
 
 // The check worker follows only the newest review row of a head. An older row of that head, left queued or
@@ -28,6 +47,12 @@ function supersededByNewerReview() {
       select 1 from ${heartbeatRuns} own_run
       where own_run.id = ${chatGitHubReviews.runId}
         and own_run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
+    )
+    -- An unclaimed row's own run (woken by its delivery) may be live too: never supersede it under that run.
+    and not exists (
+      select 1 from ${heartbeatRuns} own_woken_run
+      where ${chatGitHubReviews.runId} is null and own_woken_run.id = ${ownRunId()}
+        and own_woken_run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
     )
   )`;
 }
@@ -53,16 +78,19 @@ function cancelledAsStaleHead() {
 }
 
 function pendingProjection() {
-  return and(
+  return or(and(
     sql`${chatGitHubReviews.state} in ('queued', 'running')`,
     isNull(chatGitHubReviews.assessment),
     or(cancelledAsStaleHead(), supersededByNewerReview()),
-  );
+  ), endedGitHubReviewCondition());
 }
 
 export async function repairSupersededGitHubReviews(db: Db, id?: string) {
   await db.update(chatGitHubReviews).set({ state: "superseded", updatedAt: new Date() })
-    .where(and(id ? eq(chatGitHubReviews.id, id) : undefined, pendingProjection()));
+    .where(and(id ? eq(chatGitHubReviews.id, id) : undefined, sql`${chatGitHubReviews.state} in ('queued', 'running')`,
+      isNull(chatGitHubReviews.assessment), or(cancelledAsStaleHead(), supersededByNewerReview())));
+  // Then a row nothing will write again (its check ended, its own run ended): settled locally, the person told.
+  await settleEndedGitHubReviews(db, id ? { id } : {});
 }
 
 export function registerGitHubReviewProjectionWork(
@@ -70,31 +98,38 @@ export function registerGitHubReviewProjectionWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   canRun: () => boolean,
 ) {
-  return registerScopedDeadlineWork(coordinator, {
+  const worker = registerScopedDeadlineWork(coordinator, {
     queue: DELIVERY_QUEUES.chatGitHubReviewProjection,
     decodeScope: (hint: string): Scope | undefined => hint === "*" ? undefined : JSON.parse(hint),
     matches: (entry: Entry, scope?: Scope) => !scope ||
-      (entry.companyId === scope.companyId && entry.endpointId === scope.endpointId),
+      (entry.companyId === scope.companyId && (!scope.endpointId || entry.endpointId === scope.endpointId)
+        && (!scope.issueId || entry.issueId === scope.issueId) && (!scope.settle || entry.settleOnly)),
     load: async (scope?: Scope, signal?: AbortSignal) => {
       const entries: Entry[] = [];
       let cursor: string | undefined;
       while (canRun() && !signal?.aborted) {
         const rows = await db.select({ id: chatGitHubReviews.id, companyId: chatGitHubReviews.companyId,
-          endpointId: chatGitHubReviews.endpointId }).from(chatGitHubReviews).where(and(pendingProjection(),
+          endpointId: chatGitHubReviews.endpointId, issueId: chatGitHubReviews.issueId }).from(chatGitHubReviews).where(and(
+          scope?.settle ? endedGitHubReviewCondition() : pendingProjection(),
           scope ? eq(chatGitHubReviews.companyId, scope.companyId) : undefined,
-          scope ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
+          scope?.endpointId ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
+          scope?.issueId ? eq(chatGitHubReviews.issueId, scope.issueId) : undefined,
+          scope?.runId ? runTask(scope.runId) : undefined,
           cursor ? gt(chatGitHubReviews.id, cursor) : undefined,
         )).orderBy(asc(chatGitHubReviews.id)).limit(100);
-        entries.push(...rows.map(row => ({ ...row, dueAt: 0 })));
-        if (rows.length < 100) return entries;
+        entries.push(...rows.map(row => ({ ...row, dueAt: 0, settleOnly: scope?.settle === true })));
+        // A settle hint adds its rows; it never drops entries another hint loaded.
+        if (rows.length < 100) return scope?.settle ? { rows: entries, complete: true, keepUnseen: true } : entries;
         cursor = rows[rows.length - 1].id;
       }
       throw signal?.reason ?? new Error("GitHub review projection recovery stopped");
     },
     check: async (entry: Entry, signal?: AbortSignal) => {
       if (!canRun() || signal?.aborted) return entry;
-      await repairSupersededGitHubReviews(db, entry.id);
+      if (entry.settleOnly) await settleEndedGitHubReviews(db, { id: entry.id });
+      else await repairSupersededGitHubReviews(db, entry.id);
       return null;
     },
   }, canRun);
+  return worker;
 }

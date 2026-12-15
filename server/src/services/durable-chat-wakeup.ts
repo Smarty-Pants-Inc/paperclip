@@ -1,4 +1,5 @@
 import { slackDeliveryMeetsMentionRequirement } from "./chat-channels/slack/wake-authority.js";
+import { notifyGitHubReviewSettlement } from "./chat-channels/github/review-projection-work.js";
 import { createHash } from "node:crypto";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, issues, type Db } from "@paperclipai/db";
 import { and, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
@@ -299,6 +300,7 @@ export async function recordDeferredChatWakeDecline(db: Db,
         ? sql`(${agentWakeupRequests.payload} - ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text) || ${JSON.stringify({ [SILENT_CHAT_WAKE_SETTLEMENT_KEY]: true })}::jsonb`
         : sql`${agentWakeupRequests.payload} - ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text`,
     }).where(eq(agentWakeupRequests.id, scope.requestId));
+    await notifyGitHubReviewSettlement(tx, { companyId: scope.companyId, issueId: scope.issueId });
     if (silent) return { outcome: "settled" as const, reason, attempts, silent };
     await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId, issueId: scope.issueId });
     await tx.update(chatDeliveries).set({ redactedError: DECLINED_CHAT_INPUT_NOTICE, updatedAt: now }).where(and(
