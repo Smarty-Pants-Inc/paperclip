@@ -9,6 +9,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { heartbeatService } from "../services/heartbeat.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 
 // A task owner's own native run fails. While it is finishing, the status arbiter's
 // failed-turn retry is dispatched and deferred behind the run's execution lock
@@ -96,6 +97,31 @@ describe.skipIf(!support.supported)("a failed-turn retry saved behind its run's 
       error: "Deferred execution wake no longer applies to a terminal task" });
     expect(wake!.finishedAt).not.toBeNull();
     expect((await ownerRuns(f)).map(run => run.id), "no run").toEqual([f.runId]);
+  }, 60_000);
+
+  /** The production deferred-receipt worker, registered as the server registers it, until EXPECTATION holds. */
+  async function withRegisteredWorker(expectation: () => Promise<void>) {
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, canReconcile: () => true,
+      onError: error => { errors.push(error); } });
+    try {
+      await heartbeat.registerDeferredReceiptWork(coordinator, () => true).ready;
+      await expect.poll(expectation, { timeout: 15_000, interval: 200 }).toBeUndefined();
+    } finally { await coordinator.stop(); }
+    expect(errors).toEqual([]);
+  }
+
+  it.each([["closed (done)", "done"], ["open", "todo"]] as const)("the registered deferred-receipt worker reaches the retry once its hold is cancelled, on a task %s", async (_kind, status) => {
+    const f = await seed();
+    await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
+    await cancelHold(f);
+    await withRegisteredWorker(async () => {
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake.id));
+      expect(wake!.status, "the worker settled the saved retry").not.toBe("deferred_issue_execution");
+    });
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake.id));
+    if (status === "done") expect(wake).toMatchObject({ status: "cancelled", error: "Deferred execution wake no longer applies to a terminal task" });
+    else expect((await ownerRuns(f)).filter(run => run.id !== f.runId).map(run => run.wakeupRequestId)).toEqual([f.wake.id]);
   }, 60_000);
 
   it("while the hold is open, the retry keeps waiting", async () => {
