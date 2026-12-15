@@ -18,6 +18,24 @@ function record(value: unknown): Record<string, unknown> {
 /** The exact resolved response returned to a live assignee run by its tools. */
 export const INTERACTION_RESPONSE_READ_EVENT = "interaction.response_read";
 
+/**
+ * The release drain's rule for a person's answer saved while the task was still open, once the task is done: it is
+ * owed when it was given before the task completed and carries no tool outcome. It can continue the task ("deliver",
+ * which needs in_progress) unless unresolved blockers forbid in_progress ("blocked").
+ */
+export async function owedAnswerOnDoneTask(db: Db, input: { companyId: string; issueId: string; payload: unknown }):
+  Promise<"deliver" | "blocked" | null> {
+  const response = await readQueuedInteractionResponse(db, input.companyId, input.issueId, input.payload);
+  if (!response || response.toolActionOutcome || !response.comment.authorUserId) return null;
+  const [task] = await db.select({ completedAt: issues.completedAt }).from(issues)
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)));
+  const answeredAt = new Date(response.comment.createdAt);
+  if (!task || (task.completedAt && answeredAt.getTime() > task.completedAt.getTime())) return null;
+  const { issueService } = await import("./issues.js");
+  const readiness = await issueService(db).getDependencyReadiness(input.issueId, db);
+  return readiness.unresolvedBlockerIssueIds.length > 0 ? "blocked" : "deliver";
+}
+
 export async function recordInteractionResponseRead(db: Db, input: {
   companyId: string; agentId: string; runId: string;
   issue: { id: string; companyId: string; assigneeAgentId: string | null };

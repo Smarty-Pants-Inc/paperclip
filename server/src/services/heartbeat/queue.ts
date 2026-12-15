@@ -74,7 +74,7 @@ import {
   isCompletedOnboardingHandoffWake,
 } from "../chat-completion-delivery.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
+import { isVerifiedDependencyInteractionResponse, owedAnswerOnDoneTask, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import {
   isConversation,
   isWaitingConversation,
@@ -197,7 +197,7 @@ import {
   isThrottleCandidateIssueRewake,
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivity, persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   isDependencyResolvedWakePayload,
@@ -2526,11 +2526,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         hinted.agentId, saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
       // A receipt is still owed when it has an undelivered message, or an answer not yet delivered (a new answer is
       // owed even when the note it is about was delivered earlier). A parked receipt owing neither was delivered,
-      // for example in the first turn of the run its hand-over started: it is consumed, never sent again.
+      // for example in the first turn of the run its hand-over started: it is consumed, never sent again. An
+      // answer's receipt left with no message is owed only while its answer is: one the receiver already read
+      // (consumed) is settled, so the next saved request runs.
       let wake: (typeof saved)[number] | undefined;
       for (const receipt of saved) {
         const ids = queuedCommentIdsFromWakePayload(receipt.payload);
-        const owed = !ids.length || ids.some(id => undelivered.has(id))
+        const answerReceipt = parseObject(receipt.payload).mutation === "interaction"
+          || Boolean(readNonEmptyString(parseObject(receipt.payload).interactionId));
+        const owed = (!ids.length && !answerReceipt) || ids.some(id => undelivered.has(id))
           || Boolean(await readQueuedInteractionResponse(db, hinted.companyId, issueId, receipt.payload));
         if (owed) { wake ??= receipt; continue; }
         if (!parseObject(receipt.payload)[PARKED_BEHIND_RECOVERY_HOLD_KEY]) continue;
@@ -2549,6 +2553,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
       const predatesStop = source && recordedUserStop(source) && wake.requestedAt <= userStopBoundaryAt(source)!;
       try {
+        // The run that took the hand-over may have finished the task meanwhile without reading this request. The
+        // release drain's own rule for owed person input on a done task applies: an undelivered message reopens
+        // it, an owed answer reopens it to in_progress, and an answer that blockers keep from in_progress is closed
+        // with that reason.
+        if (!predatesStop && await reopenDoneTaskForSavedInput(hinted.companyId, issueId, wake, undelivered) === "cancelled") continue;
         if (!predatesStop) await enqueueWakeup(wake.agentId, {
           source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
           reason: wake.reason ?? undefined, payload: wake.payload ?? undefined,
@@ -2758,6 +2767,36 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
     }
 
+  }
+
+  async function reopenDoneTaskForSavedInput(companyId: string, issueId: string,
+    receipt: typeof agentWakeupRequests.$inferSelect, undelivered: ReadonlySet<string>): Promise<"none" | "reopened" | "cancelled"> {
+    const { issueService: tasks } = await import("../issues.js");
+    const outcome = await db.transaction(async tx => {
+      const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+      if (!task || task.status !== "done" || task.assigneeAgentId !== receipt.agentId) return { kind: "none" as const };
+      const message = queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id));
+      const answer = message ? null : await owedAnswerOnDoneTask(tx as unknown as Db, { companyId, issueId, payload: receipt.payload });
+      if (answer === "blocked") {
+        const now = new Date();
+        await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
+          error: "Queued answer cannot continue a task with unresolved blockers" }).where(and(
+          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, receipt.id),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+        return { kind: "cancelled" as const };
+      }
+      if (!message && answer !== "deliver") return { kind: "none" as const };
+      const status = message ? "todo" as const : "in_progress" as const;
+      const updated = await tasks(tx as unknown as Db).updateForCompany(issueId, companyId, { status, executionState: null }, tx);
+      if (!updated) return { kind: "none" as const };
+      const { publication } = await persistActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "heartbeat",
+        agentId: receipt.agentId, action: "issue.updated", entityType: "issue", entityId: issueId,
+        details: { status, reopened: true, reopenedFrom: "done", source: "saved_person_input" } });
+      return { kind: "reopened" as const, publication };
+    });
+    if (outcome.kind === "reopened") publishActivity(outcome.publication);
+    return outcome.kind;
   }
 
   async function resumeQueuedRuns() {

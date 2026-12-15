@@ -48,7 +48,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
-import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { hasConsumedInteractionResponse, owedAnswerOnDoneTask, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -493,15 +493,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async owedInteractionAnswer({ companyId, issueId, payload }) {
-      const response = await readQueuedInteractionResponse(tx as unknown as Db, companyId, issueId, payload);
-      if (!response || response.toolActionOutcome || !response.comment.authorUserId) return null;
-      const [task] = await tx.select({ completedAt: issues.completedAt }).from(issues)
-        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-      const answeredAt = new Date(response.comment.createdAt);
-      if (!task || (task.completedAt && answeredAt.getTime() > task.completedAt.getTime())) return null;
       // in_progress is refused while blockers are unresolved, and reopening would throw inside this drain.
-      const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
-      return readiness.unresolvedBlockerIssueIds.length > 0 ? "blocked" : "deliver";
+      return owedAnswerOnDoneTask(tx as unknown as Db, { companyId, issueId, payload });
     },
 
     async getCommentSelfAuthorship({ companyId, issueId, finishingRunId, commentIds }) {
