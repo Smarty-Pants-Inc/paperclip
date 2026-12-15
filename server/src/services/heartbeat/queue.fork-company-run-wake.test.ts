@@ -84,6 +84,7 @@ describe.skipIf(!support.supported)("company run limit wakes, through the real d
     };
     // The queued-run dispatch consumer as the server registers it; it counts its passes.
     const passes: string[] = [];
+    let passesDone = 0;
     const errors: unknown[] = [];
     const startConsumer = async () => {
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
@@ -92,8 +93,12 @@ describe.skipIf(!support.supported)("company run limit wakes, through the real d
         nextScheduledRetryAt: async () => null,
         resumeQueuedRunsAfterDrain: async (scope?: QueuedRunAgentScope) => {
           passes.push(scope ? JSON.stringify(scope) : "*");
-          await queue.resumeQueuedRunsAfterDrain(scope);
-          await settle();
+          try {
+            await queue.resumeQueuedRunsAfterDrain(scope);
+            await settle();
+          } finally {
+            passesDone += 1;
+          }
         },
         listUndispatchedQueuedRuns: scope => listUndispatchedQueuedRuns(db, scope),
         schedulingSuppressed: async () => false,
@@ -101,7 +106,12 @@ describe.skipIf(!support.supported)("company run limit wakes, through the real d
       stops.push(() => coordinator.stop());
       await worker.ready;
     };
-    return { deps, queue, settle, queueRun, passes, errors, startConsumer };
+    // Waits until a pass that started after `before` passes had completed has finished, and no pass is running.
+    const passCompleted = (before: number) => vi.waitFor(() => {
+      expect(passesDone).toBeGreaterThan(before);
+      expect(passesDone).toBe(passes.length);
+    }, { timeout: 10_000, interval: 50 });
+    return { deps, queue, settle, queueRun, passes, errors, startConsumer, passCompleted, passesDone: () => passesDone };
   }
 
   const running = async (companyId: string) => (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
@@ -138,40 +148,99 @@ describe.skipIf(!support.supported)("company run limit wakes, through the real d
 
     // Suppression began just before B's claimed run executed, so it goes back to the queue with no claim to
     // name. Hold that release transaction (it waits on the run row) across a whole server-wide pass.
-    let releaseHolder!: () => void;
+    // The released run's own task is then held by cleanup, so the slot can only go to B's waiting run.
+    cleanupHeld.add((bClaim.contextSnapshot as { issueId: string }).issueId);
+    let releaseHolder: () => void = () => undefined;
     const holderLocked = new Promise<void>(locked => {
       void db.transaction(async tx => {
         await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, bClaim.id)).for("update");
-        locked();
-        await new Promise<void>(release => { releaseHolder = release; });
+        await new Promise<void>(release => { releaseHolder = release; locked(); });
       });
     });
-    await holderLocked;
-    const release = f.queue.releaseRunClaimedJustBeforeSuppression(bClaim.id);
-    // Suppression ends: the resume sweep runs while B still holds its slot, so it skips B.
-    const passesBefore = f.passes.length;
-    await db.transaction(tx => notifyQueuedRunDispatch(tx));
-    await vi.waitFor(() => expect(f.passes.length).toBeGreaterThan(passesBefore), { timeout: 10_000, interval: 50 });
-    await sleep(1_500);
-    expect(await running(b.id)).toBe(1);
-    expect(await status(bWaiting.id)).toBe("queued");
+    let release: Promise<unknown> | undefined;
+    let executionsBefore = 0;
+    try {
+      await holderLocked;
+      release = f.queue.releaseRunClaimedJustBeforeSuppression(bClaim.id);
+      // Suppression ends: the resume sweep runs while B still holds its slot, so it skips B.
+      const passesBefore = f.passesDone();
+      await db.transaction(tx => notifyQueuedRunDispatch(tx));
+      await f.passCompleted(passesBefore);
+      expect(await running(b.id)).toBe(1);
+      expect(await status(bWaiting.id)).toBe("queued");
+      executionsBefore = f.deps.executeRun.mock.calls.length;
+    } finally {
+      // The release commits, even if an assertion above failed.
+      releaseHolder();
+    }
 
-    // The release commits. Its own wake must bring the server-wide pass back for B's waiting work.
-    const executionsBefore = f.deps.executeRun.mock.calls.length;
-    releaseHolder();
+    // Its own wake must bring the server-wide pass back for B's waiting work.
     await release;
     expect(await status(bClaim.id)).toBe("queued");
-    await vi.waitFor(async () => expect(await running(b.id)).toBe(1), { timeout: 10_000, interval: 100 });
-    await sleep(1_500);
+    await vi.waitFor(async () => expect(await status(bWaiting.id)).toBe("running"), { timeout: 10_000, interval: 100 });
+    await f.passCompleted(0);
     await f.settle();
-    // B got exactly its one slot back, A stayed at its limit, and each new claim started exactly once.
+    // B got exactly its one slot back, for the run that was waiting; A stayed at its limit.
     expect(await running(b.id)).toBe(1);
+    expect(await status(bClaim.id)).toBe("queued");
     expect(await running(a.id)).toBe(1);
     expect(await status(aWaiting.id)).toBe("queued");
-    const started = f.deps.executeRun.mock.calls.slice(executionsBefore).map(([runId]) => runId);
-    expect(started).toHaveLength(1);
-    expect([bClaim.id, bWaiting.id]).toContain(started[0]);
-    expect(await status(started[0]!)).toBe("running");
+    expect(f.deps.executeRun.mock.calls.slice(executionsBefore).map(([runId]) => runId)).toEqual([bWaiting.id]);
+    expect(f.errors).toEqual([]);
+  }, 120_000);
+
+  it("a run that resumes its own session may take its company past the limit, and no new run of that company is admitted meanwhile", async () => {
+    vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "3");
+    vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS_PER_COMPANY", "1");
+    const a = await company("Company A", "CA"), b = await company("Company B", "CB");
+    const a1 = await agent(a.id, "A one"), a2 = await agent(a.id, "A two"), a3 = await agent(a.id, "A three");
+    const b1 = await agent(b.id, "B one");
+    const f = fixture();
+    await f.startConsumer();
+    // A run ends with its end's wake, as writeRunStatus and the native finalizer send it.
+    const end = async (runId: string, to: "failed" | "succeeded") => {
+      const before = f.passesDone();
+      await db.transaction(async tx => {
+        await notifyQueuedRunDispatch(tx, { companyId: a.id, runId });
+        await tx.update(heartbeatRuns).set({ status: to, finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      });
+      await f.passCompleted(before);
+    };
+
+    // A's first run is admitted, then fails with a same-run resume pending, which frees its slot.
+    const resumed = await f.queueRun(a1, "A resumes");
+    expect(await status(resumed.id)).toBe("running");
+    await end(resumed.id, "failed");
+    // A new run of A is admitted into that slot: A is at its limit.
+    const second = await f.queueRun(a2, "A second");
+    expect(await status(second.id)).toBe("running");
+    // Recovery returns the failed run to running, with the write native recovery makes and no admission check.
+    await db.update(heartbeatRuns).set({ status: "running", finishedAt: null, error: null, errorCode: null })
+      .where(and(eq(heartbeatRuns.id, resumed.id), eq(heartbeatRuns.status, "failed")));
+    expect(await running(a.id)).toBe(2);
+
+    // At its limit plus one, A gets no new admission, from its own claim or from a server-wide pass.
+    const waiting = await f.queueRun(a3, "A waiting");
+    expect(await status(waiting.id)).toBe("queued");
+    const before = f.passesDone();
+    await db.transaction(tx => notifyQueuedRunDispatch(tx));
+    await f.passCompleted(before);
+    expect(await status(waiting.id)).toBe("queued");
+    expect(await running(a.id)).toBe(2);
+    // Another company is still admitted into the server's last slot.
+    expect(await status((await f.queueRun(b1, "B runs")).id)).toBe("running");
+
+    // The resumed run ends: A is back at its limit, and still gets no new admission.
+    await end(resumed.id, "succeeded");
+    expect(await running(a.id)).toBe(1);
+    expect(await status(waiting.id)).toBe("queued");
+    // Below its limit again, A's waiting run is admitted, and only that one.
+    const executionsBefore = f.deps.executeRun.mock.calls.length;
+    await end(second.id, "succeeded");
+    await vi.waitFor(async () => expect(await status(waiting.id)).toBe("running"), { timeout: 10_000, interval: 100 });
+    await f.settle();
+    expect(await running(a.id)).toBe(1);
+    expect(f.deps.executeRun.mock.calls.slice(executionsBefore).map(([runId]) => runId)).toEqual([waiting.id]);
     expect(f.errors).toEqual([]);
   }, 120_000);
 

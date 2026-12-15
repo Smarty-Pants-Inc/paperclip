@@ -416,7 +416,6 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId: input.sourceIssue.id });
       await notifyNativeStatusReassessment(tx, { companyId, issueId: input.sourceIssue.id });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-      await notifyRunSlotFreed(tx, { companyId });
       const [updatedRun] = await tx
         .update(heartbeatRuns)
         .set({
@@ -436,6 +435,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
         ))
         .returning();
       if (!updatedRun) return null;
+      await notifyRunSlotFreed(tx, { companyId });
 
       if (input.run.wakeupRequestId) {
         await tx

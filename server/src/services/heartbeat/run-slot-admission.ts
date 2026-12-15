@@ -28,7 +28,14 @@ export function serverRunLimit(): number | null {
 }
 
 /** Most runs one company may run at once under the server limit, so that no single
- * company can hold the whole server pool. Unset means no company limit. */
+ * company can hold the whole server pool. Unset means no company limit.
+ *
+ * Like the server limit, it governs new admissions only: a claim of a queued run.
+ * A run that already held a slot and fails with a same-run resume pending returns
+ * to running through native recovery without either check, as a continuation of
+ * its own session. A company can then run more than its limit for a while (one more
+ * per resumed run), and no new run of that company is admitted until it is below its
+ * limit again. The server limit can be passed the same way. */
 export function companyRunLimit(): number | null {
   const value = process.env.PAPERCLIP_SERVER_MAX_RUNNING_RUNS_PER_COMPANY;
   if (value === undefined) return null;
