@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { issueComments, issues, type Db } from "@paperclipai/db";
+import { alias } from "drizzle-orm/pg-core";
+import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
@@ -45,22 +46,22 @@ export async function hasCommittedIssueDeliveryOwner(db: Pick<Db, "select">, com
  * input. A reply answers a person's input only from a run that received it: an earlier turn still answering its own
  * question does not answer a message queued behind it. A run that records no input answers only a message it could
  * have read: one saved before a person asked for that run (personRequestedAfter). */
-function runReceived(id: ReturnType<typeof sql> | null) {
+function runReceived(id: ReturnType<typeof sql> | null, run: SQL = sql`answer_run`) {
   const names = (value: ReturnType<typeof sql>) => id
     ? sql`(case when jsonb_typeof(${value}) = 'array' then ${value} ? ${id} else false end)`
     : sql`(case when jsonb_typeof(${value}) = 'array' then jsonb_array_length(${value}) > 0 else false end)`;
-  const context = sql`answer_run.context_snapshot`, result = sql`answer_run.result_json`;
+  const context = sql`${run}.context_snapshot`, result = sql`${run}.result_json`;
   const steered = id
     ? sql`coalesce(${result}#>'{queuedSteeringAcknowledgements}'->(${id})->>'status' = 'acknowledged', false)`
     : sql`coalesce(jsonb_typeof(${result}->'queuedSteeringAcknowledgements') = 'object'
         and ${result}->'queuedSteeringAcknowledgements' <> '{}'::jsonb, false)`;
   return sql`(${id ? sql`coalesce(${context}->>'wakeCommentId' = ${id}, false)` : sql`${context}->>'wakeCommentId' is not null`}
     or ${names(sql`${context}->'wakeCommentIds'`)} or ${names(sql`${context}->'carriedQuestionCommentIds'`)}
-    or (coalesce(${context}#>>'{firstTurnQueuedInput,runId}' = answer_run.id::text, false)
+    or (coalesce(${context}#>>'{firstTurnQueuedInput,runId}' = ${run}.id::text, false)
       and ${names(sql`${context}#>'{firstTurnQueuedInput,commentIds}'`)})
     or ${steered}
-    or (coalesce(${result}#>>'{continuedSessionInput,runId}' = answer_run.id::text
-      and ${result}#>>'{continuedSessionInput,sessionId}' = answer_run.native_session_id::text, false)
+    or (coalesce(${result}#>>'{continuedSessionInput,runId}' = ${run}.id::text
+      and ${result}#>>'{continuedSessionInput,sessionId}' = ${run}.native_session_id::text, false)
       and ${names(sql`${result}#>'{continuedSessionInput,commentIds}'`)}))`;
 }
 
@@ -94,6 +95,58 @@ function personRequestedAfter() {
       and asked.requested_by_actor_type = 'user' and asked.created_at >= person.created_at)`;
 }
 
+/** `person` is a person's own message in the task's current conversation: not generated session context, not a
+ * /new, and after the conversation's last boundary. */
+function personInput() {
+  return sql`person.author_agent_id is null and coalesce(person.author_type, 'user') = 'user' and person.origin = 'comment'
+    and person.deleted_at is null and person.conversation_session_generation is null and btrim(person.body) <> '/new'
+    and (issues.conversation_boundary_comment_id is null or (person.created_at, person.id) >
+      (select boundary.created_at, boundary.id from issue_comments boundary
+        where boundary.company_id = issues.company_id and boundary.id = issues.conversation_boundary_comment_id))`;
+}
+
+/** Some agent reply answers `person`'s message: a published reply from a run that received it, or the reply its
+ * receipts name. Progress notes, the no-summary placeholder and a task Pause's turn-stop note answer nothing.
+ * `perMessage` reads one named message, where a run's failure note is no answer either. `handledOnly` also drops the
+ * reply of a run that records no input, which could only have read the message in its history. */
+function answered(perMessage: boolean, handledOnly = false) {
+  return sql`exists (select 1 from issue_comments reply left join heartbeat_runs answer_run
+      on answer_run.company_id = reply.company_id and answer_run.id = coalesce(reply.created_by_run_id, reply.derived_created_by_run_id)
+      where reply.company_id = person.company_id and reply.issue_id = person.issue_id
+        and reply.author_type = 'agent' and reply.deleted_at is null and btrim(reply.body) <> ''
+        and reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
+        and reply.created_at > person.created_at
+        and not ${pauseTurnStopNote()}
+        and (answer_run.id is null or answer_run.context_snapshot->>'conversationSessionGeneration' is null
+          or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
+        and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
+          answer_run.context_snapshot->>'taskId') = reply.issue_id::text
+        and (case when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
+            and answer_run.result_json->'continuousReplies' <> '{}'::jsonb then
+          exists (select 1 from jsonb_each(answer_run.result_json->'continuousReplies') receipt
+            where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
+          else ((not coalesce(answer_run.result_json ? 'presentationDecision', false)
+            or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text)
+            and (answer_run.id is null or ${runReceived(sql`person.id::text`)}
+              ${handledOnly ? sql`` : sql`or (not ${runReceived(null)} and ${personRequestedAfter()})`})) end)
+        ${perMessage ? sql`and not coalesce(answer_run.status = 'failed'
+          and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
+          and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
+          and btrim(reply.body) ~ '^The .+ run (failed|stopped) before it completed[.]$', false)` : sql``}
+        and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
+          then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
+          where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = reply.id::text))`;
+}
+
+/** A person's Stop handed `person`'s message back to them. */
+function stopReturned() {
+  return sql`exists (select 1 from heartbeat_runs stopped
+    where stopped.company_id = person.company_id and stopped.agent_id = issues.assignee_agent_id
+      and coalesce(stopped.native_issue_id::text, stopped.issue_id::text, stopped.context_snapshot->>'issueId') = person.issue_id::text
+      and coalesce(stopped.context_snapshot->>'conversationSessionGeneration', issues.conversation_session_generation::text) = issues.conversation_session_generation::text
+      and coalesce(stopped.result_json#>'{personStop,returned}', '[]'::jsonb) ? person.id::text)`;
+}
+
 /** Read saved person input, not attempted delivery. New-session boundaries,
  * published answers and explicitly returned Stop inputs retire the obligation.
  * Ordinary person comments have a null generation; generated session context
@@ -109,46 +162,11 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
         where w.company_id = person.company_id and w.idempotency_key = 'conversation-comment:' || person.id::text))
       from (select person.* from issue_comments person
       where person.company_id = issues.company_id and person.issue_id = issues.id
-        and person.author_user_id = issues.conversation_user_id and person.author_agent_id is null
-        and coalesce(person.author_type, 'user') = 'user' and person.origin = 'comment'
-        and person.deleted_at is null and person.conversation_session_generation is null
-        and btrim(person.body) <> '/new' ${only ? sql`and person.id::text = ${only}` : sql``}
+        and person.author_user_id = issues.conversation_user_id and ${personInput()}
+        ${only ? sql`and person.id::text = ${only}` : sql``}
         ${through ? sql`and person.created_at <= ${through.toISOString()}::timestamptz` : sql``}
-        and (issues.conversation_boundary_comment_id is null or (person.created_at, person.id) >
-          (select boundary.created_at, boundary.id from issue_comments boundary
-            where boundary.company_id = issues.company_id and boundary.id = issues.conversation_boundary_comment_id))
       order by person.created_at desc, person.id desc limit 1) person
-      where not exists (select 1 from issue_comments reply left join heartbeat_runs answer_run
-          on answer_run.company_id = reply.company_id and answer_run.id = coalesce(reply.created_by_run_id, reply.derived_created_by_run_id)
-          where reply.company_id = person.company_id and reply.issue_id = person.issue_id
-            and reply.author_type = 'agent' and reply.deleted_at is null and btrim(reply.body) <> ''
-            and reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
-            and reply.created_at > person.created_at
-            and not ${pauseTurnStopNote()}
-            and (answer_run.id is null or answer_run.context_snapshot->>'conversationSessionGeneration' is null
-              or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
-            and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
-              answer_run.context_snapshot->>'taskId') = reply.issue_id::text
-            and (case when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
-                and answer_run.result_json->'continuousReplies' <> '{}'::jsonb then
-              exists (select 1 from jsonb_each(answer_run.result_json->'continuousReplies') receipt
-                where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
-              else ((not coalesce(answer_run.result_json ? 'presentationDecision', false)
-                or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text)
-                and (answer_run.id is null or ${runReceived(sql`person.id::text`)}
-                  or (not ${runReceived(null)} and ${personRequestedAfter()}))) end)
-            ${only ? sql`and not coalesce(answer_run.status = 'failed'
-              and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
-              and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
-              and btrim(reply.body) ~ '^The .+ run (failed|stopped) before it completed[.]$', false)` : sql``}
-            and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
-              then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
-              where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = reply.id::text))
-        and not exists (select 1 from heartbeat_runs stopped
-          where stopped.company_id = person.company_id and stopped.agent_id = issues.assignee_agent_id
-            and coalesce(stopped.native_issue_id::text, stopped.issue_id::text, stopped.context_snapshot->>'issueId') = person.issue_id::text
-            and coalesce(stopped.context_snapshot->>'conversationSessionGeneration', issues.conversation_session_generation::text) = issues.conversation_session_generation::text
-            and coalesce(stopped.result_json#>'{personStop,returned}', '[]'::jsonb) ? person.id::text)
+      where not ${answered(Boolean(only))} and not ${stopReturned()}
       )` }).from(issues).where(and(
     eq(issues.companyId, companyId), inArray(issues.id, issueIds),
     sql`${issues.conversationAgentId} is not null`, sql`${issues.status} not in ('done', 'cancelled')`,
@@ -163,6 +181,44 @@ export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: 
     if ((await conversationOwedInputs(db, companyId, [issueId], undefined, id)).has(issueId)) owed.push(id);
   }
   return inSavedOrder(db, companyId, issueId, owed);
+}
+
+/** `person` is a person's own message, typed by them: not posted by or on behalf of a run or an agent. */
+function directPersonMessage() {
+  return sql`(person.author_user_id is not null and person.created_by_run_id is null
+    and person.derived_author_agent_id is null and person.derived_created_by_run_id is null and person.derived_author_source is null)`;
+}
+
+/** The person messages a run a task Pause interrupted had received (its receipts, as `runReceived` reads them) and
+ * that no reply answers, as the owed read decides. The Pause, not a person's Stop, ended that run: it ended its live
+ * turn with only the turn-stop note as its reply, or cancelled the run (pauseOwnsStopSql, against the pause hold
+ * `holdId`). Delivery to that run is not an answer, so the Resume's restart (issue-tree-resume.ts) carries them as
+ * messages still owed, in saved order. Only a reply from a run that had the message as input settles it, never a
+ * history read. Ordinary tasks and chats alike; in a chat only the conversation's person, in its current session,
+ * and nothing a later /new put aside, even before its new session starts.
+ * Pass only the run the owed-resume read selected (findOwedPauseResume, issue-tree-control.ts) and its hold: that
+ * read proves a pause interrupted that run and that the run is still the task's latest. Nothing here checks that a
+ * later run already received the message. */
+export async function pauseInterruptedRunInputs(db: Pick<Db, "select">, companyId: string, issueId: string, runId: string,
+  holdId: string) {
+  const person = alias(issueComments, "person"), interrupted = alias(heartbeatRuns, "interrupted_run");
+  const pausedAt = sql`(select hold.created_at from issue_tree_holds hold where hold.company_id = ${companyId} and hold.id = ${holdId})`;
+  const rows = await db.select({ id: person.id }).from(person)
+    .innerJoin(issues, and(eq(issues.companyId, person.companyId), eq(issues.id, person.issueId)))
+    .innerJoin(interrupted, and(eq(interrupted.companyId, person.companyId), eq(interrupted.id, runId)))
+    .where(and(eq(person.companyId, companyId), eq(person.issueId, issueId), sql`${personInput()}`, sql`${directPersonMessage()}`,
+      sql`(issues.conversation_agent_id is null or person.author_user_id = issues.conversation_user_id)`,
+      sql`(interrupted_run.status = 'cancelled' or interrupted_run.result_json ? 'treeHoldTurnStop')`,
+      sql`${pauseOwnsStopSql(sql`interrupted_run`, pausedAt)}`,
+      sql`(interrupted_run.context_snapshot->>'conversationSessionGeneration' is null
+        or interrupted_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)`,
+      sql`${runReceived(sql`person.id::text`, sql`interrupted_run`)}`,
+      sql`not ${answered(true, true)}`, sql`not ${stopReturned()}`,
+      sql`not exists (select 1 from issue_comments reset where reset.company_id = person.company_id
+        and reset.issue_id = person.issue_id and reset.author_user_id is not null and reset.author_agent_id is null
+        and reset.deleted_at is null and btrim(reset.body) = '/new' and reset.created_at > person.created_at)`))
+    .orderBy(asc(person.createdAt), asc(person.id));
+  return rows.map(row => row.id);
 }
 
 export async function inSavedOrder(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {

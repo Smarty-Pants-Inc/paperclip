@@ -528,9 +528,9 @@ export function issueTreeControlRoutes(
       });
 
       const wakeFailures: Array<{ issueId: string; message: string }> = [];
-      // A task whose live turn this pause stopped is restarted by the resume pass below, once, with the
-      // messages its turn stop held; a plain wake here would start it without them.
-      const turnStopMembers: string[] = [];
+      // A task whose work this pause interrupted (a live turn it stopped or a run it cancelled) is restarted by the
+      // resume pass below, once, with the messages that work still owes; a plain wake here would start it without them.
+      const owedMembers: string[] = [];
       if (hold.mode === "pause" && req.body.metadata?.wakeAgents === true) {
         for (const member of hold.members ?? []) {
           try {
@@ -545,8 +545,8 @@ export function issueTreeControlRoutes(
             // The snapshot may predate reopening a task or releasing another
             // pause. Current task state and remaining holds govern execution.
             if (await treeControlSvc.getActivePauseHoldGate(root.companyId, issue.id)) continue;
-            if ((await treeControlSvc.findOwedPauseResume(root.companyId, issue.id))?.turnStopped) {
-              turnStopMembers.push(issue.id);
+            if (await treeControlSvc.findOwedPauseResume(root.companyId, issue.id)) {
+              owedMembers.push(issue.id);
               continue;
             }
             await heartbeat.wakeup(issue.assigneeAgentId, {
@@ -598,7 +598,7 @@ export function issueTreeControlRoutes(
       // tasks outside the snapshot whose work a gate refused for this hold.
       if (hold.mode === "pause") {
         wakeFailures.push(...await resumePauseInterruptedWork(root, hold.id, actor,
-          { skipMembers: req.body.metadata?.wakeAgents === true, owedMembers: turnStopMembers }));
+          { skipMembers: req.body.metadata?.wakeAgents === true, owedMembers }));
       }
 
       res.json({ ...hold, ...(wakeFailures.length ? { wakeFailures } : {}) });

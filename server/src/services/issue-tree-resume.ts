@@ -6,6 +6,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
+import { inSavedOrder, pauseInterruptedRunInputs } from "./conversation-owed-input.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES, issueTreeControlService } from "./issue-tree-control.js";
 
 type ResumeActor = {
@@ -94,15 +95,21 @@ async function dispatch(db: Db, input: {
     ? (interrupted.resultJson.treeHoldReturned as unknown[]).filter((id): id is string => typeof id === "string") : [];
   const delivered = heldIds.length ? await deliveredQueuedCommentIds(db, { companyId: input.companyId, issueId: input.issueId,
     agentId: input.agentId, commentIds: heldIds }) : new Set<string>();
-  const carried = heldIds.filter(id => !delivered.has(id));
+  // Messages the interrupted run received but no reply answered (a Pause's turn-stop note is none) ride the restart
+  // with the held ones, in saved order, named as still owed.
+  const owed = await pauseInterruptedRunInputs(db, input.companyId, input.issueId, input.runId, input.holdId);
+  const carried = await inSavedOrder(db, input.companyId, input.issueId, [...owed, ...heldIds.filter(id => !delivered.has(id))]);
   const saved = await input.wakeup(input.agentId, {
     source: "assignment",
     triggerDetail: "system",
     reason: "issue_tree_resumed",
     payload: withQueuedCommentIdsInWakePayload({ issueId: input.issueId, rootIssueId: input.rootIssueId, holdId: input.holdId,
       interruptedRunId: input.runId }, carried, { preserveSource: true }),
-    requestedByActorType: input.actor.actorType,
-    requestedByActorId: input.actor.actorId,
+    // A restart that carries messages is the system's restart of interrupted work, not a person's new message:
+    // a person-message gate must not save it as their deferred message (heartbeat/queue.ts canSaveDeferredMessage),
+    // where a later release would consume it by delivery. Refused, it leaves the claim pending for the sweep.
+    requestedByActorType: carried.length ? SYSTEM_ACTOR.actorType : input.actor.actorType,
+    requestedByActorId: carried.length ? SYSTEM_ACTOR.actorId : input.actor.actorId,
     // The saved wake request is the durable receipt the recovery sweep checks.
     idempotencyKey: pauseResumeWakeKey(input.runId),
     contextSnapshot: withQueuedCommentIdsInRunContext({
@@ -113,6 +120,7 @@ async function dispatch(db: Db, input: {
       rootIssueId: input.rootIssueId,
       holdId: input.holdId,
       interruptedRunId: input.runId,
+      ...(owed.length ? { carriedQuestionCommentIds: owed } : {}),
     }, carried),
   }).then((run) => run ? "saved" as const : "not_admitted" as const, (error: unknown) => {
     // Another dispatcher already saved this run's resume wake; it owns the work.
