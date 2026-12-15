@@ -311,6 +311,7 @@ import {
   readSignedToolArgumentsPayload,
   resolveToolActionSigningSecret,
   signToolArguments,
+  maskProviderSecrets,
   summarizeToolValue,
   toolRequestIdentityHash,
   TOOL_ACTION_REQUEST_SIGNING_GRACE_MS,
@@ -11782,12 +11783,12 @@ export function createToolGatewayService(
       typeof signed.arguments === "object" &&
       !Array.isArray(signed.arguments)
     ) {
-      const redacted = (await validateToolContent({
+      const redacted = maskProviderSecrets((await validateToolContent({
         value: signed.arguments,
         direction: "arguments",
         sensitiveMode: "redact",
         promptInjectionMode: "ignore",
-      })).value;
+      })).value);
       if (
         redacted &&
         typeof redacted === "object" &&
@@ -14669,10 +14670,10 @@ export function createToolGatewayService(
             reasonCode === "runtime_restart_backoff" ||
             reasonCode === "runtime_restart_suppressed");
         const isDeferred = status === 504 || isRuntimeDeferred;
-        const message =
-          normalizedError instanceof Error
-            ? normalizedError.message
-            : String(normalizedError);
+        const errorText = normalizedError instanceof Error ? normalizedError.message : String(normalizedError);
+        // Stored and forwarded with the run's CURRENT registered values (a tool may have handed one over in this call).
+        const message = session.runId
+          ? (await createRunSecretRedactionRegistry(db).redactorForRun(session.companyId, session.runId))(errorText) : errorText;
         if (reasonCode === "elicitation_required") {
           throw normalizedError;
         }

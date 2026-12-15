@@ -197,9 +197,12 @@ function containsSensitiveToolArguments(canonicalArguments: string) {
     // Keep transfer capability URLs classified as sensitive for request identity
     // hashing and approval encryption so side-effect idempotency keys stay
     // stable across display-redaction changes and bearer URLs stay encrypted.
+    // A provider secret (a 1Password item's secret field, a resolved value) makes the arguments sensitive: encrypted
+    // when signed, keyed in the request identity. The signed payload and signature are unchanged.
     return (
       containsTransferCapabilityUrl(serialized) ||
-      redactSensitiveText(stableSerialize(redacted)) !== serialized
+      redactSensitiveText(stableSerialize(redacted)) !== serialized ||
+      maskProviderSecrets(value) !== value
     );
   } catch {
     // Canonical arguments normally come from canonicalToolArguments. Never

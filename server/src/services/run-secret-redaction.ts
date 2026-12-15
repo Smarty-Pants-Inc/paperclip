@@ -76,6 +76,7 @@ function redactionForms(values: string[]) {
  * Edges are found on the text as read, before whole forms are replaced. */
 function redactText(input: string, values: string[]) {
   const forms = redactionForms(values);
+  if (!input || forms.length === 0) return input; // Nothing to mask: an empty or unregistered string stays as it is.
   if (input.length >= 8 && forms.some(form => form.length > input.length && form.includes(input))) return REDACTED_EVENT_VALUE;
   let head = 0, tail = input.length;
   for (const form of forms) {
