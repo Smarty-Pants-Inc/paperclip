@@ -102,7 +102,7 @@ import { ComposerImageAttachments, type ComposerImageAttachment } from "./Compos
 import { ComposerRunSettingsPicker } from "./ComposerRunSettingsPicker";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
 import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip, ComposerSandboxChip, type ComposerSandboxSize } from "./ComposerAddMenu";
-import { supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
+import { composerCatalogProvider, supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import type { Agent, IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 
@@ -765,7 +765,10 @@ export function TaskChatComposer({
     enableReassign && reassignOptions && reassignOptions.length > 0,
   );
   const assigneeValue = creation || conversationMode ? currentAssigneeValue : pendingAssignee ?? suggestedAssigneeValue ?? currentAssigneeValue;
-  const showConversationModel = coordinator && conversationMode && supportsComposerModel(modelAgents?.get(assigneeValue.slice(6)));
+  const conversationAgent = modelAgents?.get(assigneeValue.slice(6));
+  // A Pi chat's owner can always correct a refused level in the chat, in either workspace.
+  const showConversationModel = conversationMode && (coordinator || composerCatalogProvider(conversationAgent) === "pi_rpc")
+    && supportsComposerModel(conversationAgent);
   const swarmSetting = useAntigravitySwarmSetting();
   // A light hint that the message will start a swarm (the server decides on send).
   // A bare /swarm is refused on send, so it gets no hint.
