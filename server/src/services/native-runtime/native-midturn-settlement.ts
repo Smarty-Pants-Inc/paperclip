@@ -8,7 +8,6 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
-  issueRecoveryActions,
   type Db,
 } from "@paperclipai/db";
 import {
@@ -528,27 +527,55 @@ export async function materializeMidTurnReselectedSuccessorRun(
       contextSnapshot,
     });
 
-    // Resolve any active recovery action recorded for C's candidate-unusable exit so C2 dispatches
-    // immediately without being held behind a blocker.
-    await tx
-      .update(issueRecoveryActions)
-      .set({
-        status: "resolved",
-        resolutionNote: "midturn_reselected_successor_scheduled",
-        resolvedAt: now,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(issueRecoveryActions.companyId, input.companyId),
-          eq(issueRecoveryActions.sourceIssueId, input.issueId),
-          eq(issueRecoveryActions.cause, NATIVE_LOSS_CANDIDATE_UNUSABLE),
-          inArray(issueRecoveryActions.status, ["active", "escalated"]),
-        ),
-      );
-
     return { successorRunId, alreadyScheduled: false };
   });
+}
+
+/**
+ * Atomic failure-transaction helper (mirrors `materializeNativeResumeRefusedContinuation`):
+ * Runs candidate reselection + successor run C2 materialization inside a Postgres savepoint of
+ * C's terminal failure transaction. Returns `{ successorRunId, alreadyScheduled }` ONLY when both
+ * reselection and C2 creation succeeded; returns `null` (rolling back only the savepoint) on
+ * reselection failure, `settled: false`, stop request, or retry cap, so the caller falls through
+ * to the standard board-owned `blocked` projection with zero silent stalls.
+ */
+export async function attemptMidTurnReselectSuccessorInTx(
+  tx: Db,
+  input: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    failedRunId: string;
+    lostRunId: string;
+    failedCandidateRunId: string;
+    component: RejectedLossCandidate["component"];
+    reason: RejectedLossCandidate["reason"];
+  },
+): Promise<{ successorRunId: string; alreadyScheduled: boolean } | null> {
+  try {
+    return await tx.transaction(async (sp) => {
+      const spDb = sp as unknown as Db;
+      const reselected = await reselectMidTurnLossAfterCandidateUnusable(spDb, {
+        companyId: input.companyId,
+        issueId: input.issueId,
+        lostRunId: input.lostRunId,
+        failedCandidateRunId: input.failedCandidateRunId,
+        component: input.component,
+        reason: input.reason,
+        nextMessageAlreadySaved: true,
+      });
+      if (!reselected.settled) return null;
+      return materializeMidTurnReselectedSuccessorRun(spDb, {
+        companyId: input.companyId,
+        issueId: input.issueId,
+        agentId: input.agentId,
+        failedRunId: input.failedRunId,
+        lostRunId: input.lostRunId,
+      });
+    });
+  } catch {
+    return null;
+  }
 }
 
 /**

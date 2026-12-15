@@ -70,6 +70,7 @@ import {
   resolveResumeAfterLoss,
 } from "./native-midturn-loss.js";
 import {
+  attemptMidTurnReselectSuccessorInTx,
   materializeMidTurnReselectedSuccessorRun,
   quarantineRetiredMidTurnControllerRoot,
   reselectMidTurnLossAfterCandidateUnusable,
@@ -857,7 +858,8 @@ describeEmbeddedPostgres("Slice 3: end-to-end RED->GREEN across §1, §4.1-§4.5
     await persistPiHistoryBranchBinding(db, bindingC!);
 
     // 2. NativeLossCandidateUnusableError MUST be classified as non-retryable terminal on C (no same-run retry),
-    //    AND its recovery projection MUST keep the issue unblocked and agent-owned so C2 can dispatch immediately.
+    //    AND its default recovery projection stays board-blocking so if no C2 is materialized (e.g. reselect fails
+    //    or retry cap hit), the failure tx falls through to a visible board block (zero silent stall).
     const err = new NativeLossCandidateUnusableError(runR1Id, "backup_bytes", "durable_backup_integrity_failed");
     const sourceCode = nativeSessionFailureSourceCode(err);
     expect(sourceCode).toBe(NATIVE_LOSS_CANDIDATE_UNUSABLE);
@@ -873,39 +875,21 @@ describeEmbeddedPostgres("Slice 3: end-to-end RED->GREEN across §1, §4.1-§4.5
       agentId,
     })).toMatchObject({
       exhausted: true,
-      issueStatus: null,
-      recoveryOwner: { kind: "agent", agentId },
-      recoveryActionOwnerType: "agent",
-      recoveryActionOwnerAgentId: agentId,
+      issueStatus: "blocked",
+      recoveryOwner: { kind: "board" },
+      recoveryActionOwnerType: "board",
+      recoveryActionOwnerAgentId: null,
     });
 
-    // Seed an active recovery action for C to prove materializing C2 also resolves it cleanly.
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
-    await db.insert(issueRecoveryActions).values({
-      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active",
-      ownerType: "agent", ownerAgentId: agentId, returnOwnerAgentId: agentId,
-      cause: NATIVE_LOSS_CANDIDATE_UNUSABLE,
-      fingerprint: createHash("sha256").update(`${runCId}:${NATIVE_LOSS_CANDIDATE_UNUSABLE}`).digest("hex"),
-      evidence: { runId: runCId },
-      nextAction: "Retrying with newly elected save.",
-    });
 
-    // 3. Reselection advances to rewind(R2), and materializeMidTurnReselectedSuccessorRun schedules a NEW run C2.
-    const reselected = await reselectMidTurnLossAfterCandidateUnusable(db, {
-      companyId, issueId, lostRunId: runBId, failedCandidateRunId: runR1Id,
-      component: "backup_bytes", reason: "corrupt", nextMessageAlreadySaved: true,
-    });
-    expect(reselected.settled).toBe(true);
-    if (!reselected.settled) return;
-    expect(reselected.disposition.outcome).toMatchObject({
-      kind: "rewind",
-      targetRunId: runR2Id,
-      skippedCompletedRunIds: [runR1Id],
-    });
-
-    const scheduled = await materializeMidTurnReselectedSuccessorRun(db, {
-      companyId, issueId, agentId, failedRunId: runCId, lostRunId: runBId,
-    });
+    // 3. Atomic savepoint helper inside C's failure tx advances exact(R1) -> rewind(R2) AND materializes C2.
+    const scheduled = await db.transaction(async (tx) =>
+      attemptMidTurnReselectSuccessorInTx(tx as unknown as typeof db, {
+        companyId, issueId, agentId, failedRunId: runCId, lostRunId: runBId,
+        failedCandidateRunId: runR1Id, component: "backup_bytes", reason: "corrupt",
+      }),
+    );
     expect(scheduled).not.toBeNull();
     expect(scheduled!.alreadyScheduled).toBe(false);
     const runC2Id = scheduled!.successorRunId;
@@ -916,16 +900,16 @@ describeEmbeddedPostgres("Slice 3: end-to-end RED->GREEN across §1, §4.1-§4.5
       companyId, issueId, agentId, failedRunId: runCId, lostRunId: runBId,
     })).toEqual({ successorRunId: runC2Id, alreadyScheduled: true });
 
-    // 4. Verify the issue is NOT blocked, C's recovery action is resolved, C2's wakeup is queued for dispatch,
-    //    C2 preserves the saved input without forceFreshSession, and gets a fresh binding for R2
-    //    while C retains its immutable write-once binding for R1!
+    // 4. Verify the issue stayed in_progress (executor skips block + recovery action upsert when C2 exists),
+    //    C2's wakeup is queued for dispatch, C2 preserves the saved input without forceFreshSession,
+    //    and C2 gets a fresh binding for R2 while C retains its immutable write-once binding for R1!
     const [issueAfter] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
     expect(issueAfter!.status).toBe("in_progress");
     const openBlockers = await db
-      .select({ id: issueRecoveryActions.id, status: issueRecoveryActions.status })
+      .select({ id: issueRecoveryActions.id })
       .from(issueRecoveryActions)
       .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
-    expect(openBlockers.every(r => r.status === "resolved")).toBe(true);
+    expect(openBlockers).toHaveLength(0);
 
     const [rowC2] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runC2Id));
     expect(rowC2!.status).toBe("scheduled_retry");
@@ -959,5 +943,59 @@ describeEmbeddedPostgres("Slice 3: end-to-end RED->GREEN across §1, §4.1-§4.5
       baseRunId: runR2Id,
       skippedCompletedRunIds: [runR1Id],
     });
+
+    // 5. Negative / cap-hit test: when a run has hit the 8-hop reselection cap, attemptMidTurnReselectSuccessorInTx
+    //    returns null (creating NO successor run), so the executor falls through to the board-blocking projection
+    //    (issueStatus='blocked', recoveryOwner={ kind: 'board' }) instead of silently stalling!
+    const runCappedId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runCappedId, companyId, agentId, status: "failed", errorCode: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+      runtimeMode: "native", driverKind: "pi_rpc",
+      nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId,
+      scheduledRetryReason: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+      scheduledRetryAttempt: 8,
+      contextSnapshot: {
+        issueId,
+        conversationSessionGeneration: 0,
+        executionRetryAccounting: { version: 1, failureRetries: 8 },
+      },
+      createdAt: at(-10), finishedAt: at(-5),
+      runnerProfileJson: {},
+    });
+    const capResult = await db.transaction(async (tx) =>
+      attemptMidTurnReselectSuccessorInTx(tx as unknown as typeof db, {
+        companyId, issueId, agentId, failedRunId: runCappedId, lostRunId: runBId,
+        failedCandidateRunId: runR2Id, component: "backup_bytes", reason: "corrupt",
+      }),
+    );
+    expect(capResult).toBeNull();
+    const cappedSuccessors = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runCappedId)));
+    expect(cappedSuccessors).toHaveLength(0);
+
+    // Also prove reselection failure (unprovable lostRunId -> settled: false) returns null without creating a successor.
+    const runUnsettledFailId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runUnsettledFailId, companyId, agentId, status: "failed", errorCode: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+      runtimeMode: "native", driverKind: "pi_rpc",
+      nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId,
+      contextSnapshot: { issueId, conversationSessionGeneration: 0 },
+      createdAt: at(-8), finishedAt: at(-4),
+      runnerProfileJson: {},
+    });
+    const unprovableResult = await db.transaction(async (tx) =>
+      attemptMidTurnReselectSuccessorInTx(tx as unknown as typeof db, {
+        companyId, issueId, agentId, failedRunId: runUnsettledFailId, lostRunId: randomUUID(),
+        failedCandidateRunId: runR2Id, component: "backup_bytes", reason: "corrupt",
+      }),
+    );
+    expect(unprovableResult).toBeNull();
+    const unprovableSuccessors = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runUnsettledFailId)));
+    expect(unprovableSuccessors).toHaveLength(0);
   }, 60_000);
 });

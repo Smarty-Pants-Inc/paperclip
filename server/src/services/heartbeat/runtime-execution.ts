@@ -63,12 +63,6 @@ import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
 import { reserveLiveNativeFinalization } from "../native-runtime/live-native-finalization.js";
-import { NATIVE_LOSS_CANDIDATE_UNUSABLE } from "../native-runtime/native-midturn-loss.js";
-import {
-  materializeMidTurnReselectedSuccessorRun,
-  reselectMidTurnLossAfterCandidateUnusable,
-} from "../native-runtime/native-midturn-settlement.js";
-import { isNativeLossCandidateUnusableProviderFailure } from "../native-runtime/native-provider-failure.js";
 import type { NativeMidTurnLossExecutionBinding } from "../native-runtime/native-session-executor.js";
 import {
   buildNativeProviderEnvironment,
@@ -1208,45 +1202,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     if (adapterErr instanceof NativeRunnerOwnershipUnverifiedError) {
       input.effects.onNativeOwnershipHeld();
       throw adapterErr;
-    }
-    // M5: If restore or provider open proved the elected candidate R's bytes unusable
-    // (`native_loss_candidate_unusable`), record R in previouslyRejected and re-elect a strictly
-    // older candidate (or history/first) + update the person notice so retries never loop on R.
-    if (
-      issueRef &&
-      input.session.midTurnLoss?.targetRunId &&
-      (isNativeLossCandidateUnusableProviderFailure(adapterErr) ||
-        (adapterErr instanceof Error && adapterErr.message.includes(NATIVE_LOSS_CANDIDATE_UNUSABLE)))
-    ) {
-      const msg = adapterErr instanceof Error ? adapterErr.message : String(adapterErr ?? "");
-      const component = msg.includes("history_store")
-        ? "history_store"
-        : msg.includes("workspace_snapshot")
-          ? "workspace_snapshot"
-          : msg.includes("checkpoint")
-            ? "checkpoint"
-            : "backup_bytes";
-      const reselected = await reselectMidTurnLossAfterCandidateUnusable(db, {
-        companyId: run.companyId,
-        issueId: issueRef.id,
-        lostRunId: input.session.midTurnLoss.lostRunId,
-        failedCandidateRunId: input.session.midTurnLoss.targetRunId,
-        component,
-        reason: "corrupt",
-        nextMessageAlreadySaved: true,
-      }).catch(() => null);
-      // Since C ends terminally (no same-run retry) and holds a write-once branch binding for the
-      // rejected candidate, enqueue a clean successor run C2 so C2 gets a fresh binding for the
-      // newly elected save R2 (or history/first) for the same saved input.
-      if (reselected?.settled) {
-        await materializeMidTurnReselectedSuccessorRun(db, {
-          companyId: run.companyId,
-          issueId: issueRef.id,
-          agentId: run.agentId,
-          failedRunId: run.id,
-          lostRunId: input.session.midTurnLoss.lostRunId,
-        }).catch(() => undefined);
-      }
     }
     if (nativeRuntimeResolution.kind === "native" && (nativeWorkspaceSync?.reference.state === "prepared" || remoteWorkspaceAuthority?.dirty)
       && !(nativeExecution && "access" in nativeExecution.workspace && nativeExecution.workspace.access === "none")) {

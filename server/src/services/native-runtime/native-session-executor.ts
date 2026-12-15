@@ -25,6 +25,7 @@ import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256,
 import { consumeMidTurnBoxLossOnHandoff, NATIVE_LOSS_CANDIDATE_UNUSABLE, NativeLossCandidateUnusableError } from "./native-midturn-loss.js";
 import { isNativeLossCandidateUnusableProviderFailure } from "./native-provider-failure.js";
 import {
+  attemptMidTurnReselectSuccessorInTx,
   quarantineRetiredMidTurnControllerRoot,
   settleMidTurnBoxLoss,
 } from "./native-midturn-settlement.js";
@@ -7329,6 +7330,7 @@ async function migrateRunnerdStateRoot(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   bootstrapRetryLeaseOwner?: string;
   pluginCheckpointUnavailableConfirmed?: boolean;
+  midTurnLoss?: NativeMidTurnLossExecutionBinding;
   onPriorOwnerRetired?: () => void;
 }): Promise<VerifiedWarmTransitionBinding | undefined> {
   const scoped = scopedRunnerdStateRoot(input.execution);
@@ -10364,25 +10366,20 @@ export function nativeSessionRecoveryProjection(input: {
   agentId: string;
 }) {
   const exhausted = input.phase === "terminal_failure";
-  // Candidate-unusable is terminal for this run C (preventing same-run retries against C's
-  // write-once branch binding) while runtime-execution materializes successor run C2; it must
-  // never block the issue or hand ownership to the board.
-  const nonBlockingReselect = input.failureCode === NATIVE_LOSS_CANDIDATE_UNUSABLE;
-  const blocksBoard = exhausted && !nonBlockingReselect;
   return {
     exhausted,
     issueStatus:
-      blocksBoard &&
+      exhausted &&
       input.failureCode !== NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT
         ? ("blocked" as const)
         : null,
-    recoveryOwner: blocksBoard
+    recoveryOwner: exhausted
       ? { kind: "board" as const }
       : { kind: "agent" as const, agentId: input.agentId },
-    recoveryActionOwnerType: blocksBoard
+    recoveryActionOwnerType: exhausted
       ? ("board" as const)
       : ("agent" as const),
-    recoveryActionOwnerAgentId: blocksBoard ? null : input.agentId,
+    recoveryActionOwnerAgentId: exhausted ? null : input.agentId,
     recoveryActionCause: input.failureCode,
     supersedeOnIdentityChange: true as const,
   };
@@ -13168,6 +13165,7 @@ async function executePaperclipNativeSessionAttempt(
       runnerExecutionTarget: input.runnerExecutionTarget,
       bootstrapRetryLeaseOwner: input.leaseOwner,
       pluginCheckpointUnavailableConfirmed,
+      midTurnLoss: input.midTurnLoss,
     }));
     retainedTransition = migration.binding;
     priorOwnerRetired = migration.priorOwnerRetired;
@@ -13623,6 +13621,7 @@ async function executePaperclipNativeSessionAttempt(
       runnerExecutionTarget: input.runnerExecutionTarget,
       bootstrapRetryLeaseOwner: input.leaseOwner,
       pluginCheckpointUnavailableConfirmed,
+      midTurnLoss: input.midTurnLoss,
     }));
     retainedTransition = migration.binding;
     priorOwnerRetired = migration.priorOwnerRetired;
@@ -16212,8 +16211,29 @@ async function executePaperclipNativeSessionAttempt(
             runId: input.execution.binding.runId, agentId: input.execution.binding.agentId },
             providerRefusedResume ? "session_state_incompatible" : undefined)
           : null;
+        const midTurnReselectSuccessor = !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
+          && sourceFailureCode === NATIVE_LOSS_CANDIDATE_UNUSABLE && input.midTurnLoss?.targetRunId
+          ? await attemptMidTurnReselectSuccessorInTx(tx as unknown as Db, {
+              companyId: input.execution.binding.companyId,
+              issueId: input.execution.binding.issueId,
+              agentId: input.execution.binding.agentId,
+              failedRunId: input.execution.binding.runId,
+              lostRunId: input.midTurnLoss.lostRunId,
+              failedCandidateRunId: input.midTurnLoss.targetRunId,
+              component: error instanceof NativeLossCandidateUnusableError
+                ? error.component
+                : (error instanceof Error && error.message.includes("history_store")
+                    ? "history_store"
+                    : error instanceof Error && error.message.includes("workspace_snapshot")
+                      ? "workspace_snapshot"
+                      : error instanceof Error && error.message.includes("checkpoint")
+                        ? "checkpoint"
+                        : "backup_bytes"),
+              reason: "corrupt",
+            })
+          : null;
         let failureBlockStatusVersion: number | undefined;
-        if (stillOwnsTask && recoveryProjection.issueStatus && !resumeRefusedSuccessor) {
+        if (stillOwnsTask && recoveryProjection.issueStatus && !resumeRefusedSuccessor && !midTurnReselectSuccessor) {
           const projected = await issueService(tx as unknown as Db).update(
             input.execution.binding.issueId,
             { status: recoveryProjection.issueStatus },
@@ -16245,6 +16265,16 @@ async function executePaperclipNativeSessionAttempt(
           await tx.update(nativeRunFinalizations).set({
             failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({
               successorRunId: resumeRefusedSuccessor.retryId, nextAction: nativeResumeRefusedMessage(resumeRefusedSuccessor.reason) })}::jsonb`,
+          }).where(and(eq(nativeRunFinalizations.runId, input.execution.binding.runId),
+            eq(nativeRunFinalizations.companyId, input.execution.binding.companyId)));
+          return;
+        }
+        if (midTurnReselectSuccessor) {
+          await tx.update(nativeRunFinalizations).set({
+            failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({
+              successorRunId: midTurnReselectSuccessor.successorRunId,
+              nextAction: "Previous mid-turn recovery candidate was unusable; retrying on a new run with the newly elected save.",
+            })}::jsonb`,
           }).where(and(eq(nativeRunFinalizations.runId, input.execution.binding.runId),
             eq(nativeRunFinalizations.companyId, input.execution.binding.companyId)));
           return;
@@ -19373,6 +19403,7 @@ export async function createRunnerdBackend(input: {
         onLog: input.onLog,
         restartRecovery: input.restartRecovery,
         runnerExecutionTarget: input.runnerExecutionTarget,
+        midTurnLoss: input.midTurnLoss,
       })).binding;
     }
     input.executionContext?.signal.throwIfAborted();
