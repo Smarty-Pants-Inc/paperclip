@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
@@ -14,7 +14,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { deliverPendingPauseResumes, resumePauseInterruptedWork } from "../services/issue-tree-resume.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
-import { deliverConversationComments } from "../services/agent-conversations.js";
+import { deliverConversationComments, prepareConversationTurn } from "../services/agent-conversations.js";
 import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { deferredWorkIntentWait, saveUndeliveredUserComments } from "../services/work-intent-outbox.js";
@@ -954,6 +954,74 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await findAutomaticSteeringHead(db, issue!, sealed!, false)).toBeNull();
     expect(await findAutomaticSteeringHead(db, issue!, sealed!, true)).toBeNull();
     await expectKept(f, personal);
+  }, 60_000);
+
+  it("a native run the pause lets through never takes a held message parked by a failed start into its opening, nor seals it", async () => {
+    const f = await seedTask();
+    // A native start for alice's message failed before dispatch; its input was parked for the next start.
+    const commentId = randomUUID(), at = new Date(Date.now() - 60_000);
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "user",
+      authorUserId: "alice", body: "A message parked by a failed start.", createdAt: at, updatedAt: at });
+    const [failed] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed",
+      runtimeMode: "native", responsibleUserId: "alice", invocationSource: "on_demand", issueId: f.taskId,
+      startedAt: at, finishedAt: at, createdAt: at, contextSnapshot: { issueId: f.taskId, taskId: f.taskId } }).returning();
+    const [parked] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "issue",
+      triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user",
+      requestedByActorId: "alice", requestedAt: at, idempotencyKey: `continuous-unanswered:${failed!.id}`,
+      payload: { issueId: f.taskId, preDispatchInputOnly: true, preDispatchSourceRunId: failed!.id, commentId,
+        _paperclipWakeContext: { issueId: f.taskId, source: "issue.comment", wakeReason: "issue_commented", forceFreshSession: false,
+          wakeCommentId: commentId, wakeCommentIds: [commentId] } } }).returning();
+    await pause(f);
+    await expectKept(f, commentId);
+    // A native run an agent's comment started during the pause, for the same responsible person, holding the task.
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running",
+      runtimeMode: "native", responsibleUserId: "alice", invocationSource: "on_demand", startedAt: new Date(),
+      contextSnapshot: { issueId: f.taskId, taskId: f.taskId, treeHoldInteraction: true } }).returning();
+    await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, f.taskId));
+    const prepared = await prepareConversationTurn(db, run!);
+    expect(JSON.stringify(prepared.context)).not.toContain(commentId);
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+    expect(JSON.stringify(after!.contextSnapshot)).not.toContain(commentId);
+    const turn = await claimFirstTurnQueuedInput(db, { companyId: f.companyId, runId: run!.id, issueId: f.taskId, agentId: f.agentId });
+    expect(turn ?? "").not.toContain("parked by a failed start");
+    const [sealed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+    expect(JSON.stringify(sealed!.contextSnapshot)).not.toContain(commentId);
+    const [kept] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked!.id));
+    expect(kept, JSON.stringify(kept)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+  }, 60_000);
+
+  it("a parked message a run took into its opening just before the pause is not sealed into its first turn after the pause commits", async () => {
+    const f = await seedTask();
+    const body = "A message parked by a failed start.";
+    const commentId = randomUUID(), at = new Date(Date.now() - 60_000);
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "user",
+      authorUserId: "alice", body, createdAt: at, updatedAt: at });
+    const [failed] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed",
+      runtimeMode: "native", responsibleUserId: "alice", invocationSource: "on_demand", issueId: f.taskId,
+      startedAt: at, finishedAt: at, createdAt: at, contextSnapshot: { issueId: f.taskId, taskId: f.taskId } }).returning();
+    const [parked] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "issue",
+      triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user",
+      requestedByActorId: "alice", requestedAt: at, idempotencyKey: `continuous-unanswered:${failed!.id}`,
+      payload: { issueId: f.taskId, preDispatchInputOnly: true, preDispatchSourceRunId: failed!.id, commentId,
+        _paperclipWakeContext: { issueId: f.taskId, source: "issue.comment", wakeReason: "issue_commented", forceFreshSession: false,
+          wakeCommentId: commentId, wakeCommentIds: [commentId] } } }).returning();
+    await pause(f);
+    // A running native run whose opening took the parked message before the pause committed, and whose first turn
+    // is sealed only now (the pause's Stop has not reached it yet).
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "running",
+      runtimeMode: "native", responsibleUserId: "alice", invocationSource: "on_demand", startedAt: new Date(),
+      contextSnapshot: { issueId: f.taskId, taskId: f.taskId, wakeCommentIds: [commentId],
+        parkedInputTaken: { runId, commentIds: [commentId], inputAdded: [commentId], marksAdded: [commentId] },
+        parkedInputOpening: { runId, commentIds: [commentId],
+          bodySha256: { [commentId]: createHash("sha256").update(body, "utf8").digest("hex") } } } });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, f.taskId));
+    await expect(claimFirstTurnQueuedInput(db, { companyId: f.companyId, runId, issueId: f.taskId, agentId: f.agentId }))
+      .rejects.toThrow("parked_opening_changed");
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run!.contextSnapshot?.firstTurnQueuedInput, JSON.stringify(run!.contextSnapshot)).toBeUndefined();
+    const [kept] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked!.id));
+    expect(kept, JSON.stringify(kept)).toMatchObject({ status: "deferred_issue_execution", runId: null });
   }, 60_000);
 
   it("Agent Chat: a message saved while the agent was paused, first delivered after the agent's Resume but before the tree's, is held and answered once", async () => {

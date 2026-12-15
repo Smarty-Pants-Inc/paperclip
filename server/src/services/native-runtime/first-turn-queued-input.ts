@@ -294,8 +294,10 @@ export async function claimFirstTurnQueuedInput(
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
-    // A person's message a subtree pause holds is never sealed into a turn during the pause.
-    const pauseHeld = !ownsIssue ? new Set<string>() : await pauseHeldWakeIds(tx as unknown as Db, binding.companyId, binding.issueId, wakes);
+    // A person's message a subtree pause holds is never sealed into a turn during the pause: not by joining, and not
+    // as a parked opening taken before the pause committed (that opening counts as changed below).
+    const pauseHeld = !ownsIssue && !opening.length ? new Set<string>()
+      : await pauseHeldWakeIds(tx as unknown as Db, binding.companyId, binding.issueId, wakes);
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true && !pauseHeld.has(wake.id));
     const ownInput = new Set([
@@ -303,7 +305,8 @@ export async function claimFirstTurnQueuedInput(
       record(run.contextSnapshot).wakeCommentId,
     ]);
     const bodySha256 = parkedInputBodySha256(run);
-    const stillParked = new Set(wakes.filter(wake => wake.runId === null && record(wake.payload).preDispatchInputOnly === true &&
+    const stillParked = new Set(wakes.filter(wake => wake.runId === null && !pauseHeld.has(wake.id) &&
+      record(wake.payload).preDispatchInputOnly === true &&
       wake.idempotencyKey === `continuous-unanswered:${String(record(wake.payload).preDispatchSourceRunId)}`)
       .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
     if (opening.length) {
