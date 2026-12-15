@@ -317,6 +317,33 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       "once woken on demand again, the hand-over runs once").toHaveLength(1);
   }, 60_000);
 
+  it("a parked hand-over whose wait a later refusal rewrote to another blocker still runs once both clear", async () => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    await saveFiles(f, hold);
+    // An earlier run of the task still owns it: its environment lease is pending cleanup (no recovery hold).
+    const earlierRunId = randomUUID(), finishedAt = new Date(Date.now() - 600_000);
+    await db.insert(heartbeatRuns).values({ id: earlierRunId, companyId: f.companyId, agentId: f.senderId, invocationSource: "on_demand",
+      status: "failed", contextSnapshot: { issueId: f.issueId }, createdAt: new Date(finishedAt.getTime() - 60_000),
+      startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt, resultJson: { conversationContinuation: "continue_conversation_v1" } });
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
+      heartbeatRunId: earlierRunId, status: "pending_cleanup", cleanupStatus: "failed" }).returning();
+    await pass();
+    const [rewritten] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+    expect(rewritten, "the hand-over is still saved").toBeDefined();
+    expect(rewritten!.payload?.executionWait?.recoveryActionId ?? null,
+      "admission refused it again behind the cleanup, which names no hold").not.toBe(hold.id);
+    expect(await retryNotices(f), "the files were saved: nobody is told they could not be recovered").toEqual([]);
+    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
+      .where(eq(environmentLeases.id, lease!.id));
+    for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    const after = (await receiverRuns(f)).filter(run => run.id !== queued.id && ["queued", "scheduled_retry"].includes(run.status));
+    expect(after, "the hand-over runs once both have cleared").toHaveLength(1);
+    expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId]).toContain(f.commentId);
+  }, 60_000);
+
   it("a hand-over whose queue also carries another agent's comment is not parked on a comment it cannot deliver", async () => {
     const f = await seedHandover();
     const queued = await queueReceiverWake(f);
