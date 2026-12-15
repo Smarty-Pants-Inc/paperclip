@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it, vi } from "vitest";
 import { agentWakeupRequests, chatActions, chatEndpointLeases, chatGitHubReviews, chatMessageLinks, heartbeatRuns,
-  issueComments } from "@paperclipai/db";
+  issueComments, issues } from "@paperclipai/db";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
-import { registerGitHubReviewProjectionWork, repairSupersededGitHubReviews } from "../../services/chat-channels/github/review-projection-work.js";
+import { notifyGitHubReviewProjection, registerGitHubReviewProjectionWork, repairSupersededGitHubReviews } from "../../services/chat-channels/github/review-projection-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { notifyChatRunMilestones } from "../../services/chat-run-milestone-notifications.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
-import { GITHUB_REVIEW_SETTLEMENT_SWEEP_MS } from "../../services/chat-channels/github/review-projection-work.js";
+import { recordDeferredChatWakeDecline } from "../../services/durable-chat-wakeup.js";
+import { mergeCoalescedContextSnapshot } from "../../services/heartbeat/run-preparation.js";
 import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -97,7 +98,13 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
       const read = async () => (await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.id, review.id)))[0]!;
       const notices = async () => (await db.select().from(issueComments).where(eq(issueComments.issueId, review.issueId)))
         .filter(comment => comment.authorType === "system");
-      return { review, action, pass, startRun, read, notices };
+      const cancel = async () => {
+        const check = await action();
+        await db.update(chatActions).set({ payload: { ...check.payload, runtimeGeneration: -1 } }).where(eq(chatActions.id, check.id));
+        await pass();
+        expect(await action()).toMatchObject({ status: "cancelled", result: { code: "connection_changed" } });
+      };
+      return { review, action, pass, startRun, read, notices, cancel };
     };
     return { ...f, worker, calls, admit, setOutage: (status: number | null) => { outage = status; } };
   }
@@ -106,6 +113,17 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
   const settledWork = (coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) =>
     expect.poll(() => ({ active: idleWorkSnapshot().active, next: coordinator.nextWakeAt() }), { timeout: 10_000 })
       .toEqual({ active: 0, next: null });
+
+  const heldWork = (coordinator: ReturnType<typeof createDeliveryWorkCoordinator>) =>
+    expect.poll(() => idleWorkSnapshot().active === 0 && (coordinator.nextWakeAt() ?? 0) > Date.now() + 1000,
+      { timeout: 10_000 }).toBe(true);
+
+  function projection(enabled = true) {
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, enabled, canRun: () => true, onError: e => errors.push(e) });
+    const work = registerGitHubReviewProjectionWork(db, coordinator, () => true);
+    return { coordinator, work, stop: async () => { await coordinator.stop(); expect(errors).toEqual([]); } };
+  }
 
   async function exhaust(f: Awaited<ReturnType<typeof admittedReview>>, d: Awaited<ReturnType<typeof f.admit>>) {
     f.setOutage(401);
@@ -122,6 +140,7 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
   it.each([
     ["succeeded", null, "incomplete"],
     ["failed", "adapter_failed", "error"],
+    ["cancelled", "github_review_superseded", "superseded"],
   ] as const)("an exhausted check whose own run %s settles only its own review, locally, and tells the person", async (runStatus, code, state) => {
     const f = await admittedReview();
     const d = await f.admit();
@@ -136,7 +155,8 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     await repairSupersededGitHubReviews(db);
     expect(await d.read()).toMatchObject({ state, assessment: null });
     const notices = await d.notices();
-    expect(notices.map(n => n.body).join("\n")).toContain("after 8 attempts");
+    expect(notices).toHaveLength(1);
+    expect(notices[0].body).toContain("after 8 attempts");
     // No GitHub write, no re-armed check, and no ninth attempt from a stale dequeue of the same action.
     if ("dispatch" in f.worker) await f.worker.dispatch((await d.action()).id);
     await d.pass();
@@ -172,7 +192,7 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     try {
       await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
       await exhaust(f, d);
-      await settledWork(coordinator);
+      await heldWork(coordinator);
       expect((await d.read()).state).toBe("queued");
       await end("succeeded");
       await expect.poll(async () => (await d.read()).state, { timeout: 10_000 }).toBe("incomplete");
@@ -180,46 +200,84 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     } finally { await coordinator.stop(); }
   });
 
-  it("the periodic sweep settles a review whose task still showed live work when its milestone arrived", async () => {
+  it("keeps the claimed wake's deadline across an unrelated run, an endpoint refresh and a restart", async () => {
     const f = await admittedReview();
     const d = await f.admit();
     const { end, settleWake } = await d.startRun();
-    const errors: unknown[] = [];
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"], shouldAdvanceTime: true });
-    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    let p = projection();
     try {
-      await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
+      await p.work.ready;
       await exhaust(f, d);
-      // The run ends and its milestone arrives while its wake is still claimed (a separate later commit).
       await end("succeeded", null, { settleWake: false });
-      await settledWork(coordinator);
+      await heldWork(p.coordinator);
+      const due = p.coordinator.nextWakeAt()!;
+      const [other] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "succeeded", runtimeMode: "legacy", finishedAt: new Date(), contextSnapshot: { taskId: randomUUID() } }).returning();
+      await db.transaction(tx => notifyChatRunMilestones(tx, { companyId: f.companyId, runId: other.id }));
+      await heldWork(p.coordinator);
+      expect(p.coordinator.nextWakeAt()).toBe(due);
+      await db.transaction(tx => notifyGitHubReviewProjection(tx, { companyId: f.companyId, endpointId: f.endpoint.id }));
+      await heldWork(p.coordinator);
+      expect(p.coordinator.nextWakeAt()).toBe(due);
+      await p.stop();
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+      p = projection();
+      await p.work.ready;
+      expect(p.coordinator.nextWakeAt()).toBe(due);
       expect((await d.read()).state).toBe("queued");
+      // Separate wake completion commit, no notification. Run only the saved deadline.
       await settleWake();
-      await vi.advanceTimersByTimeAsync(GITHUB_REVIEW_SETTLEMENT_SWEEP_MS);
-      await expect.poll(async () => (await d.read()).state, { timeout: 10_000 }).toBe("incomplete");
-      expect(errors).toEqual([]);
-    } finally { await coordinator.stop(); vi.useRealTimers(); }
+      await vi.advanceTimersByTimeAsync(due - Date.now() + 1);
+      await settledWork(p.coordinator);
+      expect((await d.read()).state).toBe("incomplete");
+      expect(await d.notices()).toHaveLength(1);
+    } finally { await p.stop(); vi.useRealTimers(); }
   });
 
-  it("the periodic sweep settles a review whose check was cancelled after its run ended", async () => {
+  it("a late milestone cannot extend the total recheck budget; later events still settle", async () => {
+    const f = await admittedReview();
+    const d = await f.admit();
+    const r = await d.startRun();
+    await r.end("succeeded", null, { settleWake: false });
+    await d.cancel();
+    const endAt = (await d.action()).updatedAt.getTime() + 1_800_000;
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    vi.setSystemTime(endAt - 20_000);
+    const p = projection();
+    try {
+      await p.work.ready;
+      await heldWork(p.coordinator);
+      const milestone = () => db.transaction(tx => notifyChatRunMilestones(tx, { companyId: f.companyId, runId: r.run.id }));
+      await milestone();
+      await heldWork(p.coordinator);
+      expect(p.coordinator.nextWakeAt()).toBe(endAt);
+      await vi.advanceTimersByTimeAsync(21_000);
+      await settledWork(p.coordinator);
+      await milestone();
+      await settledWork(p.coordinator);
+      expect((await d.read()).state).toBe("queued");
+      await r.settleWake();
+      await milestone();
+      await settledWork(p.coordinator);
+      expect((await d.read()).state).toBe("incomplete");
+    } finally { await p.stop(); vi.useRealTimers(); }
+  });
+
+  it("dispatch cancels on connection_changed after the run ended and wakes settlement", async () => {
     const f = await admittedReview();
     const d = await f.admit();
     const { end } = await d.startRun();
-    const errors: unknown[] = [];
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"], shouldAdvanceTime: true });
-    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    await end("failed", "adapter_failed");
+    const p = projection();
     try {
-      await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
-      await end("failed", "adapter_failed");
-      await settledWork(coordinator);
+      await p.work.ready;
+      await settledWork(p.coordinator);
       expect((await d.read()).state).toBe("queued");
-      // A reconnect cancels the check (connection_changed) without any wake of the projection.
-      await db.update(chatActions).set({ status: "cancelled", result: { code: "connection_changed" } })
-        .where(eq(chatActions.id, (await d.action()).id));
-      await vi.advanceTimersByTimeAsync(GITHUB_REVIEW_SETTLEMENT_SWEEP_MS);
-      await expect.poll(async () => (await d.read()).state, { timeout: 10_000 }).toBe("error");
-      expect(errors).toEqual([]);
-    } finally { await coordinator.stop(); vi.useRealTimers(); }
+      await d.cancel();
+      await settledWork(p.coordinator);
+      expect((await d.read()).state).toBe("error");
+      expect(await d.notices()).toHaveLength(1);
+    } finally { await p.stop(); }
   });
 
   it("never supersedes an older delivery's live unclaimed review when its check is exhausted beside a newer one", async () => {
@@ -235,11 +293,182 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
       await settledWork(coordinator);
       expect((await a.read()).state).toBe("queued");
       await exhaust(f, a);
-      await settledWork(coordinator);
+      await heldWork(coordinator);
       expect((await a.read()).state).toBe("queued");
       expect(await a.notices()).toHaveLength(0);
       expect((await b.read()).assessment).toBeNull();
     } finally { await coordinator.stop(); }
+  });
+
+  it.each([true, false])("matches the earlier comment of a coalesced run (live: %s)", async live => {
+    const f = await admittedReview();
+    const d = await f.admit();
+    const r = await d.startRun();
+    const [later] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: d.review.issueId,
+      authorAgentId: f.assignedAgentId, body: "another input" }).returning();
+    const merged = mergeCoalescedContextSnapshot(r.run.contextSnapshot, { issueId: d.review.issueId,
+      wakeCommentId: later.id, wakeCommentIds: [later.id] });
+    expect(merged.wakeCommentIds).toEqual([r.run.contextSnapshot!.wakeCommentId, later.id]);
+    await db.update(heartbeatRuns).set({ contextSnapshot: merged, runtimeMode: "legacy" }).where(eq(heartbeatRuns.id, r.run.id));
+    if (live) await f.admit();
+    else { await exhaust(f, d); await r.end("succeeded"); }
+    // Exercise the comment fallback, not just receipt.run_id.
+    await db.update(agentWakeupRequests).set({ runId: null }).where(eq(agentWakeupRequests.id, r.run.wakeupRequestId!));
+    const p = projection();
+    try {
+      await p.work.ready;
+      await settledWork(p.coordinator);
+      expect((await d.read()).state).toBe(live ? "queued" : "incomplete");
+      expect(await d.notices()).toHaveLength(live ? 0 : 1);
+    } finally { await p.stop(); }
+  });
+
+  it("settles the manual begin_review check after the bound run fails", async () => {
+    const f = await rev.publicationRetryFixture();
+    const [review] = await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+    expect(review.deliveryId).toBe(`run:${f.run.id}:${review.headSha}`);
+    const [check] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+      eq(chatActions.kind, "github_review_check")));
+    f.setSupplementalProviderFetch(async () => Response.json({ message: "refused" }, { status: 401 }));
+    const worker = githubReviewCheckService(db, f.providerFetch);
+    for (let i = 0; i < 8; i++) {
+      await db.update(chatActions).set({ result: sql`result - 'retryAt'` }).where(eq(chatActions.id, check.id));
+      if ("dispatch" in worker) await worker.dispatch(check.id);
+      else await (worker as { processPending(): Promise<void> }).processPending();
+    }
+    const [ended] = await db.select().from(chatActions).where(eq(chatActions.id, check.id));
+    expect(ended.result).toMatchObject({ attempts: 8, retryable: false });
+    await db.transaction(async tx => {
+      await notifyChatRunMilestones(tx, { companyId: f.companyId, runId: f.run.id, issueId: review.issueId });
+      await tx.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.run.id));
+      await tx.update(agentWakeupRequests).set({ status: "completed", runId: f.run.id, finishedAt: new Date() })
+        .where(eq(agentWakeupRequests.companyId, f.companyId));
+    });
+    await repairSupersededGitHubReviews(db);
+    const [after] = await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.id, review.id));
+    expect(after.state).toBe("error");
+    expect(await db.select().from(issueComments).where(and(eq(issueComments.issueId, review.issueId),
+      eq(issueComments.authorType, "system")))).toHaveLength(1);
+  });
+
+  it("a deferred wake with no run is protected until its terminal decline commits", async () => {
+    const f = await admittedReview();
+    const d = await f.admit();
+    const [inbound] = await db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
+      eq(chatActions.deliveryId, d.review.deliveryId), eq(chatActions.kind, "inbound_wakeup")));
+    const [wake] = await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution" })
+      .where(eq(agentWakeupRequests.id, inbound.id)).returning();
+    expect(wake.runId).toBeNull();
+    await exhaust(f, d);
+    const p = projection();
+    try {
+      await p.work.ready;
+      await heldWork(p.coordinator);
+      expect((await d.read()).state).toBe("queued");
+      const scope = { companyId: f.companyId, issueId: d.review.issueId, requestId: wake.id };
+      await expect(db.transaction(async tx => {
+        await recordDeferredChatWakeDecline(tx as unknown as TestDb, scope, { settle: "task_closed" });
+        throw new Error("rollback");
+      })).rejects.toThrow("rollback");
+      await heldWork(p.coordinator);
+      expect((await d.read()).state).toBe("queued");
+      expect(await recordDeferredChatWakeDecline(db, scope, { settle: "task_closed" })).toMatchObject({ outcome: "settled" });
+      await settledWork(p.coordinator);
+      expect((await d.read()).state).toBe("error");
+      expect(await d.notices()).toHaveLength(1);
+    } finally { await p.stop(); }
+  });
+
+  it("startup pages past held reviews without starving a later eligible row", async () => {
+    const f = await admittedReview();
+    const d = await f.admit();
+    const { end } = await d.startRun();
+    await end("succeeded");
+    await d.cancel();
+    const companyId = f.companyId, agentId = f.assignedAgentId;
+    const blockers = Array.from({ length: 101 }, (_, i) => ({ issueId: randomUUID(), runId: randomUUID(), eventId: randomUUID(), i }));
+    await db.insert(issues).values(blockers.map(b => ({ id: b.issueId, title: "other PR", companyId })));
+    await db.insert(heartbeatRuns).values(blockers.map(b => ({ id: b.runId, companyId, agentId, status: "succeeded",
+      runtimeMode: "legacy" as const, finishedAt: new Date(), contextSnapshot: { issueId: b.issueId } })));
+    await db.insert(agentWakeupRequests).values(blockers.map(b => ({ companyId, agentId, source: "automation",
+      status: "deferred_issue_execution", payload: { issueId: b.issueId }, requestedByActorType: "system", requestedByActorId: "test" })));
+    const check = await d.action();
+    await db.insert(chatActions).values(blockers.map(b => ({ ...check, id: randomUUID(), providerActionId: `github-check:${b.eventId}`,
+      payload: { ...check.payload, event: { ...d.review.event, pullNumber: 100 + b.i, deliveryId: b.eventId } } })));
+    await db.insert(chatGitHubReviews).values(blockers.map(b => ({ ...d.review,
+      id: `00000000-0000-0000-0000-${String(b.i).padStart(12, "0")}`, issueId: b.issueId, runId: b.runId,
+      deliveryId: randomUUID(), pullNumber: 100 + b.i, event: { ...d.review.event, pullNumber: 100 + b.i, deliveryId: b.eventId },
+      updatedAt: new Date(Date.now() - 60_000 - b.i) })));
+    const p = projection();
+    try {
+      await p.work.ready;
+      await expect.poll(async () => (await d.read()).state, { timeout: 10_000 }).toBe("incomplete");
+      await heldWork(p.coordinator);
+      expect(await d.notices()).toHaveLength(1);
+      expect(await db.select().from(chatGitHubReviews).where(and(eq(chatGitHubReviews.companyId, companyId),
+        eq(chatGitHubReviews.state, "queued")))).toHaveLength(blockers.length);
+    } finally { await p.stop(); }
+  });
+
+  it("a disabled coordinator never starts settlement", async () => {
+    const f = await admittedReview();
+    const d = await f.admit();
+    await (await d.startRun()).end("succeeded");
+    await d.cancel();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const p = projection(false);
+    try {
+      await p.work.ready;
+      await vi.advanceTimersByTimeAsync(240_000);
+      await settledWork(p.coordinator);
+      expect((await d.read()).state).toBe("queued");
+      expect(await d.notices()).toHaveLength(0);
+    } finally { await p.stop(); vi.useRealTimers(); }
+  });
+
+  it.each([false, true])("stop joins a blocked settler and the issue lock protects a late run (%s)", async lateRun => {
+    const f = await admittedReview();
+    const d = await f.admit();
+    await (await d.startRun()).end("succeeded");
+    await d.cancel();
+    const jobs: Promise<void>[] = [];
+    let stopped = false;
+    await db.transaction(async tx => {
+      await tx.execute(sql`select id from issues where id = ${d.review.issueId} for update`);
+      const p = projection();
+      jobs.push(repairSupersededGitHubReviews(db, d.review.id));
+      try {
+        await expect.poll(async () => Number((await db.execute(sql`select count(*) n from pg_stat_activity
+          where datname = current_database() and state = 'active' and wait_event_type = 'Lock'
+          and query ilike '%for update of i%'`))[0].n), { timeout: 8000 }).toBeGreaterThanOrEqual(2);
+      } finally { jobs.push(p.stop().then(() => { stopped = true; })); }
+      if (lateRun) await tx.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: { taskId: d.review.issueId } });
+      expect((await d.read()).state).toBe("queued");
+      expect(stopped).toBe(false);
+    });
+    await Promise.all(jobs);
+    expect(stopped).toBe(true);
+    expect((await d.read()).state).toBe(lateRun ? "queued" : "incomplete");
+    expect(await d.notices()).toHaveLength(lateRun ? 0 : 1);
+  });
+
+  it("protects pending wakes under each supported task binding", async () => {
+    const f = await admittedReview();
+    const d = await f.admit();
+    await (await d.startRun()).end("succeeded");
+    await d.cancel();
+    const issueId = d.review.issueId;
+    for (const payload of [{ issueId }, { taskId: issueId }, { _paperclipWakeContext: { issueId } },
+      { _paperclipWakeContext: { taskId: issueId } }]) {
+      const [other] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        source: "automation", status: "queued", payload, requestedByActorType: "system", requestedByActorId: "test" }).returning();
+      await repairSupersededGitHubReviews(db);
+      expect((await d.read()).state).toBe("queued");
+      await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, other.id));
+    }
+    await repairSupersededGitHubReviews(db);
+    expect((await d.read()).state).toBe("incomplete");
   });
 
   it("leaves the review untouched while a run bound to its task only by taskId is live", async () => {
@@ -266,9 +495,10 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     expect(await d.notices()).toHaveLength(0);
   });
 
-  it("leaves the review untouched when no run of its delivery can be found", async () => {
+  it("leaves the review untouched when neither its run nor its receipt can be found", async () => {
     const f = await admittedReview();
     const d = await f.admit();
+    await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
     await exhaust(f, d);
     await repairSupersededGitHubReviews(db);
     expect((await d.read()).state).toBe("queued");
