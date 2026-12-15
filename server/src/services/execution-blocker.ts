@@ -171,6 +171,11 @@ function recordedFinalizationErrorOnlyCondition(): SQL {
     AND ${nativeRunFinalizations.leaseOwner} IS NULL
     AND ${nativeRunFinalizations.failureCode} IS NOT NULL
     AND ${nativeRunFinalizations.failureCode} <> 'workspace_finalization_failed'
+    -- A lost monitor wait settles on its finalization retry only while recovery's
+    -- continuation is still queued and never started (native-monitor-delivery.ts),
+    -- and a continuation that starts first restores the run's sandbox before its
+    -- phase is committed. So that continuation keeps waiting here.
+    AND ${nativeRunFinalizations.failureCode} <> 'monitor_wait_authority_lost'
     AND EXISTS (SELECT 1 FROM ${statusDecisions}
       WHERE ${statusDecisions.id} = ${nativeRunFinalizations.decisionId}
         AND ${statusDecisions.companyId} = ${nativeRunFinalizations.companyId}
