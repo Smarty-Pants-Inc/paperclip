@@ -956,7 +956,7 @@ async function recoveryHoldSettledForRun(tx: Db, input: { companyId: string; iss
   const [settled] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.holdId),
     eq(issueRecoveryActions.sourceIssueId, input.issueId), inArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
-    sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`)).limit(1);
+    sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') = ${input.runId}`)).limit(1);
   if (!settled) return false;
   const [open] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),

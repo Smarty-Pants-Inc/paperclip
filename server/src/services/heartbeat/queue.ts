@@ -2702,7 +2702,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   async function releaseSettledHoldWakes(scope: DeferredReceiptRecoveryOptions, cutoff: Date | null,
     personQueues: ReadonlySet<string>) {
     const rows = await db.select({ wake: agentWakeupRequests, issue: issues,
-      holdId: issueRecoveryActions.id, holdRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'runId'` })
+      holdId: issueRecoveryActions.id,
+      holdRunId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
       .from(agentWakeupRequests)
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
         sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`,
@@ -2740,11 +2741,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const key = `${wake.companyId}:${issue.id}:${wake.agentId}`;
       try {
         if (issue.status === "done" || issue.status === "cancelled") {
+          // One statement rechecks the receipt, its task and the holds together, so a reopen or a new hold
+          // between the read above and this write leaves the wake waiting.
           const now = new Date();
           const [closed] = await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
             error: TERMINAL_TASK_DEFERRED_WAKE_REASON }).where(and(eq(agentWakeupRequests.companyId, wake.companyId),
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-            isNull(agentWakeupRequests.runId))).returning({ id: agentWakeupRequests.id });
+            isNull(agentWakeupRequests.runId),
+            sql`exists (select 1 from issues closed_task where closed_task.company_id = ${wake.companyId}
+              and closed_task.id = ${issue.id} and closed_task.status in ('done', 'cancelled')
+              and closed_task.assignee_agent_id = ${wake.agentId})`,
+            sql`exists (select 1 from issue_recovery_actions settled_hold where settled_hold.company_id = ${wake.companyId}
+              and settled_hold.id = ${holdId} and settled_hold.status in ('resolved', 'cancelled'))`,
+            sql`not exists (select 1 from issue_recovery_actions open_hold where open_hold.company_id = ${wake.companyId}
+              and open_hold.source_issue_id = ${issue.id} and open_hold.status in ('active', 'escalated'))`))
+            .returning({ id: agentWakeupRequests.id });
           if (closed) await upsertParkedAgentMessageNotice(db, { companyId: wake.companyId, issueId: issue.id });
           continue;
         }
