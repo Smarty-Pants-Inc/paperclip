@@ -1141,10 +1141,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
         // A same-run progress note that already says exactly the final answer is that answer: don't post it twice.
         // Compared as written (sourceText): the text to post is masked, and two secrets mask alike.
-        const sameRunAnswer = !presentationDecisionRecorded && issueId && presentationDecision.commentAction === "create" && resolved.sourceText
-          ? (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, livenessRun.companyId),
-              eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, livenessRun.id),
-              sql`btrim(${issueComments.body}) = ${resolved.sourceText.trim()}`)).limit(1))[0] ?? null
+        // Compared here, not in SQL: the answer as written is never bound into a query, whose error text keeps its
+        // values. The note is trimmed of spaces as btrim did.
+        const answerText = resolved.sourceText?.trim();
+        const sameRunAnswer = !presentationDecisionRecorded && issueId && presentationDecision.commentAction === "create" && answerText
+          ? (await db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
+              eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
+              eq(issueComments.createdByRunId, livenessRun.id))).orderBy(issueComments.createdAt, issueComments.id))
+            .find(comment => comment.body.replace(/^ +| +$/g, "") === answerText) ?? null
           : null;
         if (sameRunAnswer) presentationDecision = { ...presentationDecision, commentAction: "reuse", commentId: sameRunAnswer.id,
           reasonCodes: [...presentationDecision.reasonCodes, "same_run_comment_is_final_answer"] };

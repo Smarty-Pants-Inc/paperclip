@@ -108,6 +108,7 @@ import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report
 import { isPublishedGitHubReviewCompletionContinuation, readPublishedGitHubReviewCompletionContinuation, resolveExternalChatResponseWaitAuthorization } from "./chat-attachment-reuse.js";
 import {
   authorizeNativeChatReviewPresentation,
+  nativeChatReviewResponseText,
   hasMaterializedNativeReviewResponse,
   restoreNativeChatReviewPresentationInTransaction,
 } from "./native-chat-review-presentation.js";
@@ -933,7 +934,8 @@ async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db
     }))
   )
     return null;
-  const summary = record(run.resultJson.nativeResult).summary;
+  // The whole accepted summary, masked: the run's stored copy is bounded to the protocol limit.
+  const summary = await nativeChatReviewResponseText(dbOrTx, { companyId: run.companyId, runId, resultJson: run.resultJson });
   if (
     typeof summary !== "string" ||
     !(await authorizeNativeChatReviewPresentation(dbOrTx, {

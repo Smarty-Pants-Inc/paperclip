@@ -1,4 +1,4 @@
-import { redactNativeResultText } from "../../redaction.js";
+import { redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import {
@@ -294,6 +294,27 @@ async function reviewPresentationEvidence(
     }),
     summarySha256: nativeSha256(semantic.summary),
   };
+}
+
+/**
+ * The governed review response a person reads: the accepted result's summary as written, masked as the run's events
+ * are and never cut. The run's stored copy bounds that summary to the protocol's 12,000 characters; it is used only
+ * when the accepted result cannot be read.
+ */
+export async function nativeChatReviewResponseText(
+  db: Pick<Db, "select">,
+  input: { companyId: string; runId: string; resultJson: Record<string, unknown> },
+): Promise<string | null> {
+  const marker = record(input.resultJson.externalChatReviewPresentation);
+  const [accepted] = typeof marker.resultId === "string"
+    ? await db.select({ resultJson: nativeRunResults.resultJson }).from(nativeRunResults).where(and(
+      eq(nativeRunResults.id, marker.resultId), eq(nativeRunResults.companyId, input.companyId),
+      eq(nativeRunResults.runId, input.runId), eq(nativeRunResults.schemaStatus, "accepted"))).limit(1)
+    : [];
+  const summary = record(record(accepted?.resultJson).result).summary;
+  if (typeof summary === "string") return redactNativeReplyText(summary);
+  const stored = record(input.resultJson.nativeResult).summary;
+  return typeof stored === "string" ? stored : null;
 }
 
 /** Called only inside the native status transaction while it owns the issue. */

@@ -2580,13 +2580,14 @@ export async function commitNativeStatusDecision(input: {
       // The answer is posted masked. The agent may already have posted the same answer itself, as written: that
       // comment is the answer (addComment reuses only an identical body, and the masked body differs). It is
       // compared as addComment stored it, after the same link and name changes.
-      const [postedAsWritten] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      // Compared here, not in SQL: the answer as written is never bound into a query, whose error text keeps its values.
+      const storedAnswer = await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardResponseWait.sourceReplyText);
+      const postedAsWritten = (await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
         eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
         eq(issueComments.createdByRunId, input.runId), eq(issueComments.authorType, "agent"),
         eq(issueComments.authorAgentId, boardResponseWait.source.agentId),
-        eq(issueComments.body, await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardResponseWait.sourceReplyText)),
         isNull(issueComments.deletedAt),
-      )).limit(1);
+      ))).find(comment => comment.body === storedAnswer);
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
       if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
