@@ -144,6 +144,8 @@ import {
 } from "../native-runtime/index.js";
 import { runningProcesses } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
+import { carriesOwnRequest, isReviewStageRestoreContext, REVIEW_STAGE_RESTORE_KEY_PREFIX } from "../../lib/wake-own-request.js";
+import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { resumePreservedResultFinalization } from "../preserved-result-finalization.js";
 import { isNativeRunnerOwnershipHeld, nativeManualAdmissionOwnerColumns, nativeRunnerOwnershipNotHeldCondition } from "../native-runtime/native-runner-ownership.js";
 import { readNativeStartupCleanup, acknowledgeNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -862,6 +864,29 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
   }
 
+  /**
+   * Whether the stage a wake's own request asks about is still the open one:
+   * the same stage, still waiting on this reviewer or approver (or, for a
+   * changes request, still returned for changes), and for a Send for review
+   * ask the same stage attempt. A stage since decided, resubmitted or replaced
+   * is not asked again.
+   */
+  async function ownStageIsCurrent(companyId: string, issueId: string, wake: { agentId: string; idempotencyKey: string | null },
+    payload: Record<string, unknown>, context: Record<string, unknown>) {
+    const [task] = await db.select({ status: issues.status, executionState: issues.executionState }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    const state = parseIssueExecutionState(task?.executionState);
+    const stageId = readNonEmptyString(parseObject(context.executionStage).stageId)
+      ?? readNonEmptyString(parseObject(payload.executionStage).stageId);
+    if (!task || !state || !stageId || state.currentStageId !== stageId) return false;
+    if (readNonEmptyString(context.wakeReason) === "execution_changes_requested") return state.status === "changes_requested";
+    const send = wake.idempotencyKey?.startsWith(REVIEW_STAGE_RESTORE_KEY_PREFIX) === true || isReviewStageRestoreContext(context);
+    const attemptId = readNonEmptyString(payload.stageAttemptId) ?? readNonEmptyString(context.stageAttemptId);
+    return task.status === "in_review" && state.status === "pending"
+      && (!send || (state.currentStageAttemptId ?? null) === attemptId)
+      && state.currentParticipant?.type === "agent" && state.currentParticipant.agentId === wake.agentId;
+  }
+
   async function resumeQueuedCommentInterrupt(companyId: string, queueId: string, opts?: { retryCleanup?: boolean }) {
     return resumeSavedComments(companyId, queueId, true, opts);
   }
@@ -968,13 +993,20 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
     const deliveryPayload = response ? { ...payload } : withQueuedCommentIdsInWakePayload(payload, commentIds);
     delete deliveryPayload.queuedCommentInterrupt;
+    // A wake with its own request (a stage hand-off or a Send for review ask)
+    // is sent as itself while its stage is still the open one: its stage
+    // context and reason go with the messages. Otherwise only the messages go.
+    const wakeContext = parseObject(payload._paperclipWakeContext);
+    const ownRequest = !response && carriesOwnRequest({ idempotencyKey: wake.idempotencyKey, context: wakeContext })
+      && await ownStageIsCurrent(companyId, issueId, wake, payload, wakeContext);
     await enqueueWakeup(wake.agentId, {
-      source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      source: "on_demand", triggerDetail: "manual",
+      reason: ownRequest ? readNonEmptyString(wakeContext.wakeReason) ?? "issue_commented" : "issue_commented",
       payload: deliveryPayload, contextSnapshot: response
         ? { ...parseObject(payload._paperclipWakeContext), issueId, triggeredBy: "board", actorId,
             responsibleUserId: actorId }
         : withQueuedCommentIdsInRunContext({
-            issueId, triggeredBy: "board", actorId, responsibleUserId: actorId,
+            ...(ownRequest ? wakeContext : {}), issueId, triggeredBy: "board", actorId, responsibleUserId: actorId,
           }, commentIds),
       requestedByActorType: "user", requestedByActorId: actorId,
       ...(interrupted ? { queuedCommentInterruptId: queueId } : { queuedCommentRequestId: queueId }),

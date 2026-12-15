@@ -5,6 +5,7 @@ import { claimedAdapterType } from "./conversation-continuation.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { carriesOwnRequest } from "../lib/wake-own-request.js";
 import { logger } from "../middleware/logger.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
@@ -117,7 +118,10 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   if (!mine.length) return;
   for (const wake of wakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
     const left = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !mine.includes(id)), now = new Date();
-    await tx.update(agentWakeupRequests).set(left.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
+    // A wake with its own request (a stage hand-off or a Send for review ask) gives back only the messages.
+    const keep = left.length > 0 || carriesOwnRequest({ idempotencyKey: wake.idempotencyKey,
+      context: (wake.payload as Record<string, unknown> | null)?._paperclipWakeContext });
+    await tx.update(agentWakeupRequests).set(keep ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
       : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id)); }
   await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(jsonb_set(${heartbeatRuns.resultJson}, '{personStop}',
     (${heartbeatRuns.resultJson}->'personStop') || ${mergePersonStopReturned(mine)}), ${heartbeatRuns.resultJson})` }).where(eq(heartbeatRuns.id, runId));
