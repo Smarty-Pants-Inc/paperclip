@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 
@@ -64,6 +64,28 @@ function runReceived(id: ReturnType<typeof sql> | null) {
       and ${names(sql`${result}#>'{continuedSessionInput,commentIds}'`)}))`;
 }
 
+/** SQL: the task Pause, not a person's Stop, ended `run`'s work. A Pause ends a live Pi turn with Stop's interrupt
+ * (pause-turn-before-cancel.ts, which marks `treeHoldTurnStop` first) or cancels the run. A Pause that finds a person's
+ * Stop already under way only joins it, and that Stop keeps its first press time (routes/agents.ts), so a press
+ * earlier than the Pause's own time (its turn-stop mark, else `pausedAt`, the pause hold's creation) means the person
+ * stopped this work. */
+export function pauseOwnsStopSql(run: SQL, pausedAt: SQL) {
+  const time = (path: string) => {
+    const value = sql`${run}.result_json#>>${sql.raw(`'{${path}}'`)}`;
+    return sql`(case when ${value} ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' then (${value})::timestamptz end)`;
+  };
+  return sql`not coalesce(${time("personStop,requestedAt")} < coalesce(${time("treeHoldTurnStop,stoppedAt")}, ${pausedAt}), false)`;
+}
+
+/** The reply is the turn-stop note of answer_run, a run whose live turn a task Pause ended: its presented reply,
+ * Pi's "Stopped." alone or after the partial answer it cut. The note marks the stop. The Resume restarts that work
+ * (issue-tree-resume.ts), so it answers no message. */
+function pauseTurnStopNote() {
+  return sql`coalesce(answer_run.result_json ? 'treeHoldTurnStop' and ${pauseOwnsStopSql(sql`answer_run`, sql`null`)}
+    and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
+    and (reply.body = 'Stopped.' or reply.body like ${"%\n\nStopped."}), false)`;
+}
+
 /** answer_run was started by a person's own wake (not a system or automatic one, such as a completion report) that
  * was requested once the person's input was saved. */
 function personRequestedAfter() {
@@ -102,6 +124,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and reply.author_type = 'agent' and reply.deleted_at is null and btrim(reply.body) <> ''
             and reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
             and reply.created_at > person.created_at
+            and not ${pauseTurnStopNote()}
             and (answer_run.id is null or answer_run.context_snapshot->>'conversationSessionGeneration' is null
               or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
             and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
