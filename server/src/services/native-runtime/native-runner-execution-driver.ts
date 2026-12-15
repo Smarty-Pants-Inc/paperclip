@@ -41,6 +41,8 @@ export interface NativeRunnerExecutionDriverInput {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   /** The run's owner was refused a Runner stop: this controller lost the run. */
   onRunnerStopRefused?: () => void;
+  /** The runner connection's state as the person should learn it: reconnecting, restored, or failed with its code. */
+  onTransportState?: (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => void;
 }
 
 // A held Runner outlives the run that constructed its driver. Pass the calling
@@ -321,6 +323,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                         "stderr",
                         `[paperclip-runner] transport mode=provider_ingress state=${state}${failureCode ? ` failure=${failureCode}` : ""}\n`,
                       );
+                      if (state === "authenticated" || state === "reconnecting" || state === "failed") input.onTransportState?.(state, failureCode);
                     },
                   });
                 },
