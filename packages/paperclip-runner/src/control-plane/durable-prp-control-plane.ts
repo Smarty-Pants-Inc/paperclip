@@ -464,7 +464,85 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
   return event.priority !== 0 && (event.eventType === "item.delta" || event.eventType === "usage.reported");
 }
 
-function evictionCandidate(state: StoredCoreState): number {
+/**
+ * Fork: windows proven strictly ascending by sourceSeq, with the length, first and last entries each had when it
+ * was proven. Only CommittedEventWindowIndex proves a window, from a full pass or from an append to a proven one.
+ * A window whose length, first or last entry changed no longer matches its proof, and any unproven window is
+ * searched linearly as before.
+ *
+ * A proof cannot see an in-place edit that keeps the length and both ends (an interior swap or id edit). Such a
+ * writer must then save() or commit() the store before any read, as the in-place writers do today: the store drops
+ * its index on those writes and revokes the window's proof, and a rebuild that finds the window unordered revokes
+ * it too. A proof therefore never outlives the index pass that made it.
+ */
+const ascendingWindowProofs = new WeakMap<readonly DurableRecoveryCommittedEvent[], {
+  length: number; first: DurableRecoveryCommittedEvent | undefined; last: DurableRecoveryCommittedEvent | undefined }>();
+
+function proveAscendingWindow(events: readonly DurableRecoveryCommittedEvent[]): void {
+  ascendingWindowProofs.set(events, { length: events.length, first: events[0], last: events[events.length - 1] });
+}
+
+function revokeAscendingWindowProof(events: readonly DurableRecoveryCommittedEvent[]): void {
+  ascendingWindowProofs.delete(events);
+}
+
+function isProvenAscendingWindow(events: readonly DurableRecoveryCommittedEvent[]): boolean {
+  const proof = ascendingWindowProofs.get(events);
+  return proof !== undefined && proof.length === events.length
+    && proof.first === events[0] && proof.last === events[events.length - 1];
+}
+
+/** Fork: index of the first event above `sourceSeq`, or -1. Binary search on a proven window, else the scan. */
+function firstCommittedEventIndexAfter(events: readonly DurableRecoveryCommittedEvent[], sourceSeq: number): number {
+  if (!isProvenAscendingWindow(events)) return events.findIndex(event => event.sourceSeq > sourceSeq);
+  let low = 0, high = events.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (events[middle]!.sourceSeq > sourceSeq) high = middle;
+    else low = middle + 1;
+  }
+  return low < events.length ? low : -1;
+}
+
+/** Fork: `events.find(event => event.sourceSeq > sourceSeq)`, without the walk when the window is proven ascending. */
+export function firstCommittedEventAfter(
+  events: readonly DurableRecoveryCommittedEvent[],
+  sourceSeq: number,
+): DurableRecoveryCommittedEvent | undefined {
+  const index = firstCommittedEventIndexAfter(events, sourceSeq);
+  return index < 0 ? undefined : events[index];
+}
+
+/** The first event above the published cursor that is not a streaming event: the publication barrier. */
+function publicationBarrier(events: readonly DurableRecoveryCommittedEvent[], ackedSourceSeq: number): number {
+  if (!isProvenAscendingWindow(events)) {
+    return events.findIndex(event => event.sourceSeq > ackedSourceSeq && !isStreamingEvent(event));
+  }
+  // Fork: every event from the first one above the cursor is above it too, so only streaming events are stepped.
+  for (let index = firstCommittedEventIndexAfter(events, ackedSourceSeq); index >= 0 && index < events.length; index += 1) {
+    if (!isStreamingEvent(events[index]!)) return index;
+  }
+  return -1;
+}
+
+/** Fork: test access to the window index and the searches it serves (fork-window-index tests only). */
+export const forkWindowIndexInternals = Object.freeze({
+  windowIndex: (events: readonly DurableRecoveryCommittedEvent[]) => new CommittedEventWindowIndex(events),
+  isProvenAscendingWindow,
+  firstCommittedEventIndexAfter,
+  publicationBarrier,
+  evictionCandidate: (state: StoredCoreState, index?: CommittedEventWindowIndex | null) => evictionCandidate(state, index),
+});
+
+function evictionCandidate(state: StoredCoreState, index?: CommittedEventWindowIndex | null): number {
+  // Fork: in a window proven strictly ascending, the latest event of a type is the one with that type's highest
+  // sequence, so the anchors kept by the index replace the pass that found them.
+  const latestAnchorSeqs = index?.latestAnchorSeqs() ?? null;
+  if (latestAnchorSeqs !== null) {
+    return state.committedEvents.findIndex(event =>
+      !(evictionAnchorEventTypes.has(event.eventType) && latestAnchorSeqs.get(event.eventType) === event.sourceSeq)
+      && !unsettledSemanticInput(event, state));
+  }
   const latest = new Map<string, DurableRecoveryCommittedEvent>();
   for (const event of state.committedEvents) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
   return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state));
@@ -2345,9 +2423,114 @@ export function atomicPrivateWrite(path: string, contents: string): void {
   }
 }
 
+/**
+ * Fork: what the controller asks of one committed-event window on every event, answered without walking it.
+ * It is bound to one array object and to the length, first and last entries that array had when the index was
+ * built or moved. Any other array, or the same array with another length, first or last entry, is rebuilt from
+ * scratch at the next read, so writers that replace the window or change its ends without a delta (load,
+ * compaction, rotation, warm transition, clones, tests) need no hook. An in-place edit that keeps the length and
+ * both ends (an interior id edit or swap) must be followed by save() or commit() before any read: those writes drop
+ * the index and revoke its order proof (see ascendingWindowProofs), as command-journal compaction does today.
+ *
+ * `#ids` counts the retained sourceEventIds. It may count more than the window holds, never fewer: a hit still
+ * runs the exact scan, so a replayed id and a reused id are judged exactly as before.
+ *
+ * `#ascending` says the window is strictly ascending by sourceSeq. Every writer keeps that order and checkpoint
+ * restore checks it, but a state file loaded from disk is not checked, so the index proves it with one pass and
+ * keeps it per append. Only a proven window is binary searched; any other is scanned as before.
+ * `#anchorSeqs` holds the latest sequence of each eviction anchor type (sequences survive the clones and replays
+ * that replace event objects). Null means "recompute on the next read".
+ */
+class CommittedEventWindowIndex {
+  #events: readonly DurableRecoveryCommittedEvent[];
+  #length: number;
+  #first: DurableRecoveryCommittedEvent | undefined;
+  #last: DurableRecoveryCommittedEvent | undefined;
+  readonly #ids = new Map<string, number>();
+  #ascending = true;
+  #anchorSeqs: Map<string, number> | null = null;
+
+  constructor(events: readonly DurableRecoveryCommittedEvent[]) {
+    this.#events = events;
+    this.#length = events.length;
+    this.#first = events[0];
+    this.#last = events[events.length - 1];
+    let previousSeq = -Infinity;
+    for (const event of events) {
+      this.#ids.set(event.sourceEventId, (this.#ids.get(event.sourceEventId) ?? 0) + 1);
+      if (!(event.sourceSeq > previousSeq)) this.#ascending = false;
+      previousSeq = event.sourceSeq;
+    }
+    // A negative rebuild withdraws any proof an earlier pass left on this array (edited in place since).
+    if (this.#ascending) proveAscendingWindow(events);
+    else revokeAscendingWindowProof(events);
+  }
+
+  /** Withdraw the order proof of the window this index is bound to (the store dropped the index). */
+  revokeProof(): void {
+    revokeAscendingWindowProof(this.#events);
+  }
+
+  /** The latest sequence of each eviction anchor type, or null when the window is not proven ascending. */
+  latestAnchorSeqs(): ReadonlyMap<string, number> | null {
+    if (!this.#ascending) return null;
+    if (this.#anchorSeqs === null) {
+      this.#anchorSeqs = new Map();
+      for (const event of this.#events) {
+        if (evictionAnchorEventTypes.has(event.eventType)) this.#anchorSeqs.set(event.eventType, event.sourceSeq);
+      }
+    }
+    return this.#anchorSeqs;
+  }
+
+  isBoundTo(events: readonly DurableRecoveryCommittedEvent[]): boolean {
+    return this.#events === events && this.#length === events.length
+      && this.#first === events[0] && this.#last === events[events.length - 1];
+  }
+
+  /** False only when no retained event can carry this id. */
+  mayContain(sourceEventId: string): boolean {
+    return this.#ids.has(sourceEventId);
+  }
+
+  /** Move to the window that `delta` made from the bound one. False, unchanged, when `next` is not that window. */
+  advance(next: readonly DurableRecoveryCommittedEvent[], delta: StoreEventDelta): boolean {
+    if (delta.kind === "replay") {
+      if (next.length !== this.#length || delta.updated.sourceEventId !== delta.previous.sourceEventId
+        || delta.updated.sourceSeq !== delta.previous.sourceSeq || delta.updated.eventType !== delta.previous.eventType) return false;
+    } else {
+      if (next.length !== this.#length + (delta.evicted ? 0 : 1) || next[next.length - 1] !== delta.added) return false;
+      this.#ids.set(delta.added.sourceEventId, (this.#ids.get(delta.added.sourceEventId) ?? 0) + 1);
+      if (delta.evicted) {
+        const count = this.#ids.get(delta.evicted.sourceEventId) ?? 0;
+        if (count > 1) this.#ids.set(delta.evicted.sourceEventId, count - 1);
+        else this.#ids.delete(delta.evicted.sourceEventId);
+        if (this.#anchorSeqs?.get(delta.evicted.eventType) === delta.evicted.sourceSeq) this.#anchorSeqs = null;
+      }
+      // Removing an entry keeps the order; the appended entry must be above the one before it.
+      if (next.length > 1 && !(next[next.length - 2]!.sourceSeq < delta.added.sourceSeq)) {
+        this.#ascending = false;
+        this.#anchorSeqs = null;
+      }
+      if (this.#anchorSeqs !== null && evictionAnchorEventTypes.has(delta.added.eventType)) {
+        this.#anchorSeqs.set(delta.added.eventType, delta.added.sourceSeq);
+      }
+    }
+    this.#events = next;
+    this.#length = next.length;
+    this.#first = next[0];
+    this.#last = next[next.length - 1];
+    if (this.#ascending) proveAscendingWindow(next);
+    else revokeAscendingWindowProof(next);
+    return true;
+  }
+}
+
 class DurableCoreStore {
   readonly path: string;
   #state: StoredCoreState;
+  /** Fork: see CommittedEventWindowIndex. Null until read, and after any write it cannot follow. */
+  #eventIndex: CommittedEventWindowIndex | null = null;
   #writeIndeterminate = false;
   #writeRevision = 0;
   #externallyPersisted = false;
@@ -2398,6 +2581,30 @@ class DurableCoreStore {
 
   get state(): StoredCoreState {
     return this.#state;
+  }
+
+  /** Fork: the index of `events` when it is this store's current window; null for any other array. */
+  eventIndexFor(events: readonly DurableRecoveryCommittedEvent[]): CommittedEventWindowIndex | null {
+    if (events !== this.#state.committedEvents) return null;
+    if (this.#eventIndex === null || !this.#eventIndex.isBoundTo(events)) this.#eventIndex = new CommittedEventWindowIndex(events);
+    return this.#eventIndex;
+  }
+
+  /** Fork: carry the index across one event commit; drop it when the commit is not the delta it describes. */
+  #advanceEventIndex(previous: readonly DurableRecoveryCommittedEvent[], next: readonly DurableRecoveryCommittedEvent[], delta: StoreEventDelta): void {
+    if (this.#eventIndex !== null && (!this.#eventIndex.isBoundTo(previous) || !this.#eventIndex.advance(next, delta))) {
+      this.#dropEventIndex();
+    }
+  }
+
+  /**
+   * Fork: forget the index and revoke the order proofs it may have left: on the window it was bound to and on the
+   * current window (the same array, possibly edited in place). The next read rebuilds both from a full pass.
+   */
+  #dropEventIndex(): void {
+    this.#eventIndex?.revokeProof();
+    revokeAscendingWindowProof(this.#state.committedEvents);
+    this.#eventIndex = null;
   }
 
   #recordEventDelta(delta: StoreEventDelta): void {
@@ -2466,6 +2673,7 @@ class DurableCoreStore {
     ++this.#writeRevision;
     try {
       const pending = this.#pendingEvent;
+      const previousEvents = this.#state.committedEvents;
       const withEvent = pending && !pending.committed && pending.isCurrentOwner()
         ? pending.buildCandidate(this.#state) : null;
       const candidate = withEvent?.state ?? this.#state;
@@ -2478,9 +2686,12 @@ class DurableCoreStore {
       if (!options?.commandsUnchanged) this.#commandsDirty = true;
       if (withEvent) {
         this.#recordEventDelta(withEvent.delta);
+        this.#advanceEventIndex(previousEvents, candidate.committedEvents, withEvent.delta);
       } else if (!options?.eventsUnchanged) {
         this.#eventsFullRebuild = true;
         this.#eventDeltas = [];
+        // Fork: a save that may follow an in-place edit of the window drops its index and its order proof.
+        this.#dropEventIndex();
       }
       this.revision += 1;
       this.onChange?.();
@@ -2501,12 +2712,14 @@ class DurableCoreStore {
     try {
       this.assertWritable();
       const revision = this.#writeRevision;
+      const previousEvents = this.#state.committedEvents;
       const built = buildCandidate(this.#state);
       if (built === null) return false;
       if (this.#externallyPersisted) {
         this.#state = built.state;
         ++this.#writeRevision;
         this.#recordEventDelta(built.delta);
+        this.#advanceEventIndex(previousEvents, built.state.committedEvents, built.delta);
         if (checkpointRequired) this.revision += 1;
         this.onChange?.();
         return true;
@@ -2520,6 +2733,7 @@ class DurableCoreStore {
         ++this.#writeRevision;
         pending.committed = true;
         this.#recordEventDelta(built.delta);
+        this.#advanceEventIndex(previousEvents, built.state.committedEvents, built.delta);
         if (checkpointRequired) this.revision += 1;
         this.onChange?.();
       });
@@ -2552,7 +2766,10 @@ class DurableCoreStore {
       this.#state = candidate;
       if (eventDelta !== undefined) {
         this.#recordEventDelta(eventDelta);
+        this.#advanceEventIndex(previous.committedEvents, candidate.committedEvents, eventDelta);
       } else {
+        // Fork: the same state object committed again may carry an in-place edit of its window.
+        if (candidate === previous) this.#dropEventIndex();
         if (candidate === previous || !sameHeaderMetadata(previous, candidate)) this.#headerDirty = true;
         if (candidate === previous || candidate.commands !== previous.commands) this.#commandsDirty = true;
         if (candidate === previous) {
@@ -3314,10 +3531,16 @@ export class DurablePrpControlPlane {
       return cached.state;
     }
     if (canonicalJson(working.identity) !== canonicalJson(published.identity)) return published;
+    // Fork: the store's window index proves the order the barrier search and the readers' searches rely on.
+    this.#store.eventIndexFor(working.committedEvents);
     const barrier = this.#persistedRevision === this.#store.revision ? -1
-      : working.committedEvents.findIndex(event => event.sourceSeq > published.ackedSourceSeq && !isStreamingEvent(event));
+      : publicationBarrier(working.committedEvents, published.ackedSourceSeq);
+    const visibleEvents = barrier < 0 ? working.committedEvents : working.committedEvents.slice(0, barrier);
+    if (visibleEvents !== working.committedEvents && isProvenAscendingWindow(working.committedEvents)) {
+      proveAscendingWindow(visibleEvents);
+    }
     const state = { ...published,
-      committedEvents: barrier < 0 ? working.committedEvents : working.committedEvents.slice(0, barrier),
+      committedEvents: visibleEvents,
       ackedSourceSeq: barrier < 0 ? working.ackedSourceSeq : Math.min(working.ackedSourceSeq, working.committedEvents[barrier].sourceSeq - 1),
     };
     this.#visibleStateCache = { working, published, revision: this.#store.revision, state };
@@ -5708,9 +5931,12 @@ export class DurablePrpControlPlane {
       connection.close();
       return;
     }
-    const existing = this.#store.state.committedEvents.find(
-      (candidate) => candidate.sourceEventId === sourceEventId,
-    );
+    // Fork: an id the window cannot hold is new without a walk; any possible hit runs the same scan as before.
+    const retained = this.#store.eventIndexFor(this.#store.state.committedEvents);
+    const existing = retained !== null && !retained.mayContain(sourceEventId) ? undefined
+      : this.#store.state.committedEvents.find(
+        (candidate) => candidate.sourceEventId === sourceEventId,
+      );
     if (
       existing === undefined
         ? sourceSeq !== this.#store.state.ackedSourceSeq + 1
@@ -5757,7 +5983,7 @@ export class DurablePrpControlPlane {
     const eventToEvict =
       existing === undefined &&
       this.#store.state.committedEvents.length >= maxCommittedEventWindow
-        ? evictionCandidate(this.#store.state)
+        ? evictionCandidate(this.#store.state, this.#store.eventIndexFor(this.#store.state.committedEvents))
         : null;
     if (eventToEvict === -1) {
       connection.close();
@@ -5789,10 +6015,12 @@ export class DurablePrpControlPlane {
     }
 
     const buildCandidate = (state: StoredCoreState): { state: StoredCoreState; delta: StoreEventDelta } | null => {
+      const retainedIds = this.#store.eventIndexFor(state.committedEvents);
       const committedEvents = [...state.committedEvents];
-      const replayIndex = committedEvents.findIndex(
-        (candidate) => candidate.sourceEventId === sourceEventId,
-      );
+      const replayIndex = retainedIds !== null && !retainedIds.mayContain(sourceEventId) ? -1
+        : committedEvents.findIndex(
+          (candidate) => candidate.sourceEventId === sourceEventId,
+        );
       if (replayIndex >= 0) {
         const replay = committedEvents[replayIndex]!;
         const updated: DurableRecoveryCommittedEvent = {
@@ -5808,7 +6036,7 @@ export class DurablePrpControlPlane {
       if (sourceSeq !== state.ackedSourceSeq + 1) return null;
       let evicted: DurableRecoveryCommittedEvent | undefined;
       if (committedEvents.length >= maxCommittedEventWindow) {
-        const currentEviction = evictionCandidate(state);
+        const currentEviction = evictionCandidate(state, retainedIds);
         if (currentEviction < 0) return null;
         evicted = committedEvents.splice(currentEviction, 1)[0];
       }
