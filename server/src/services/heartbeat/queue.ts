@@ -2458,7 +2458,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .from(agentWakeupRequests).innerJoin(issueRecoveryActions, and(
         eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId),
         sql`${issueRecoveryActions.sourceIssueId}::text = ${agentWakeupRequests.payload}->>'issueId'`,
-        sql`${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'`,
+        // A receipt the gate parked behind a hold keeps that hold's id: a later refusal can rewrite its wait to
+        // another blocker, or to none. Admission below still rechecks every blocker.
+        sql`${issueRecoveryActions.id}::text = coalesce(${agentWakeupRequests.payload}->>${PARKED_BEHIND_RECOVERY_HOLD_KEY},
+          ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId')`,
         eq(issueRecoveryActions.status, "resolved")))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
@@ -2529,16 +2532,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // press Retry until it settles.
           if ((parseObject(wake.payload?.executionWait).savedAtPauseStop === true || (source && source.agentId !== wake.agentId))
             && holdRecoveryInFlight(current)) return;
-          const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          const [pending] = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+            .from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
           if (!pending) return;
+          // This hold speaks only while it is what still refuses the message; another blocker has its own notice.
+          if (readNonEmptyString(parseObject(parseObject(pending.payload).executionWait).recoveryActionId) !== current.id) return;
           // Retry belongs to the stopped run's own agent: a request to the agent the task was handed to is not
           // offered Retry there, so its notice names what happened instead of a button the person does not have.
           const handedOver = Boolean(source && source.agentId !== wake.agentId);
+          const savedWorkLost = readSystemRecovery(current.evidence)?.state !== "complete";
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
             body: handedOver
-              ? "Couldn't start your message because the previous agent's saved work could not be recovered. Your message is saved."
+              ? savedWorkLost
+                ? "Couldn't start your message because the previous agent's saved work could not be recovered. Your message is saved."
+                : "Couldn't start your message yet because the previous agent's stopped run still holds this task. Your message is saved."
               : "Couldn't answer your message because execution recovery is still holding this task. Your message is saved; press Retry to continue.",
             presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
           await tx.update(issueRecoveryActions).set({ evidence: {
