@@ -39,7 +39,7 @@ import {
   type FeedbackVoteValue,
 } from "@paperclipai/shared";
 import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { forbidden, notFound, unprocessable } from "../errors.js";
+import { notFound, unprocessable } from "../errors.js";
 import { agentInstructionsBundleMode, agentInstructionsService } from "./agent-instructions.js";
 import {
   createFeedbackRedactionState,
@@ -163,10 +163,10 @@ function contentTypeForPath(filePath: string) {
   return "text/plain; charset=utf-8";
 }
 
-/** The instance's effective feedback-sharing preference, operator defaults applied. */
+/** The instance's effective feedback-sharing preference, operator defaults applied; the row is read FOR SHARE. */
 async function effectiveFeedbackSharingPreference(db: Pick<Db, "select">) {
   const settings = await db.select({ general: instanceSettings.general }).from(instanceSettings)
-    .where(eq(instanceSettings.singletonKey, DEFAULT_INSTANCE_SETTINGS_SINGLETON_KEY)).then((rows) => rows[0] ?? null);
+    .where(eq(instanceSettings.singletonKey, DEFAULT_INSTANCE_SETTINGS_SINGLETON_KEY)).for("share").then((rows) => rows[0] ?? null);
   return applyOperatorGeneralDefaults(normalizeInstanceGeneralSettings(settings?.general), getOperatorSettingDefaults())
     .feedbackDataSharingPreference;
 }
@@ -1915,12 +1915,6 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           failed: rows.length,
         };
       }
-      // Nothing leaves the instance unless its effective preference is
-      // "allowed"; queued traces stay pending until it is.
-      if (await effectiveFeedbackSharingPreference(db) !== "allowed") {
-        return { attempted: 0, sent: 0, failed: 0 };
-      }
-
       const limit = Math.max(1, Math.min(input?.limit ?? 25, 200));
       const filters = [
         or(eq(feedbackExports.status, "pending"), eq(feedbackExports.status, "failed")),
@@ -1950,6 +1944,9 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
 
       for (const row of rows) {
         if (input?.signal?.aborted) break;
+        // Nothing leaves the instance unless its preference is "allowed" right
+        // before each upload; the remaining traces stay pending until it is.
+        if (await effectiveFeedbackSharingPreference(db) !== "allowed") break;
         const attemptAt = input?.now ?? new Date();
         attempted += 1;
 
@@ -2026,13 +2023,12 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           .where(eq(companies.id, issue.companyId))
           .then((rows) => rows[0] ?? null);
         if (!existingCompany) throw notFound("Company not found");
-        if (input.allowSharing === true && await effectiveFeedbackSharingPreference(tx) !== "allowed") {
-          throw forbidden("Feedback sharing is not allowed on this instance. An instance admin can allow it in instance settings.");
-        }
+        // Sharing needs the instance's "allowed"; otherwise the vote is kept locally only.
+        const sharingRefused = input.allowSharing === true && await effectiveFeedbackSharingPreference(tx) !== "allowed";
 
         const now = new Date();
         const normalizedReason = normalizeReason(input.vote, input.reason);
-        const sharedWithLabs = input.allowSharing === true;
+        const sharedWithLabs = input.allowSharing === true && !sharingRefused;
         let consentEnabledNow = false;
         let consentVersion = existingCompany.feedbackDataSharingTermsVersion ?? null;
         let persistedSharingPreference: "allowed" | "not_allowed" | null = null;
@@ -2091,7 +2087,7 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           normalizeInstanceGeneralSettings(currentInstanceSettings?.general),
           getOperatorSettingDefaults(),
         );
-        if (currentInstanceSettings && currentGeneral.feedbackDataSharingPreference === "prompt") {
+        if (currentInstanceSettings && currentGeneral.feedbackDataSharingPreference === "prompt" && !sharingRefused) {
           await announceInstanceSettingsChange(tx);
           const nextSharingPreference = sharedWithLabs ? "allowed" : "not_allowed";
           const currentGeneralRaw = asRecord(currentInstanceSettings.general) ?? {};
@@ -2226,6 +2222,7 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           consentEnabledNow,
           persistedSharingPreference,
           sharingEnabled: sharedWithLabs,
+          sharingRefused,
         };
       }),
   };
