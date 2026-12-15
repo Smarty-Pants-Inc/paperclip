@@ -1,21 +1,28 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, type Db } from "@paperclipai/db";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { personMessageWakeRequestSql } from "./person-own-wake.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 
 /**
  * A Pause that cannot prove its stop at once stays `pausing`, and the lifecycle worker repeats the
  * pause's stop on every retry (agent-lifecycle-driver.ts). A message that reached the agent after
  * the Pause began (`agents.paused_at`, set on entering pausing) is not work that Pause stopped: it
- * waits for the pause to lift, like a message a paused agent refuses at admission.
+ * waits for the pause to lift, like a message a paused agent refuses at admission. An archived company
+ * never resumes, so its stop cancels as before.
  */
 const arrivedWhilePausingSql = sql`exists (select 1 from ${agents}
   where ${agents.id} = ${agentWakeupRequests.agentId} and ${agents.companyId} = ${agentWakeupRequests.companyId}
     and ${agents.lifecycleState} in ('pausing', 'paused') and ${agents.pausedAt} is not null
-    and ${agentWakeupRequests.createdAt} >= ${agents.pausedAt})`;
+    and ${agentWakeupRequests.createdAt} >= ${agents.pausedAt}
+    and not (coalesce(${agents.lifecycleOperation}->'pauseCause'->'holds', '[]'::jsonb) ? 'company_archived')
+    and not (coalesce(${agents.lifecycleHolds}, '[]'::jsonb) ? 'company_archived'))`;
 
-/** A person's message: requested by a person and naming the comment (or chat receipt) it carries. */
-const carriesPersonMessageSql = sql`(coalesce(${agentWakeupRequests.requestedByActorType} = 'user', false) and (
+/**
+ * A person's message (person-own-wake.ts, the rule the pause's other saves share, which excludes a run's
+ * saved input) naming the comment (or chat receipt) it carries.
+ */
+const carriesPersonMessageSql = sql`(${personMessageWakeRequestSql} and (
   coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
   or coalesce(jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}') = 'array'
     then ${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' end), 0) > 0
@@ -31,9 +38,8 @@ const taskAssignedToAgentSql = sql`exists (select 1 from issues saved_issue wher
   and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
   and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`;
 
-/** Kept by a pause's own stop: a person's message, or any saved wake with a wait, on a task assigned to the agent, that arrived after the Pause began. */
-export const keptWhilePausingSql = sql`(${arrivedWhilePausingSql} and ${taskAssignedToAgentSql} and (${carriesPersonMessageSql}
-  or (${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.payload}->'executionWait' is not null)))`;
+/** Kept by a pause's own stop: a person's message on a task assigned to the agent, that arrived after the Pause began. */
+export const keptWhilePausingSql = sql`(${arrivedWhilePausingSql} and ${taskAssignedToAgentSql} and ${carriesPersonMessageSql})`;
 
 /**
  * In the pause's stop transaction, a kept person's message becomes the saved message a paused agent's
