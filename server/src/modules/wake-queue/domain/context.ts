@@ -6,6 +6,7 @@
 
 import { extractWakeCommentIds, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
 import { parseObject, readNonEmptyString } from "./values.js";
+import { isReviewStageRestoreContext } from "../../../lib/wake-own-request.js";
 
 const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
 const PAPERCLIP_WAKE_COMMENT_KEY = "paperclipWakeComment";
@@ -98,11 +99,7 @@ export function readWakeReasons(context: unknown): string[] {
   return [...listed, parsed.wakeReason].flatMap((value) => readNonEmptyString(value) ?? []);
 }
 
-/** A Send for review's ask: the stage wake that answers one recovery action. */
-export function isReviewStageRestoreContext(context: unknown): boolean {
-  const parsed = parseObject(context);
-  return parsed.source === "issue.execution_stage" && readNonEmptyString(parsed.recoveryActionId) !== null;
-}
+export { isReviewStageRestoreContext };
 
 /**
  * A message that joins a Send for review's ask adds its comments; the ask stays

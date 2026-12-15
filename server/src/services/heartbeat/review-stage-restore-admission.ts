@@ -1,18 +1,10 @@
 import { and, eq } from "drizzle-orm";
 import { agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
+import { REVIEW_STAGE_RESTORE_KEY_PREFIX } from "../../lib/wake-own-request.js";
 
 /** The wake Send for review queues for a stage whose low-trust reviewer needed a boundary. */
-export const REVIEW_STAGE_RESTORE_KEY_PREFIX = "review-stage-restored:";
-
-/**
- * Whether a wake is a Send for review's ask. A person's message that later
- * joins it is only a part of it: discarding or steering that message never
- * ends the ask or its run.
- */
-export function isReviewStageRestoreWake(wake: { idempotencyKey: string | null }) {
-  return wake.idempotencyKey?.startsWith(REVIEW_STAGE_RESTORE_KEY_PREFIX) === true;
-}
+export { REVIEW_STAGE_RESTORE_KEY_PREFIX };
 
 type Tx = Pick<Db, "select">;
 type Run = typeof heartbeatRuns.$inferSelect;

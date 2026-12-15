@@ -460,6 +460,74 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   }, 60_000);
 
+  it("starts the queued review run after every comment that joined it was discarded, even when the reviewer takes no agent comments", async () => {
+    const f = await blockedForBoundary();
+    const live = await liveReviewerTurn(f);
+    try {
+      startTaskDrain();
+      expect((await send(f, realWake)).status).toBe(200);
+      const [ask] = await sendWakes(f);
+      const first = await comment(f, f.board, "One more thing to check.");
+      expect((await queuedComment(f, first)).queueId).toBe(ask!.id);
+      // The turn ends: the ask becomes the queued review run. A second comment joins that run.
+      await live.end();
+      const promoted = await promotedAsk(f);
+      const second = await comment(f, f.board, "And the totals.");
+      await vi.waitFor(async () => expect(queuedCommentIdsFromRunContext((await db.select().from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, promoted.run.id)))[0]?.contextSnapshot)).toEqual([first, second]), { timeout: 10_000 });
+      // The person discards both.
+      for (const commentId of [first, second]) {
+        const queue = await request(app(f.board)).get(`/api/issues/${f.issueId}/queued-comments`);
+        expect(queue.body, JSON.stringify(queue.body)).toMatchObject({ queueId: ask!.id, state: "queued" });
+        await discard(f, commentId, queue.body);
+      }
+      // The reviewer takes no comments from agents; the review run then starts.
+      await db.update(agents).set({ permissions: { interactions: { canReceiveCommentsFromAgents: false } } }).where(eq(agents.id, f.reviewer.id));
+      stopTaskDrain();
+      await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.reviewer.id);
+      await vi.waitFor(async () => expect(["queued", "running"]).not.toContain((await db.select().from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, promoted.run.id)))[0]?.status), { timeout: 20_000 });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, promoted.run.id));
+      // The discarded comments are not agent input: the review run is not refused for them, and it runs.
+      expect({ status: run!.status, errorCode: run!.errorCode }).toEqual({ status: "succeeded", errorCode: null });
+      expect(run!.contextSnapshot).toEqual(forTheStage(f));
+    } finally {
+      await live.end();
+    }
+  }, 60_000);
+
+  it("runs the queued review without an agent's comment that joined it once the reviewer takes no agent comments", async () => {
+    const f = await blockedForBoundary();
+    const [worker] = await db.select().from(agents).where(and(eq(agents.companyId, f.companyId), eq(agents.name, "Worker")));
+    const live = await liveReviewerTurn(f);
+    try {
+      startTaskDrain();
+      expect((await send(f, realWake)).status).toBe(200);
+      await live.end();
+      const promoted = await promotedAsk(f);
+      // The worker's comment from its turn on the task joins the queued review run.
+      const [workerTurn] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: worker!.id, status: "succeeded",
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId } }).returning();
+      const agentComment = await comment(f, { type: "agent", source: "agent_key", agentId: worker!.id, companyId: f.companyId,
+        runId: workerTurn!.id }, "Ready for your review.");
+      await vi.waitFor(async () => expect(queuedCommentIdsFromRunContext((await db.select().from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, promoted.run.id)))[0]?.contextSnapshot)).toEqual([agentComment]), { timeout: 10_000 });
+      // The reviewer stops taking comments from agents before the review run starts.
+      await db.update(agents).set({ permissions: { interactions: { canReceiveCommentsFromAgents: false } } }).where(eq(agents.id, f.reviewer.id));
+      stopTaskDrain();
+      await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.reviewer.id);
+      await vi.waitFor(async () => expect(["queued", "running"]).not.toContain((await db.select().from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, promoted.run.id)))[0]?.status), { timeout: 20_000 });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, promoted.run.id));
+      // Only the comment is refused: the review runs for the stage without it.
+      expect({ status: run!.status, errorCode: run!.errorCode }).toEqual({ status: "succeeded", errorCode: null });
+      expect(run!.contextSnapshot).toEqual(forTheStage(f));
+      expect(queuedCommentIdsFromRunContext(run!.contextSnapshot)).toEqual([]);
+    } finally {
+      await live.end();
+    }
+  }, 60_000);
+
   it("delivers a second person's comment that joins the ask in the review run, leaving nothing to ask again", async () => {
     const f = await blockedForBoundary();
     const secondUser = `second-board-user-${randomUUID()}`;

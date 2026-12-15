@@ -18,7 +18,7 @@ import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeS
 import { nativeCommandOwnerLiveCondition, readActiveNativeTurn, type NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
-import { isReviewStageRestoreWake } from "../../../services/heartbeat/review-stage-restore-admission.js";
+import { carriesOwnRequest } from "../../../lib/wake-own-request.js";
 import { acceptSteeredIdentity, PendingSteeredIdentityError, rejectSteeredIdentity, reserveSteeredIdentity,
   reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
 import {
@@ -856,7 +856,8 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             let nextWake: IssueQueueWake | null = null;
             if (command && (wake.status !== "deferred_issue_execution" || acknowledgedRun.status !== "running")) {
               nextWake = null;
-            } else if ((remainingIds.length === 0 && !isReviewStageRestoreWake(wake)) || spentQuestionResponse) {
+            } else if ((remainingIds.length === 0 && !carriesOwnRequest({ idempotencyKey: wake.idempotencyKey,
+              context: parseObject(wake.payload)._paperclipWakeContext })) || spentQuestionResponse) {
               await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(wakeScope);
             } else {
               const reservations = { ...parseObject(wake.payload?.queuedSteeringReservations) };

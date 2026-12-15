@@ -11,7 +11,7 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
-import { isReviewStageRestoreWake } from "../../../services/heartbeat/review-stage-restore-admission.js";
+import { carriesOwnRequest } from "../../../lib/wake-own-request.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { isConversationReset } from "../../../services/agent-conversations.js";
 import type { Db } from "@paperclipai/db";
@@ -49,8 +49,9 @@ type WakeRow = typeof agentWakeupRequests.$inferSelect;
 type RunRow = typeof heartbeatRuns.$inferSelect;
 
 function toWakeRow(row: WakeRow): QueuedCommentWakeRow {
-  return { id: row.id, agentId: row.agentId, status: row.status, runId: row.runId, payload: parseObject(row.payload),
-    carriesOwnRequest: isReviewStageRestoreWake(row) };
+  const payload = parseObject(row.payload);
+  return { id: row.id, agentId: row.agentId, status: row.status, runId: row.runId, payload,
+    carriesOwnRequest: carriesOwnRequest({ idempotencyKey: row.idempotencyKey, context: payload._paperclipWakeContext }) };
 }
 
 function toRunRow(row: Pick<RunRow, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">): QueuedCommentRunRow {

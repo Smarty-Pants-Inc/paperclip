@@ -4,6 +4,7 @@ import { activityLog, agents, agentWakeupRequests, caseHandoffs, heartbeatRunEve
 import { forbidden } from "../errors.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionInput } from "./agent-interaction-policy.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
+import { carriesOwnRequest } from "../lib/wake-own-request.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { currentPluginInteractionOrigin, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 
@@ -87,6 +88,14 @@ function requiresWakeOriginCheck(wake: Wake): boolean {
   if (["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"].includes(reason ?? "")) return false;
   if (reason && reason !== "issue_execution_same_name") return true;
   return commentIds(payload).length === 0 && commentIds(context).length === 0;
+}
+
+/** A wake that only brings messages: a comment, mention or reopening comment, or an agent's comment. */
+function isMessageReceipt(wake: Wake): boolean {
+  const payload = record(wake.payload);
+  const reason = string(record(payload._paperclipWakeContext).wakeReason) ?? wake.reason;
+  return record(payload[ORIGIN_KEY]).operation === "comment"
+    || ["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"].includes(reason ?? "");
 }
 
 async function recheckAssignmentWakes(db: Executor, run: Run, wakes: Wake[], issueId: string | null, hasComments: boolean, lock: boolean) {
@@ -283,12 +292,18 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
     if (record(current.resultJson).interactionDeliveryDenied === true) {
       return { run: current, denied: true, denials: record(record(current.resultJson)[DENIALS_KEY]) };
     }
-    const allIds = [...new Set([...commentIds(current.contextSnapshot), ...wakes.flatMap(wake =>
+    const primary = wakes.find(wake => wake.id === current.wakeupRequestId);
+    // A run with its own request (a stage hand-off or a Send for review ask)
+    // is checked on the comments it carries now: a message removed from it
+    // leaves only a stale receipt, and refused messages are dropped, never the run.
+    const ownRequest = carriesOwnRequest({ idempotencyKey: primary?.idempotencyKey, context: current.contextSnapshot });
+    const checkedWakes = ownRequest ? (primary ? [primary] : []) : wakes;
+    const allIds = [...new Set([...commentIds(current.contextSnapshot), ...checkedWakes.flatMap(wake =>
       [...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])])];
     const denials: Record<string, unknown> = {};
     const allowed = new Set(allIds);
     if (issueId && allIds.length) {
-      for (const wake of wakes) {
+      for (const wake of checkedWakes) {
         const wakeIds = [...new Set([...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])];
         const checked = await filterQueuedInteractionComments(tx, {
           companyId: run.companyId, issueId, agentId: run.agentId, commentIds: wakeIds, wake, lock: true,
@@ -302,12 +317,15 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
       Object.assign(denials, remaining.denials);
       for (const id of [...allowed]) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
     }
-    const assignment = await recheckAssignmentWakes(tx, current, wakes, issueId, allIds.length > 0, true);
+    // Its own wake's origin is checked, and that of any other wake that joined
+    // it with a request of its own; a message that joined it is checked above,
+    // as a message. Without its own wake, every wake is checked, as before.
+    const originWakes = ownRequest && primary ? wakes.filter(wake => wake.id === primary.id || !isMessageReceipt(wake)) : wakes;
+    const assignment = await recheckAssignmentWakes(tx, current, originWakes, issueId, allIds.length > 0, true);
     if (assignment) denials.assignment = assignment;
     if (!Object.keys(denials).length) return { run: current, denied: false, denials };
     if (!denials.assignment && allowed.size === allIds.length) return { run: current, denied: false, denials };
-    const denied = Boolean(denials.assignment) || (allIds.length > 0 && allowed.size === 0);
-    const primary = wakes.find(wake => wake.id === current.wakeupRequestId);
+    const denied = Boolean(denials.assignment) || (allIds.length > 0 && allowed.size === 0 && !ownRequest);
     if (!denied && primary && allIds.length) await tx.update(agentWakeupRequests).set({
       status: "queued", finishedAt: null, error: null,
       payload: { ...withQueuedCommentIdsInWakePayload(primary.payload, [...allowed]), [DENIALS_KEY]: denials },
