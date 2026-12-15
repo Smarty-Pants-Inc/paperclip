@@ -6,7 +6,7 @@ import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-
 import { and, desc, eq, gt, inArray, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
 import { z } from "zod";
-import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
 import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
 import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
@@ -22,6 +22,7 @@ import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-loc
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
 import { NATIVE_HUMAN_SELF_HANDOFF_KEY } from "./native-runtime/native-human-self-handoff.js";
+import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 
 const blockerContextKeys = ["issueId", "taskId", "source", "connectionIntentResolution",
   "interactionKind", "interactionStatus", "mutation", "interactionId"] as const;
@@ -150,11 +151,39 @@ export async function pendingRunCleanupRunIds(
         OR EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
           WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
             AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
-              OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure')))
+              OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure'))
+            ${options?.ignoreHeldReusableLease ? sql`AND NOT ${recordedFinalizationErrorOnlyCondition()}` : sql``})
       )`,
     ));
   for (const row of rows) pending.add(row.id);
   return pending;
+}
+
+/**
+ * A finished run's finalization that only waits for a new action path: its
+ * status decision is applied and records the finalization error the row
+ * carries, its workspace finalize succeeded, and no finalizer holds it. The
+ * continuation of that run is the action path it waits for, so holding the
+ * continuation on this row strands both (each waits for the other).
+ */
+function recordedFinalizationErrorOnlyCondition(): SQL {
+  return sql`(${nativeRunFinalizations.phase} = 'retryable_failure'
+    AND ${nativeRunFinalizations.leaseOwner} IS NULL
+    AND ${nativeRunFinalizations.failureCode} IS NOT NULL
+    AND ${nativeRunFinalizations.failureCode} <> 'workspace_finalization_failed'
+    AND EXISTS (SELECT 1 FROM ${statusDecisions}
+      WHERE ${statusDecisions.id} = ${nativeRunFinalizations.decisionId}
+        AND ${statusDecisions.companyId} = ${nativeRunFinalizations.companyId}
+        AND ${statusDecisions.issueId} = ${nativeRunFinalizations.issueId}
+        AND ${statusDecisions.runId} = ${nativeRunFinalizations.runId}
+        AND ${statusDecisions.applicationState} = 'applied'
+        AND ${statusDecisions.decisionJson}->'effects' @> jsonb_build_array(jsonb_build_object(
+          'kind', 'record_finalization_error', 'cause', ${nativeRunFinalizations.failureCode}::text)))
+    AND EXISTS (SELECT 1 FROM ${workspaceOperations}
+      WHERE ${workspaceOperations.companyId} = ${nativeRunFinalizations.companyId}
+        AND ${workspaceOperations.issueId} = ${nativeRunFinalizations.issueId}
+        AND ${workspaceOperations.heartbeatRunId} = ${nativeRunFinalizations.runId}
+        AND ${workspaceOperations.phase} = 'workspace_finalize' AND ${workspaceOperations.status} = 'succeeded'))`;
 }
 
 /**
@@ -166,8 +195,9 @@ export async function pendingRunCleanupRunIds(
  * still holds: the next run never takes over another run's active lease, and
  * the run's own settlement releases it. Every other hold stays: the
  * manual-admission hold, the finalization owner, an owned or open finalization
- * row, and any lease in `pending_cleanup`, with a pending or failed cleanup, or
- * with a cleanup in flight.
+ * row (except one that only records a finalization error and waits for this
+ * continuation, see recordedFinalizationErrorOnlyCondition), and any lease in
+ * `pending_cleanup`, with a pending or failed cleanup, or with a cleanup in flight.
  */
 export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string, options?: {
   ignoreHeldReusableLease?: boolean;
@@ -246,8 +276,42 @@ export function providerTurnWorkEventCondition(eventType: SQL, sourceEventId: SQ
 }
 
 /**
+ * A person's manual Pause (and no other hold, as isManualOnlyPauseStop) that
+ * stopped the run while it was still being prepared. The executor had no
+ * startup or session to stop, so its acknowledgement names no provider handle;
+ * preparation then settled without handing off to native execution, no Runner
+ * process was ever requested, no controller ever claimed the run, and its
+ * leases are settled. The Pause saved the run's unsent input for the Resume
+ * (native-predispatch-input.ts).
+ */
+function manualPauseBeforeRunnerCondition() {
+  const pause = sql`stopped.result_json->'pauseStop'`;
+  return sql`(stopped.result_json->'nativeCancellation'->'dispatched' = 'false'::jsonb
+    and stopped.result_json#>>'{startupCancellation,requestedAt}' is not null
+    and stopped.result_json#>>'{cancellation,source}' = 'control_plane'
+    and stopped.result_json#>>'{cancellation,initiator,type}' = 'system'
+    and stopped.result_json#>'{cancellation,expected}' = 'true'::jsonb
+    and ((stopped.result_json#>>'{cancellation,reason}' = ${AGENT_PAUSE_STOP_REASON} and not coalesce(${pause} ? 'holds', false))
+      or (stopped.result_json#>>'{cancellation,reason}' in (${AGENT_PAUSE_STOP_REASON}, ${AGENT_LIFECYCLE_STOP_REASON})
+        and ${pause}->'holds' = '["manual"]'::jsonb and ${pause}->>'companyPauseReason' is null))
+    and stopped.result_json->'personStop' is null and stopped.result_json->'cancelledByActorType' is null
+    and jsonb_typeof(stopped.result_json->'startupPreparationSettledAt') = 'string'
+    and stopped.process_pid is null and stopped.process_group_id is null and stopped.process_started_at is null
+    and stopped.session_id_after is null
+    and not exists (select 1 from ${heartbeatRunEvents} runner
+      where runner.company_id = stopped.company_id and runner.run_id = stopped.id
+        and runner.event_type in (${PROCESS_START_REQUESTED}, ${PROCESS_IDENTITY_RECORDED}))
+    and not exists (select 1 from ${nativeRunFinalizations} coordinator
+      where coordinator.company_id = stopped.company_id and coordinator.run_id = stopped.id
+        and (coordinator.attempt > 0 or coordinator.controller_generation > 0 or coordinator.controller_boot_id is not null
+          or coordinator.lease_owner is not null or coordinator.result_id is not null))
+    and ${stoppedRunLeasesSettledCondition()})`;
+}
+
+/**
  * A Stop that the native startup owner fenced before it published a provider
- * handle proves that no provider turn ran. The run's own durable record must
+ * handle proves that no provider turn ran, and so does a manual Pause that
+ * landed before any Runner started. The run's own durable record must
  * agree: no turn, tool or provider event and no native result. `stopped` is
  * the SQL alias of the stopped run.
  */
@@ -257,7 +321,7 @@ export function stoppedBeforeProviderTurnCondition() {
     and stopped.result_json->'nativeCancellation'->>'runId' = stopped.id::text
     and stopped.result_json->'nativeCancellation'->>'scope' = 'run'
     and stopped.result_json->'nativeCancellation'->>'dispatchState' = 'acknowledged'
-    and stopped.result_json->'nativeCancellation'->'beforeProviderTurn' = 'true'::jsonb
+    and (stopped.result_json->'nativeCancellation'->'beforeProviderTurn' = 'true'::jsonb or ${manualPauseBeforeRunnerCondition()})
     and not exists (select 1 from ${heartbeatRunEvents} work
       where work.company_id = stopped.company_id and work.run_id = stopped.id
         and ${providerTurnWorkEventCondition(sql`work.event_type`, sql`work.source_event_id`)})
@@ -294,7 +358,13 @@ export function interruptedPreparationBeforeProviderWorkCondition() {
       where coordinator.company_id = stopped.company_id and coordinator.run_id = stopped.id)
     and not exists (select 1 from ${nativeRunResults} result
       where result.company_id = stopped.company_id and result.run_id = stopped.id)
-    and not exists (select 1 from ${environmentLeases} lease
+    and ${stoppedRunLeasesSettledCondition()})`;
+}
+
+/** Every environment lease of the stopped run is released, its cleanup
+ * succeeded, and a remote lease carries this run's termination receipt. */
+function stoppedRunLeasesSettledCondition() {
+  return sql`not exists (select 1 from ${environmentLeases} lease
       where lease.company_id = stopped.company_id and lease.heartbeat_run_id = stopped.id
         and not coalesce(lease.released_at is not null and lease.cleanup_status = 'success'
           and lease.status in ('released', 'expired', 'failed')
@@ -306,7 +376,7 @@ export function interruptedPreparationBeforeProviderWorkCondition() {
             and lease.metadata#>>'{remoteExecutionTermination,leaseId}' = lease.id::text
             and lease.metadata#>>'{remoteExecutionTermination,provider}' = lease.provider
             and lease.metadata#>>'{remoteExecutionTermination,providerLeaseId}' = lease.provider_lease_id
-            and lease.metadata#>>'{remoteExecutionTermination,state}' in ('stopped', 'destroyed'))), false)))`;
+            and lease.metadata#>>'{remoteExecutionTermination,state}' in ('stopped', 'destroyed'))), false))`;
 }
 
 type PendingHandoffOwner = { sourceRunId: string; toAgentId: string };
@@ -804,6 +874,11 @@ export async function listExecutionBlockersForIssues(
     if (savedIdsByIssue.get(row.issueId)?.has(row.id)) savedCountByIssue.set(row.issueId, (savedCountByIssue.get(row.issueId) ?? 0) + 1);
   }
 
+  // A board hold (a paused subtree containing the task) refuses Retry by code (task-retry): never offer it here.
+  // The hold may sit on any ancestor (a task created under a held parent is held too, though not a member).
+  const { issueTreeControlService } = await import("./issue-tree-control.js");
+  const heldIssueIds = await issueTreeControlService(db).listActivePauseHeldIssueIds(companyId, actionIssueIds);
+
   const evaluated = issueContexts.map((ctx) => {
     const workspaceRepairRequired = Boolean(ctx.restoreHold && !ctx.withoutWorkspace && (!ctx.run || !verifiedRepairRunIds.has(ctx.run.id)));
     const workspaceRecoveryState = workspaceRecoveryDisplay(ctx.action.evidence, ctx.runId);
@@ -821,7 +896,9 @@ export async function listExecutionBlockersForIssues(
       && !["done", "cancelled"].includes(ctx.conversation.status) && canContinueCancelledRun(ctx.run));
     const recoveredFailure = Boolean(ctx.restoreHold && savedWorkOffersRetry(workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
     const canRetryCandidate = Boolean((!ctx.restoreHold || recoveredFailure) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
-      && !["done", "cancelled"].includes(ctx.conversation.status));
+      && !["done", "cancelled"].includes(ctx.conversation.status) && !heldIssueIds.has(ctx.issueId)
+      // R53: after a refused Git-state Retry restored the saved files, only a message continues.
+      && ctx.action.evidence.gitStateRestored === undefined);
     return { ...ctx, workspaceRepairRequired, workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, eligibleContinuation, recoveredFailure, canRetryCandidate };
   });
 

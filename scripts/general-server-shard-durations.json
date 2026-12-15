@@ -10,9 +10,9 @@
     }
   ],
   "coverage": {
-    "measured": 1694,
-    "withSetup": 1580,
-    "inventory": 1753
+    "measured": 1695,
+    "withSetup": 1581,
+    "inventory": 1754
   },
   "durations": {
     "server/scripts/build-config.test.mjs": 10828,
@@ -193,9 +193,13 @@
     "server/src/__tests__/chat-channels/github-lifecycle-and-revocation.integration.test.ts": 17500,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.integration.test.ts": 67500,
     "server/src/__tests__/chat-channels/github-review-finding-threads.integration.test.ts": 57428,
+    "server/src/__tests__/chat-channels/github-review-order.integration.test.ts": 191220,
     "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts": 28492,
+    "server/src/__tests__/chat-channels/github-review-release.integration.test.ts": 15595,
+    "server/src/__tests__/chat-channels/github-review-return-read.integration.test.ts": 20000,
     "server/src/__tests__/chat-channels/github-review-response-maintenance.integration.test.ts": 34444,
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
+    "server/src/__tests__/chat-channels/github-review-writer-registration.integration.test.ts": 29000,
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 20202,
     "server/src/__tests__/chat-channels/github-webhook-recovery.integration.test.ts": 20859,
     "server/src/__tests__/chat-channels/slack-form-enrollment-wait.integration.test.ts": 12547,
@@ -1548,6 +1552,7 @@
     "server/src/services/native-runtime/plugin-runner-release-resume-cached.integration.test.ts": 86000,
     "server/src/services/native-runtime/plugin-runner-task-warm.integration.test.ts": 3047,
     "server/src/services/native-runtime/plugin-runner-task.test.ts": 7276,
+    "server/src/services/native-runtime/protected-text-positions.integration.test.ts": 18600,
     "server/src/services/native-runtime/provider-api-placement.test.ts": 7041,
     "server/src/services/native-runtime/provider-pack-archive.test.ts": 109677,
     "server/src/services/native-runtime/provider-pack-selection-harness.test.ts": 10769,

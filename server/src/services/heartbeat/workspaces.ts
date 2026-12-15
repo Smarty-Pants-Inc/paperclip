@@ -2176,6 +2176,8 @@ type TaskSessionConfigFreshnessDecision = {
   reset: boolean;
   reasons: string[];
   changedCategories: EffectiveRunSessionConfigCategory[];
+  /** Changed categories the caller allowed the saved session to carry forward. */
+  keptChangedCategories: EffectiveRunSessionConfigCategory[];
   storedFingerprint: string | null;
   nextFingerprint: string | null;
 };
@@ -2802,6 +2804,10 @@ export function buildSessionConfigCategoryValues(input: {
   agentIdentityKeyId?: string;
   legacyComposition?: boolean;
   retainPiModel?: boolean;
+  /** Hash a Pi session's Runner lifecycle keys as sessions saved before they left the fingerprint did. */
+  retainPiEnvironmentLifecycle?: boolean;
+  /** Hash these environment config keys as sessions saved before the pool-key exclusion did (ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION). */
+  retainEnvironmentConfigKeys?: readonly string[];
 }) {
   const sanitizedSecretManifest = sanitizeSecretManifestForConfigFingerprint(
     input.secretManifest,
@@ -2840,7 +2846,9 @@ export function buildSessionConfigCategoryValues(input: {
     instructions: input.instructions,
     issueOverrides: piTurn ? piTurn.issueOverrides : input.issueOverrides,
     workspaceConfig,
-    environment: legacy ? input.environment : sessionEnvironment(input.environment),
+    environment: legacy ? input.environment
+      : sessionEnvironment(input.environment, { piReattach: piTurn !== null && input.retainPiEnvironmentLifecycle !== true,
+        retainConfigKeys: input.retainEnvironmentConfigKeys }),
     envBindings: {
       environment: { env: input.environmentEnv },
       project: { env: input.projectEnv },
@@ -2870,6 +2878,8 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   agentIdentityKeyId?: string;
   legacyComposition?: boolean;
   retainPiModel?: boolean;
+  retainPiEnvironmentLifecycle?: boolean;
+  retainEnvironmentConfigKeys?: readonly string[];
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
   /** Compatibility candidate only: the saved session's skill versions by key (smarty-dev#25608). */
   previousSkillVersions?: Readonly<Record<string, string>>;
@@ -2935,6 +2945,8 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     agentIdentityKeyId: input.agentIdentityKeyId,
     legacyComposition: input.legacyComposition,
     retainPiModel: input.retainPiModel,
+    retainPiEnvironmentLifecycle: input.retainPiEnvironmentLifecycle,
+    retainEnvironmentConfigKeys: input.retainEnvironmentConfigKeys,
   });
   let fingerprints = createEffectiveRunConfigFingerprints({ session: categoryValues, secretManifest });
   if (previousPi && fingerprints.sessionFingerprint.fingerprint !== previousPi.fingerprint) {
@@ -3281,12 +3293,19 @@ export function resolveTaskSessionConfigFreshness(input: {
   compatibleConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
   wakeResetReason?: string | null;
   preserveLegacySessionWithoutConfigMetadata?: boolean;
+  /**
+   * Categories whose change alone keeps the saved session: the next turn
+   * resumes it and reads the new values. Applies only when the saved session
+   * recorded a fingerprint for every category, so the change is known exactly.
+   */
+  compatibleChangedCategories?: readonly EffectiveRunSessionConfigCategory[];
 }): TaskSessionConfigFreshnessDecision {
   if (!input.hasTaskSession) {
     return {
       reset: false,
       reasons: [],
       changedCategories: [],
+      keptChangedCategories: [],
       storedFingerprint: null,
       nextFingerprint: input.configMetadata?.fingerprint ?? null,
     };
@@ -3310,6 +3329,7 @@ export function resolveTaskSessionConfigFreshness(input: {
   }
 
   let changedCategories: EffectiveRunSessionConfigCategory[] = [];
+  let keptChangedCategories: EffectiveRunSessionConfigCategory[] = [];
   if (input.configMetadata) {
     if (!storedConfig && !input.preserveLegacySessionWithoutConfigMetadata) {
       changedCategories = [...input.configMetadata.categories];
@@ -3333,9 +3353,23 @@ export function resolveTaskSessionConfigFreshness(input: {
         previous: storedConfig.categoryFingerprints,
         next: input.configMetadata.categoryFingerprints,
       });
-      reasons.push(
-        `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
+      const allowed = input.compatibleChangedCategories ?? [];
+      const storedEveryCategory = EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.every(
+        (category) => readNonEmptyString(storedConfig.categoryFingerprints[category]) !== null,
       );
+      if (
+        allowed.length > 0 &&
+        storedEveryCategory &&
+        changedCategories.length > 0 &&
+        changedCategories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length &&
+        changedCategories.every((category) => allowed.includes(category))
+      ) {
+        keptChangedCategories = changedCategories;
+      } else {
+        reasons.push(
+          `effective run configuration changed: ${describeEffectiveRunConfigCategories(changedCategories)}`,
+        );
+      }
     }
   }
 
@@ -3345,6 +3379,7 @@ export function resolveTaskSessionConfigFreshness(input: {
     reset: reasons.length > 0,
     reasons,
     changedCategories,
+    keptChangedCategories,
     storedFingerprint: storedConfig?.fingerprint ?? null,
     nextFingerprint: input.configMetadata?.fingerprint ?? null,
   };

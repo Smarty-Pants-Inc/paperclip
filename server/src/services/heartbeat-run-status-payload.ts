@@ -15,14 +15,16 @@ export function buildHeartbeatRunStatusLiveEventPayload(
     | "finishedAt"
     | "resultJson"
   > &
-    Partial<Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot">>,
+    Partial<Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot" | "issueId" | "nativeIssueId">>,
 ) {
   return {
     runId: run.id,
     agentId: run.agentId,
-    issueId: typeof run.contextSnapshot?.issueId === "string"
-      ? run.contextSnapshot.issueId
-      : null,
+    issueId:
+      (typeof run.contextSnapshot?.issueId === "string" && run.contextSnapshot.issueId) ||
+      run.nativeIssueId ||
+      run.issueId ||
+      null,
     status: run.status,
     invocationSource: run.invocationSource,
     triggerDetail: run.triggerDetail,

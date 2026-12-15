@@ -34,6 +34,8 @@ const stoppedKey = (draftKey: string, id: string) => `${stoppedPrefix(draftKey)}
 const includedKey = (draftKey: string) => `${draftKey}:included-stopped:v1`;
 const stoppedOrderKey = (draftKey: string) => `${draftKey}:stopped-order:v1`;
 const includedComments = new Map<string, string[]>();
+// What the person had typed below the returned block when it was placed.
+const typedBelow = new Map<string, string>();
 
 function readStoppedOrder(draftKey: string): string[] {
   try {
@@ -57,19 +59,37 @@ function readStoppedBody(draftKey: string, id: string): string | undefined {
 }
 
 /** Place returns by what the box holds when they arrive. Earlier returns still
- * whole at the top keep the sent order; otherwise new returns go above everything. */
-function mergeStoppedDraft(draftKey: string, body: string, existing: string[], order: string[], added: ReadonlyMap<string, string>, offset = 0) {
-  if (order.length === existing.length && order.every((id, i) => id === existing[i])) return body;
+ * whole at the top keep the sent order. If they were edited but the text typed
+ * below them is intact, new returns go between the two; otherwise above everything.
+ * `at` is where in the old body the new returns went, for the editor's caret. */
+function mergeStoppedDraft(draftKey: string, body: string, existing: string[], order: string[], added: ReadonlyMap<string, string>, typed: string, offset = 0): { body: string; typed: string; at?: number } {
+  if (order.length === existing.length && order.every((id, i) => id === existing[i])) return { body, typed };
   const copy = (id: string) => added.get(id) ?? readStoppedBody(draftKey, id) ?? "";
+  const fresh = (ids: string[]) => ids.filter(id => !existing.includes(id)).map(copy).filter(Boolean).join("\n\n");
   const rest = body.slice(offset), block = existing.map(copy).join("\n\n");
   const whole = existing.length > 0 && existing.every(copy) && (rest === block || rest.startsWith(`${block}\n`));
-  const top = (whole ? order : order.filter(id => !existing.includes(id))).map(copy).filter(Boolean).join("\n\n");
+  const edited = !whole && existing.length > 0 && typed.trim() && rest.endsWith(`\n${typed}`)
+    ? rest.slice(0, -typed.length).replace(/\n{1,2}$/, "") : "";
+  if (edited.trim()) {
+    const first = Math.max(0, order.findIndex(id => existing.includes(id)));
+    const later = fresh(order.slice(first));
+    const next = [fresh(order.slice(0, first)), edited, later, typed];
+    return { body: body.slice(0, offset) + next.filter(Boolean).join("\n\n"), typed, at: offset + (later ? edited.length : 0) };
+  }
+  const top = whole ? order.map(copy).filter(Boolean).join("\n\n") : fresh(order);
   const below = whole ? rest.slice(block.length).replace(/^\n{1,2}/, "") : rest;
-  return body.slice(0, offset) + [top, below].filter(Boolean).join("\n\n");
+  // One run of new returns among intact earlier ones goes after the earlier ones above it.
+  const isNew = order.map(id => !existing.includes(id)), first = isNew.indexOf(true);
+  const run = first >= 0 && isNew.slice(first, isNew.lastIndexOf(true) + 1).every(Boolean);
+  const at = !whole ? offset : run ? offset + order.slice(0, first).map(copy).filter(Boolean).join("\n\n").length : undefined;
+  return { body: body.slice(0, offset) + [top, below].filter(Boolean).join("\n\n"), typed: below, ...(at === undefined ? {} : { at }) };
 }
 
-function saveIncludedComments(draftKey: string, body: string, ids = includedComments.get(draftKey) ?? []) {
-  draftStorage(draftKey).setItem(includedKey(draftKey), JSON.stringify({ body, ids }));
+function saveIncludedComments(draftKey: string, body: string, ids = includedComments.get(draftKey) ?? [], typed = typedBelow.get(draftKey) ?? "") {
+  // Keep the typed text only while it still ends a draft with returns: never a discarded or sent copy.
+  if (!ids.length || !body.endsWith(typed)) typed = "";
+  typedBelow.set(draftKey, typed);
+  draftStorage(draftKey).setItem(includedKey(draftKey), JSON.stringify(typed ? { body, ids, typed } : { body, ids }));
 }
 
 /** Only an explicit discard or a confirmed send can release these IDs. */
@@ -91,7 +111,7 @@ export function restoreStoppedCommentDrafts(
   body: string,
   comments: readonly RestoredCommentDraft[],
   orderedIds: readonly string[] = comments.map(comment => comment.id),
-): { body: string; commentIds: string[] } | null {
+): { body: string; commentIds: string[]; insertedAt?: number } | null {
   try {
     // Do not replace a send whose delivery is still uncertain. Read directly so
     // unavailable storage cannot masquerade as an absent submission fence.
@@ -120,11 +140,11 @@ export function restoreStoppedCommentDrafts(
     localStorage.setItem(stoppedOrderKey(draftKey), storedOrder);
     if (localStorage.getItem(stoppedOrderKey(draftKey)) !== storedOrder) return null;
     const ids = mergeStoppedOrder(included, durable);
-    const next = mergeStoppedDraft(draftKey, body, included, ids, added);
+    const { body: next, typed, at } = mergeStoppedDraft(draftKey, body, included, ids, added, typedBelow.get(draftKey) ?? "");
     draftStorage(draftKey).setItem(draftKey, next);
-    saveIncludedComments(draftKey, next, ids);
+    saveIncludedComments(draftKey, next, ids, typed);
     includedComments.set(draftKey, ids);
-    return { body: next, commentIds: comments.map((comment) => comment.id) };
+    return { body: next, commentIds: comments.map((comment) => comment.id), ...(at === undefined ? {} : { insertedAt: at }) };
   } catch {
     // No acknowledgment on ANY storage failure. The source stays in the thread.
     return null;
@@ -143,10 +163,13 @@ export function loadDraftIfAvailable(draftKey: string): string | null {
     try { body = localStorage.getItem(restoredKey(draftKey)) ?? ""; } catch { /* Do not mask a usable session draft. */ }
   }
   const pending = loadDraftSubmission(draftKey);
-  let included: string[] = [];
+  let included: string[] = [], typed = "";
   try {
     const snapshot = JSON.parse(draftStorage(draftKey).getItem(includedKey(draftKey)) ?? "null");
-    if (snapshot?.body === body && Array.isArray(snapshot.ids) && snapshot.ids.every((id: unknown) => typeof id === "string")) included = snapshot.ids;
+    if (snapshot?.body === body && Array.isArray(snapshot.ids) && snapshot.ids.every((id: unknown) => typeof id === "string")) {
+      included = snapshot.ids;
+      if (typeof snapshot.typed === "string") typed = snapshot.typed;
+    }
   } catch { /* Missing identity hints may duplicate, never discard text. */ }
   const submitted = new Set(pending?.stoppedCommentIds ?? []);
   const offset = pending?.nextDraftOffset;
@@ -169,12 +192,13 @@ export function loadDraftIfAvailable(draftKey: string): string | null {
       const received = readStoppedOrder(draftKey).filter(id => ids.has(id) || added.has(id));
       const order = mergeStoppedOrder([...ids], [...new Set([...received, ...added.keys()])]);
       if (order.length) {
-        body = mergeStoppedDraft(draftKey, body ?? "", existing, order, added, offset);
+        ({ body, typed } = mergeStoppedDraft(draftKey, body ?? "", existing, order, added, typed, offset));
         included = [...included.filter(id => submitted.has(id)), ...order];
       }
     } catch { /* Receipt failure must not block the ordinary draft. */ }
   }
   includedComments.set(draftKey, included);
+  typedBelow.set(draftKey, typed);
   if (body !== null) {
     try {
       draftStorage(draftKey).setItem(draftKey, body);

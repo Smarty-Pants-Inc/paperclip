@@ -277,6 +277,7 @@ function RunnerTurnContent({
   nativeStopMarkerId,
   savedStopMarkerId,
   finalCommentAnchorId,
+  savedResponseAnchorIds,
   savedResponses,
   readReceipt,
   status,
@@ -318,6 +319,8 @@ function RunnerTurnContent({
   savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
+  /** Saved earlier answers in this segment whose standalone permalink was removed. */
+  savedResponseAnchorIds?: readonly string[];
   /** Every durable answer owned by this segment, in addition to its final. */
   savedResponses?: readonly TaskChatMessageItem[];
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
@@ -569,7 +572,8 @@ function RunnerTurnContent({
     parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, {
       key: reply.id, answerId: reply.id, authoredAtMs,
       placement: answerFor(reply.id) ? undefined : placeWorkAt(authoredAtMs),
-      content: <div className="w-full" data-testid="task-chat-saved-response">
+      content: <div className="w-full" data-testid="task-chat-saved-response"
+        id={savedResponseAnchorIds?.includes(reply.id) ? `comment-${reply.id}` : undefined}>
         <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
         <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
           animateEntry={false} hideAgentIdentity footer={savedStopMarker ? null :
@@ -583,10 +587,12 @@ function RunnerTurnContent({
   const answerRunClock = final && !failed && !personStopped && !savedMarkerResponse && !pendingWait &&
     !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
   // A person's Stop has one run ending, even if the provider seals its answer
-  // and later reports success. Keep the answer's reserved slot, not a second ending.
+  // and later reports success. A failed or cancelled run also owns its ending:
+  // its saved final never adds a second "Worked for" line under "Couldn't finish".
+  // Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse} /> : null;
+        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse || failed} /> : null;
   const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} cancelled={cancelled} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null

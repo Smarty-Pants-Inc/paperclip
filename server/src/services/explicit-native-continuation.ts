@@ -6,6 +6,7 @@ import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { canSelectFreshWorkspace, freshReadinessSchema, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAllowed } from "./task-retry.js";
+import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from "./stopped-accepted-confirmation.js";
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
@@ -14,8 +15,10 @@ import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
-import { readSystemRecovery, savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
+import { CONTINUE_FROM_SAVED_STATE_TEXT, gitStateSaveRest, gitStateSaveRestCauseText, readSystemRecovery,
+  savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { GIT_STATE_RESTORED_KEY } from "./git-state-restore.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
@@ -231,6 +234,19 @@ export async function admitExplicitNativeContinuation(input: {
   ));
   if (!task || task.assigneeAgentId !== agentId || task.status === "cancelled"
     || task.status === "done" && !input.queuedCommentInterruptId) return null;
+  // R53: after a refused Git-state Retry restored the last saved files, the task
+  // waits for the person's message. Their message ends that wait and is the turn.
+  if (commentId && !input.taskRetryRequestId && !input.dryRun && z.string().guid().safeParse(commentId).success
+      && (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+        eq(issueComments.issueId, issueId), eq(issueComments.id, commentId), eq(issueComments.authorType, "user"),
+        isNull(issueComments.deletedAt), sql`length(trim(${issueComments.body})) > 0`)).limit(1)).length) {
+    const now = new Date();
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
+      ownerType: "system", resolutionNote: "person_message_continues" }).where(and(
+      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence} ? ${GIT_STATE_RESTORED_KEY}`));
+  }
   const [retryWake] = input.taskRetryRequestId ? await db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, input.taskRetryRequestId),
     eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -391,6 +407,15 @@ export async function admitExplicitNativeContinuation(input: {
   const stoppedSessions: Array<{ evidence: Record<string, unknown>; retire: () => boolean }> = [];
   const cancelledStartupIds = new Set<string>();
   for (const action of sourceChecks) {
+    // R53: a live hold resting on the workspace's Git state continues only through the
+    // fallback after a person's refused Retry, never through a strategy chosen here,
+    // whether or not the run has an accepted result.
+    const liveHold = action.id ? actions.find(row => row.id === action.id) : undefined;
+    const liveRest = liveHold && ["active", "escalated"].includes(liveHold.status)
+      && !liveHold.evidence[GIT_STATE_RESTORED_KEY] ? readSystemRecovery(liveHold.evidence) : null;
+    if (liveRest && gitStateSaveRest(liveRest))
+      return blocked("saved_work_user_action_required",
+        `${gitStateSaveRestCauseText(liveRest)} ${CONTINUE_FROM_SAVED_STATE_TEXT} Your message is saved.`);
     const runId = action.evidence.runId ?? action.evidence.sourceRunId;
     if (typeof runId !== "string") return blocked("source_missing", "The stopped run could not be identified. Your message is saved.");
     // Text comparison keeps malformed historical evidence a hold, not a UUID cast error.
@@ -511,6 +536,18 @@ export async function admitExplicitNativeContinuation(input: {
         // instead of an endless finalizing wait (RC-50b, s14).
         if (!live.length || !live.every(row => row.recoveryState === "exhausted"))
           return blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
+        // A save the workspace's Git state refuses cannot succeed again, and a
+        // person cannot repair that state inside the sandbox (R53). Only a
+        // person's authorized Retry clears it: its own recovery generation saves
+        // once more, and when that save is refused the same way, the
+        // fresh-continuation fallback continues the task from its last committed
+        // snapshot in the same workspace at a new epoch (the unsaved root is kept
+        // aside), and this saved input is delivered there. A message asks for that
+        // Retry for its author (queue); it never admits a turn by itself.
+        const gitRests = live.map(row => readSystemRecovery(row.evidence)).filter(state => gitStateSaveRest(state));
+        if (gitRests.length === live.length)
+          return blocked("saved_work_user_action_required",
+            `${gitStateSaveRestCauseText(gitRests[0]!)} ${CONTINUE_FROM_SAVED_STATE_TEXT} Your message is saved.`);
         if (!freshIntent || !live.every(row => savedFilesUnrecoverable(readSystemRecovery(row.evidence))))
           return live.some(row => row.retryClass === "service_required")
             ? blocked("saved_work_recovery_refused", "Paperclip refused to recover the saved files because a safety check on them cannot pass. Your Retry is saved.")
@@ -540,14 +577,34 @@ export async function admitExplicitNativeContinuation(input: {
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
         !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
-    const cancelledConversationTurn = run.runtimeMode === "native" && run.status === "cancelled"
-      && task.conversationAgentId === agentId && task.conversationUserId === actorId
-      && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id
-        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt))
+    const committedCancelledNativeRun = run.runtimeMode === "native" && run.status === "cancelled"
       && coordinator?.phase === "committed" && Boolean(coordinator.resultId)
       && !coordinator.leaseOwner && !coordinator.failureDetail?.successorRunId
       && (!coordinator.leaseExpiresAt || coordinator.leaseExpiresAt <= new Date())
       && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt <= new Date());
+    const cancelledConversationTurn = committedCancelledNativeRun
+      && task.conversationAgentId === agentId && task.conversationUserId === actorId
+      && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id
+        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
+    const boundAcceptedInteractionId = readBoundAcceptedInteractionId(run.contextSnapshot);
+    const cancelledAcceptedConfirmationRetry = Boolean(
+      committedCancelledNativeRun
+      && taskRetry?.sourceRunId === run.id
+      && boundAcceptedInteractionId
+      && taskRetry.acceptedConfirmationOrigin?.interactionId === boundAcceptedInteractionId
+      && (await taskRetryMutationAllowed(db, {
+        companyId,
+        issueId,
+        actorId,
+        actorSource: taskRetry.actorSource,
+      }))
+      && (await readStrandedAcceptedConfirmation(db, {
+        companyId,
+        issueId,
+        interactionId: boundAcceptedInteractionId,
+        requiredResolvedByUserId: taskRetry.acceptedConfirmationOrigin.resolvedByUserId,
+      })),
+    );
     if (retry && run.status === "cancelled" && !canContinueCancelledRun(run) && !cancelledStartup && !cancelledConversationTurn)
       return blocked("cancelled_by_operator", "Inspect the stopped run and send a new message to continue.");
     if (cancelledStartup) cancelledStartupIds.add(run.id);
@@ -557,7 +614,7 @@ export async function admitExplicitNativeContinuation(input: {
     // Only a new user turn may pass this gate; the process/lease stop proofs
     // below remain mandatory and no previous action is automatically replayed.
     const [committedTerminal] = coordinator?.phase === "committed" && coordinator.resultId
-      && (run.status === "failed" || cancelledConversationTurn)
+      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry)
       ? await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
           eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId),
           eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId),

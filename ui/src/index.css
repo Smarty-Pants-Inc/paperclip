@@ -553,7 +553,7 @@
   --tc-interaction-card-max-h: 50dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
   /* About 3.5 queued rows, and less on short windows so the conversation stays visible. */
-  --tc-queued-list-max-h: min(calc(var(--spacing) * 40), 28dvh);
+  --tc-queued-list-max-h: min(calc(var(--spacing) * 56), 28dvh);
   --shadow-task-composer: 0 2px 8px -2px color-mix(in oklab, var(--foreground) 7%, transparent),
     0 12px 32px -8px color-mix(in oklab, var(--foreground) 12%, transparent);
   --profile-popover-width: 248px;
@@ -621,6 +621,8 @@
   /* With the dock's pb-1, leave 12px below the card when the nav hides. */
   --tc-composer-hidden-nav-offset: calc(var(--sz-safe-bottom) + var(--spacing) * 2);
   --mobile-nav-overlay-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3 + var(--sz-safe-bottom));
+  /* On a phone, the gap between the app header and the toast stack below it. */
+  --toast-header-gap: calc(var(--spacing) * 2);
   --mobile-nav-overlay-max-h: calc(100dvh - var(--mobile-nav-overlay-bottom) - var(--spacing) * 4);
 
   /* Dashboard Board (experimental Responsibilities). Every card is this one
@@ -2408,6 +2410,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   --tc-phone-row-line-height: calc(var(--spacing) * 6);
   --tc-phone-row-text-inset: calc(var(--spacing) * 2.5);
   --tc-composer-editor-max-height: calc(5 * var(--tc-phone-row-line-height) + 2 * var(--tc-phone-row-text-inset));
+  /* Narrowest readable text beside the controls: about two short words a line. */
+  --tc-phone-row-input-min: calc(var(--spacing) * 28);
   min-height: var(--sz-52px);
   border-width: var(--sz-1px);
   padding: var(--sz-3px);
@@ -2420,21 +2424,46 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 [data-composer-layout="phone-row"] [data-testid="task-chat-composer-input"] {
   flex: 1;
-  min-width: 0;
+  min-width: var(--tc-phone-row-input-min);
 }
-/* Mid-reply the row also holds a second Stop and the delivery menu: give the
-   text its own full-width line above the controls. */
+/* Beside the text, the controls keep their full width. When they and the
+   readable text do not fit (a mode chip, a long model name, or the Stop and
+   delivery menu beside Send while a reply runs), the row overflows and
+   TaskChatComposer sets data-input-line="own". */
+[data-composer-layout="phone-row"] .task-chat-composer-row > :is(.task-chat-phone-add-group, .task-chat-phone-controls),
+[data-composer-layout="phone-row"] .task-chat-composer-row:not([data-input-line="own"]) [data-testid="task-chat-composer-selection"] {
+  flex-shrink: 0;
+}
+/* Own line: the text takes a full-width line above the add group and the
+   controls. If that control line is still short of room, the model chip
+   truncates rather than the controls wrapping to a third line. */
 [data-composer-layout="phone-row"] .task-chat-composer-row[data-input-line="own"] {
   flex-wrap: wrap;
 }
 [data-composer-layout="phone-row"] [data-input-line="own"] > [data-testid="task-chat-composer-input"] {
   order: -1;
   flex-basis: 100%;
+  min-width: 0;
   /* Text starts in line with the add icon below it. */
   padding-inline: calc(var(--spacing) * 3.5);
 }
-[data-composer-layout="phone-row"] [data-input-line="own"] > .task-chat-phone-controls {
-  margin-left: auto;
+[data-composer-layout="phone-row"] .task-chat-composer-row[data-input-line="own"] > .task-chat-phone-controls {
+  /* A zero basis keeps the controls on the add group's line; they fill the
+     rest of it from the end. */
+  flex: 1 1 0;
+  justify-content: flex-end;
+}
+/* There the model chip keeps its usual 112px when the line has room and
+   narrows, button and all, to a 44px target at least when it does not, so
+   it never reaches under Stop or Send. */
+[data-composer-layout="phone-row"] [data-input-line="own"] [data-testid="task-chat-composer-selection"] {
+  flex: 0 1 calc(var(--spacing) * 28);
+  min-width: var(--sz-44px);
+}
+[data-composer-layout="phone-row"] [data-input-line="own"] .composer-run-settings-stacked-trigger {
+  width: 100%;
+  min-width: var(--sz-44px);
+  max-width: 100%;
 }
 [data-composer-layout="phone-row"] .task-chat-phone-controls {
   display: flex;

@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { type EnvironmentRetryScope, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
-import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
@@ -172,6 +172,8 @@ export async function reusableSandboxReplacementPlan(input: {
   adapterType: string | null | undefined;
   cause: unknown;
   providerCannotStart?: boolean;
+  /** The predecessor whose warm owner could not be retired on this sandbox (its replace-before-reuse marker). */
+  unretiredOwnerRunId?: string | null;
 }): Promise<ReusableSandboxReplacementPlan | null> {
   const { db, lease } = input;
   if (!lease.providerLeaseId || !await reusableSandboxLeaseIsIdle(input)) return null;
@@ -207,10 +209,24 @@ export async function reusableSandboxReplacementPlan(input: {
   if ((input.adapterType === "paperclip_runner" || scope?.adapterType === "paperclip_runner")
     && !await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
       stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId })) {
-    return input.providerCannotStart === true ? "keep" : null;
+    if (input.providerCannotStart === true) return "keep";
+    // The unretired owner's close is what writes its harness backup, and that close is what keeps failing, so the
+    // backup can never appear and every attempt resumed this sandbox into the same failure (#22613). When that owner's
+    // result is committed, its last turn is saved; the sandbox is KEPT (never destroyed, so its Runner state stays for
+    // collection) and the run starts on a fresh one restored from the committed workspace snapshot.
+    if (input.unretiredOwnerRunId && await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId)) return "keep";
+    return null;
   }
 
   return "retire";
+}
+
+async function committedNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
+  const [row] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),
+    eq(nativeRunFinalizations.phase, "committed"), sql`${nativeRunFinalizations.resultId} is not null`,
+    sql`${nativeRunFinalizations.leaseOwner} is null`)).limit(1);
+  return Boolean(row);
 }
 
 /**

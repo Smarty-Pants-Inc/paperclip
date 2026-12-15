@@ -1,8 +1,11 @@
 import { agentWakeupRequests, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db, type issues } from "@paperclipai/db";
+import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
+import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
+import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -11,6 +14,23 @@ function record(value: unknown): Record<string, unknown> {
 
 export type NativeMonitorDelivery = { wakeId: string; successorRunId: string };
 export type NativePreservedMonitorWait = { agentId: string; nextCheckAt: string; resultId: string };
+
+export function hasClearedNativeMonitorWait(
+  issue: typeof issues.$inferSelect,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "resultJson">,
+  acceptedAt: Date,
+): boolean {
+  if (issue.workMode !== "standard" || !["in_progress", "in_review"].includes(issue.status) ||
+      issue.executionRunId !== run.id || (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id) ||
+      issue.assigneeAgentId !== run.agentId || issue.assigneeUserId !== null ||
+      issue.monitorNextCheckAt !== null || issue.monitorWakeRequestedAt !== null ||
+      record(issue.executionPolicy).monitor != null || nativeRunHasStopRequest(run.resultJson)) return false;
+
+  const monitor = parseIssueExecutionState(issue.executionState)?.monitor;
+  return Boolean(monitor?.clearedAt && monitor.status === "cleared" && monitor.nextCheckAt === null &&
+    monitor.clearReason === "manual" && monitor.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME &&
+    Date.parse(monitor.clearedAt) >= acceptedAt.getTime());
+}
 
 export async function readNativePreservedMonitorWait(
   db: Db,

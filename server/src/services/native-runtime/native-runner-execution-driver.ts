@@ -2,7 +2,7 @@ import { markReattachAuthenticated } from "../heartbeat/run-admission.js";
 import { existsSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { resolvePaperclipRunnerTransport, runnerIngressListenRoute, type PaperclipRunnerTransport, type RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
+import { resolvePaperclipRunnerTransport, type PaperclipRunnerTransport } from "@paperclipai/adapter-utils/runner-connectivity";
 import type { RunnerExecutionDriver } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
@@ -54,13 +54,12 @@ function registrationTiming(input: NativeRunnerExecutionDriverInput, identity: R
   const active = nativeRunnerRegistrationTrace.getStore();
   const retained = active !== undefined && active.runId === identity?.runId && active.runId !== input.binding.runId;
   const trace = retained ? active.trace : input.trace;
-  return {
-    attachesHeldRunner: retained,
+  return { attachesHeldRunner: retained,
     measure<T>(name: string, work: () => Promise<T>, options: { parentName?: string } = {}) {
       return trace ? trace.measure(name, work, { ...options, deferRunLog: retained && deferredRegistrationRows.has(name) }) : work();
     },
     record(span: Parameters<NativeRunTrace["record"]>[0]) {
-      return trace?.record(span, { deferRunLog: retained && deferredRegistrationRows.has(span.name) });
+      return trace?.record(span, { deferRunLog: retained && (deferredRegistrationRows.has(span.name) || span.name.startsWith("runner.attach.")) });
     },
   };
 }
@@ -116,8 +115,22 @@ export async function prepareNativeRemoteRunner(input: RemotePreparation) {
  * only environment preparation, process ownership, and connection routing vary.
  */
 export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDriverInput): RunnerExecutionDriver {
+  const acquireIngress = (timing: ReturnType<typeof registrationTiming>, runId: string) => timing.measure("runner.ingress.acquire",
+    () => resolvePaperclipRunnerTransport({ target: input.target, runId, runnerIngressAuthorized: true, localConnectUrl: "ws://127.0.0.1/unused",
+      runnerPublicUrl: input.runnerPublicUrl, runnerCaBundlePath: input.runnerCaBundlePath }))
+    .catch(error => { const failure = readEnvironmentRunnerIngressFailure(error); throw failure ? new NativeRunnerIngressAcquisitionError(failure) : error; });
+  let prefetched: { runId: string; transport: Promise<PaperclipRunnerTransport> } | undefined;
   return {
     ...input.process,
+    // A held Runner attaching a later run requests its endpoint now; registration awaits it before run.attach.
+    recordAttachTiming: (runId, spans) => { const timed = registrationTiming(input, { runId } as RunnerIdentity); for (const span of spans) void timed.record(span); },
+    onRunAttachmentStart: runId => {
+      const timing = registrationTiming(input, { runId } as RunnerIdentity);
+      if (!timing.attachesHeldRunner || !input.runnerIngressAuthorized || input.target.kind !== "remote"
+        || input.target.transport !== "sandbox" || input.target.effectiveCapabilities?.runnerWebSocketIngress !== true) return;
+      prefetched = { runId, transport: acquireIngress(timing, runId) };
+      void prefetched.transport.catch(() => undefined);
+    },
     onStagedRunAttachment: input.controllerPersistence && input.binding.issueId
       ? async (authority, proof) => {
           // Both journals use the current business lease. Install persistence
@@ -198,8 +211,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             target: input.target,
             runnerIngressAuthorized: input.runnerIngressAuthorized === true,
           });
-          let transport: PaperclipRunnerTransport | Omit<Extract<PaperclipRunnerTransport, { mode: "provider_ingress" }>, "ingress">;
-          let ingress: Promise<RunnerIngressEndpoint> | undefined;
+          let transport: PaperclipRunnerTransport;
           if (requiredMode === "dial_wss") {
             // Validate eligibility before staging any artifact.
             transport = await timing.measure(
@@ -215,18 +227,10 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               "runner.artifact.prepare",
               () => input.prepareRemote!(requiredMode),
             );
-            // The endpoint is acquired after runnerd is staged. A held Runner's run.attach names only the
-            // listen route, so a warm attach acquires the endpoint meanwhile; activation waits for it.
+            // The endpoint is acquired after staging and before run.attach; a warm attach requested it at its start.
             const runId = attachmentIdentity?.runId ?? input.binding.runId;
-            const acquired = timing.measure("runner.ingress.acquire", () => resolvePaperclipRunnerTransport({ target: input.target, runId, runnerIngressAuthorized: true,
-              localConnectUrl: "ws://127.0.0.1/unused", runnerPublicUrl: input.runnerPublicUrl, runnerCaBundlePath: input.runnerCaBundlePath }))
-              .catch(error => { const failure = readEnvironmentRunnerIngressFailure(error); throw failure ? new NativeRunnerIngressAcquisitionError(failure) : error; });
-            if (!timing.attachesHeldRunner || !input.processStarted) transport = await acquired;
-            else {
-              transport = { mode: "provider_ingress", ...runnerIngressListenRoute(runId) };
-              ingress = acquired.then(resolved => "ingress" in resolved ? resolved.ingress : Promise.reject(new Error("runner_transport_mode_changed_after_dispatch")));
-              void ingress.catch(() => undefined);
-            }
+            const early = prefetched?.runId === runId ? prefetched.transport : undefined; prefetched = undefined;
+            transport = await (early ?? acquireIngress(timing, runId));
           }
 
           const selectedAtMs = Date.now();
@@ -286,15 +290,13 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           if (transport.mode !== "provider_ingress") {
             throw new Error("runner_transport_mode_changed_after_dispatch");
           }
-          const endpoint = ingress ?? Promise.resolve((transport as Extract<PaperclipRunnerTransport, { mode: "provider_ingress" }>).ingress);
           if (!input.processStarted) {
-            await (await endpoint).close();
+            await transport.ingress.close();
             throw new Error("runner_process_start_barrier_unavailable");
           }
           let outbound: ReturnType<typeof connectRunnerPrpIngress> | null =
             null;
-          let activation: Promise<void> | null = null;
-          let released = false;
+          let activation: Promise<void> | null = null, released = false;
           return {
             connection: {
               mode: "listen" as const,
@@ -310,11 +312,10 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                     "runner.ingress.wait_for_process",
                     () => input.processStarted!,
                   );
-                  const acquiredEndpoint = await endpoint;
-                  if (released) throw new Error("runner_ingress_unavailable");
+                  if (released) throw new Error("runner_ingress_unavailable"); // released while waiting: never dial
                   outbound = connectRunnerPrpIngress({
                     authority,
-                    endpoint: acquiredEndpoint,
+                    endpoint: transport.ingress,
                     onStateChange: (state, failureCode) => {
                       void input.onLog?.(
                         "stderr",
@@ -356,10 +357,9 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             startupFailureCode: "runner_ingress_unavailable" as const,
             checkpoint: input.checkpoint,
             quiesce: () => { outbound?.quiesce(); },
-            release: async () => {
-              released = true;
+            release: async () => { released = true;
               if (outbound) await outbound.close();
-              else await (await endpoint.catch(() => null))?.close();
+              else await transport.ingress.close();
             },
           };
         },

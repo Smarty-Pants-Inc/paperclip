@@ -1,17 +1,14 @@
-// The controller half of read-only Hindsight Pages in each agent's sandbox box.
-// The Boat add-on runs one pinned program as root in the box; this module decides what it publishes and
-// whether the agent is offered it. Claim: ordinary edits are refused by file modes; a persistent discrepancy
-// that an honest root readback can see is detected against this controller's own record, which lives off the
-// box; deception by root inside the box is out of scope.
+// Controller of read-only Hindsight Pages in an agent's sandbox box: the Boat add-on's root program publishes, this decides
+// what and whether to offer. Edits are refused by file modes; a lasting discrepancy an honest root readback sees is detected
+// against the off-box record; deception by root in the box is out of scope.
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
 import { hindsightPagesPublisherInvocation, loadHindsightPagesProgram, type HindsightPagesMode, type HindsightPagesProgram } from "./hindsight-pages-publisher-program.js";
 
-/** The exact first-turn line for a run without Pages. */
-export const HINDSIGHT_PAGES_UNAVAILABLE_LINE = "Pages unavailable this run; use live tools";
+/** The one first-input line of every run with Pages: constant (cache-friendly), no digests, no claim of success. */
+export const HINDSIGHT_PAGES_LINE = "Read-only Hindsight Pages: ~/hindsight-pages (also /opt/hindsight-pages/current); they may still be publishing early in a run.";
 export const HINDSIGHT_PAGES_BASE = "/opt/hindsight-pages";
-export const HINDSIGHT_PAGES_FIRST_RUN_WAIT_MS = 10_000;
 export const HINDSIGHT_PAGES_VALIDITY_MS = 6 * 3600_000; // valid_until = derived_at + 6 h
 export const HINDSIGHT_PAGES_MAX_PAGES = 12; // the 12-fetch limit; the rest stay on the live tools
 const COMMAND_TIMEOUT_MS = 60_000;
@@ -22,13 +19,8 @@ export type PagesGuestRunner = {
     Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>;
 };
 
-/** One derivation of the entitled source, held in memory only (page bytes never enter the record). */
-export type PagesSource = {
-  pages: Record<string, string>; // "<folder>--kf-<id>/<page>--kp-<id>.md" -> markdown
-  stamps: Record<string, string>;
-  mentalModelIds: string[];
-  derivedAt: number;
-};
+/** One derivation of the entitled source, in memory only. pages: "<folder>--kf-<id>/<page>--kp-<id>.md" -> markdown. */
+export type PagesSource = { pages: Record<string, string>; stamps: Record<string, string>; mentalModelIds: string[]; derivedAt: number };
 
 type Generation = {
   gen: string; n: number; digests: Record<string, string>; stamps: Record<string, string>;
@@ -38,9 +30,13 @@ type Generation = {
 /** The off-box record for one box (no page bytes). Retention: current (accepted) plus previous. */
 export type PagesBoxRecord = {
   schema: 1; box: string; epoch: number;
-  owner: { agentId: string; leaseId: string; scope: string };
+  /** The owner is the agent and its entitlement: a reused box gets a new lease row each run, so the creating row
+   * (and its lease8, in generation names) is kept, never compared. rev rises on every save, across lease rows. */
+  owner: { agentId: string; leaseId: string; scope: string }; lease8: string; rev: number;
   accepted: Generation | null; previous: string | null; pending: Generation | null;
   nextN: number; isolated: string | null; unconfirmedRuns: string[];
+  /** An accepted generation that failed a run-start check: reported once, then replaced, never selected again. */
+  distrusted?: string | null;
 };
 
 export type PagesBoxStore = {
@@ -53,21 +49,23 @@ export type PagesBoxStore = {
 
 export type PagesReceipt = {
   start_wait_ms: number; publish_ms: number | null; readback_ms: number | null; accept_ms: number;
-  offered: string | null; unavailable: string | null; counts_as_7b_success: boolean;
+  published: string | null; unavailable: string | null; counts_as_7b_success: boolean;
   generation_id: string | null; generation_digest: string | null;
-  refresh_stamps?: Record<string, string>; epoch?: number; box?: string; cleanup?: string;
+  refresh_stamps?: Record<string, string>; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
 };
 
-export type PagesRunStart = { turnInput: string; receipt: PagesReceipt; background: Promise<unknown> };
+export type PagesRunStart = { receipt: PagesReceipt; background: Promise<unknown> };
 
-function sha256(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
-}
+const emptyReceipt = (box: string, unavailable: string | null = null): PagesReceipt => ({ start_wait_ms: 0, publish_ms: null,
+  readback_ms: null, accept_ms: 0, published: null, unavailable, counts_as_7b_success: false, generation_id: null, generation_digest: null, box });
+const unavailableStart = (box: string, why: string): PagesRunStart =>
+  ({ receipt: emptyReceipt(box, why), background: Promise.resolve() });
+
+const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 /** The generation digest kept in each run's record: sha256 over the sorted `path:sha256` lines of the inventory. */
-export function hindsightPagesGenerationDigest(digests: Record<string, string>): string {
-  return sha256(Object.keys(digests).sort().map(path => `${path}:${digests[path]}\n`).join(""));
-}
+export const hindsightPagesGenerationDigest = (digests: Record<string, string>): string =>
+  sha256(Object.keys(digests).sort().map(path => `${path}:${digests[path]}\n`).join(""));
 
 type Readback = {
   base: { mode: string; uid: number; gid: number } | null; epoch?: number; selector?: string | null;
@@ -79,21 +77,17 @@ class Guest {
   constructor(private readonly runner: PagesGuestRunner, private readonly program: HindsightPagesProgram) {}
   async call(mode: HindsightPagesMode, args: Array<string | number>, stdin?: string) {
     const started = Date.now();
-    const invocation = hindsightPagesPublisherInvocation(this.program, mode, args.map(String));
     let obj: Record<string, unknown>;
     try {
-      const result = await this.runner.execute({ ...invocation, ...(stdin === undefined ? {} : { stdin }),
-        timeoutMs: COMMAND_TIMEOUT_MS, bypassSession: true });
-      const last = result.stdout.trim().split("\n").pop() ?? "";
-      obj = JSON.parse(last) as Record<string, unknown>;
+      const result = await this.runner.execute({ ...hindsightPagesPublisherInvocation(this.program, mode, args.map(String)),
+        ...(stdin === undefined ? {} : { stdin }), timeoutMs: COMMAND_TIMEOUT_MS, bypassSession: true });
+      obj = JSON.parse(result.stdout.trim().split("\n").pop() ?? "") as Record<string, unknown>;
       if (!obj || typeof obj !== "object") throw new Error("no_output");
-    } catch (error) {
-      // A lost or unreadable reply is never assumed to be success; the next readback settles it.
+    } catch (error) { // a lost or unreadable reply is never success; the next readback settles it
       obj = { ok: false, error: `no_reply:${error instanceof Error ? error.message.slice(0, 80) : "unknown"}` };
     }
-    return { ok: obj.ok === true, obj, ms: Date.now() - started,
-      error: typeof obj.error === "string" ? obj.error : obj.ok === true ? null : "failed",
-      readback: (obj.readback ?? null) as Readback | null };
+    return { ok: obj.ok === true, obj, ms: Date.now() - started, readback: (obj.readback ?? null) as Readback | null,
+      error: typeof obj.error === "string" ? obj.error : obj.ok === true ? null : "failed" };
   }
 }
 
@@ -116,10 +110,7 @@ function treeMismatch(rb: Readback | null, record: PagesBoxRecord, gen: Generati
     if (top === g) {
       if (entry.uid !== 0 || entry.gid !== 0) return `owner:${key}`;
       if (entry.type === "d") { if (entry.mode !== dmode) return `dir_mode:${key}`; continue; }
-      if (entry.type === "f" && key === `${g}/STATUS`) {
-        if (entry.mode !== fmode || entry.nlink !== 1) return "status_mode"; // STATUS content is outside the claim
-        continue;
-      }
+      if (entry.type === "f" && key === `${g}/STATUS`) { if (entry.mode !== fmode || entry.nlink !== 1) return "status_mode"; continue; }
       if (entry.type === "f" && want.has(key)) {
         if (entry.mode !== fmode || entry.nlink !== 1 || entry.sha256 !== gen.digests[key.slice(g.length + 7)]) return `page:${key}`;
         seen += 1; continue;
@@ -134,103 +125,58 @@ function treeMismatch(rb: Readback | null, record: PagesBoxRecord, gen: Generati
   return seen === want.size ? null : "missing_page";
 }
 
-function offerText(gen: Generation): string {
-  const stamps = [...new Set(Object.values(gen.stamps))].sort().join(", ");
-  return [
-    `Hindsight Pages (read-only): ${HINDSIGHT_PAGES_BASE}/${gen.gen}/pages, also at ~/hindsight-pages/pages.`
-      + ` Generation ${gen.n}; refreshed ${stamps || "unknown"}; mental models ${gen.mentalModelIds.join(", ") || "none"}.`,
-    "Before you use a page, check it with sha256sum against its line below (sha256sum -c format, relative to that"
-      + " pages folder). On a mismatch, a missing file or a missing line, use your live tools for that page.",
-    ...Object.keys(gen.digests).sort().map(path => `${gen.digests[path]}  ${path}`),
-  ].join("\n");
-}
-
 export type PagesRunStartInput = {
-  runner: PagesGuestRunner;
-  program: HindsightPagesProgram;
-  store: PagesBoxStore;
+  runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
   /** Derive the entitled source through the agent's assigned gateway. Throws a short reason on failure. */
   deriveSource: () => Promise<PagesSource>;
-  box: string; leaseId: string; agentId: string; scope: string; runId: string;
-  now?: () => number;
-  firstRunWaitMs?: number;
+  box: string; leaseId: string; agentId: string; scope: string; runId: string; now?: () => number;
 };
 
-/**
- * Run start. Returns the text for the first turn input and the receipt. An existing generation never
- * waits on the source; a box without one waits at most `firstRunWaitMs`. Unavailable never counts as success;
- * the source-only rebuild in `background` is offered from the next run.
- */
+/** Publication at run start, in the background of the turn, and its receipt. An existing generation never waits on the source; a box without one waits at
+ * most a source fetch. Unavailable never counts as success; the source-only rebuild in `background` goes out next run. */
 export async function startHindsightPagesRun(input: PagesRunStartInput): Promise<PagesRunStart> {
   const now = input.now ?? Date.now;
   const t0 = Date.now();
-  const budgetMs = input.firstRunWaitMs ?? HINDSIGHT_PAGES_FIRST_RUN_WAIT_MS;
   const guest = new Guest(input.runner, input.program);
-  const receipt: PagesReceipt = { start_wait_ms: 0, publish_ms: null, readback_ms: null, accept_ms: 0, offered: null,
-    unavailable: null, counts_as_7b_success: false, generation_id: null, generation_digest: null, box: input.box };
+  const receipt = emptyReceipt(input.box);
   let background: Promise<unknown> = Promise.resolve();
   const finish = (gen: Generation | null, why: string | null, record?: PagesBoxRecord): PagesRunStart => {
     receipt.start_wait_ms = Date.now() - t0;
     if (record) receipt.epoch = record.epoch;
     if (gen && !why) {
-      Object.assign(receipt, { offered: gen.gen, unavailable: null, counts_as_7b_success: true,
+      Object.assign(receipt, { published: gen.gen, unavailable: null, counts_as_7b_success: true,
         generation_id: gen.gen, generation_digest: gen.genDigest, refresh_stamps: gen.stamps });
-      return { turnInput: offerText(gen), receipt, background };
+      return { receipt, background };
     }
-    Object.assign(receipt, { offered: null, unavailable: why ?? "unknown", counts_as_7b_success: false });
-    return { turnInput: HINDSIGHT_PAGES_UNAVAILABLE_LINE, receipt, background };
+    Object.assign(receipt, { published: null, unavailable: why ?? "unknown", counts_as_7b_success: false });
+    return { receipt, background };
   };
 
   const loaded = await input.store.load().catch(() => null);
   if (!loaded) return finish(null, "record_unreadable");
   let record = loaded.record;
   const owner = { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope };
-  const sameOwner = record !== null && record.owner.agentId === owner.agentId && record.owner.leaseId === owner.leaseId
-    && record.owner.scope === owner.scope;
+  const sameOwner = record !== null && record.owner.agentId === owner.agentId && record.owner.scope === owner.scope
+    && typeof record.lease8 === "string";
   if (record?.isolated) return finish(null, `box_isolated:${record.isolated}`, record);
+  const currentLease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
+  if (currentLease8.length !== 8) return finish(null, "lease_id_unusable", record ?? undefined);
 
-  const isolate = async (rec: PagesBoxRecord, why: string) => {
-    rec.isolated = why;
-    await input.store.save(rec).catch(() => undefined);
-  };
+  const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await input.store.save(rec).catch(() => undefined); };
+  const boundary = (previousEpoch: number) => retireBox(guest, input.store, record, Math.max(loaded.maxEpoch, previousEpoch), owner, input.box, currentLease8);
 
-  // Every boundary (no record, another agent, lease or entitlement) takes a new per-box epoch by
-  // compare-and-set in the box, which kills every older publisher and wipes the tree before anything new.
-  const boundary = async (previousEpoch: number, why: string): Promise<PagesBoxRecord | string> => {
-    if (record && record.unconfirmedRuns.length > 0) {
-      await isolate(record, "records_unconfirmed");
-      return "box_isolated:records_unconfirmed";
-    }
-    const epoch = Math.max(loaded.maxEpoch, record?.epoch ?? 0) + 1;
-    const retired = await guest.call("retire", [previousEpoch, epoch]);
-    const fresh: PagesBoxRecord = { schema: 1, box: input.box, epoch, owner, accepted: null, previous: null, pending: null,
-      nextN: 1, isolated: null, unconfirmedRuns: [] };
-    if (retired.error === "home_link_blocked") return "home_link_blocked"; // refused before any change
-    if (!retired.ok) {
-      // The old epoch, kill, readers or wipe could not be verified: never reuse this box for Pages.
-      await isolate({ ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0) }, `retire:${retired.error ?? "unverified"}`);
-      return `retire_unverified:${retired.error ?? "unverified"}`;
-    }
-    await input.store.save(fresh);
-    void why;
-    return fresh;
-  };
-
-  if (!sameOwner) {
-    const next = await boundary(record?.epoch ?? 0, record ? "owner_changed" : "first_on_box");
+  if (!sameOwner) { // the guard normally did this before the first input
+    const next = await boundary(record?.epoch ?? 0);
     if (typeof next === "string") return finish(null, next, record ?? undefined);
     record = next;
   }
   let rec = record!;
   const E = rec.epoch;
-  const lease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
-  if (lease8.length !== 8) return finish(null, "lease_id_unusable", rec);
 
-  // The deciding readback: base present and on our epoch? A wiped tree or a fresh box takes the first-run path.
-  const first = await guest.call("readback", [E]);
+  const first = await guest.call("readback", [E]); // The deciding readback: base present and on our epoch? A wiped tree or a fresh box takes the first-run path.
   receipt.readback_ms = first.ms;
   if (first.ok && first.readback && first.readback.base === null) {
-    const next = await boundary(0, "tree_wiped");
+    const next = await boundary(0);
     if (typeof next === "string") return finish(null, next, rec);
     rec = next;
   } else if (!first.ok) {
@@ -242,8 +188,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     try {
       if (!await input.store.stillCurrent(rec).catch(() => false)) return "superseded";
       if (gen.n !== rec.accepted?.n && gen.n !== rec.pending?.n) return "unexpected_n";
-      if (!(now() <= gen.validUntil)) return "expired";
-      return treeMismatch(rb, rec, gen, state);
+      return treeMismatch(rb, rec, gen, state) ?? (now() <= gen.validUntil ? null : "expired"); // a change wins over expiry
     } finally { receipt.accept_ms += Date.now() - started; }
   };
 
@@ -259,7 +204,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   const stage = async (built: Generation & { pages: Record<string, string> }): Promise<Generation | string> => {
     const n = rec.nextN;
     rec.nextN += 1;
-    const gen: Generation = { gen: `gen-${lease8}-${n}`, n, digests: built.digests, stamps: built.stamps,
+    const gen: Generation = { gen: `gen-${rec.lease8}-${n}`, n, digests: built.digests, stamps: built.stamps,
       mentalModelIds: built.mentalModelIds, genDigest: built.genDigest, derivedAt: built.derivedAt, validUntil: built.validUntil };
     if (!GEN.test(gen.gen)) return "bad_generation_name";
     await input.store.save(rec); // N only rises, even when the stage fails
@@ -304,11 +249,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     try { fresh = await (built ?? derive()); } catch (error) {
       return { async: `derive_failed:${reason(error)}` }; // validity is never extended by a failed refresh
     }
-    if (rec.isolated) return { async: "isolated" };
-    // A later run may have moved this box on while the source was read: never write over its record.
-    const latest = (await input.store.load()).record;
-    if (!latest || latest.epoch !== rec.epoch || latest.nextN !== rec.nextN || latest.accepted?.gen !== rec.accepted?.gen
-      || latest.pending?.gen !== rec.pending?.gen || latest.owner.leaseId !== rec.owner.leaseId) return { async: "superseded" };
+    if (rec.isolated) return { async: "isolated" }; // a save from a record another writer moved on fails (store)
     if (!force && rec.accepted && rec.accepted.genDigest === fresh.genDigest) {
       rec.accepted = { ...rec.accepted, stamps: fresh.stamps, derivedAt: fresh.derivedAt, validUntil: fresh.validUntil };
       await input.store.save(rec);
@@ -319,96 +260,131 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     return typeof staged === "string" ? { async: staged } : { async: "staged", pending: staged.gen };
   })().catch(error => ({ async: `failed:${reason(error)}` }));
 
-  // Existing generation: fast local checks only, never a source fetch on the start path.
-  if (rec.accepted || rec.pending) {
+  if (rec.accepted || rec.pending) { // Existing generation: fast local checks only, never a source fetch on the start path.
     const keep = [rec.pending?.gen, rec.previous].filter((g): g is string => typeof g === "string" && GEN.test(g) && g !== rec.accepted?.gen);
-    const token = first.readback?.selector_token ?? "-";
-    const recovered = await guest.call("recover", [E, token, rec.accepted?.gen ?? "-", ...keep.slice(0, 3)]);
+    // No recover when the readback already equals the record with nothing extra; anything else (stale stage too) is recovered.
+    const extra = Object.keys(first.readback?.tree ?? {}).some(key => !key.includes("/") && ![".epoch", ".lock", "current", rec.accepted?.gen, ...keep].includes(key));
+    const exact = !rec.pending && rec.accepted && rec.distrusted !== rec.accepted.gen && !extra && !treeMismatch(first.readback, rec, rec.accepted, "selected");
+    const recovered = exact ? first : await guest.call("recover", [E, first.readback?.selector_token ?? "-", rec.accepted?.gen ?? "-", ...keep.slice(0, 3)]);
     if (!recovered.ok) {
       background = rebuildLater(true);
       return finish(null, `recover:${recovered.error}`, rec);
     }
+    const distrust = async (why: string | null) => { if (why && rec.accepted) { rec.distrusted = rec.accepted.gen; await input.store.save(rec).catch(() => undefined); } };
+    // A changed selected generation is reported even when a verified replacement is waiting; it goes out next run.
+    const live = rec.pending && rec.accepted && rec.distrusted !== rec.accepted.gen
+      ? treeMismatch(recovered.readback, rec, rec.accepted, "selected") : null;
+    if (live) { await distrust(live); background = rebuildLater(false); return finish(null, live, rec); }
     if (rec.pending) {
       const why = await publishPending(rec.pending);
       if (!why) { background = rebuildLater(false); return finish(rec.accepted, null, rec); }
       background = rebuildLater(true);
       return finish(null, why, rec);
     }
-    const why = await accept(rec.accepted!, recovered.readback, "selected");
+    // Only a tree mismatch distrusts a generation, and a distrusted one is never accepted again.
+    const why = rec.distrusted === rec.accepted!.gen ? `distrusted:${rec.accepted!.gen}` : await accept(rec.accepted!, recovered.readback, "selected");
+    await distrust(why && treeMismatch(recovered.readback, rec, rec.accepted!, "selected"));
     background = rebuildLater(Boolean(why));
     return finish(why ? null : rec.accepted, why, rec);
   }
 
-  // First run on this box for this owner: wait at most the budget, then start unavailable.
-  const token = first.readback?.selector_token ?? "-";
+  const token = first.readback?.selector_token ?? "-"; // First run on this box for this owner.
   if (first.readback?.base) {
     const cleared = await guest.call("recover", [E, token, "-"]);
     if (!cleared.ok) return finish(null, `recover:${cleared.error}`, rec);
   }
-  const built = derive();
-  const firstRun = (async () => {
-    let fresh: Generation & { pages: Record<string, string> };
-    try { fresh = await built; } catch (error) { return `source:${reason(error)}`; }
-    const staged = await stage(fresh);
-    if (typeof staged === "string") return staged;
-    return { staged };
-  })();
-  let timer: NodeJS.Timeout | undefined;
-  const timedOut = new Promise<"budget">(resolve => { timer = setTimeout(() => resolve("budget"), Math.max(0, budgetMs - (Date.now() - t0))); });
-  const outcome = await Promise.race([firstRun, timedOut]);
-  clearTimeout(timer);
-  if (outcome === "budget") {
-    // The build goes on and is staged as pending; the next run's acceptance point offers it.
-    background = firstRun;
-    return finish(null, "first_run_budget", rec);
-  }
-  if (typeof outcome === "string") return finish(null, outcome, rec);
-  const why = await publishPending(outcome.staged);
-  if (!why && Date.now() - t0 > budgetMs) return finish(null, "first_run_budget", rec); // offered next run
+  let fresh: Generation & { pages: Record<string, string> };
+  try { fresh = await derive(); } catch (error) { return finish(null, `source:${reason(error)}`, rec); }
+  const staged = await stage(fresh);
+  if (typeof staged === "string") return finish(null, staged, rec);
+  const why = await publishPending(staged);
   return finish(why ? null : rec.accepted, why, rec);
 }
 
-function reason(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 120);
+/** A boundary (no record, another agent or entitlement) takes a new per-box epoch by CAS in the box: kill, wipe, verify. */
+async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRecord | null, maxEpoch: number,
+  owner: PagesBoxRecord["owner"], box: string, lease8: string): Promise<PagesBoxRecord | string> {
+  const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await store.save(rec).catch(() => undefined); };
+  if (record && record.unconfirmedRuns.length > 0) { await isolate(record, "records_unconfirmed"); return "box_isolated:records_unconfirmed"; }
+  let previous = record?.epoch ?? 0, epoch = Math.max(maxEpoch, previous) + 1;
+  let retired = await guest.call("retire", [previous, epoch]);
+  if (retired.error === "epoch_cas" && typeof retired.obj.epoch === "number" && retired.obj.epoch > previous) {
+    // The box holds an epoch no record here knows (a lost record): retire from it; the epoch still only rises.
+    previous = retired.obj.epoch; epoch = Math.max(epoch, previous + 1);
+    retired = await guest.call("retire", [previous, epoch]);
+  }
+  const fresh: PagesBoxRecord = { schema: 1, box, epoch, owner, lease8, rev: record?.rev ?? 0,
+    accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [] };
+  if (retired.error === "home_link_blocked") return "home_link_blocked"; // refused before any change
+  if (!retired.ok) { // the old epoch, kill, readers or wipe could not be verified: never reuse this box for Pages
+    await isolate({ ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0) }, `retire:${retired.error ?? "unverified"}`);
+    return `retire_unverified:${retired.error ?? "unverified"}`;
+  }
+  await store.save(fresh);
+  return fresh;
 }
 
-/**
- * The record kept in the controller DB, on the lease row (`metadata.hindsightPages`), never on the box. A box is
- * one provider lease id in one environment; its epoch is the highest any lease row on that box ever recorded.
- */
+/** Before a run's first input: a box that held another agent's or entitlement's pages is retired (wiped) first, so no turn
+ * can read another scope's pages. Null when the box is this owner's (or now wiped for it); otherwise why not. */
+export async function guardHindsightPagesBox(input: { runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
+  box: string; leaseId: string; agentId: string; scope: string }): Promise<string | null> {
+  const loaded = await input.store.load().catch(() => null);
+  if (!loaded) return "record_unreadable";
+  const record = loaded.record, lease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
+  if (record?.isolated) return `box_isolated:${record.isolated}`;
+  if (record && record.owner.agentId === input.agentId && record.owner.scope === input.scope && typeof record.lease8 === "string") return null;
+  if (lease8.length !== 8) return "lease_id_unusable";
+  const retired = await retireBox(new Guest(input.runner, input.program), input.store, record, loaded.maxEpoch,
+    { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope }, input.box, lease8);
+  return typeof retired === "string" ? retired : null;
+}
+
+const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 120);
+
+/** The off-box record, on the lease row (`metadata.hindsightPages`). A box (one provider lease id in one environment) gets a
+ * new lease row each run: the record is the newest (epoch, rev) on any row of the box; each save goes to the run's row. */
 export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; environmentId: string; leaseId: string; box: string }): PagesBoxStore {
-  const rows = () => db.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata })
+  const rows = (q: Pick<Db, "select"> = db) => q.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata })
     .from(environmentLeases).where(and(eq(environmentLeases.companyId, scope.companyId),
       eq(environmentLeases.environmentId, scope.environmentId), eq(environmentLeases.providerLeaseId, scope.box)));
   const recordOf = (metadata: unknown): PagesBoxRecord | null => {
     const value = (metadata as Record<string, unknown> | null)?.hindsightPages as PagesBoxRecord | undefined;
     return value && value.schema === 1 && value.box === scope.box && Number.isSafeInteger(value.epoch) ? value : null;
   };
+  const newestFirst = (a: PagesBoxRecord, b: PagesBoxRecord) => b.epoch - a.epoch || (b.rev ?? 0) - (a.rev ?? 0);
   return {
     async load() {
       const records = (await rows()).map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null);
-      const newest = records.sort((a, b) => b.epoch - a.epoch)[0] ?? null;
+      const newest = records.sort(newestFirst)[0] ?? null;
       return { record: newest, maxEpoch: newest?.epoch ?? 0 };
     },
     async save(record) {
-      await db.update(environmentLeases).set({
-        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ hindsightPages: record })}::jsonb`,
-      }).where(and(eq(environmentLeases.id, scope.leaseId), eq(environmentLeases.companyId, scope.companyId)));
+      await db.transaction(async tx => { // Compare-and-set per box: a save made from a record another writer has moved on is refused, never merged.
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`hindsight-pages:${scope.environmentId}:${scope.box}`}))`);
+        const newest = (await rows(tx)).map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null).sort(newestFirst)[0];
+        if (newest && (newest.epoch > record.epoch || (newest.epoch === record.epoch && newest.rev !== record.rev)))
+          throw new Error("hindsight_pages_record_changed");
+        const next = { ...record, rev: (record.rev ?? 0) + 1 };
+        await tx.update(environmentLeases).set({
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ hindsightPages: next })}::jsonb`,
+        }).where(and(eq(environmentLeases.id, scope.leaseId), eq(environmentLeases.companyId, scope.companyId)));
+        record.rev = next.rev;
+      });
     },
     async stillCurrent(record) {
       const all = await rows();
       const mine = all.find(row => row.id === scope.leaseId);
       if (!mine || mine.status !== "active") return false;
-      const newest = all.map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null)
-        .sort((a, b) => b.epoch - a.epoch)[0];
-      return Boolean(newest && newest.epoch === record.epoch && newest.owner.leaseId === record.owner.leaseId
+      const newest = all.map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null).sort(newestFirst)[0];
+      return Boolean(newest && newest.epoch === record.epoch && newest.rev === record.rev
         && newest.owner.agentId === record.owner.agentId && newest.owner.scope === record.owner.scope && !newest.isolated);
     },
   };
 }
 
 type GatewayLike = {
-  listToolsForNamedGateway(input: { gatewayPublicId: string; bearerToken: string }): Promise<Array<{ name: string }>>;
+  listToolsForNamedGateway(input: { gatewayPublicId: string; bearerToken: string }):
+    Promise<Array<{ name: string; connectionId?: string | null; upstreamToolName?: string | null }>>;
   executeTool(input: { gatewayPublicId: string; sessionToken: string; tool: string; parameters: unknown }): Promise<{ status: string; result?: unknown }>;
 };
 
@@ -417,46 +393,44 @@ const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 
 /** The page tools this agent's assigned gateway offers; their names are the entitlement scope. */
 export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string }) {
-  const names = (await gateway.listToolsForNamedGateway(binding)).map(tool => tool.name);
-  const toolSets: Array<{ tree: string; page: string }> = [];
-  for (const name of names) {
-    const suffix = TREE_TOOLS.find(candidate => name.endsWith(candidate));
-    if (!suffix) continue;
-    const prefix = name.slice(0, name.length - suffix.length);
-    const page = PAGE_TOOLS.map(candidate => prefix + candidate).find(candidate => names.includes(candidate));
-    if (page) toolSets.push({ tree: name, page });
+  // Match by connection + upstream name: a gateway name "<namespace>:<slug>" turns "_" into "-" and may carry a suffix.
+  const byConnection = new Map<string, { tree?: string; page?: string }>(), pageLike: string[] = [];
+  for (const tool of await gateway.listToolsForNamedGateway(binding)) {
+    const upstream = tool.upstreamToolName ?? tool.name.slice(tool.name.lastIndexOf(":") + 1).replace(/-/g, "_"); // exact when known
+    if (/page|base_tree/i.test(upstream)) pageLike.push(tool.name);
+    const kind = (TREE_TOOLS as readonly string[]).includes(upstream) ? "tree" : (PAGE_TOOLS as readonly string[]).includes(upstream) ? "page" : null;
+    const key = tool.connectionId ?? tool.name.slice(0, Math.max(0, tool.name.lastIndexOf(":")));
+    if (kind && !byConnection.get(key)?.[kind]) byConnection.set(key, { ...byConnection.get(key), [kind]: tool.name });
   }
-  toolSets.sort((a, b) => a.tree.localeCompare(b.tree));
-  return { toolSets, scope: sha256(JSON.stringify([binding.gatewayPublicId, toolSets])) };
+  const toolSets = [...byConnection.values()].flatMap(set => set.tree && set.page ? [{ tree: set.tree, page: set.page }] : [])
+    .sort((a, b) => a.tree.localeCompare(b.tree));
+  return { toolSets, pageLike, scope: sha256(JSON.stringify([binding.gatewayPublicId, toolSets])) };
 }
 
+// The gateway's result (normalizeMcpToolResult): content is the joined text; data keeps the MCP content[] and structuredContent.
+type ToolResult = { content?: unknown; structuredContent?: unknown; error?: unknown; isError?: boolean; data?: { content?: unknown; structuredContent?: unknown; isError?: boolean } } | null | undefined;
 function toolPayload(result: unknown): unknown {
-  const value = result as { structuredContent?: unknown; content?: Array<{ type?: string; text?: string }> } | null;
-  if (value?.structuredContent !== undefined) return value.structuredContent;
-  const text = value?.content?.find(part => part.type === "text")?.text;
-  if (typeof text !== "string") return value;
-  try { return JSON.parse(text); } catch { return text; }
+  const value = result as ToolResult, structured = value?.structuredContent ?? value?.data?.structuredContent, content = value?.content;
+  if (structured !== undefined && structured !== null) return structured;
+  if (content && typeof content === "object" && !Array.isArray(content)) return content; // already the payload
+  const parts = (Array.isArray(content) ? content : Array.isArray(value?.data?.content) ? value.data.content : []) as Array<{ type?: string; text?: string } | null>;
+  const text = typeof content === "string" ? content : parts.find(part => part?.type === "text")?.text;
+  if (typeof text !== "string") return value; try { return JSON.parse(text); } catch { return text; }
 }
 
-function slug(name: unknown): string {
-  return String(name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "page";
-}
+const slug = (name: unknown): string => String(name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "page";
 
 type TreeNode = { id?: string; kind?: string; name?: string; mental_model_id?: string | null; timestamp?: string | null;
   is_stale?: boolean | null; last_refresh_failed_at?: string | null; children?: TreeNode[] };
 
-/**
- * Derive the entitled pages through the agent's own assigned gateway (which enforces its assignment and token on
- * every call): the page tree, then at most 12 pages. A stale or failed page fails the derivation, and the tree is
- * read again after the pages so a page refreshed mid-derivation cannot pass with an old stamp.
- */
+/** Derive the entitled pages through the agent's own assigned gateway (it enforces assignment and token on every call):
+ * the tree, at most 12 pages, then the tree again. A stale, failed or mid-derivation refreshed page fails it. */
 export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string },
   toolSets: Array<{ tree: string; page: string }>, now: () => number = Date.now): Promise<PagesSource> {
   const call = async (tool: string, parameters: Record<string, unknown>) => {
     const result = await gateway.executeTool({ gatewayPublicId: binding.gatewayPublicId, sessionToken: binding.bearerToken, tool, parameters });
     if (result.status !== "completed" && result.status !== "replayed") throw new Error(`tool_incomplete:${tool}`);
-    const payload = result.result as { isError?: boolean } | undefined;
-    if (payload?.isError) throw new Error(`tool_error:${tool}`);
+    const outcome = result.result as ToolResult; if (outcome?.isError || outcome?.data?.isError || outcome?.error) throw new Error(`tool_error:${tool}`);
     return toolPayload(result.result);
   };
   if (toolSets.length === 0) throw new Error("no_knowledge_tools");
@@ -485,7 +459,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
   for (const page of listed) {
     const body = await call(page.toolSet.page, { page_id: page.id });
     const text = typeof body === "string" ? body : (body as { markdown?: unknown; content?: unknown })?.markdown ?? (body as { content?: unknown })?.content;
-    if (typeof text !== "string") throw new Error("page_unreadable");
+    if (typeof text !== "string" || !text.trim()) throw new Error("page_unreadable"); // an empty page is never published
     pages[page.path] = text;
   }
   const again = await listPages();
@@ -495,16 +469,12 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
     mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now() };
 }
 
-/** Deployment switch (Core holds no provider policy): the sandbox provider keys whose boxes carry the add-on. */
-export function hindsightPagesProviders(env: NodeJS.ProcessEnv = process.env): Set<string> {
-  return new Set((env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS ?? "").split(",").map(key => key.trim()).filter(Boolean));
-}
+const pagesStartsByBox = new Map<string, Promise<void>>(), pagesGuardsByBox = new Map<string, Promise<unknown>>();
 
-/**
- * Run-start entry for the native executor. Returns the text to add to this run's first turn input, or null when
- * Pages do not apply to this run (not an enabled sandbox provider, no box, or no page tools assigned). The
- * receipt goes out as one controller log line and one run event; neither carries page bytes.
- */
+/** Native executor entry, started at run start. Resolves, before the first input, to HINDSIGHT_PAGES_LINE (or null when Pages do
+ * not apply): only after the guard has wiped a box that held another owner's or entitlement's pages. Publication then runs in
+ * the background, one per box (until its staging settles); its receipt (a log line and a run event, no page bytes) goes out
+ * once `afterFirstInput` settles, so it is never written while the first input is being admitted. */
 export async function prepareHindsightPagesTurnInput(input: {
   db: Db; gateway: () => GatewayLike; providerKind: string;
   target: { kind: string; transport?: string; providerKey?: string | null; environmentId?: string | null; leaseId?: string | null;
@@ -515,46 +485,67 @@ export async function prepareHindsightPagesTurnInput(input: {
   log: { info(obj: object, msg: string): void; warn(obj: object, msg: string): void };
   providers?: Set<string>;
   loadProgram?: () => HindsightPagesProgram | string;
+  afterFirstInput?: Promise<unknown>;
+  /** True once this run builds a new first input; false when it does not (a reattach that adopts its turn). Publication,
+   * which can switch generations, waits for it; the guard does not. */
+  newTurn?: Promise<boolean>;
 }): Promise<string | null> {
+  const skip = (skipped: string, detail: Record<string, unknown> = {}) => // Every return without Pages says why, in one controller line (no token, no page data).
+    (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
   const target = input.target;
-  if (input.providerKind !== "pi_rpc" || target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return null;
-  if (!target.providerKey || !(input.providers ?? hindsightPagesProviders()).has(target.providerKey)) return null;
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner)
+    return skip("target", { kind: target?.kind ?? null, transport: target?.transport ?? null, runner: Boolean(target?.runner) });
+  // Deployment switch (Core holds no provider policy): the sandbox provider keys whose boxes carry the add-on.
+  const providers = input.providers ?? new Set((process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS ?? "").split(",").map(key => key.trim()));
+  if (!target.providerKey || !providers.has(target.providerKey)) return skip("provider_not_enabled", { providerKey: target.providerKey ?? null });
   const box = target.sandboxLeaseAcquisition?.providerLeaseId, leaseId = target.leaseId, environmentId = target.environmentId;
   const gatewayPublicId = input.assignedMcp.url ? new URL(input.assignedMcp.url).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1] : undefined;
-  if (!box || !leaseId || !environmentId || !gatewayPublicId || !input.assignedMcp.token) return null;
-  const binding = { gatewayPublicId, bearerToken: input.assignedMcp.token };
-  const gateway = input.gateway();
-  const tools = await hindsightPagesTools(gateway, binding).catch(() => null);
-  if (tools && tools.toolSets.length === 0) return null; // no Hindsight page tools are assigned to this agent
+  if (!box || !leaseId || !environmentId) return skip("binding", { box: Boolean(box), leaseId: Boolean(leaseId), environmentId: Boolean(environmentId) });
+  // No assigned gateway at all (the agent's last connection removed) is no page tools: the box is still guarded below.
+  const binding = gatewayPublicId && input.assignedMcp.token ? { gatewayPublicId, bearerToken: input.assignedMcp.token } : null;
+  const gateway = binding ? input.gateway() : null, runner = target.runner, agentId = input.binding.agentId;
+  const tools = binding && gateway ? await hindsightPagesTools(gateway, binding).catch(() => null) : { toolSets: [], pageLike: [], scope: "none" };
   const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
-  let start: PagesRunStart;
-  if (!tools || typeof program === "string") {
-    const receipt: PagesReceipt = { start_wait_ms: 0, publish_ms: null, readback_ms: null, accept_ms: 0, offered: null,
-      unavailable: typeof program === "string" ? program : "gateway_unavailable", counts_as_7b_success: false,
-      generation_id: null, generation_digest: null, box };
-    start = { turnInput: HINDSIGHT_PAGES_UNAVAILABLE_LINE, receipt, background: Promise.resolve() };
-  } else {
-    start = await startHindsightPagesRun({ runner: target.runner, program, store, box, leaseId, agentId: input.binding.agentId,
-      scope: tools.scope, runId: input.binding.runId,
-      deriveSource: () => deriveHindsightPagesSource(gateway, binding, tools.toolSets) }).catch(error => ({
-      turnInput: HINDSIGHT_PAGES_UNAVAILABLE_LINE, background: Promise.resolve(),
-      receipt: { start_wait_ms: 0, publish_ms: null, readback_ms: null, accept_ms: 0, offered: null,
-        unavailable: `controller_error:${reason(error)}`, counts_as_7b_success: false, generation_id: null, generation_digest: null, box },
-    }));
-  }
-  const fields = { runId: input.binding.runId, agentId: input.binding.agentId, leaseId, ...start.receipt };
-  input.log.info({ hindsightPages: fields }, "hindsight_pages.receipt");
-  const recorded = await (input.onEvent?.({ eventType: "hindsight_pages.receipt", level: start.receipt.offered ? "info" : "warn",
-    message: start.receipt.offered ? `Hindsight Pages offered: ${start.receipt.offered}` : `${HINDSIGHT_PAGES_UNAVAILABLE_LINE} (${start.receipt.unavailable})`,
-    payload: fields }) ?? Promise.resolve()).then(() => true, () => false);
-  if (!recorded && start.receipt.offered) {
-    // A generation an agent may have read is disposable only once its id and digest are in that run's own
-    // record: until then the box is not reused across a boundary.
-    const loaded = await store.load().catch(() => null);
-    if (loaded?.record) await store.save({ ...loaded.record, unconfirmedRuns: [...loaded.record.unconfirmedRuns, input.binding.runId].slice(-20) }).catch(() => undefined);
-  }
-  void start.background.then(result => input.log.info({ hindsightPages: { runId: input.binding.runId, box, background: result } }, "hindsight_pages.background"),
-    error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.background_failed"));
-  return start.turnInput;
+  // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped
+  // first. With no page tools left (or an unreadable listing), a box that still holds pages is wiped, and nothing published.
+  const boxKey = `${environmentId}:${box}`, guardStarted = Date.now(), scope = !tools ? "unknown" : tools.toolSets.length ? tools.scope : "none";
+  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(async () => typeof program === "string" ? program
+    : scope !== tools?.scope && !(await store.load()).record ? null
+    : guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope })).catch(error => `guard:${reason(error)}`);
+  pagesGuardsByBox.set(boxKey, guarded);
+  void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
+  if (tools && tools.toolSets.length === 0) return (await guarded, skip(binding ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike }));
+  // Another harness on this box (an agent moved off Pi) is guarded the same way, but gets no line and publishes nothing.
+  if (input.providerKind !== "pi_rpc") return (await guarded, skip("provider_kind", { providerKind: input.providerKind }));
+  const refused = !tools ? (await guarded, "gateway_unavailable") : await guarded, guardMs = Date.now() - guardStarted;
+  // Publication: one per box at a time, held until its staging settles, so a recover never prunes a stage in flight.
+  const previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve();
+  const published = previous.then(() => input.newTurn ?? true).then(newTurn => refused || !tools || typeof program === "string"
+    ? unavailableStart(box, refused ?? "unavailable") : !newTurn ? unavailableStart(box, "no_new_turn") : startHindsightPagesRun({ runner, program, store, box, leaseId, agentId, scope: tools.scope, runId: input.binding.runId,
+      deriveSource: () => deriveHindsightPagesSource(gateway!, binding!, tools.toolSets) })).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
+  const settled = published.then(start => start.background).then(() => undefined, () => undefined);
+  pagesStartsByBox.set(boxKey, settled);
+  void settled.then(() => { if (pagesStartsByBox.get(boxKey) === settled) pagesStartsByBox.delete(boxKey); });
+  const report = async (receipt: PagesReceipt) => {
+    const fields = { runId: input.binding.runId, agentId, leaseId, ...receipt };
+    input.log.info({ hindsightPages: fields }, "hindsight_pages.receipt");
+    const recorded = await Promise.resolve().then(() => input.onEvent?.({ eventType: "hindsight_pages.receipt", level: receipt.published ? "info" : "warn",
+      message: receipt.published ? `Hindsight Pages published: ${receipt.published}` : `Hindsight Pages not published (${receipt.unavailable})`,
+      payload: fields })).then(() => true, () => false);
+    if (recorded || !receipt.generation_id) return;
+    // A generation an agent may have read is disposable only once its id and digest are in its run's record.
+    for (let attempt = 0; attempt < 3; attempt += 1) { // a background save in between makes this one retry
+      const loaded = await store.load().catch(() => null);
+      if (!loaded?.record || await store.save({ ...loaded.record, unconfirmedRuns: [...loaded.record.unconfirmedRuns,
+        input.binding.runId].slice(-20) }).then(() => true, () => false)) break;
+    }
+  };
+  void published.then(async start => {
+    void start.background.then(result => input.log.info({ hindsightPages: { runId: input.binding.runId, box, background: result } }, "hindsight_pages.background"),
+      error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.background_failed"));
+    await (input.afterFirstInput ?? Promise.resolve()).catch(() => undefined);
+    await report({ ...start.receipt, guard_ms: guardMs });
+  }).catch(error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.report_failed"));
+  return refused ? (input.log.warn({ hindsightPages: { runId: input.binding.runId, box, refused } }, "hindsight_pages.guard_refused"), null) : HINDSIGHT_PAGES_LINE;
 }

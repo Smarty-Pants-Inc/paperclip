@@ -2597,8 +2597,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // commentsToTaskChatItems skips deleted comments — mirror its filter so the
     // two lists stay index-aligned.
     const FAST_RESPONSE_ORDER_OFFSET = 0.0005;
-    const commentOrderKey = (sequence?: number) =>
-      1 + Math.min(sequence ?? 0, 999) / 1000;
     const deletedCommentIds = new Set(
       projectedComments
         .filter((comment) => Boolean(comment.deletedAt))
@@ -2607,24 +2605,45 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const visibleComments = projectedComments.filter(
       (comment) => !comment.deletedAt,
     );
+    // One placement rule for a comment, used by its own entry and by its fast-response receipt, so the
+    // receipt always sits directly after its message (#26328). Person input keeps send order (J87).
+    const commentAnchor = (comment: (typeof visibleComments)[number], item: (typeof commentItems)[number] | undefined) => {
+      const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
+      const useSavedAnchor = (item?.kind === "marker" && item.variant === "session_start") ||
+        (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
+      return {
+        ms: item?.kind === "message" && isUnrecoveredFilesNotice(item)
+          ? toMs(comment.createdAt)
+          : !isInput && replyPlacementByCommentId.has(comment.id)
+          ? replyPlacementByCommentId.get(comment.id)!.atMs
+          : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
+            ? toMs(comment.conversationAnchorAt)
+            : toMs(comment.createdAt),
+        // A standalone opening reply can share its request's exact send time.
+        // Input wins that tie even when the saved reply has no sequence yet.
+        order: 1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
+          replyPlacementByCommentId.get(comment.id)?.segmentIndex === 0 ? 1 : 0), 999) / 1000,
+      };
+    };
     const sourceAnchorByCommentId = new Map<
       string,
       { ms: number; order: number }
     >();
-    for (const comment of visibleComments) {
-      if (comment.origin === "fast_response" || queuedCommentIds.has(comment.id))
-        continue;
-      sourceAnchorByCommentId.set(comment.id, {
-        ms: comment.conversationAnchorAt
-          ? toMs(comment.conversationAnchorAt)
-          : toMs(comment.createdAt),
-        order: commentOrderKey(comment.conversationAnchorSequence),
-      });
-    }
+    visibleComments.forEach((comment, index) => {
+      if (comment.origin === "fast_response" || queuedCommentIds.has(comment.id)) return;
+      sourceAnchorByCommentId.set(comment.id, commentAnchor(comment, commentItems[index]));
+    });
     visibleComments.forEach((comment, index) => {
       // Run membership does not mean a turn draws this reply: a resumed run's
       // transcript may contain only its newest turn. Dedupe after assembling
       // the turns, by the saved replies actually selected as their finals.
+      // The live or settling runner lane draws its final from the transcript, which selects no saved
+      // reply: keep the just-saved copy of that same final out of the backbone (#26311). Only an
+      // identical text is that copy; a resumed run's earlier replies differ and stay.
+      if (heldPaperclipRunnerRunId && heldPaperclipRunnerFinalText &&
+        normalizedMessageText(comment.body) === normalizedMessageText(heldPaperclipRunnerFinalText) &&
+        isRunnerResponseComment({ comment, runId: heldPaperclipRunnerRunId, runStartedAtMs: tailOwnerStartedAtMs,
+          finalText: heldPaperclipRunnerFinalText })) return;
       if (
         comment.origin === "fast_response" &&
         comment.fastResponseSourceCommentId &&
@@ -2638,31 +2657,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // The generation stamp can arrive before the consuming run. Never draw that divider at send time.
       if (conversationMode && item.kind === "marker" && item.variant === "session_start" &&
         comment.authorType === "user" && !comment.conversationAnchorAt) return;
-      const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
-      const useSavedAnchor = (item.kind === "marker" && item.variant === "session_start") ||
-        (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
       const sourceAnchor =
         comment.origin === "fast_response" && comment.fastResponseSourceCommentId
           ? sourceAnchorByCommentId.get(comment.fastResponseSourceCommentId)
           : undefined;
+      const anchor = commentAnchor(comment, item);
       entries.push({
         // A fast-response receipt always renders immediately after its source comment (upstream).
         // Otherwise: steering input keeps send order. Session reads split output only.
-        ms: sourceAnchor
-          ? sourceAnchor.ms
-          : item.kind === "message" && isUnrecoveredFilesNotice(item)
-          ? toMs(comment.createdAt)
-          : !isInput && replyPlacementByCommentId.has(comment.id)
-          ? replyPlacementByCommentId.get(comment.id)!.atMs
-          : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
-            ? toMs(comment.conversationAnchorAt)
-            : toMs(comment.createdAt),
-        // A standalone opening reply can share its request's exact send time.
-        // Input wins that tie even when the saved reply has no sequence yet.
-        order: sourceAnchor
-          ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET
-          : 1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
-            replyPlacementByCommentId.get(comment.id)?.segmentIndex === 0 ? 1 : 0), 999) / 1000,
+        ms: sourceAnchor ? sourceAnchor.ms : anchor.ms,
+        order: sourceAnchor ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET : anchor.order,
         id: comment.clientId ?? item.id,
         item,
       });
@@ -2871,6 +2875,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     steeringAnchorByCommentId,
     replyPlacementByCommentId,
     returnedCommentIds,
+    heldPaperclipRunnerRunId,
+    heldPaperclipRunnerFinalText,
+    tailOwnerStartedAtMs,
   ]);
 
   const legacyTimelineAnchorsByRun = useMemo(() => {
@@ -3717,6 +3724,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
       let combinedBoardFinalId: string | undefined;
       let combinedBoardCommentAnchor: string | undefined;
+      const keepsCommentAnchor = (id: string) => {
+        const comment = commentsById.get(id);
+        return Boolean(comment && messageItemsById.has(id) && (comment.clientId ?? comment.id) === comment.id);
+      };
       const settledSegmentFinalResponse = (
         segmentIndex: number,
         parsed: readonly TaskChatItem[],
@@ -3783,7 +3794,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 (toMs(comment.createdAt) >= segment.startMs && toMs(comment.createdAt) < segment.endMs))))
             .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))[occurrence];
           const saved = reply ? messageItemsById.get(reply.id) : undefined;
-          return saved ? { ...saved, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
+          // A steering anchor puts an accepted response wake here too. With no saved reply and no
+          // authored final, its whole-run answer below must still render (#26319).
+          if (saved || final || !sourceAcceptedResponseWake) {
+            return saved ? { ...saved, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
+          }
         }
         if (sourceYielded) {
           if (!sourceYieldedResponse) return undefined;
@@ -3900,7 +3915,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           savedFinalIsStopMarker,
           nativeStopMarkerId,
           savedStopMarkerId: continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
-          finalCommentAnchorId: combinedBoardCommentAnchor,
+          // A saved reply drawn here leaves the standalone thread (responseIds
+          // below), and with it its comment permalink; the turn keeps the
+          // anchor unless a row under a different client key still has it.
+          finalCommentAnchorId: combinedBoardCommentAnchor ??
+            (savedFinal && keepsCommentAnchor(finalResponse.id) ? finalResponse.id : undefined),
+          savedResponseAnchorIds: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? [])
+            .filter(keepsCommentAnchor),
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
@@ -4698,8 +4719,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     state={taskChatLineState({
       status: statusLineFreshTurn ? "queued" : statusLineRun.status,
       execution: liveExecution,
+      // A steered message is already in this reply; the agent reads it after its current step.
       activityLabel: statusLineFreshTurn ? (statusLineRun.status === "running" && statusLineInputAt != null &&
-        statusLineInputAt > toMs(statusLineRun.createdAt) ? "Message on its way" : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
+        statusLineInputAt > toMs(statusLineRun.createdAt)
+        ? statusLineFollowup?.steeredIntoRunId === statusLineRun.id ? "Sent into this reply"
+          : statusLineFollowup?.deliveryPreview === "steer" ? "Sending into this reply…" : "Message on its way"
+        : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
         ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineItems) ?? tailPreparationLabel,
       items: statusLineItems,
       stopping: stoppingReply,
@@ -6028,6 +6053,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       {!composerPause ? (
                         <TaskChatQueuedMessages
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
+                          joinsLiveReply={conversationMode && !queuedMessageAutoSteerDelayMs && liveRun?.status === "running" &&
+                            queuedMessageQueue?.targetRunId === liveRun.id}
                           stopPending={stopPending || stoppingReply}
                           conversationMode={conversationMode}
                           heldRequest={heldRequestVisible}
@@ -6100,7 +6127,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onAdd={handleThreadAdd}
                           modelRetryControl={props.modelRetryControl}
                           deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
-                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog } : undefined}
+                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog,
+                              // With no queue yet the server has nothing to probe and says temporarily_unavailable,
+                              // but it steers a plain Send into this live reply by default (no countdown).
+                              steersByDefault: !queuedMessageAutoSteerDelayMs && (props.chatSteeringDisposition === "available" ||
+                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)) } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>

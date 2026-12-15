@@ -298,10 +298,16 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             Bucket: bucket,
             Key: key,
             Range: input.range ? `bytes=${input.range.start}-${input.range.end}` : undefined,
+            ...(input.versionId !== undefined ? { VersionId: input.versionId } : {}),
           }),
           { abortSignal: input.signal },
         ), input.signal), input.signal);
 
+        // A pinned read must be served from that version, never from the latest.
+        if (input.versionId !== undefined && output.VersionId !== input.versionId) {
+          (output.Body as { destroy?: () => void } | undefined)?.destroy?.();
+          throw unprocessable("S3 object version mismatch");
+        }
         const first = observeBodyFailures(await toReadableStream(output.Body), output);
         const etag = output.ETag;
         const start = input.range?.start ?? 0;
@@ -310,7 +316,12 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           const resumed = await withS3FailureDiagnostics("get_object", () => client.send(new GetObjectCommand({
             Bucket: bucket, Key: key, IfMatch: etag,
             Range: `bytes=${start + offset}-${end ?? ""}`,
+            ...(input.versionId !== undefined ? { VersionId: input.versionId } : {}),
           }), { abortSignal: resumeSignal }), resumeSignal);
+          if (input.versionId !== undefined && resumed.VersionId !== input.versionId) {
+            (resumed.Body as { destroy?: () => void } | undefined)?.destroy?.();
+            throw unprocessable("S3 object version mismatch");
+          }
           return observeBodyFailures(await toReadableStream(resumed.Body), resumed);
         };
         const stream = etag && end !== undefined
@@ -323,10 +334,11 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentLength: output.ContentLength,
           etag: output.ETag,
           lastModified: toDate(output.LastModified),
+          ...(output.VersionId !== undefined ? { versionId: output.VersionId } : {}),
         };
       } catch (err) {
         const code = (err as { name?: string }).name;
-        if (code === "NoSuchKey" || code === "NotFound") throw notFound("Object not found");
+        if (code === "NoSuchKey" || code === "NotFound" || code === "NoSuchVersion") throw notFound("Object not found");
         throw err;
       }
     },

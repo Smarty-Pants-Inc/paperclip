@@ -44,6 +44,8 @@ export interface IssueChatComment extends IssueComment {
   consumedByRunId?: string | null;
   /** Same-turn PRP steering acknowledgement for this human input. */
   steeredIntoRunId?: string | null;
+  /** Client only: a send the server is steering into the live reply, not yet acknowledged. */
+  deliveryPreview?: "steer";
   conversationAnchorAt?: Date | string | null;
   conversationAnchorSequence?: number;
 }

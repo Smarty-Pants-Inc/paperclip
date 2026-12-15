@@ -172,7 +172,7 @@ interface TaskChatComposerProps {
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
-  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean };
+  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean; steersByDefault?: boolean };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -367,6 +367,16 @@ function parseAssigneeValue(value: string): CommentReassignment | undefined {
 
 function escapeMarkdownLabel(name: string): string {
   return name.replace(/[[\]]/g, "\\$&");
+}
+
+/**
+ * A one-line message is trimmed. A message of several lines keeps each line's
+ * own whitespace (a pasted indented block); only wholly blank leading and
+ * trailing lines go.
+ */
+function trimMessage(body: string): string {
+  const lines = body.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+  return lines.includes("\n") ? lines : lines.trim();
 }
 
 export function TaskChatComposer({
@@ -580,6 +590,9 @@ export function TaskChatComposer({
       const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
       if (!restored) return [];
       bodyRef.current = restored.body;
+      // Into the editor now: a keystroke before React renders must edit this text, not replace it.
+      // Where the returns went tells the editor which text the caret stays with.
+      editorRef.current?.setValue?.(restored.body, restored.insertedAt);
       setBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;
@@ -995,6 +1008,42 @@ export function TaskChatComposer({
   useLayoutEffect(() => {
     if (revealChoices && reducedMotion) onWelcomeChoicesRevealed?.();
   }, [revealChoices, reducedMotion, onWelcomeChoicesRevealed]);
+  // Phone row: the text keeps a readable minimum width (index.css). When the
+  // controls beside it leave less, the text takes its own line above them.
+  const [phoneRowElement, setPhoneRowElement] = useState<HTMLDivElement | null>(null);
+  const phoneRowFit = useRef("");
+  const fitPhoneRow = useCallback((force = false) => {
+    const row = phoneRowElement;
+    if (!row) return;
+    // The fit depends on the row width and the controls beside the text, not on the text.
+    const controls = Array.from(row.children).filter(child => child.getAttribute("data-testid") !== "task-chat-composer-input");
+    const key = [row.clientWidth, ...controls.map(group => `${group.querySelectorAll("*").length}:${group.textContent}`)].join("|");
+    if (!force && key === phoneRowFit.current) return;
+    phoneRowFit.current = key;
+    // The one-line trial must not shorten the row even for this measure: a
+    // shorter composer moves the thread a reader is following.
+    const own = row.getAttribute("data-input-line") === "own";
+    const minHeight = row.style.minHeight;
+    if (own) row.style.minHeight = `${row.offsetHeight}px`;
+    row.removeAttribute("data-input-line");
+    if (row.scrollWidth > row.clientWidth) row.setAttribute("data-input-line", "own");
+    if (own) row.style.minHeight = minHeight;
+  }, [phoneRowElement]);
+  // A render can add or remove a control (Stop, delivery menu, mode chip).
+  useLayoutEffect(() => fitPhoneRow());
+  useLayoutEffect(() => {
+    const row = phoneRowElement;
+    if (!row) return;
+    const controls = Array.from(row.children).filter(child => child.getAttribute("data-testid") !== "task-chat-composer-input");
+    // A control's own subtree can change without a render here (the model label).
+    const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => fitPhoneRow());
+    for (const group of controls) mutations?.observe(group, { childList: true, characterData: true, subtree: true });
+    // The row width, and a control group's size (label fonts), can change without a mutation.
+    const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(entries => fitPhoneRow(entries.some(entry => entry.target !== row)));
+    sizes?.observe(row);
+    for (const group of controls) sizes?.observe(group);
+    return () => { mutations?.disconnect(); sizes?.disconnect(); };
+  }, [phoneRowElement, fitPhoneRow]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
   useEffect(() => {
     if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit) {
@@ -1094,7 +1143,8 @@ export function TaskChatComposer({
       setActionError("Send /swarm without changing the assignee.");
       return;
     }
-    const trimmed = swarmCommand ? swarmCommand.request : planCommand.kind === "send" ? planCommand.text : submittedBody.trim();
+    const trimmed = swarmCommand ? swarmCommand.request : planCommand.kind === "send" ? planCommand.text
+      : creation ? submittedBody.trim() : trimMessage(submittedBody);
     const goalCommand = queuedEdit
       ? ({ matched: false } as const)
       : parseRunnerGoalCommand(submittedBody);
@@ -1212,6 +1262,10 @@ export function TaskChatComposer({
       else clearDraft(draftKey);
     }
     setBody("");
+    // Empty the editor itself too: when the text arrived just before Enter (a
+    // paste), the parent's state may never have held it, so setting it to ""
+    // again is no change and would leave the editor showing the sent text.
+    editorRef.current?.clear?.();
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setActionError(null);
     if (!queuedEdit) setInterruptNoticeDraftKey(null);
@@ -1265,7 +1319,7 @@ export function TaskChatComposer({
       ];
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
-      const deliveryMode = mode ?? (offerDelivery?.canSteer ? "steer" : undefined);
+      const deliveryMode = mode ?? (offerDelivery?.canSteer || offerDelivery?.steersByDefault ? "steer" : undefined);
       request = {
         body: fullBody,
         ...(reopen === undefined ? {} : { reopen }),
@@ -1534,6 +1588,9 @@ export function TaskChatComposer({
       <MarkdownEditor
         ref={editorRef}
         value={body}
+        // A message is the agent's prompt: stored as typed, shown as Markdown in
+        // the thread. A new task's description keeps the Markdown editor.
+        plainText={!creation}
         onChange={(value) => {
           if (!value && bodyRef.current && draftKey && !queuedEdit && !submittingRef.current && !uncertainSubmission)
             discardStoppedCommentDrafts(draftKey);
@@ -1885,9 +1942,8 @@ export function TaskChatComposer({
             data-testid="task-chat-composer-actions"
           >
             <div className={phoneRow ? "task-chat-composer-row" : "contents"} data-testid={phoneRow ? "task-chat-composer-row" : undefined}
-              // Mid-reply Stop and delivery menu leave no room for text beside them on a phone.
-              data-input-line={phoneRow && (showSecondaryStop || offerDelivery) ? "own" : undefined}>
-            <div className="flex min-w-0 max-w-full items-center gap-2">
+              ref={phoneRow ? setPhoneRowElement : undefined}>
+            <div className={cn("flex min-w-0 max-w-full items-center gap-2", phoneRow && "task-chat-phone-add-group")}>
             {canAcceptFiles ? (
               <input ref={fileInputRef} type="file" className="hidden" multiple onChange={handleFileInputChange} />
             ) : null}

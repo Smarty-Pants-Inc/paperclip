@@ -14,7 +14,9 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
-import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
+import { PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, reconcileTaskChatRetryReceipts, requestPersonCommentRetry } from "../task-retry.js";
+import { GIT_STATE_RESTORED_KEY } from "../git-state-restore.js";
+import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
@@ -240,6 +242,7 @@ export function providerResourceDispositionForTerminalRun(
   desired: ProviderResourceDisposition | undefined,
   status: string | null | undefined,
   errorCode?: string | null,
+  pauseStopped = false,
 ): ProviderResourceDisposition | undefined {
   // The provider process crashed on a signal while it resumed the saved
   // session. The cause can be the sandbox's machine, so the sandbox is always
@@ -248,7 +251,9 @@ export function providerResourceDispositionForTerminalRun(
   // run's durable error code, so it also holds after a server restart.
   if (errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && status !== "succeeded") return "stop_and_retain";
   if (desired !== "keep_running") return desired;
-  return status === "succeeded" ? desired : "stop_and_retain";
+  // A paused agent keeps no warm sandbox. A turn its pause let finish ends as
+  // succeeded, and its sandbox is stopped and kept now, not after the warm window.
+  return status === "succeeded" && !pauseStopped ? desired : "stop_and_retain";
 }
 
 export async function terminateHeartbeatRunProcess(input: {
@@ -429,10 +434,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     // Recovery can finish workspace copy-back outside the executor's finally.
     // Successful copy-back does not earn warm retention for a failed turn.
     const status = leaseOwnerRun?.status ?? input.status;
+    // Only a warm retention for a succeeded run can change on a pause: read the
+    // pause's marker for that case alone, without loading the run's result.
+    const pauseStopped = input.providerResourceDisposition === "keep_running" && status === "succeeded"
+      && (await db.select({ marked: sql<boolean>`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'pauseStop'` })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)))[0]?.marked === true;
     let providerResourceDisposition = providerResourceDispositionForTerminalRun(
       input.providerResourceDisposition,
       status,
       leaseOwnerRun?.errorCode,
+      pauseStopped,
     );
     // The preparation owner proved the dispatch gate never opened. Do not
     // close the prior warm owner: runtime returns only reusable leases untouched.
@@ -828,7 +839,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
         ));
         if (!comment?.body.trim()) continue;
-      } else {
+      } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
+        && await gitStateRestoredWait(run.companyId, issueId))) {
         let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
@@ -838,6 +850,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         });
         if (!admitted) {
           await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, wait);
+          // R53: a person's message saved while recovery ran asks for the Retry that
+          // clears a Git-state save rest once it reaches that wait, as a new message does.
+          if (PERSON_COMMENT_RETRY_WAITS.has(wait.reason) && commentId && requestedByActorId
+              && wake.requestedByActorType === "user") {
+            const scope = { companyId: run.companyId, issueId, userId: requestedByActorId, commentId, holdRunId: run.id };
+            await requestPersonCommentRetry({ db, ...scope, resume: resumeTaskRetry })
+              .then(outcome => logger.info({ ...scope, ...outcome }, "saved message on an export-repair hold"),
+                error => logger.warn({ ...scope, err: error }, "saved message could not request the Retry"));
+          }
           continue;
         }
       }
@@ -851,6 +872,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
+  }
+
+  /** R53: the task waits for a person's message after a refused Git-state Retry restored
+   * its saved files; a saved message then goes straight to ordinary admission, which ends the wait. */
+  async function gitStateRestoredWait(companyId: string, issueId: string) {
+    const [row] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence} ? ${GIT_STATE_RESTORED_KEY}`)).limit(1);
+    return Boolean(row);
   }
 
   async function resumeQueuedCommentInterrupt(companyId: string, queueId: string, opts?: { retryCleanup?: boolean }) {
@@ -991,10 +1022,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         intent.actorId !== wake.requestedByActorId) return;
     const issueId = readNonEmptyString(wake.payload?.issueId);
     if (!issueId) return;
+    const acceptedConfirmation = intent.acceptedConfirmationOrigin
+      ? await readStrandedAcceptedConfirmation(db, {
+        companyId,
+        issueId,
+        interactionId: intent.acceptedConfirmationOrigin.interactionId,
+        requiredResolvedByUserId: intent.acceptedConfirmationOrigin.resolvedByUserId,
+      })
+      : null;
+    const acceptedWake = acceptedConfirmation &&
+      acceptedConfirmation.kind === intent.acceptedConfirmationOrigin?.interactionKind
+      ? buildAcceptedConfirmationWakeFields(acceptedConfirmation)
+      : null;
     await enqueueWakeup(wake.agentId, { source: "on_demand", triggerDetail: "manual", reason: "task_retry",
       requestedByActorType: "user", requestedByActorId: intent.actorId, taskRetryRequestId: wake.id,
-      payload: { issueId }, contextSnapshot: { issueId, triggeredBy: "board", actorId: intent.actorId,
-        responsibleUserId: intent.actorId },
+      payload: { issueId, ...(acceptedWake?.payload ?? {}) },
+      contextSnapshot: { issueId, triggeredBy: "board", actorId: intent.actorId,
+        responsibleUserId: intent.actorId, ...(acceptedWake?.contextSnapshot ?? {}) },
       issueStateGuard: { assigneeAgentId: wake.agentId, statuses: ["todo", "in_progress", "in_review", "blocked"] },
       idempotencyKey: `task-retry-dispatch:${wake.id}` }, wake.id);
     // Admission held this Retry because its source run's files are saved and
