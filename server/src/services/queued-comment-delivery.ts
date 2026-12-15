@@ -24,7 +24,7 @@ export async function undeliveredLegacyUserCommentIds(
     sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
   ));
   const valid = new Set(comments.map(comment => comment.id));
-  const previous = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+  const previous = await db.select({ context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
     sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
     // A queued turn cancelled before dispatch has not consumed input, whatever
@@ -51,10 +51,14 @@ export async function undeliveredLegacyUserCommentIds(
       sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' @> ${JSON.stringify([id])}::jsonb`,
     ))),
   ));
-  for (const { context } of previous) {
-    if (typeof context?.wakeCommentId === "string") valid.delete(context.wakeCommentId);
+  for (const { context, result } of previous) {
+    // The opening a manual Pause stopped before any answer belongs to that Pause's resume (agent-pause-resume.ts).
+    const carried = result?.agentPauseResume && typeof result.agentPauseResume === "object"
+      ? (result.agentPauseResume as { carriedCommentIds?: unknown }).carriedCommentIds : undefined;
+    const kept = new Set(Array.isArray(carried) ? carried : []);
+    if (typeof context?.wakeCommentId === "string" && !kept.has(context.wakeCommentId)) valid.delete(context.wakeCommentId);
     if (Array.isArray(context?.wakeCommentIds)) {
-      for (const id of context.wakeCommentIds) if (typeof id === "string") valid.delete(id);
+      for (const id of context.wakeCommentIds) if (typeof id === "string" && !kept.has(id)) valid.delete(id);
     }
   }
   // An accepted first turn that took a queued message consumed it too.
@@ -83,6 +87,8 @@ export async function undeliveredLegacyUserCommentIds(
  */
 export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[];
+  /** The run whose Pause-stopped opening is being proven unanswered: it is not its own delivery. */
+  exceptCarriedByRunId?: string;
 }): Promise<Set<string>> {
   if (input.commentIds.length === 0) return new Set();
   const { companyId, issueId } = input;
@@ -96,6 +102,9 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
         and delivered_run.started_at > ${issueComments.createdAt}
         and delivered_run.started_at >= ${issueComments.updatedAt}
         and ${swarmRunDeliversOnlyItsRequest(sql`delivered_run`)}
+        /* A run a manual Pause stopped before any answer did not deliver the opening its resume carries (agent-pause-resume.ts). */
+        and not coalesce(delivered_run.result_json #> '{agentPauseResume,carriedCommentIds}', '[]'::jsonb) ? ${issueComments.id}::text
+        ${input.exceptCarriedByRunId ? sql`and delivered_run.id <> ${input.exceptCarriedByRunId}` : sql``}
         and (coalesce(delivered_run.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? ${issueComments.id}::text
           or (delivered_run.retry_of_run_id is not null and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text))
