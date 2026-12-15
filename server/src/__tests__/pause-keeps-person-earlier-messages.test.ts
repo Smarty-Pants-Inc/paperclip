@@ -21,7 +21,7 @@ import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.j
 // sweep of the agent's waiting wakes and runs). Real PostgreSQL, the real lifecycle worker and
 // driver, the production heartbeat queue. Run admission is closed, so an admitted run stays queued.
 const support = await getEmbeddedPostgresTestSupport();
-describe.skipIf(!support.supported)("a person's message saved before a Pause of any cause", () => {
+describe.skipIf(!support.supported)("a person's message saved before a Pause, through the lifecycle stop and the budget hard stop", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let heartbeat: ReturnType<typeof heartbeatService>;
