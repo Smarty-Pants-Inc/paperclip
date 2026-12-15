@@ -3,6 +3,7 @@ import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
+import { quietTask } from "./review-run-settlement.js";
 
 export async function githubReviewCheckState(db: Db, action: typeof chatActions.$inferSelect) {
   const event = action.payload.event as GitHubReviewEventContext;
@@ -43,20 +44,25 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   ) {
     return { disposition: "connection_changed" as const };
   }
-  const [review] = await db
+  const [latest] = await db
     .select()
     .from(chatGitHubReviews)
     .where(
       and(
+        eq(chatGitHubReviews.companyId, action.companyId),
         eq(chatGitHubReviews.endpointId, action.endpointId),
         eq(chatGitHubReviews.repositoryId, event.repositoryId),
         eq(chatGitHubReviews.pullNumber, event.pullNumber),
         eq(chatGitHubReviews.headSha, event.headSha),
       ),
     )
-    .orderBy(desc(chatGitHubReviews.createdAt))
+    .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id))
     .limit(1);
-  if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
+  if (latest?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: latest.id };
+  // A refused event can follow an active review of this head. A previous failed
+  // delivery, however, isn't work for a newly required manual review.
+  const review = !action.payload.admitted && latest && latest.event.deliveryId !== event.deliveryId &&
+    !["queued", "running"].includes(latest.state) ? undefined : latest;
   let run = review?.runId
     ? (
         await db
@@ -111,7 +117,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   const admissionEnded =
     !review &&
     (delivery?.state === "filtered" || delivery?.state === "failed");
-  const terminal =
+  let terminal =
     !!run &&
     [
       "succeeded",
@@ -120,6 +126,14 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       "timed_out",
       "interrupted",
     ].includes(run.status);
+  if (terminal && review && (review.runId || review.event.deliveryId === event.deliveryId)) {
+    // Read *after* observing the ended attempt. The claimed wake covers the
+    // scheduler's decision; then the successor run/wake covers the retry.
+    // Only use the task of a bound run or this event's own receipt.
+    const [quiet] = await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews)
+      .where(and(eq(chatGitHubReviews.id, review.id), eq(chatGitHubReviews.companyId, action.companyId), quietTask()));
+    terminal = !!quiet;
+  }
   const state: (typeof chatGitHubReviews.$inferSelect)["state"] =
     (!action.payload.admitted && !review) || admissionEnded
       ? "manual_required"
