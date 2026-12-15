@@ -5,6 +5,7 @@ import { CAPTURE_POLICY_REARM_CODES, FINISHED_COORDINATOR_PHASES, PERMANENT_SOUR
   isExhaustedStopProofWait, STOP_PROOF_MAX_REARMS, STOP_PROOF_RECOVERY_KEY, STOP_PROOF_RECOVERY_SCHEMA, STOP_PROOF_WAIT_CODE,
   stopProofRearmsSpent, type SystemRecoveryState } from "./system-recovery-state.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { HELD_RECOVERY_BOUND_MS, heldRecoveryStopAt } from "./held-recovery-stop-at.js";
 
 /** Source refusals that repeat on every retry (see workspace-recovery-fallback). */
 export { PERMANENT_SOURCE_RETRY_CLASSES, UNVERIFIABLE_SOURCE_CODES };
@@ -60,8 +61,9 @@ export const BOUNDED_EXPORT_RETRY_CLASSES = ["retry_transient", "recheck_evidenc
 const BOUNDED_EXPORT_REFUSAL = { code: "export_interrupted", retryClass: "user_action_required" } as const;
 
 /**
- * An export-repair hold whose saving kept failing until saved-work recovery gave up, past that
- * recovery's deadline (its 30-minute window from the first failure). Nothing else settles it: it is
+ * An export-repair hold whose saving kept failing until saved-work recovery gave up, past the time its
+ * wait ends (`heldRecoveryStopAt`, the time the task page shows: that recovery's deadline, else its first
+ * failure plus the recovery window). Nothing else settles it: it is
  * neither a refused source nor a superseded result. It continues from the last save, its unsaved files
  * attached. An unproven stop with re-arms left and a save to retry under a newer capture policy keep
  * their own bounded paths; a refusal that needs a person or a service is not settled here.
@@ -71,8 +73,17 @@ export function exportHoldPastRecoveryBound(cause: string | null | undefined, ev
   return Boolean(cause && (EXPORT_HOLD_CAUSES as readonly string[]).includes(cause) && state?.state === "exhausted"
     && state.failure && ((BOUNDED_EXPORT_RETRY_CLASSES as readonly string[]).includes(state.failure.retryClass)
       || (state.failure.code === BOUNDED_EXPORT_REFUSAL.code && state.failure.retryClass === BOUNDED_EXPORT_REFUSAL.retryClass))
-    && typeof state.deadlineAt === "number" && now >= state.deadlineAt
+    && pastStop(heldRecoveryStopAt(evidence), now)
     && !isExhaustedStopProofWait(state) && !isCapturePolicyRearmable(state));
+}
+const pastStop = (stopAt: number | null, now: number) => stopAt !== null && now >= stopAt;
+
+/** `heldRecoveryStopAt` for a hold with saved-work recovery, in SQL: its deadline, else its first failure plus the window. */
+function heldRecoveryStopAtSql() {
+  const recovery = sql`${issueRecoveryActions.evidence}->'systemRecovery'`;
+  return sql`(case when jsonb_typeof(${recovery}->'deadlineAt') = 'number' then (${recovery}->>'deadlineAt')::bigint
+    when jsonb_typeof(${recovery}->'firstFailureAt') = 'number' then (${recovery}->>'firstFailureAt')::bigint + ${HELD_RECOVERY_BOUND_MS}
+    end)`;
 }
 
 /** Whether an exhausted hold may continue from the last save: its source is
@@ -188,7 +199,7 @@ const boundedExportHold = sql`(${issueRecoveryActions.status} in ('active', 'esc
   and (${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' in (${list(BOUNDED_EXPORT_RETRY_CLASSES)})
     or (${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,code}' = ${BOUNDED_EXPORT_REFUSAL.code}
       and ${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' = ${BOUNDED_EXPORT_REFUSAL.retryClass}))
-  and jsonb_typeof(${issueRecoveryActions.evidence}#>'{systemRecovery,deadlineAt}') = 'number'
+  and ${heldRecoveryStopAtSql()} is not null
   and not ${exhaustedStopProofWait}
   and not (${issueRecoveryActions.evidence}#>>'{systemRecovery,phase}' = 'preserve_files'
     and ${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,code}' in (${list(CAPTURE_POLICY_REARM_CODES)})
@@ -240,12 +251,12 @@ export function retainedSourceFallbackPendingCondition() {
 }
 
 /** When the pending fallback is next due, in epoch milliseconds (0 = now). A bounded export-repair hold
- * is due no earlier than its recovery deadline. */
+ * is due no earlier than the time its wait ends (`heldRecoveryStopAt`). */
 export function retainedSourceFallbackDueAt() {
   return sql`greatest(case when ${check}->>'generationId' = ${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}'
     and jsonb_typeof(${check}->'nextCheckAt') = 'number' then (${check}->>'nextCheckAt')::bigint else 0 end,
     case when ${boundedExportHold} and ${issueRecoveryActions.evidence}->${SUPERSEDED_WORKSPACE_EXPORT_KEY} is null
-      then (${issueRecoveryActions.evidence}#>>'{systemRecovery,deadlineAt}')::bigint else 0 end)`;
+      then ${heldRecoveryStopAtSql()} else 0 end)`;
 }
 
 export function retainedSourceFallbackDueCondition(now: number) {
