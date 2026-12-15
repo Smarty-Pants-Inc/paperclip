@@ -107,7 +107,8 @@ function TaskChatTurnContent({
   const streamlined = useStreamlinedTaskChatPresentation();
   const currentRunId = useTaskChatSessionRun();
   const dockRunId = item.summary.failed || item.summary.personStopped ? null : currentRunId;
-  const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim()) || item.hasSavedReply;
+  const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim()) || item.hasSavedReply ||
+    Boolean(item.workHistory);
   const readRef = useAgentChatRead(item.finalResponse?.id ?? "", item.finalResponse?.createdAtIso,
     Boolean(item.standaloneHeader && item.finalResponse?.author === "agent" && !item.finalResponse.optimistic));
   const settledLabel = answerEndState(item.summary);
@@ -139,7 +140,7 @@ function TaskChatTurnContent({
           ) : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
-        {item.workHistory && <SavedWork item={item} completed={completed} />}
+        {item.workHistory && <SavedWork item={item} completed={completed || (item.settled && item.summary.failed === true)} />}
         {item.items.length > 0 ? (
           <div
             className="flex min-w-0 flex-col gap-2 py-1"

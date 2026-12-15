@@ -3555,8 +3555,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A compact open can show the saved answer before it reads this run's activity.
       const hasFinalTranscript = entries.some(entry => entry.kind === "assistant" &&
         entry.channel === "final" && !entry.delta && Boolean(entry.text.trim()));
+      // A finished run that did work keeps that work openable after a reload, even when it failed
+      // or has no answer: the compact read leaves its tool activity out.
+      const finishedWithWork = isTerminalRunStatus(source.status) && (meta?.workPreview?.length ?? 0) > 0;
       const inspectableHistory = sourceIsPaperclipRunner && !sourceYielded &&
-        (source.status === "succeeded" || hasFinalTranscript) &&
+        (source.status === "succeeded" || hasFinalTranscript || finishedWithWork) &&
         (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
       const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
         (logErrorsByRun?.has(source.id) || hydratedLogRunIds?.has(source.id));
@@ -3659,6 +3662,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               waitingLabel: sourceWaitLabel,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
+              // A failed run has no answer to carry its work: the turn offers it on its own.
+              workHistory: failed && workHistory ? {
+                ...workHistory,
+                label: compactWorkLabel(meta?.workPreview, -Infinity, Infinity),
+                compact: compactReasoningByRun.get(source.id) &&
+                  { ...compactReasoningByRun.get(source.id)!, startMs: -Infinity, endMs: Infinity },
+              } : undefined,
               finalResponse: sourceYielded ? sourceYieldedResponse : sourceHasPresentationComment ? sourcePresentationItem : paperclipRunnerFinalResponse([], {
                 runId: source.id,
                 agentName: meta?.agentName,
