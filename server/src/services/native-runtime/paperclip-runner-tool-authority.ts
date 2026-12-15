@@ -2080,7 +2080,13 @@ export class PaperclipRunnerToolAuthority {
       return { bytes: Buffer.concat(chunks), filename: asset.originalFilename ?? "file", contentType: asset.contentType };
     }
     if (this.binding.executionTargetKind === "remote") {
-      if (!this.binding.readRemoteApiFile) throw badRequest("Remote workspace file uploads are unavailable for this execution provider");
+      if (!this.binding.readRemoteApiFile) {
+        // Sandbox and SSH targets read deliverables through the lease runner, so name the route this run has.
+        const deliverable = this.definitions().some(tool => tool.name === "register_deliverable");
+        throw badRequest("Remote workspace file uploads are unavailable for this execution provider" + (deliverable
+          ? ". To give a person a workspace file in this task or chat, call register_deliverable instead; it attaches the file to an agent comment they can open."
+          : ""));
+      }
       await this.#boundContext();
       const bytes = await this.binding.readRemoteApiFile(file.path!, RUNNER_API_MAX_BYTES);
       await this.#boundContext();
