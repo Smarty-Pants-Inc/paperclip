@@ -201,9 +201,6 @@ export async function pendingContinuationDecisionWaits(db: Db, companyId: string
  * A user request authorizes a new conversation, not replay of the failed run.
  * Unknown action outcomes and all prior records stay intact.
  */
-/** A request on a task handed over while the previous agent's run is held for its files. */
-export const HANDED_OVER_HOLD_WAIT_MESSAGE = "Waiting for the previous agent's stopped run to be settled. Your request is kept.";
-
 export async function admitExplicitNativeContinuation(input: {
   db: Db; companyId: string; issueId: string; agentId: string;
   actorType: string | null | undefined; actorId: string | null | undefined;
@@ -425,12 +422,6 @@ export async function admitExplicitNativeContinuation(input: {
     let [run] = await db.select({ ...continuationRunFields, runnerProfileJson: preflightProfile }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id}::text = ${runId}`,
     ));
-    // The task was handed to this agent after another agent's run stopped: that run's hold is not
-    // this agent's to continue. The request waits for the hold to clear like any execution recovery,
-    // then starts through ordinary admission; "owner changed" here would never be re-admitted.
-    if (run && run.agentId !== agentId && terminal.includes(run.status) && run.finishedAt &&
-        (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) === issueId)
-      return blocked("execution_recovery", HANDED_OVER_HOLD_WAIT_MESSAGE);
     if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
