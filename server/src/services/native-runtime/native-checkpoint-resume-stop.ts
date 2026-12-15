@@ -116,7 +116,9 @@ function piRefusalFailure(error: unknown, depth = 0): { providerCode?: string; m
   for (const candidate of [value.providerFailure, value.recoveryProviderFailure, detail?.providerFailure]) {
     if (piCheckpointRefusalInProviderFailure(candidate)) return readProviderFailure(candidate) as { providerCode?: string; message: string };
   }
-  return piRefusalFailure(value.cause, depth + 1);
+  // The same walk as findNativeCheckpointResumeRefusal: the cause chain, then an aggregate's first errors.
+  return piRefusalFailure(value.cause, depth + 1)
+    ?? (Array.isArray(value.errors) ? value.errors.slice(0, 3).map(item => piRefusalFailure(item, depth + 1)).find(Boolean) ?? null : null);
 }
 
 export function nativeCheckpointResumeRefusalEvidence(error: unknown): NativeCheckpointResumeRefusalEvidence | null {

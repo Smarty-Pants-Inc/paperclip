@@ -12,9 +12,10 @@ const RESTORE_MESSAGE = "pi_history_restore_refused: this conversation's saved h
   + "(cause: pi_history_restore_response_403); it was not replaced by a new conversation, which would lose its context. "
   + "Ask an operator to recover the history store or the conversation's checkpoint (session 01a276b7-81e6-7096-acd7-041d4054bab3), then retry.";
 
-function runnerdStartupFailure(providerFailure: Record<string, unknown> | undefined) {
-  const error = new Error("PRP command session.start failed: {\"result\":{\"code\":\"command_execution_failed\",\"message\":\"Provider request failed\"}}");
-  Object.defineProperty(error, "runnerCommandResult", { enumerable: false, value: { commandType: "session.start", result: {
+// The shape runnerd-codex-transport's waitForRunnerCommand throws for a failed command (its real resume verbs).
+function runnerdStartupFailure(providerFailure: Record<string, unknown> | undefined, commandType: "session.open" | "run.attach" = "session.open") {
+  const error = new Error(`PRP command ${commandType} failed: {"result":{"code":"command_execution_failed","message":"Provider request failed"}}`);
+  Object.defineProperty(error, "runnerCommandResult", { enumerable: false, value: { commandType, status: "failed", result: {
     code: "command_execution_failed", message: "Codex thread/resume failed",
     ...(providerFailure ? { providerFailure } : {}) } } });
   return error;
@@ -25,8 +26,8 @@ const piStartup = (providerCode: string | undefined, message: string) => ({ sche
   message: `pi_startup_refused: ${message}`, ...(providerCode ? { providerCode } : {}) });
 
 describe("a Pi history restore refusal stops the run", () => {
-  it("is a checkpoint refusal by its providerCode", () => {
-    const error = runnerdStartupFailure(piStartup("pi_history_restore_refused", RESTORE_MESSAGE));
+  it.each(["session.open", "run.attach"] as const)("is a checkpoint refusal by its providerCode (%s)", commandType => {
+    const error = runnerdStartupFailure(piStartup("pi_history_restore_refused", RESTORE_MESSAGE), commandType);
     expect(findNativeCheckpointResumeRefusal(error)?.reason).toBe("pi_history_restore_refused");
     const code = nativeSessionFailureSourceCode(error);
     expect(code).toBe(NATIVE_CHECKPOINT_RESUME_REFUSED);
@@ -56,7 +57,10 @@ describe("a Pi history restore refusal stops the run", () => {
       cause: "pi_history_restore_response_403" };
     expect(nativeCheckpointResumeRefusalEvidence(fromHook)).toEqual(expected);
     expect(nativeCheckpointResumeRefusalEvidence(runnerdStartupFailure(failure))).toEqual(expected);
-    expect(nativeCheckpointResumeRefusalEvidence(new Error("runnerd exited while waiting for session.start"))).toBeNull();
+    // A wrapper that aggregates attempts (errors[]) keeps it too.
+    expect(nativeCheckpointResumeRefusalEvidence(new AggregateError([new Error("replacement failed"), runnerdStartupFailure(failure)],
+      "native_session_recovery_failed"))).toEqual(expected);
+    expect(nativeCheckpointResumeRefusalEvidence(new Error("runnerd exited while waiting for session.open"))).toBeNull();
   });
 
   it("is a checkpoint refusal by its own words when a wrapper lost the providerFailure", () => {
