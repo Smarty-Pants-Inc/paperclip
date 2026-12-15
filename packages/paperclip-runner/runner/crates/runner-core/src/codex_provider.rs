@@ -2144,13 +2144,12 @@ impl CodexProvider {
         cwd: &str,
         options: CodexTurnOptions<'_>,
     ) -> Result<Value, LocalRunnerError> {
-        self.start_turn_with_options_and_effort(Some(message), cwd, options, None, None)
+        self.start_turn_with_options_and_effort(message, cwd, options, None, None)
     }
 
-    // An absent prompt is a control, never a slash command inferred from user text.
     pub(crate) fn start_turn_with_options_and_effort(
         &mut self,
-        prompt: Option<&str>,
+        message: &str,
         cwd: &str,
         options: CodexTurnOptions<'_>,
         effort: Option<&Value>,
@@ -2201,17 +2200,6 @@ impl CodexProvider {
                 "Codex has an unresolved ambiguous provider turn start",
             ));
         }
-        let message = match prompt {
-            Some(text) => text,
-            None if self.config.provider == "pi_rpc" && run_id.is_some() && effort.is_none() => {
-                "/compact"
-            }
-            None => {
-                return Err(LocalRunnerError::invalid(
-                    "expected a run-bound Pi compaction",
-                ))
-            }
-        };
         if message.is_empty() || message.len() > MAX_INSTRUCTIONS_BYTES {
             return Err(LocalRunnerError::invalid(
                 "Codex turn text is empty or exceeds the 1 MiB limit",
@@ -2241,10 +2229,6 @@ impl CodexProvider {
         let turn_params_object = turn_params
             .as_object_mut()
             .expect("Codex turn parameters are an object");
-        if prompt.is_none() {
-            // An old proxy rejects this flag instead of executing its legacy slash path.
-            turn_params_object.insert("compact".into(), Value::Bool(true));
-        }
         // The retained proxy's launch environment belongs to its first run.
         // Only runnerd's rotated authority supplies the current run identity.
         if matches!(self.config.provider.as_str(), "opencode" | "pi_rpc") {
