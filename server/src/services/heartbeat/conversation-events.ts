@@ -60,6 +60,7 @@ function compactionUsageCondition(runId: string) {
 export function conversationEventCondition(runId: string) {
   return sql`(
     ${heartbeatRunEvents.eventType} like 'runtime_request.%'
+    or ${heartbeatRunEvents.eventType} = 'native.runner_connection'
     or (
       ${planWriteCondition(runId)}
     )
