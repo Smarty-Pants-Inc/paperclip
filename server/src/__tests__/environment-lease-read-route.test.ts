@@ -45,7 +45,7 @@ const support = await getEmbeddedPostgresTestSupport();
     }
     await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer", status: "active", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "failed", startedAt: new Date(), finishedAt: new Date() });
-    await db.insert(environments).values({ id: environmentId, companyId, name: "Sandbox", driver: "sandbox", config: {} });
+    await db.insert(environments).values({ id: environmentId, name: "Sandbox", driver: "sandbox", config: {} });
     // The receipt the runtime records, built by its own binder.
     const receipt = (leaseId: string) => remoteTerminationReceipt(
       { id: leaseId, companyId, heartbeatRunId: runId, provider: "daytona", providerLeaseId: "sbx-lost-1" },
