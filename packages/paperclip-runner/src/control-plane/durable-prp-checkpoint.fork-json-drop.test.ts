@@ -5,9 +5,13 @@
 // - After a successful write the text is dropped, and the checkpoint's records, read later, still show
 //   the persisted text even though the command was since completed in place.
 // - With records evicted from the window, every write set still adds up to a full capture.
+// - A coalesced write drops the text of the versions it persisted only, not of versions it superseded.
+// - Repeated whole-state clones do not keep the replaced command records alive.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -47,9 +51,14 @@ function harness() {
   const working = core.store as Working;
   const saved = new Map<string, string>();
   const writes: DurablePrpCheckpoint[] = [];
-  const control = { failNext: false };
+  const control: { failNext: boolean; hold?: Promise<void> } = { failNext: false };
   core.setCheckpointPersistence(async checkpoint => {
     writes.push(checkpoint);
+    if (control.hold !== undefined) {
+      const hold = control.hold;
+      control.hold = undefined;
+      await hold;
+    }
     if (control.failNext) {
       control.failNext = false;
       throw new Error("simulated_write_failure");
@@ -145,6 +154,102 @@ it("drops the text once persisted, and a checkpoint read later still shows what 
     const rebuilds = countRebuilds(value => value.commandId === "json-drop-command");
     expect(queued.records.get(key)).toBe(persistedText);
     expect(rebuilds.count).toBe(1);
+  } finally {
+    await core.stop();
+  }
+});
+
+type RecordEntry = { key: string; json: string | undefined; fields: readonly unknown[] };
+
+/** Collects the record cache's entries as they are created, keyed by the state object each describes. */
+function collectEntries(): Map<WeakKey, RecordEntry[]> {
+  const entries = new Map<WeakKey, RecordEntry[]>();
+  const set = WeakMap.prototype.set;
+  vi.spyOn(WeakMap.prototype, "set").mockImplementation(function (this: WeakMap<WeakKey, unknown>, key: WeakKey, value: unknown) {
+    const entry = value as RecordEntry;
+    if (typeof entry === "object" && entry !== null && typeof entry.key === "string" && Array.isArray(entry.fields) && "json" in entry) {
+      entries.set(key, [...entries.get(key) ?? [], entry]);
+    }
+    return set.call(this, key, value);
+  });
+  return entries;
+}
+
+it("keeps the text of a version that a coalesced write superseded, and drops only what it persisted", async () => {
+  const { core, working, saved, writes, control, commitEvent } = harness();
+  try {
+    commitEvent("baseline");
+    // Enough other commands that replacing one key is logged as a patch, not a section rebuild.
+    for (let index = 0; index < 8; index += 1) core.queueCommand("session.snapshot", { index }, `json-drop-other-${index}`);
+    await core.flushCheckpoint();
+    const entries = collectEntries();
+
+    // Hold the next write open, so the captures below coalesce into one waiting write behind it.
+    let release!: () => void;
+    control.hold = new Promise<void>(done => { release = done; });
+    const event = commitEvent("in-flight");
+    const inFlight = core.flushCheckpoint();
+    for (let tick = 0; tick < 20 && control.hold !== undefined; tick += 1) await new Promise(done => setImmediate(done));
+    expect(control.hold).toBeUndefined();
+    const started = writes.length;
+
+    // runner.suspend, withdrawn before the waiting write starts, then session.snapshot on the same sequence key.
+    const suspend = core.queueCommand("runner.suspend", {}, "json-drop-suspend");
+    expect(core.withdrawUndeliveredTerminalCommands()).toEqual(["runner.suspend"]);
+    const snapshot = core.queueCommand("session.snapshot", {}, "json-drop-snapshot");
+    expect(snapshot.controllerSeq).toBe(suspend.controllerSeq);
+    const key = `command:${snapshot.controllerSeq}`;
+    expect(writes.length).toBe(started);
+
+    release();
+    await inFlight;
+    await core.flushCheckpoint();
+    expect(writes.length).toBe(started + 1);
+    const coalesced = writes.at(-1)!;
+    expect(JSON.parse(coalesced.changedRecords.get(key)!).type).toBe("session.snapshot");
+    expect(saved).toEqual(fullCapture(working.state));
+    expect(saved.get(`event:${event.sourceSeq}`)).toContain("in-flight");
+
+    const suspendEntry = entries.get(suspend)!.at(-1)!;
+    const snapshotEntry = entries.get(snapshot)!.at(-1)!;
+    expect(suspendEntry.key).toBe(key);
+    expect(snapshotEntry.json).toBeUndefined();
+    // runner.suspend was never persisted, so the write that superseded it must not drop its text.
+    expect(suspendEntry.json).toBeDefined();
+    expect(JSON.parse(suspendEntry.json!).type).toBe("runner.suspend");
+  } finally {
+    await core.stop();
+  }
+});
+
+it("does not keep the command records that repeated whole-state clones replaced", async () => {
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const { core, working, saved, writes, commitEvent } = harness();
+  try {
+    commitEvent("baseline");
+    for (let index = 0; index < 40; index += 1) core.queueCommand("session.snapshot", { index, payload: { text: "p".repeat(64) } }, `json-drop-clone-${index}`);
+    await core.flushCheckpoint();
+    // Each checkpoint keeps its own snapshot for a late `records` read, so the test keeps none of them.
+    writes.splice(0);
+
+    const replaced: WeakRef<object>[] = [];
+    for (let round = 0; round < 6; round += 1) {
+      // An entry keeps a record's top-level values, so watch the nested payload each replaced command held.
+      replaced.push(...working.state.commands.map(command => new WeakRef(command.payload as object)));
+      working.commit(structuredClone(working.state));
+      await core.flushCheckpoint();
+      expect(writes.map(write => write.changedRecords.size)).toEqual([0]);
+      writes.splice(0);
+      expect(saved).toEqual(fullCapture(working.state));
+    }
+
+    for (let pass = 0; pass < 4; pass += 1) {
+      await new Promise(done => setImmediate(done));
+      gc();
+    }
+    // Every replaced generation is gone: no patch log keeps the replaced entries, or the values they hold.
+    expect(replaced.filter(ref => ref.deref() !== undefined).length).toBe(0);
   } finally {
     await core.stop();
   }

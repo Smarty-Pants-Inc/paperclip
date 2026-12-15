@@ -486,6 +486,8 @@ type RecordPatch = {
 };
 
 const VERSIONED_MAP_COMPACT_LIMIT = 256;
+/** The command section is rebuilt, not patched, when a capture replaces at least 1/4 of its entries. */
+const COMMAND_SECTION_REBASE_SHARE = 4;
 
 class VersionedRecordMap {
   readonly #base: ReadonlyMap<string, CheckpointRecord>;
@@ -559,19 +561,17 @@ class VersionedRecordMap {
       for (let i = previous.#patchEnd; i < this.#patchEnd; i += 1) {
         const patch = this.#patches[i]!;
         if (patch.removed) for (const key of patch.removed) touched.set(key, null);
-        if (patch.set) {
-          for (const [key, entry] of patch.set) {
-            touched.set(key, entry);
-            if (entry.json !== undefined) written.push(entry);
-          }
-        }
+        if (patch.set) for (const [key, entry] of patch.set) touched.set(key, entry);
       }
+      // Only the final version of each key is persisted. An entry a later patch
+      // superseded was never written, so it keeps its text.
       for (const [key, entry] of touched) {
         if (entry === null) {
           if (previous.get(key) !== undefined) removed.push(key);
-        } else if (!sameRecordText(previous.get(key), entry)) {
-          changed.set(key, recordText(entry));
+          continue;
         }
+        if (entry.json !== undefined) written.push(entry);
+        if (!sameRecordText(previous.get(key), entry)) changed.set(key, recordText(entry));
       }
       return true;
     }
@@ -803,9 +803,52 @@ function recordText(entry: CheckpointRecord): string {
   return JSON.stringify(value);
 }
 
-/** Text equality, as the persisted bytes compare; identity first, so text is built only for a changed entry. */
+/**
+ * Text equality, as the persisted bytes compare. Identity first; then the captured
+ * fields, compared as plain data; text is built only when neither settles it.
+ */
 function sameRecordText(previous: CheckpointRecord | undefined, current: CheckpointRecord): boolean {
-  return previous === current || previous !== undefined && recordText(previous) === recordText(current);
+  if (previous === current) return true;
+  if (previous === undefined) return false;
+  return sameJsonFields(previous.fields, current.fields) || recordText(previous) === recordText(current);
+}
+
+/** True only if both field lists serialize to the same text. A false answer is not a difference. */
+function sameJsonFields(previous: readonly unknown[], current: readonly unknown[]): boolean {
+  if (previous.length !== current.length) return false;
+  for (let index = 0; index < previous.length; index += 2) {
+    if (previous[index] !== current[index] || !sameJsonData(previous[index + 1], current[index + 1], 0)) return false;
+  }
+  return true;
+}
+
+/**
+ * Structural equality of plain JSON data: arrays, and objects with the default or no
+ * prototype, same keys in the same order, equal primitives. Anything else (a class
+ * instance, `toJSON`, a deep or cyclic value) answers false and falls back to text.
+ */
+function sameJsonData(previous: unknown, current: unknown, depth: number): boolean {
+  if (previous === current) return true;
+  if (typeof previous !== "object" || typeof current !== "object" || previous === null || current === null || depth > 64) return false;
+  const prototype = Object.getPrototypeOf(previous) as unknown;
+  if (prototype !== Object.getPrototypeOf(current)) return false;
+  if (prototype === Array.prototype) {
+    const left = previous as readonly unknown[], right = current as readonly unknown[];
+    if (left.length !== right.length || "toJSON" in left || "toJSON" in right) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      if (!sameJsonData(left[index], right[index], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  const leftKeys = Object.keys(previous), rightKeys = Object.keys(current);
+  if (leftKeys.length !== rightKeys.length || "toJSON" in previous || "toJSON" in current) return false;
+  for (let index = 0; index < leftKeys.length; index += 1) {
+    const key = leftKeys[index]!;
+    if (key !== rightKeys[index]) return false;
+    if (!sameJsonData((previous as Record<string, unknown>)[key], (current as Record<string, unknown>)[key], depth + 1)) return false;
+  }
+  return true;
 }
 
 function sameRecordFields(value: object, fields: readonly unknown[]): boolean {
@@ -2992,6 +3035,11 @@ export class DurablePrpControlPlane {
         }
         if (prevEntry !== nextEntry) changed.push([nextEntry.key, nextEntry]);
       }
+      // A capture that replaces a large share of the existing entries, such as a
+      // whole-state clone, rebuilds the section instead of logging a patch: a patch
+      // would keep every replaced entry, and the values it holds, until compaction.
+      if (prefixKeysMatch && changed.length * COMMAND_SECTION_REBASE_SHARE >= previous.commandEntries.length
+        && changed.length > 0) prefixKeysMatch = false;
       if (prefixKeysMatch) {
         for (let i = previous.commandEntries.length; i < commandEntries.length; i += 1) {
           const entry = commandEntries[i]!;
@@ -3442,7 +3490,8 @@ export class DurablePrpControlPlane {
       if (this.#pendingSemanticCalls.has(commandId) || this.#getCommand(commandId)) continue;
       this.#pendingSemanticCalls.add(commandId);
       try {
-        const call = { callId: semantic.callId, operationId: semantic.operationId, input: semantic.input,
+        // A copy: the callback must not be able to edit the journal record, which the checkpoint holds as-is.
+        const call = { callId: semantic.callId, operationId: semantic.operationId, input: structuredClone(semantic.input),
           sourceEventId: event.sourceEventId, sourceEventType: event.eventType,
           correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
             turnId: identity.turnId, itemId: event.itemId ?? identity.itemId } };
