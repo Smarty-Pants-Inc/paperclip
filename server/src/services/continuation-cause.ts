@@ -1,3 +1,4 @@
+import { personStoppedResultSql, runStoppedByPerson } from "./person-stop-result.js";
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
@@ -115,8 +116,10 @@ export function isSystemOwnedFailureCode(code: string | null | undefined): boole
     && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code);
 }
 
-export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson">): boolean {
+export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson"> & { resultJson?: unknown }): boolean {
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
+  // A run a person stopped fails with a system code when its runner cannot be reached; that is still the person's Stop, never a system cause.
+  if (runStoppedByPerson({ resultJson: object(run.resultJson) })) return false;
   if (nativeCheckpointRefusalInText(run.error)) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
@@ -171,6 +174,7 @@ export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
   const code = column("error_code");
   return sql`(${column("status")} in (${list(UNFINISHED_RUN_STATUSES)}) and ${code} is not null and ${code} <> ''
     and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES])})
+    and not ${personStoppedResultSql(sql`coalesce(${column("result_json")}, '{}'::jsonb)`)}
     and coalesce(${column("error")}, '') !~ ${CHECKPOINT_REFUSAL_TEXT_SQL.join("|")}
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
