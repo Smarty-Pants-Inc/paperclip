@@ -10523,6 +10523,7 @@ function classifyNativeSessionFailure(
   | "runner_ingress_access_rejected"
   | "runner_ingress_acquisition_failed"
   | "runner_ingress_startup_failed"
+  | "runner_sandbox_lost"
   | "local_runtime_api_listener_unavailable"
   | typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
   | typeof NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE
@@ -10586,6 +10587,14 @@ function classifyNativeSessionFailure(
     if (error.providerCode === "notification_transport_failed"
       && /^Notification transport failed closed: native_runner_process_exited: /.test(error.message))
       return "native_runner_process_exited";
+    // The stream closed because the box running the turn is gone: runnerd's supervision found it deleted (Boat answers
+    // 404 for a deleted box) or the transport typed the loss. Box loss, not a provider verdict: recoverable, so the same
+    // run resumes from the last saved turn on a new box instead of the task sitting until a person acts.
+    if (error.providerCode === "notification_transport_failed" && (
+      /^Notification transport failed closed: runner_sandbox_lost: /.test(error.message)
+      || /^Notification transport failed closed: runner_process_termination_unconfirmed: runnerd process supervision failed: Boat API call failed \(404\)/
+        .test(error.message)))
+      return "runner_sandbox_lost";
     return "native_provider_terminal_failed";
   }
   if (error instanceof NativeSessionProtocolIntegrityError)
