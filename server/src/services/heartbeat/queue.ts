@@ -2521,15 +2521,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "resolved"))).for("update");
           if (!current || current.evidence.savedPersonWakeNoticeCommentId ||
               !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
-          // A message a Pause saved is sent once its hold clears. While this hold's saved-work
-          // recovery may still clear it, the person is not told to press Retry until it settles.
-          if (parseObject(wake.payload?.executionWait).savedAtPauseStop === true && holdRecoveryInFlight(current)) return;
+          // A message a Pause saved is sent once its hold clears, and so is a hand-over saved behind
+          // the files of the run its Stop ended (that run is another agent's).
+          // While this hold's saved-work recovery may still clear it, the person is not told to
+          // press Retry until it settles.
+          if ((parseObject(wake.payload?.executionWait).savedAtPauseStop === true || (source && source.agentId !== wake.agentId))
+            && holdRecoveryInFlight(current)) return;
           const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
           if (!pending) return;
+          // Retry belongs to the stopped run's own agent: a request to the agent the task was handed to is not
+          // offered Retry there, so its notice names what happened instead of a button the person does not have.
+          const handedOver = Boolean(source && source.agentId !== wake.agentId);
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
-            body: "Couldn't answer your message because execution recovery is still holding this task. Your message is saved; press Retry to continue.",
+            body: handedOver
+              ? "Couldn't start your message because the previous agent's saved work could not be recovered. Your message is saved."
+              : "Couldn't answer your message because execution recovery is still holding this task. Your message is saved; press Retry to continue.",
             presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
           await tx.update(issueRecoveryActions).set({ evidence: {
             ...current.evidence, savedPersonWakeNoticeCommentId: notice!.id,
