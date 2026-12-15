@@ -50,6 +50,7 @@ const nonServerProjects = [
   "@paperclipai/plugin-daytona",
   "@paperclipai/plugin-sdk",
   "@paperclipai/create-paperclip-plugin",
+  "@paperclipai/trace-search",
   "@paperclipai/ui",
   "paperclipai",
 ];
@@ -219,7 +220,11 @@ function excludedServerSuites(groupName) {
 const generalWorkspacesAGroupName = "general-workspaces-a";
 const generalWorkspacesBGroupName = "general-workspaces-b";
 const generalWorkspacesCGroupName = "general-workspaces-c";
-const generalWorkspacesAProjects = ["@paperclipai/ui", "paperclipai"];
+// Fork-only: trace-search runs here, not in workspaces-b. workspaces-b's 2-shard
+// split balances adapter-utils (135s) alone against its 16 other projects (133s);
+// any project added there tips that split. workspaces-a is file-sharded, so the
+// package's files spread over its shards.
+const generalWorkspacesAProjects = ["@paperclipai/ui", "paperclipai", "@paperclipai/trace-search"];
 // The db project runs in its own lane. Its vitest invocation took 168-250s
 // of a 436-513s workspaces-b job (PR runs 38084171761, 38083084276 and
 // 38083020834, 2026-10-10), which made workspaces-b the slowest check once
