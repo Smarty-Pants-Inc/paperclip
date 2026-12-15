@@ -905,7 +905,7 @@ export function PluginSlotMount({
     return (
       <PluginSlotErrorBoundary key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`} slot={slot} className={className} fallback={fallback}>
         <PluginBridgeScope pluginId={slot.pluginId} context={context}>
-          {className ? <div className={cn("empty:hidden", className)}>{node}</div> : node}
+          {className ? <div className={className}>{node}</div> : node}
         </PluginBridgeScope>
       </PluginSlotErrorBoundary>
     );
