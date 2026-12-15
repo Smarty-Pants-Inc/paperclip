@@ -628,7 +628,9 @@ export async function undeliveredConversationComments(
         isNull(issueComments.authorAgentId),
         eq(issueComments.origin, "comment"),
         sql`${issueComments.clientRequestId} is not null`,
+        // The LIKE lets the planner use agent_wakeup_requests_conversation_comment_idx.
         sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}
+      and ${agentWakeupRequests.idempotencyKey} like 'conversation-comment:%'
       and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`,
       ),
     )

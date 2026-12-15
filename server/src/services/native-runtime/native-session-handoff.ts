@@ -108,6 +108,7 @@ export async function buildNativeSessionHandoff(input: {
     issue.conversationAgentId ? sql`not exists (select 1 from ${agentWakeupRequests}
       where ${agentWakeupRequests.companyId} = ${companyId} and ${agentWakeupRequests.agentId} = ${agentId}
         and ${agentWakeupRequests.payload}->>'issueId' = ${issueId}
+        and ${agentWakeupRequests.idempotencyKey} like 'conversation-comment:%'
         and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text
         and ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
         and ${agentWakeupRequests.payload} ? ${WAKE_DISPATCH_SLOT}::text)` : undefined,

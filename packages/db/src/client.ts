@@ -989,6 +989,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0529_repair_fork_run_indexes.sql",
   "0538_github_review_return_indexes.sql",
   "0541_run_compaction_index.sql",
+  "0547_conversation_comment_wake_idx.sql",
 ]);
 
 async function applyPendingMigrationsManually(

@@ -85,7 +85,8 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     input: sql<{ id: string; createdAt: string; awaitingFirstWake: boolean } | null>`(select jsonb_build_object(
       'id', person.id, 'createdAt', person.created_at,
       'awaitingFirstWake', person.client_request_id is not null and not exists (select 1 from agent_wakeup_requests w
-        where w.company_id = person.company_id and w.idempotency_key = 'conversation-comment:' || person.id::text))
+        where w.company_id = person.company_id and w.idempotency_key like 'conversation-comment:%'
+          and w.idempotency_key = 'conversation-comment:' || person.id::text))
       from (select person.* from issue_comments person
       where person.company_id = issues.company_id and person.issue_id = issues.id
         and person.author_user_id = issues.conversation_user_id and person.author_agent_id is null

@@ -75,7 +75,7 @@ export async function hasOwnerChatInstructionAuthority(
         -- Only the authenticated Agent Chat outbox mints this receipt. Other
         -- channels (including Slack Board) also attribute issue.comment wakes
         -- to users, so an external-channel denylist is insufficient.
-        AND w.idempotency_key = 'conversation-comment:' || message.id::text
+        AND w.idempotency_key LIKE 'conversation-comment:%' AND w.idempotency_key = 'conversation-comment:' || message.id::text
         AND w.source = 'on_demand' AND w.trigger_detail = 'manual'
         -- Use the current instruction, never an earlier message superseded by
         -- another sender. Retries follow their precise accepted identity chain,
