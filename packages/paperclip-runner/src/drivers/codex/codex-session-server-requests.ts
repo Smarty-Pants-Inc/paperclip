@@ -6,8 +6,8 @@ import {
   CODEX_BLOCK_TOOL_NAME,
 } from "../../contracts/codex.js";
 import { validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
-import { prpSemanticResultConflictMessage } from "../../contracts/completion-result.js";
-import { redactCodexDiagnostic, runnerDeliveryOf, type CodexRpcServerRequest } from "./app-server-transport.js";
+import { isPrpCompletionWaitRefusal, prpSemanticResultConflictMessage } from "../../contracts/completion-result.js";
+import { runnerDeliveryOf, type CodexRpcServerRequest } from "./app-server-transport.js";
 import {
   boundedCodexValue,
   codexToolAcceptsResult as toolAcceptsResult,
@@ -183,11 +183,12 @@ async function handleServerRequestBody(
         state.diagnoseUnsupported(`dynamic tool ${tool}`);
         return rejectedToolCall("Unsupported tool.");
       }
-      // #23873: a refused completion report leaves a durable, turn-bound record, so the server can tell a turn whose
-      // every report was refused from one that never reported, even when the refusal is made here in the Runner.
-      const refused = (text: string) => {
-        state.emit("harness.diagnostic", { code: "completion_report_refused", tool, message: redactCodexDiagnostic(text) },
-          { turnId, itemId: callId });
+      // A report refused only as a wait this task cannot hold leaves a durable, turn-bound record, so the server can
+      // tell a turn that replied and could not wait from one that never reported, even when the Runner refused it.
+      // Invalid, unverified or review-bound reports are not recorded: they keep the ordinary recovery.
+      const refused = (text: string, cause: unknown = text) => {
+        if (isPrpCompletionWaitRefusal(cause instanceof Error ? cause.message : String(cause)))
+          state.emit("harness.diagnostic", { code: "completion_wait_refused", tool }, { turnId, itemId: callId });
         return rejectedToolCall(text);
       };
       if (!isRetainableCodexPayload(request.params.arguments)) {
@@ -202,7 +203,7 @@ async function handleServerRequestBody(
             tool: "get_task_context", callId: `${callId}:continuation`, threadId, turnId, arguments: {},
           }) : undefined);
       } catch (error) {
-        return refused(boundedText(error instanceof Error ? error.message : error));
+        return refused(boundedText(error instanceof Error ? error.message : error), error);
       }
       if (state.terminal || state.activeTurnId !== turnId) {
         return refused("The turn ended while resolving completion. The result was not accepted.");
@@ -210,7 +211,6 @@ async function handleServerRequestBody(
       const validation = validatePrpStructuredRunResult(completionInput);
       if (!validation.ok) {
         const text = "Invalid semantic result.";
-        refused(text);
         return {
           success: false,
           contentItems: [
@@ -221,7 +221,6 @@ async function handleServerRequestBody(
       if (
         !toolAcceptsResult(tool, validation.result, completionInput !== request.params.arguments)
       ) {
-        refused(tool === CODEX_BLOCK_TOOL_NAME ? "paperclip_block requires reportedWorkDisposition=blocked." : "paperclip_finish disposition not accepted.");
         return {
           success: false,
           contentItems: [
@@ -239,7 +238,7 @@ async function handleServerRequestBody(
       try {
         feedback = await state.completionFeedback?.(validation.result) ?? feedback;
       } catch (error) {
-        return refused(boundedText(error instanceof Error ? error.message : error));
+        return refused(boundedText(error instanceof Error ? error.message : error), error);
       }
       state.assertProtocolIntegrity();
       if (state.terminal || state.activeTurnId !== turnId) {

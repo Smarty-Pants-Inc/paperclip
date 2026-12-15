@@ -373,9 +373,9 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { documentService } from "../documents.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueService } from "../issues.js";
+import { nativeFinishRefusedReplyResult } from "./native-finish-refused.js";
 import {
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
-  nativeFinishRefusedContinuationKey,
   type NativeAuthoritativeIssueStatus,
   type NativeStatusDecision,
 } from "./status-arbiter.js";
@@ -2387,64 +2387,6 @@ export function nativeConversationReplyResult(input: {
       kind: "response_wake",
       summary: "Wait for the next user message in this conversation.",
       idempotencyKey: `conversation-reply:${reply.sourceEventId}`,
-    },
-  };
-}
-
-/**
- * #23873: a task turn (not a conversation) that saved a reply, through a final message or a posted progress comment,
- * but whose every completion report was refused (the Runner records each refusal as a turn-bound
- * harness.diagnostic completion_report_refused) has no accepted finish the contract allows. It settles as that: a
- * non-failure that keeps the task's status and the session, and waits for the next input
- * (status-arbiter.ts finishRefusedReply). A turn that never tried to report keeps the same-run disposition recovery.
- */
-export async function nativeFinishRefusedReplyResult(
-  db: Db,
-  binding: { companyId: string; runId: string },
-  terminalEvent: PrpEvent,
-  runResult: Record<string, unknown>,
-  completionContract: NativeExecutionInput["completionContract"]["contract"],
-): Promise<PrpStructuredRunResult | null> {
-  if (terminalEvent.eventType !== "turn.completed" || !terminalEvent.turnId) return null;
-  const turnEvents = (eventType: string, ...conditions: ReturnType<typeof sql>[]) => db
-    .select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
-    .where(and(eq(heartbeatRunEvents.companyId, binding.companyId), eq(heartbeatRunEvents.runId, binding.runId),
-      eq(heartbeatRunEvents.eventType, eventType),
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'runId' = ${terminalEvent.runId}`,
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${terminalEvent.turnId}`, ...conditions))
-    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-  const [refusal] = await turnEvents("harness.diagnostic",
-    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'code' = 'completion_report_refused'`);
-  if (!refusal) return null;
-  const [reply] = await turnEvents("item.completed",
-    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'agentMessage'`,
-    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'channel' = 'final'`,
-    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'text' ~ '[^[:space:]]'`);
-  const progressReply = Object.values(record(runResult.semanticToolReceipts))
-    .some(receipt => record(receipt).operationId === "report_progress");
-  if (!reply && !progressReply) return null;
-  const source = record(record((reply ?? refusal).payload).prpEvent);
-  const ref = `run-event:${String(source.sourceEventId)}`;
-  return {
-    schema: "paperclip.run_result.v1",
-    reportedWorkDisposition: "yielded",
-    summary: "The agent replied but ended without an accepted finish: every completion report it made was refused. The task keeps its status and waits for the next input.",
-    completionClaim: {
-      contractRevision: completionContract.revision,
-      objectiveSatisfied: false,
-      criteria: completionContract.criteria.map((criterion) => ({
-        criterionId: criterion.id, status: "unknown", evidenceRefs: [ref],
-      })),
-      remainingWork: [],
-    },
-    evidence: [{ ref }],
-    verification: [],
-    attentionRequests: [],
-    artifacts: [],
-    continuation: {
-      kind: "response_wake",
-      summary: "Wait for the next input on this task.",
-      idempotencyKey: nativeFinishRefusedContinuationKey(binding.runId),
     },
   };
 }
@@ -14901,10 +14843,10 @@ async function executePaperclipNativeSessionAttempt(
                 completionContract: input.execution.completionContract.contract,
               });
               if (conversationReply || isConversation) return conversationReply;
-              // #23873: a task turn that replied but had every completion report refused ends without an accepted
+              // A task turn that replied but had every completion report refused ends without an accepted
               // finish, as a non-failure: no same-run disposition retry, no new-session recovery.
               return nativeFinishRefusedReplyResult(input.db, input.execution.binding, terminalEvent,
-                record(stopRun?.resultJson), input.execution.completionContract.contract);
+                input.execution.completionContract.contract);
             },
             existingSession: existingWarmSession,
             dynamicTools: runnerdBackend?.dynamicTools,
