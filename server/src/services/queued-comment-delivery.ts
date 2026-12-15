@@ -9,6 +9,25 @@ export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received
 /** The mutation an inbound chat message wake records. */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
 
+/** The activity a person's discard of a queued message records (the queue's discard, or the comment's cancellation). */
+const QUEUED_COMMENT_DISCARD_ACTIONS = ["issue.queued_comment_discarded", "issue.comment_cancelled"];
+
+/**
+ * The ids among `commentIds` a person discarded before any run received them: the discard deleted the comment and
+ * recorded it on the task. A later run or retry never carries them, and their absence is not missing context.
+ */
+export async function discardedQueuedCommentIds(
+  db: Db, input: { companyId: string; issueId: string; commentIds: string[] },
+): Promise<Set<string>> {
+  if (!input.commentIds.length) return new Set();
+  const discardedId = sql<string>`${activityLog.details}->>'commentId'`;
+  const rows = await db.select({ id: discardedId }).from(activityLog).where(and(
+    eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, input.issueId),
+    inArray(activityLog.action, QUEUED_COMMENT_DISCARD_ACTIONS), inArray(discardedId, input.commentIds),
+    sql`not exists (select 1 from ${issueComments} where ${issueComments.id}::text = ${discardedId})`));
+  return new Set(rows.map(row => row.id));
+}
+
 /** Validate the whole saved queue, preserving order and original authors.
  * Call again under the task lock before adopting IDs into a new run.
  */

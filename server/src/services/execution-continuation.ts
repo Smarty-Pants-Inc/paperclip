@@ -20,7 +20,7 @@ import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
-import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
+import { discardedQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -429,7 +429,7 @@ export async function buildExecutionContinuation(input: {
       ))
     : [];
   const inheritedForeignIds = new Set(inheritedForeignComments.map(row => row.id));
-  const originCommentIds = [
+  const recordedOriginCommentIds = [
     ...new Set([
       ...continuationOriginCommentIds(input.context),
       ...continuationOriginCommentIds(sourceRun?.context),
@@ -439,9 +439,14 @@ export async function buildExecutionContinuation(input: {
         : []),
     ]),
   ];
-  // Missing source rows cannot silently become a claim of complete context.
-  if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
+  // Missing source rows cannot silently become a claim of complete context. A message the person discarded before any
+  // run received it is the one exception: it is no longer part of the task, and no run carries it.
+  const missingOrigins = recordedOriginCommentIds.filter((id) => !rows.some((row) => row.id === id));
+  const discardedOrigins = missingOrigins.length
+    ? await discardedQueuedCommentIds(db, { companyId, issueId, commentIds: missingOrigins }) : new Set<string>();
+  if (missingOrigins.some((id) => !discardedOrigins.has(id)))
     throw new Error("continuation_source_context_missing");
+  const originCommentIds = recordedOriginCommentIds.filter((id) => !discardedOrigins.has(id));
   const messages = rows.map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row

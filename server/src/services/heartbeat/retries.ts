@@ -71,6 +71,9 @@ import {
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
+import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../../lib/queued-comment-context.js";
+import { continuationOriginCommentIds } from "../execution-continuation.js";
+import { discardedQueuedCommentIds } from "../queued-comment-delivery.js";
 import { logActivity } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
@@ -160,6 +163,26 @@ export const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS = [
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON = "transient_failure";
 
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON = "transient_failure_retry";
+
+/** Removes, in place, every reference a run context makes to the given discarded messages. */
+function dropDiscardedComments(context: Record<string, unknown>, discarded: ReadonlySet<string>) {
+  if (!discarded.size) return;
+  const kept = (value: unknown) => Array.isArray(value)
+    ? value.filter(id => !(typeof id === "string" && discarded.has(id))) : value;
+  const queued = queuedCommentIdsFromRunContext(context);
+  if (queued.some(id => discarded.has(id))) {
+    const next = withQueuedCommentIdsInRunContext(context, queued.filter(id => !discarded.has(id)));
+    for (const key of Object.keys(context)) if (!(key in next)) delete context[key];
+    Object.assign(context, next);
+  }
+  for (const key of ["commentId", "latestCommentId", "wakeCommentId"]) {
+    const value = context[key];
+    if (typeof value === "string" && discarded.has(value)) delete context[key];
+  }
+  if (Array.isArray(context.commentIds)) context.commentIds = kept(context.commentIds);
+  const prior = parseObject(context.executionContinuation);
+  if (Array.isArray(prior.originCommentIds)) context.executionContinuation = { ...prior, originCommentIds: kept(prior.originCommentIds) };
+}
 
 export { failedPreparationOwnsBoundedRetry, isTransientWorkspacePreparationCode };
 
@@ -911,6 +934,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
+    // A message the person discarded before any run received it never rides along with a retry.
+    if (issueId) dropDiscardedComments(retryContextSnapshot, await discardedQueuedCommentIds(db, { companyId: run.companyId, issueId,
+      commentIds: continuationOriginCommentIds(retryContextSnapshot) }));
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
       retryContextSnapshot,
