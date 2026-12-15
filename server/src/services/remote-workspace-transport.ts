@@ -822,6 +822,20 @@ const elapsedSince = (started: number) => Math.max(0, Math.round(performance.now
 
 export type CapturedWorkspaceReceipt = { manifestDigest: string; sha256: string; byteSize: number; entries: number };
 
+// Ours: transient read-only fallback failures of a save whose own capture met a full sandbox disk.
+const readOnlyFallbackAfterDiskFull = new WeakSet<Error>();
+
+/**
+ * Ours: the save met a full sandbox disk, even when the error it ends with is the read-only fallback's
+ * transient transport failure (which keeps the bounded retry). Finalization uses it to name the full disk.
+ */
+export function remoteWorkspaceSaveMetFullDisk(error: unknown): boolean {
+  for (let current = error, depth = 0; current instanceof Error && depth < 6; current = current.cause, depth += 1) {
+    if (readOnlyFallbackAfterDiskFull.has(current) || current.message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL) return true;
+  }
+  return false;
+}
+
 export async function captureRemoteWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
   /**
@@ -844,7 +858,9 @@ export async function captureRemoteWorkspaceArchive(input: {
       // connection dropped or timed out, a later copy-back can succeed, so
       // finalization keeps its bounded retry. Any other fallback failure keeps
       // the disk-full code, which finalization does not retry.
-      if (isTransientReadOnlyCaptureFailure(cause)) throw cause;
+      // Ours: the error stays the transient one, so the retry policy is unchanged; it is remembered as met
+      // after a full disk (remoteWorkspaceSaveMetFullDisk).
+      if (isTransientReadOnlyCaptureFailure(cause)) { readOnlyFallbackAfterDiskFull.add(cause as Error); throw cause; }
       throw new Error(error.message, { cause });
     }
   }
