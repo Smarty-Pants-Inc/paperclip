@@ -210,7 +210,7 @@ function containsSensitiveToolArguments(canonicalArguments: string, providerSecr
     return (
       containsTransferCapabilityUrl(serialized) ||
       redactSensitiveText(stableSerialize(redacted)) !== serialized ||
-      (providerSecrets && providerSecretValues(value).length > 0)
+      (providerSecrets && (providerSecretValues(value).length > 0 || containsWithheldProviderItem(value)))
     );
   } catch {
     // Canonical arguments normally come from canonicalToolArguments. Never
@@ -406,7 +406,24 @@ function cutWholeCharacters(text: string, max: number): string {
 // result or in arguments) becomes its shape, and a stray secret-typed field or a resolved secret ({ value }) is masked,
 // also inside a JSON string such as a result's `content`. The hash and size still describe the value.
 const PROVIDER_SECRET_FIELD_TYPES = new Set(["Concealed", "Totp", "CreditCardNumber", "SshKey"]);
-/** The values maskProviderSecrets hides (secret-typed fields and a resolved { value }), for scrubbing free text. */
+/**
+ * A 1Password item, or an item change, whose content is withheld: one with a typed field, or with a vault and non-empty
+ * notes or tags (a Secure Note's secret is its notes). Its summaries keep only its shape, and arguments that hold one
+ * are encrypted when signed and keyed in the request identity.
+ */
+function isWithheldProviderItem(record: Record<string, unknown>) {
+  return (Array.isArray(record.fields) && record.fields.some(field => typeof (field as { fieldType?: unknown })?.fieldType === "string"))
+    || (typeof record.vaultId === "string" && ((typeof record.notes === "string" && record.notes !== "")
+      || (Array.isArray(record.tags) && record.tags.length > 0)));
+}
+
+function containsWithheldProviderItem(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  return (!Array.isArray(value) && isWithheldProviderItem(value as Record<string, unknown>))
+    || Object.values(value as Record<string, unknown>).some(containsWithheldProviderItem);
+}
+
+/** The values maskProviderSecrets hides (secret-typed fields, an item's notes and a resolved { value }), for scrubbing free text. */
 export function providerSecretValues(value: unknown): string[] {
   if (typeof value === "string") {
     if (!/^\s*[[{]/.test(value)) return [];
@@ -416,7 +433,8 @@ export function providerSecretValues(value: unknown): string[] {
   const record = value as Record<string, unknown>, entries = Object.entries(record);
   const own = !Array.isArray(value) && typeof record.value === "string"
     && (PROVIDER_SECRET_FIELD_TYPES.has(String(record.fieldType)) || entries.length === 1) ? [record.value] : [];
-  return [...own, ...entries.flatMap(([, item]) => providerSecretValues(item))];
+  const notes = !Array.isArray(value) && isWithheldProviderItem(record) && typeof record.notes === "string" && record.notes !== "" ? [record.notes] : [];
+  return [...own, ...notes, ...entries.flatMap(([, item]) => providerSecretValues(item))];
 }
 
 export function maskProviderSecrets(value: unknown): unknown {
@@ -426,10 +444,7 @@ export function maskProviderSecrets(value: unknown): unknown {
   }
   if (!value || typeof value !== "object" || value instanceof Date) return value;
   const record = value as Record<string, unknown>, entries = Object.entries(record);
-  // A 1Password item, or an item change, with a typed field, notes or tags (a Secure Note's secret is its notes).
-  if ((Array.isArray(record.fields) && record.fields.some(field => typeof (field as { fieldType?: unknown })?.fieldType === "string"))
-    || (typeof record.vaultId === "string" && ((typeof record.notes === "string" && record.notes !== "")
-      || (Array.isArray(record.tags) && record.tags.length > 0)))) {
+  if (isWithheldProviderItem(record)) {
     // The item's identity stays reviewable (which vault, which item, its title and category); no field value, notes or tags.
     const identity = Object.fromEntries(["vaultId", "itemId", "id", "title", "category"].flatMap(key =>
       typeof record[key] === "string" ? [[key, record[key]]] : []));
