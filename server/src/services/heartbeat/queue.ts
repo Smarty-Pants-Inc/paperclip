@@ -5919,6 +5919,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const freshRecovery = await busyRecovery.checkFreshAdmission();
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
+          // A person's request parked behind a recovery hold owns the owner's next turn on the task: the release that
+          // reached it left no run for it, and the resolved-hold resumer admits it next. A wake that arrives meanwhile,
+          // with nothing else holding the task, waits behind it instead of starting first; after this commit the
+          // resumer takes the parked request.
+          if (!oldestPersonWake && !caseRequest && agentId === issue.assigneeAgentId) {
+            const incomingReceiptId = executionWaitRequestId ?? receiptRequest?.id;
+            const parked = await tx.select().from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
+              eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+              eq(agentWakeupRequests.requestedByActorType, "user"),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+              sql`${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}`,
+              incomingReceiptId ? wakeDispatchesBefore(incomingReceiptId, issue.companyId)
+                : wakeDispatchesBeforeNewReceipt(incomingRequestedAt),
+              incomingReceiptId ? ne(agentWakeupRequests.id, incomingReceiptId) : undefined,
+            )).orderBy(...wakeDispatchOrder);
+            for (const wake of parked) {
+              if (!await savedPersonRequestOwed(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId,
+                payload: wake.payload })) continue;
+              oldestPersonWake = wake;
+              continuationWait = { reason: "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
+              return deferBlockedExecution(continuationHold());
+            }
+          }
           const { explicitContinuation } = freshRecovery;
           if (explicitContinuation) {
             // A follow-up stopped before any provider work left the session as its
@@ -6080,6 +6104,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // its context (especially forceFreshSession), never the new wake's.
             const wake = oldestPersonWake;
             try {
+              // A parked request is re-admitted only by its own resumer, which also settles a task closed meanwhile.
+              if (parseObject(wake.payload)[PARKED_BEHIND_RECOVERY_HOLD_KEY]) {
+                await resumeDeferredExecutionReceipts({ companyId: wake.companyId, requestId: wake.id });
+                return;
+              }
               if (await stillHeldByRecovery(db, wake, issueId!)) return;
               if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
                 await resumeDeferredChatWake(db, { companyId: wake.companyId, issueId: issueId!,
