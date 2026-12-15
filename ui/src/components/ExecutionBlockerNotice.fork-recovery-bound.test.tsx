@@ -54,4 +54,26 @@ describe("saved-work recovery stop time", () => {
     expect(status()).not.toContain("It stops waiting by");
     expect(status()).not.toContain(formatTaskChatTimestamp(new Date(props.blocker.workspaceRecovery!.waitUntil!)));
   });
+
+  it("switches to the overdue line when the stop time passes on an open page, and stays there", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const waitUntil = new Date(Date.now() + 60_000).toISOString();
+      await render({ conversationMode: true, observedStatus: "failed", blocker: recovering(waitUntil), presentation: pausedConversation });
+      expect(status()).toContain(`It stops waiting by ${formatTaskChatTimestamp(new Date(waitUntil))} at the latest.`);
+      await act(async () => { vi.advanceTimersByTime(61_000); });
+      expect(status()).toContain("This is taking longer than expected.");
+      expect(status()).not.toContain("It stops waiting by");
+      expect(status()).not.toContain("Preparing your reply");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("shows the server's overdue state without the open-ended calm line", async () => {
+    const overdue = "Still recovering saved work; this is taking longer than expected.";
+    await render({ conversationMode: true, observedStatus: "failed", presentation: pausedConversation,
+      blocker: recovering("", { nextAction: overdue, workspaceRecovery: { status: "recovering", stage: "restoring_files", canRetry: false, message: overdue } }) });
+    expect(status()).toContain(overdue);
+    expect(status()).not.toContain("Preparing your reply");
+    expect(container.querySelector(".motion-safe\\:animate-spin")).toBeNull();
+  });
 });

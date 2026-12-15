@@ -5,6 +5,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
+import { NATIVE_SANDBOX_DISK_FULL_ACTION } from "./native-runtime/native-sandbox-disk-full.js";
 import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "./remote-workspace-snapshot-archive.js";
 import { CONTINUE_FROM_SAVED_STATE_TEXT, systemRecoverySchema } from "./system-recovery-state.js";
 import { workspaceRecoverySchema } from "./workspace-recovery-receipt.js";
@@ -22,7 +23,8 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
 
   // A task held by a recovery action. A running source run offers no Retry; a failed one does.
-  async function held(runStatus: "running" | "failed", nextAction: string, evidence: (runId: string) => Record<string, unknown> = () => ({})) {
+  async function held(runStatus: "running" | "failed", nextAction: string, evidence: (runId: string) => Record<string, unknown> = () => ({}),
+    runPatch: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Advice fixture", issuePrefix: companyId.slice(0, 8) });
     await db.insert(agents).values({ id: agentId, companyId, name: "Advice agent", adapterType: "process", status: "active" });
@@ -30,6 +32,7 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: runStatus, runtimeMode: "legacy",
       startedAt: new Date("2020-01-01T00:00:00Z"), contextSnapshot: { issueId },
       ...(runStatus === "failed" ? { finishedAt: new Date("2020-01-01T00:01:00Z"), errorCode: "adapter_failed", error: "Fixture failure" } : {}),
+      ...runPatch,
     }).returning();
     await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       cause: "legacy_execution_requires_reconciliation", fingerprint: run!.id, status: "active", nextAction,
@@ -55,6 +58,20 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
   ])("keeps the facts and other routes while Retry is not offered: %s", async (stored, shown) => {
     const blocker = await blockerOf(await held("running", stored));
     expect(blocker).toMatchObject({ canRetry: false, nextAction: shown });
+  });
+
+  it("keeps the facts of a run error that advises Retry while Retry is not offered: the full disk", async () => {
+    const blocker = await blockerOf(await held("running", "Inspect the source run.", undefined, { error: NATIVE_SANDBOX_DISK_FULL_ACTION }));
+    expect(blocker.canRetry).toBe(false);
+    expect(blocker.runError).toBe(NATIVE_SANDBOX_DISK_FULL_ACTION.replace(", then press Retry.", "."));
+  });
+
+  it.each([
+    ["Retry is unavailable while the files are saved.", "Retry is unavailable while the files are saved."],
+    ["Retry-After: 60. Inspect the source run.", "Retry-After: 60. Inspect the source run."],
+    ["You can retry your request, or contact us. Inspect the source run.", "You can retry your request, or contact us. Inspect the source run."],
+  ])("keeps facts about Retry that advise nothing: %s", async (stored, shown) => {
+    expect((await blockerOf(await held("running", stored))).nextAction).toBe(shown);
   });
 
   it("keeps a Retry advice beside an offered Retry", async () => {
