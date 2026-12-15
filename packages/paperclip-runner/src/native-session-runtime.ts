@@ -39,6 +39,7 @@ import {
   NativeProviderProcessCrashedError,
   NativeProviderSideEffectPendingError,
   NativeProviderStateIncompatibleError,
+  NativeResumeRequirementUnmetError,
   NativeProviderTerminalFailure,
   NativeGovernedWaitSettlementPendingError,
   NativeSessionCloseUnrecoverableError,
@@ -409,6 +410,9 @@ export interface ExecuteNativeSessionOptions {
   dynamicTools?: readonly Readonly<Record<string, unknown>>[];
   persistedSession?: PersistedNativeSession | null;
   replaceAfterConfirmedProviderStateLoss?: boolean;
+  /** Set by the host for a conversation that was refused on resume: no replacement or fresh provider session may open for it,
+   * and a recovered session must be the refused provider session (read from the control plane at execution time). */
+  resumeRequirement?: { normalizedSessionId: string; providerSessionId: string | null; refusedRunId: string };
   keepSessionOpen?: boolean;
   /** Apply a structured session-goal control instead of starting an ordinary turn. */
   sessionGoalControl?: NativeSessionGoalControl | null;
@@ -3041,6 +3045,12 @@ export async function executeNativeSession(
         }
         throw withProviderFailure(failure);
       }
+      // Admission: a conversation refused on resume is never replaced, by any route above (the replacement policy, a governed
+      // wait, a confirmed state loss, a repeated crash) and whatever checkpoint this run holds.
+      if (options.resumeRequirement) {
+        throw withProviderFailure(new NativeResumeRequirementUnmetError(options.resumeRequirement,
+          `a replacement session was refused (${recovery.reason ?? "provider session is no longer recoverable"})`));
+      }
       continuityBreak = {
         reason: governedWaitFollowUpLostState || confirmedStateLoss
           ? `saved provider state is unavailable, so the follow-up continues in a fresh provider session without the earlier conversation context (${recovery.reason ?? "unknown"})`
@@ -3084,6 +3094,10 @@ export async function executeNativeSession(
     // A fresh provider session is part of admission. Prove that it exists
     // before opening durable run state because ControlPlanePort intentionally
     // exposes no rollback for an admitted run.
+    // Admission: a conversation refused on resume never opens a fresh session (no saved session was recovered for it).
+    if (options.resumeRequirement) {
+      throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "no saved session was recovered for it");
+    }
     const bootstrapTimeoutMs = options.startup ? Math.max(0, options.startup.deadlineAtMs - Date.now()) : options.timeoutMs ?? 900_000;
     const bootstrapInput = {
       identity,
@@ -3105,6 +3119,16 @@ export async function executeNativeSession(
           cleanupDomain,
         ),
     });
+  }
+  // Admission: whatever route produced this session (recovered, retained, warm), it must be the refused provider session.
+  if (options.resumeRequirement?.providerSessionId) {
+    const held = (await session.snapshot()).providerSessionId ?? null;
+    if (held !== options.resumeRequirement.providerSessionId) {
+      if (session !== options.existingSession) {
+        await disposeUnadmittedSession(session, "native resume requirement: another provider session", cleanupDomain);
+      }
+      throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "the session held is not the refused provider session");
+    }
   }
   try {
     await options.controlPlane.openRun({

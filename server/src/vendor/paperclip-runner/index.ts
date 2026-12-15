@@ -227,6 +227,7 @@ export const NativeProviderTerminalFailure = runner.NativeProviderTerminalFailur
 export const NativeGovernedWaitSettlementPendingError = runner.NativeGovernedWaitSettlementPendingError;
 export const runAttachRecoveryClass = runner.runAttachRecoveryClass;
 export const NativeProviderStateIncompatibleError = runner.NativeProviderStateIncompatibleError;
+export const NativeResumeRequirementUnmetError = runner.NativeResumeRequirementUnmetError;
 export const NativeProviderSideEffectPendingError = runner.NativeProviderSideEffectPendingError;
 export const NativeProviderProcessCrashedError = runner.NativeProviderProcessCrashedError;
 export const NativeRunnerSourceReconciliationRequiredError = runner.NativeRunnerSourceReconciliationRequiredError;

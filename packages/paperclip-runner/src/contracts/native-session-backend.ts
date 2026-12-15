@@ -392,6 +392,18 @@ export interface NativeProviderCrashRecord {
 /** Same-session recovery is forbidden here, and the runner proved that the
  * saved provider session cannot be restored by its build. Retrying the same
  * run cannot succeed. */
+/** A conversation that was refused on resume must resume its own provider session or stop here: the runtime never opens a
+ * replacement or fresh session for it, and never admits a recovered session of another identity (the requirement is the
+ * host's, from the control plane). The host classifies this as its typed resume refusal. */
+export class NativeResumeRequirementUnmetError extends Error {
+  readonly code = "native_resume_requirement_unmet";
+  constructor(readonly requirement: { normalizedSessionId: string; providerSessionId: string | null; refusedRunId: string }, detail: string) {
+    super(`native_resume_requirement_unmet: this conversation was refused on resume and must resume its own saved session; ${detail}; `
+      + `no new conversation was started (refused run ${requirement.refusedRunId})`);
+    this.name = "NativeResumeRequirementUnmetError";
+  }
+}
+
 export class NativeProviderStateIncompatibleError extends Error {
   readonly code = "native_provider_state_incompatible";
   constructor(reason: string, options?: ErrorOptions) {
