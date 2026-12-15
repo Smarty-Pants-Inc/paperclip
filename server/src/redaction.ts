@@ -1176,19 +1176,45 @@ function lineEndFrom(input: string, from: number): number {
   return ends.length > 0 ? Math.min(...ends) : input.length;
 }
 
-// The start of the escaped quote that closes a value opened at this depth: the first quote on the line preceded by
-// exactly as many backslashes as the opener, so a deeper escaped quote inside the value never closes it. -1 if none.
-function escapedValueEnd(input: string, from: number, lineEnd: number, slashes: number, quote: string): number {
-  for (let q = input.indexOf(quote, from); q !== -1 && q < lineEnd; q = input.indexOf(quote, q + 1)) {
-    let start = q;
-    while (start > from && input[start - 1] === "\\") start -= 1;
-    if (q - start === slashes) return start;
+// How many layers of serialized text escape a quote: each layer turns k backslashes before it into 2k + 1, so the
+// odd run is halved until it is even. A quote with an even run (0 layers) ends a string of the outermost layer.
+function escapeLayers(backslashes: number): number {
+  let run = backslashes;
+  let layers = 0;
+  while (run % 2 === 1) {
+    run = (run - 1) / 2;
+    layers += 1;
   }
-  return -1;
+  return layers;
 }
 
-// Linear time: matching resumes after each consumed value; the line end is found once per line, and a failed search
-// for a closing delimiter is not repeated on the same line.
+const QUOTE_CHAR_RE = /["']/g;
+type EscapedValueEnd =
+  | { kind: "close"; start: number; end: number } // the closing escaped quote
+  | { kind: "boundary"; at: number } // the enclosing string ends first: a complete record, not this value's end
+  | { kind: "truncated"; at: number }; // neither before the line end: a truncated record
+
+// Where a value opened by an escaped quote `layers` deep ends, decoding each quote's layers on the line: the first
+// quote of the opener's kind exactly that deep closes it (backslashes beyond its own delimiter are the value's data);
+// a double quote fewer layers deep ends the enclosing string first.
+function escapedValueEnd(input: string, from: number, lineEnd: number, layers: number, quote: string): EscapedValueEnd {
+  const delimiterBackslashes = 2 ** layers - 1;
+  QUOTE_CHAR_RE.lastIndex = from;
+  for (let found = QUOTE_CHAR_RE.exec(input); found !== null && found.index < lineEnd; found = QUOTE_CHAR_RE.exec(input)) {
+    const q = found.index;
+    let start = q;
+    while (start > from && input[start - 1] === "\\") start -= 1;
+    const quoteLayers = escapeLayers(q - start);
+    if (input[q] === '"' && quoteLayers < layers) return { kind: "boundary", at: start };
+    if (input[q] === quote && quoteLayers === layers) {
+      return { kind: "close", start: q - delimiterBackslashes, end: q + 1 };
+    }
+  }
+  return { kind: "truncated", at: lineEnd };
+}
+
+// Linear time: matching resumes after each consumed value; the line end is found once per line, and a search that
+// found no close is reused (per depth and quote) by a later opener before the same end.
 function redactSecretAssignments(input: string): string {
   const re = new RegExp(ENV_SECRET_ASSIGNMENT_RE.source, ENV_SECRET_ASSIGNMENT_RE.flags);
   const publicValue = (name: string, value: string) =>
@@ -1197,24 +1223,39 @@ function redactSecretAssignments(input: string): string {
   let out = "";
   let copied = 0;
   let lineEnd = -1;
-  const unclosed = new Map<string, number>(); // delimiter -> the line end it has no close before
+  const noClose = new Map<string, { from: number; result: EscapedValueEnd }>();
   for (let match = re.exec(input); match !== null; match = re.exec(input)) {
     const [whole, name, slashes, quote, plain] = match as unknown as [string, string, string?, string?, string?];
-    let replacement: string;
+    let replacement = whole;
     let end = match.index + whole.length;
     if (slashes !== undefined && quote !== undefined) {
-      const delimiter = `${slashes}${quote}`;
-      if (end > lineEnd) lineEnd = lineEndFrom(input, end);
-      const close = unclosed.get(delimiter) === lineEnd ? -1 : escapedValueEnd(input, end, lineEnd, slashes.length, quote);
-      if (close === -1) unclosed.set(delimiter, lineEnd);
-      const valueEnd = close === -1 ? lineEnd : close;
-      const value = input.slice(end, valueEnd);
-      const keep = value === REDACTED_EVENT_VALUE
-        || (value.length <= SECRET_ASSIGNMENT_CLASSIFY_MAX && publicValue(name, value));
-      // An unclosed value (a truncated record) is masked to the line end, never left in clear.
-      replacement = `${name}${delimiter}${keep ? value : REDACTED_EVENT_VALUE}${close === -1 ? "" : delimiter}`;
-      end = close === -1 ? lineEnd : close + delimiter.length;
-      re.lastIndex = end;
+      const layers = escapeLayers(slashes.length);
+      // An even run is no opener: the quote ends a string of the outermost layer, and the text is left as it is.
+      if (layers > 0) {
+        if (end > lineEnd) lineEnd = lineEndFrom(input, end);
+        const key = `${layers}${quote}`;
+        const cached = noClose.get(key);
+        const result = cached && cached.result.kind !== "close" && cached.from <= end && end < cached.result.at
+          ? cached.result
+          : escapedValueEnd(input, end, lineEnd, layers, quote);
+        if (result.kind !== "close") noClose.set(key, { from: end, result });
+        if (result.kind === "close") {
+          const value = input.slice(end, result.start);
+          const keep = value === REDACTED_EVENT_VALUE
+            || (value.length <= SECRET_ASSIGNMENT_CLASSIFY_MAX && publicValue(name, value));
+          replacement = `${whole}${keep ? value : REDACTED_EVENT_VALUE}${input.slice(result.start, result.end)}`;
+          end = result.end;
+        } else if (result.kind === "truncated") {
+          // A value running to the end of a truncated record is masked to the line end, never left in clear.
+          const value = input.slice(end, result.at);
+          const keep = value === REDACTED_EVENT_VALUE
+            || (value.length <= SECRET_ASSIGNMENT_CLASSIFY_MAX && publicValue(name, value));
+          replacement = `${whole}${keep ? value : REDACTED_EVENT_VALUE}`;
+          end = result.at;
+        }
+        // A boundary: the record closes before this value does, so the text is left as it is.
+        re.lastIndex = end;
+      }
     } else {
       const value = plain ?? "";
       const bare = value.replace(/^["']|["']$/g, "");
