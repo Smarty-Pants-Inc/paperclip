@@ -19,7 +19,7 @@ export type IngestOptions = {
   onRefused?: (refusal: { key: string; reason: string; tokens?: number }) => void;
 };
 
-export type PutRecord = { indexName: string; vectors: number; logicalBytes: number; keys: string[]; sent: boolean };
+export type PutRecord = { indexName: string; vectors: number; logicalBytes: number; keys: string[]; sent: boolean; putMs: number };
 
 export type IngestReport = {
   lines: number;
@@ -38,8 +38,14 @@ export type IngestReport = {
   putsBelowMinimum: number;
   batchBytes: { min: number; mean: number; max: number };
   perIndex: Record<string, number>;
+  /** Embedding calls only (inner timer). */
   embedSeconds: number;
   vectorsPerSecond: number;
+  /** PutVectors round trips (0 in a dry run). */
+  putSeconds: { total: number; min: number; mean: number; max: number };
+  /** The whole call, input read to last PUT, and vectors per second over it. */
+  wallSeconds: number;
+  wallVectorsPerSecond: number;
   dryRun: boolean;
 };
 
@@ -64,8 +70,11 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
   const report: IngestReport = {
     lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, droppedClientLines: 0, emptyLines: 0, invalid: {},
     puts: 0, logicalBytes: 0, textBytes: 0, putsBelowMinimum: 0, batchBytes: { min: 0, mean: 0, max: 0 }, perIndex: {},
-    embedSeconds: 0, vectorsPerSecond: 0, dryRun: options.dryRun === true,
+    embedSeconds: 0, vectorsPerSecond: 0, putSeconds: { total: 0, min: 0, mean: 0, max: 0 },
+    wallSeconds: 0, wallVectorsPerSecond: 0, dryRun: options.dryRun === true,
   };
+  const startedAt = performance.now();
+  const putTimes: number[] = [];
   const buffers = new Map<string, { items: Pending[]; bytes: number }>();
   const sizes: number[] = [];
 
@@ -81,14 +90,17 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
       data: { float32: Array.from(embeddings[index]!) },
       metadata: item.metadata,
     }));
+    const putStarted = performance.now();
     if (!options.dryRun) {
       await options.client!.send(new PutVectorsCommand({ vectorBucketName: bucket, indexName, vectors }));
     }
+    const putMs = options.dryRun ? 0 : performance.now() - putStarted;
+    if (!options.dryRun) putTimes.push(putMs / 1000);
     report.puts += 1;
     report.logicalBytes += buffer.bytes;
     if (buffer.bytes < MIN_BILLED_PUT_BYTES) report.putsBelowMinimum += 1;
     sizes.push(buffer.bytes);
-    options.onPut?.({ indexName, vectors: vectors.length, logicalBytes: buffer.bytes, keys: vectors.map(vector => vector.key), sent: !options.dryRun });
+    options.onPut?.({ indexName, vectors: vectors.length, logicalBytes: buffer.bytes, keys: vectors.map(vector => vector.key), sent: !options.dryRun, putMs: Math.round(putMs) });
   };
 
   const addPassage = async (passage: Passage) => {
@@ -137,5 +149,12 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
     report.batchBytes = { min: Math.min(...sizes), mean: Math.round(sizes.reduce((a, b) => a + b, 0) / sizes.length), max: Math.max(...sizes) };
   }
   report.vectorsPerSecond = report.embedSeconds > 0 ? Math.round(report.vectors / report.embedSeconds * 10) / 10 : 0;
+  if (putTimes.length) {
+    const total = putTimes.reduce((a, b) => a + b, 0);
+    const round = (value: number) => Math.round(value * 1000) / 1000;
+    report.putSeconds = { total: round(total), min: round(Math.min(...putTimes)), mean: round(total / putTimes.length), max: round(Math.max(...putTimes)) };
+  }
+  report.wallSeconds = Math.round((performance.now() - startedAt) / 10) / 100;
+  report.wallVectorsPerSecond = report.wallSeconds > 0 ? Math.round(report.vectors / report.wallSeconds * 10) / 10 : 0;
   return report;
 }

@@ -66,7 +66,7 @@ async function main() {
       embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket(), dryRun: !execute,
       batchBytes: f.one("batch-bytes") ? Number(f.one("batch-bytes")) : undefined,
       client: execute ? new S3VectorsClient({ region: region() }) : undefined,
-      onPut: put => process.stderr.write(`put ${put.indexName} vectors=${put.vectors} bytes=${put.logicalBytes} sent=${put.sent}\n`),
+      onPut: put => process.stderr.write(`put ${put.indexName} vectors=${put.vectors} bytes=${put.logicalBytes} sent=${put.sent} putMs=${put.putMs}\n`),
       onRefused: refusal => process.stderr.write(`REFUSED ${refusal.key} ${refusal.reason} tokens=${refusal.tokens ?? "?"}\n`),
     });
     print(report);
