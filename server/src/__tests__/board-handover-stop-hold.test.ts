@@ -297,6 +297,47 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     expect(await retryNotices(f)).toEqual([]);
   }, 60_000);
 
+  const setWakeOnDemand = (f: Handover, on: boolean) => db.update(agents).set({
+    runtimeConfig: { heartbeat: { wakeOnDemand: on, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.receiverId));
+
+  it("a parked hand-over goes through ordinary admission: no run while the receiver is not woken on demand, one run once it is", async () => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    await setWakeOnDemand(f, false);
+    await pass();
+    await saveFiles(f, hold);
+    for (let i = 0; i < 3; i++) await pass();
+    expect((await receiverRuns(f)).filter(run => run.id !== queued.id),
+      "a receiver that is not woken on demand gets no run from the parked hand-over").toEqual([]);
+    await setWakeOnDemand(f, true);
+    for (let i = 0; i < 3; i++) await pass();
+    expect((await receiverRuns(f)).filter(run => run.id !== queued.id && run.status === "queued"),
+      "once woken on demand again, the hand-over runs once").toHaveLength(1);
+  }, 60_000);
+
+  it("a hand-over whose queue also carries another agent's comment is not parked on a comment it cannot deliver", async () => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    // The sender comments on the task after the hand-over was queued; its wake coalesces into the receiver's queued run.
+    const agentCommentId = randomUUID();
+    await db.insert(issueComments).values({ id: agentCommentId, companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+      authorAgentId: f.senderId, body: "Handing over: count.md has 20 lines so far.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: agentCommentId }, requestedByActorType: "agent", requestedByActorId: f.senderId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: agentCommentId, wakeCommentId: agentCommentId, wakeCommentIds: [agentCommentId] },
+    });
+    const hold = await openFileHold(f);
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    await saveFiles(f, hold);
+    for (let i = 0; i < 2; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    expect((await receiverRuns(f)).filter(run => ["queued", "scheduled_retry"].includes(run.status)),
+      "the receiver gets one run after the save").toHaveLength(1);
+  }, 60_000);
+
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
     const f = await seedHandover();
     const queued = await queueReceiverWake(f);
