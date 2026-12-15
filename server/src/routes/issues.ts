@@ -20894,19 +20894,37 @@ export function issueRoutes(
       const queueWakeForCancellation = deleteMode === "cancel"
         ? authoritativeQueueWake
         : pendingQueueWake;
+      const cancellationActivity = (cancelled: Pick<IssueComment, "id" | "body">) => ({
+        action: "issue.comment_cancelled",
+        details: {
+          commentId: cancelled.id,
+          bodySnippet: cancelled.body.slice(0, 120),
+          identifier: issue.identifier,
+          issueTitle: issue.title,
+          source: "queue_cancel",
+          queueId: queueWakeForCancellation?.id ?? null,
+          queueTargetRunId:
+            activeRun?.id ?? queueWakeForCancellation?.runId ?? null,
+        },
+      });
       let removed: IssueComment | null;
+      let queuedActivity: ActivityPublication | null = null;
       if (queueWakeForCancellation) {
-        removed = (
-          await runQueuedCommentMutation(() =>
-            queuedCommentQueue.discardQueuedComment({
-              issue: buildQueuedCommentIssueContext(issue),
-              actor,
-              commentId,
-              queueId: queueWakeForCancellation.id,
-              now: new Date(),
-            }),
-          )
-        ).deleted;
+        // The cancellation's activity row is the discard's durable marker
+        // (discardedQueuedCommentIds). Record it with the deletion, so no
+        // restart or recovery pass sees the comment gone without it.
+        const discarded = await runQueuedCommentMutation(() =>
+          queuedCommentQueue.discardQueuedComment({
+            issue: buildQueuedCommentIssueContext(issue),
+            actor,
+            commentId,
+            queueId: queueWakeForCancellation.id,
+            now: new Date(),
+            recordedActivity: cancellationActivity(comment),
+          }),
+        );
+        removed = discarded.deleted;
+        queuedActivity = discarded.activityPublication as ActivityPublication | null;
       } else {
         removed = activeRun && isLegacyQueuedComment ? await svc.removeComment(commentId) : null;
       }
@@ -20918,27 +20936,20 @@ export function issueRoutes(
         });
         return;
       }
-      await logActivity(db, {
-        companyId: issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action: "issue.comment_cancelled",
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          commentId: removed.id,
-          bodySnippet: removed.body.slice(0, 120),
-          identifier: issue.identifier,
-          issueTitle: issue.title,
-          source: "queue_cancel",
-          queueId: queueWakeForCancellation?.id ?? null,
-          queueTargetRunId:
-            activeRun?.id ?? queueWakeForCancellation?.runId ?? null,
-        },
-      });
+      if (queuedActivity) publishActivity(queuedActivity);
+      else {
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          entityType: "issue",
+          entityId: issue.id,
+          ...cancellationActivity(removed),
+        });
+      }
 
       res.json(removed);
       return;

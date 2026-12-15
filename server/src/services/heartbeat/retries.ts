@@ -1252,6 +1252,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           }
         }
 
+        // Every branch above holds the task lock. A discard takes the same lock and records its marker with the deletion,
+        // so a message discarded after the read before this transaction is dropped here and is never persisted.
+        if (issueId) dropDiscardedComments(retryContextSnapshot, await discardedQueuedCommentIds(tx as unknown as Db, {
+          companyId: run.companyId, issueId, commentIds: continuationOriginCommentIds(retryContextSnapshot) }));
         const scheduledRunId = randomUUID();
         if (contextSnapshot.explicitUserContinuation) {
           // A preparation that a shutdown or restart stopped before provider

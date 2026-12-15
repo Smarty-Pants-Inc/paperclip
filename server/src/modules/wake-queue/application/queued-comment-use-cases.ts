@@ -315,12 +315,18 @@ export type DiscardQueuedCommentInput = {
   revision?: string;
   now: Date;
   /**
-   * Set only by the queue-discard route. The comment-delete route's
-   * cancellation call site omits this: it already logs its own
-   * `issue.comment_cancelled` row outside this use case, and this flag
-   * would otherwise double-log that same discard.
+   * Set only by the queue-discard route: records `issue.queued_comment_discarded`
+   * in this transaction.
    */
   logActivity?: boolean;
+  /**
+   * The comment-delete route's cancellation records its own activity
+   * (`issue.comment_cancelled`). It is written in this transaction, with the
+   * deletion: that row is the discard's durable marker, so a restart or a
+   * recovery pass never sees the comment gone without it. Ignored when
+   * `logActivity` is set.
+   */
+  recordedActivity?: { action: string; details: Record<string, unknown> };
 };
 
 export type DiscardQueuedCommentResult = {
@@ -329,7 +335,7 @@ export type DiscardQueuedCommentResult = {
   queue: QueuedCommentQueueSnapshot;
   /** Set only when the discard emptied the queue and cancelled a queued run; the caller emits telemetry for it after the transaction commits. */
   cancelledRun: { id: string } | null;
-  /** Set only when `input.logActivity` was true; the caller publishes it once the transaction commits. */
+  /** Set only when `input.logActivity` or `input.recordedActivity` was set; the caller publishes it once the transaction commits. */
   activityPublication: QueuedCommentActivityPublication | null;
 };
 
@@ -433,21 +439,27 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
           activeRun: locked.activeRun,
         });
 
-        const activityPublication = input.logActivity
-          ? await tx.logActivity({
-              actorType: input.actor.actorType,
-              actorId: input.actor.actorId,
-              agentId: input.actor.agentId,
-              runId: input.actor.runId,
-              agentApiKeyId: input.actor.agentApiKeyId,
+        const activity = input.logActivity
+          ? {
               action: "issue.queued_comment_discarded",
-              entityId: input.issue.id,
               details: {
                 commentId: input.commentId,
                 queueId: input.queueId,
                 revision: queue.revision,
                 cancelledRunId: cancelledRun?.id ?? null,
               },
+            }
+          : input.recordedActivity ?? null;
+        const activityPublication = activity
+          ? await tx.logActivity({
+              actorType: input.actor.actorType,
+              actorId: input.actor.actorId,
+              agentId: input.actor.agentId,
+              runId: input.actor.runId,
+              agentApiKeyId: input.actor.agentApiKeyId,
+              action: activity.action,
+              entityId: input.issue.id,
+              details: activity.details,
             })
           : null;
 
