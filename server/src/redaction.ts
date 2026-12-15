@@ -1,6 +1,7 @@
 import { redactCommandText } from "@paperclipai/adapter-utils";
 import {
   containsStandaloneSecretToken,
+  isOrdinaryDiagnosticEnvSetting,
   isPublicExecutorToolSelector,
   looksLikeCredentialJwt,
 } from "@paperclipai/adapter-utils/command-redaction";
@@ -1153,8 +1154,9 @@ export function redactAgentAdapterConfig(
   return { ...(redactEventPayload(rest) ?? {}), env: redactedEnv };
 }
 
-// Every name part is bounded (64), and each pattern can start only where its first class does not continue a run, so
-// long runs are scanned in linear time. Credential shapes the rules above leave in clear: a secret-named assignment, the value after any other
+// Linear time: each pattern can start only where its first class does not continue a run (a lookbehind, or a quote),
+// so a long run is entered once, and the name pattern's unbounded prefix class then backtracks only within that run.
+// Credential shapes the rules above leave in clear: a secret-named assignment, the value after any other
 // Authorization scheme, a URL password, a token-like line that continues a masked Authorization value, the value
 // after a secret flag in a JSON argv, and a secret field's nested {"value": ...}.
 const ENV_SECRET_ASSIGNMENT_RE =
@@ -1179,25 +1181,33 @@ const NESTED_SECRET_VALUE_RE = new RegExp(
   "gi",
 );
 
+const AUTH_SCHEME_RE =
+  /^(?:basic|bearer|digest|token|negotiate|ntlm|hoba|mutual|vapid|scram-sha-\d+|aws4-hmac-sha256|api-?key|key|ssws|oauth|mac|hawk|signature|genie-?key|splunk|sso-key|sharedkey|dsn)$/i;
+
 function characterClasses(text: string): number {
   return [/[a-z]/, /[A-Z]/, /[0-9]/, /[-_.+/=~]/].filter((re) => re.test(text)).length;
 }
 
 function redactCredentialShapes(input: string): string {
   const masked = (value: string) => value.includes(REDACTED_EVENT_VALUE);
+  const plainWord = (value: string) => /^[A-Za-z]+[.!?,:;]?$/.test(value); // "denied", "Finished."
   return input
     .replace(ENV_SECRET_ASSIGNMENT_RE, (whole, name: string, value: string) => {
       const bare = value.replace(/^["']|["']$/g, "");
       if (masked(value) || bare.length === 0 || bare.startsWith("$") || /^[0-9]+$/.test(bare)) return whole;
+      if (isOrdinaryDiagnosticEnvSetting(name.replace(/[ \t]*=[ \t]*$/, ""), bare)) return whole; // a documented public setting
       const quote = /^["']/.test(value) ? value[0] : "";
       return `${name}${quote}${REDACTED_EVENT_VALUE}${quote}`;
     })
+    // After a real scheme any value is masked; after any other word, only a credential-shaped one ("access denied" stays).
     .replace(AUTHORIZATION_OTHER_SCHEME_RE, (whole, head: string, value: string) =>
-      masked(value) ? whole : `${head}${REDACTED_EVENT_VALUE}`)
+      masked(value) || (!AUTH_SCHEME_RE.test(/([A-Za-z][A-Za-z0-9_-]*)[ \t]+$/.exec(head)?.[1] ?? "") && plainWord(value))
+        ? whole : `${head}${REDACTED_EVENT_VALUE}`)
     .replace(URL_PASSWORD_RE, (whole, head: string, password: string, at: string) =>
       masked(password) ? whole : `${head}${REDACTED_EVENT_VALUE}${at}`)
+    // A continuation is a token-shaped line, never a plain word or prose ("Finished.").
     .replace(AUTHORIZATION_CONTINUATION_RE, (whole, head: string, gap: string, value: string) =>
-      masked(value) || characterClasses(value) < 3 ? whole : `${head}${gap}${REDACTED_EVENT_VALUE}`)
+      masked(value) || plainWord(value) || characterClasses(value) < 3 ? whole : `${head}${gap}${REDACTED_EVENT_VALUE}`)
     .replace(JSON_ARGV_SECRET_FLAG_RE, (whole, head: string, value: string, tail: string) =>
       masked(value) ? whole : `${head}${REDACTED_EVENT_VALUE}${tail}`)
     .replace(NESTED_SECRET_VALUE_RE, (whole, head: string, value: string, tail: string) =>

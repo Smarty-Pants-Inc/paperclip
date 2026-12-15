@@ -263,7 +263,7 @@ const PUBLIC_NUMBER_ENV_KEYS = new Set([
 
 // A setting name and a bounded value must agree before it is public. Unknown
 // opaque values remain private; declared bindings always override these rules.
-function isOrdinaryDiagnosticEnvSetting(key: string, value: string): boolean {
+export function isOrdinaryDiagnosticEnvSetting(key: string, value: string): boolean {
   const name = key.toUpperCase();
   if (PUBLIC_ENV_KEYS.has(name)) return true;
   if ((PUBLIC_BOOLEAN_ENV_KEYS.has(name) || /(?:^|_)(?:FLAG|ENABLED|DISABLED|DEBUG)$/.test(name)) &&
