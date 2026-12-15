@@ -49,7 +49,9 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatResponseAvailability } from "../chat-response-availability.js";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
-import { assertTaskRetryConversationAllowed, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
+  retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { systemNoticePresentation } from "../recovery/notice-format.js";
@@ -136,6 +138,7 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  afterTransactionCommit,
   agents,
   caseHandoffs,
   cases,
@@ -250,6 +253,7 @@ import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
 import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
+import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
@@ -297,6 +301,8 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   /** `claim` is the queued-to-running claim the caller made for this execution. */
   executeRun: (runId: string, runOptions?: { claim?: HeartbeatRun }) => Promise<void>;
   releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] }) => Promise<unknown>;
+  /** Admits a saved task Retry (run-control). */
+  resumeTaskRetry?: (companyId: string, requestId: string) => Promise<unknown>;
   applyWakeQueuePostCommitEffects: (effects: WakeQueuePostCommitEffect[]) => Promise<void>;
   publishRunLifecyclePluginEvent: (run: HeartbeatRun) => void;
   cancelRunInternal: (runId: string, reason?: string,
@@ -501,6 +507,27 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
   if (!waiting) return false;
   await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: run.companyId }));
   return true;
+}
+
+/** A hold's saved-work recovery that may still clear it: in flight within its own deadline,
+ * or, before its first failure sets one, within the recovery window from the hold's creation.
+ * That start never moves: a live save marks itself active every 15 s, so its mark cannot bound
+ * the wait. Files still owed by a hold that recovery has not adopted yet count the same way. */
+function holdRecoveryInFlight(action: { createdAt: Date; evidence: Record<string, unknown> }, now = Date.now()) {
+  const recovery = readSystemRecovery(action.evidence);
+  const withinWindow = now < action.createdAt.getTime() + SYSTEM_RECOVERY_WINDOW_MS;
+  if (!recovery) return action.evidence.workspaceRestoreRecovery != null && withinWindow;
+  if (!["scheduled", "running", "awaiting_evidence"].includes(recovery.state)) return false;
+  return recovery.deadlineAt !== null ? now < recovery.deadlineAt : withinWindow;
+}
+
+/** A saved receipt a recovery hold refused keeps its Pause marks (deferred-execution-wait.ts).
+ * While that hold still blocks its task, admitting it again would only be refused again,
+ * so it waits for the hold to clear rather than being retried on every pass. */
+async function stillHeldByRecovery(db: Db, wake: { companyId: string; payload: Record<string, unknown> | null },
+  issueId: string) {
+  return Boolean(readNonEmptyString(parseObject(parseObject(wake.payload).executionWait).recoveryActionId)
+    && await getExecutionBlocker(db, wake.companyId, issueId));
 }
 
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
@@ -2392,6 +2419,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(agentWakeupRequests.status, "deferred_issue_execution")));
       if (!current) continue;
       wake.payload = current.payload;
+      if (await stillHeldByRecovery(db, wake, issueKeyId)) continue;
       const context = parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]);
       const { executionWait: _wait, [DEFERRED_WAKE_CONTEXT_KEY]: _context, ...payload } = parseObject(wake.payload);
       await enqueueWakeup(wake.agentId, {
@@ -2446,6 +2474,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const key = `${hinted.companyId}:${issueId}:${hinted.agentId}`;
       if (resolvedPersonQueues.has(key)) continue;
       resolvedPersonQueues.add(key);
+      // An agent that cannot be invoked (paused again, for example) refuses every admission here,
+      // and each refusal rewrote the receipt's wait. Its saved messages wait for the Resume, which
+      // the pause-lifted pass owns; no Retry notice is posted while it is paused.
+      const [owner] = await db.select({ status: agents.status }).from(agents)
+        .where(and(eq(agents.companyId, hinted.companyId), eq(agents.id, hinted.agentId)));
+      if (!owner || ["paused", "terminated", "pending_approval"].includes(owner.status)) continue;
       // A later request hint is not permission to overtake an earlier person.
       const saved = await db.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, hinted.companyId), eq(agentWakeupRequests.agentId, hinted.agentId),
@@ -2487,6 +2521,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "resolved"))).for("update");
           if (!current || current.evidence.savedPersonWakeNoticeCommentId ||
               !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
+          // A message a Pause saved is sent once its hold clears. While this hold's saved-work
+          // recovery may still clear it, the person is not told to press Retry until it settles.
+          if (parseObject(wake.payload?.executionWait).savedAtPauseStop === true && holdRecoveryInFlight(current)) return;
           const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
@@ -3167,7 +3204,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       && readNonEmptyString(enrichedContextSnapshot.source) === "issue.document_annotation_reaction",
     );
     const hasIndependentConversationWakeCause = () => Boolean(
-      wakeCommentId || opts.taskRetryRequestId ||
+      wakeCommentId || opts.taskRetryRequestId || opts.approvalDecisionWake === true ||
       (reason === "onboarding_chat_greeting" && opts.manualUserWake === true
         && opts.requestedByActorType === "user" && source === "on_demand") ||
       hasInteractionContinuationWakeContext(enrichedContextSnapshot) ||
@@ -3981,6 +4018,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     origin.identityContextId !== retry.boardMessageOrigin.identityContextId)
                   return declineRetry("retry_source_changed", "The saved message this Retry continues has changed.");
               }
+              if (retry.acceptedConfirmationOrigin) {
+                const card = await readStrandedAcceptedConfirmation(tx as unknown as Db, {
+                  companyId: agent.companyId,
+                  issueId,
+                  interactionId: retry.acceptedConfirmationOrigin.interactionId,
+                  requiredResolvedByUserId: retry.acceptedConfirmationOrigin.resolvedByUserId,
+                });
+                if (!card || card.kind !== retry.acceptedConfirmationOrigin.interactionKind)
+                  return declineRetry("retry_source_changed", "The accepted confirmation this Retry continues has already been applied or changed.");
+                const wakeFields = buildAcceptedConfirmationWakeFields(card);
+                payload = { ...payload, ...wakeFields.payload };
+                Object.assign(enrichedContextSnapshot, wakeFields.contextSnapshot);
+              }
             }
             if (opts.queuedCommentRequestId) {
               const ids = await undeliveredLegacyUserCommentIds(tx as unknown as Db,
@@ -4545,7 +4595,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // never consume it. This system wake is coalesced into it.
             const fresh = freshSourceRunId ? await continueFreshInTransaction(tx as unknown as Db, {
               companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record" }) : null;
-            if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") return deferBlockedExecution(continuationHold());
+            if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") {
+              // R53: a save the workspace's Git state refuses clears only by a
+              // Retry, which continues from the last saved state. A person's
+              // comment it holds asks for that Retry, for its author, once this
+              // saved wait commits; the Retry's own admission still decides.
+              const holdRunId = executionBlocker?.runId;
+              const commenterId = opts.requestedByActorType === "user" ? opts.requestedByActorId : null;
+              const resumeRetry = dependencies.resumeTaskRetry;
+              if (wakeCommentId && commenterId && holdRunId && resumeRetry && !taskRetryActorId &&
+                  reason === "issue_commented" && PERSON_COMMENT_RETRY_WAITS.has(busyRecovery.wait?.reason ?? "")) {
+                const scope = { companyId: issue.companyId, issueId: issue.id, userId: commenterId,
+                  commentId: wakeCommentId, holdRunId };
+                afterTransactionCommit(() => void requestPersonCommentRetry({ db, ...scope, resume: resumeRetry })
+                  .then(outcome => logger.info({ ...scope, ...outcome }, "person comment on an export-repair hold"),
+                    error => logger.warn({ ...scope, err: error }, "person comment could not request the Retry")));
+              }
+              return deferBlockedExecution(continuationHold());
+            }
             return { kind: "skipped" as const };
           }
 
@@ -5772,6 +5839,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // its context (especially forceFreshSession), never the new wake's.
             const wake = oldestPersonWake;
             try {
+              if (await stillHeldByRecovery(db, wake, issueId!)) return;
               if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
                 await resumeDeferredChatWake(db, { companyId: wake.companyId, issueId: issueId!,
                   requestId: wake.id, agentId: wake.agentId });

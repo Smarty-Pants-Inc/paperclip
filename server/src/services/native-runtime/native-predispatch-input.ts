@@ -15,6 +15,14 @@ import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
+/** Remote provider-pack checks that fail before the executor launches a runner (native-session-executor.ts
+ * definitelyPreSession). */
+const REMOTE_PROVIDER_PRE_LAUNCH_FAILURES: ReadonlySet<string> = new Set([
+  "runner_remote_provider_verification_unavailable",
+  "runner_remote_provider_artifact_incompatible",
+  "runner_remote_provider_launch_unprepared",
+]);
+
 /** A manual Pause stopped this run before any provider work (#23245): its Runner may have
  * started, but the provider never opened a session or took a turn, so its input was never
  * sent. A person's Stop is different: it hands the input back to the composer. */
@@ -179,8 +187,17 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // stock execution-evidence fence: a setup error label alone proves nothing.
     const recovery = parseObject(result.executionRecovery);
     const inheritedProcess = typeof row.run.runnerProfileJson?.inheritedProcessIdentityRunId === "string";
+    // A native run whose remote provider pack could not be verified, prepared or matched fails after its executor
+    // claimed it, so it carries no pre-dispatch record (run-completion writes one only for unclaimed runs). These
+    // checks run on the worker before any runner is launched, and the canonical proof below still holds: the executor
+    // records native.process_start_requested before any backend may spawn a runner, and runner events carry a source
+    // event ID. Its person input was never sent, so it is parked like a failed start's. Without this, a newer
+    // message's run became the task's new execution path, the failed run's hold resolved as restored, and the failed
+    // message was never answered or offered Retry.
+    const claimedNativeFailure = row.run.runtimeMode === "native" && row.run.status === "failed"
+      && REMOTE_PROVIDER_PRE_LAUNCH_FAILURES.has(row.run.errorCode ?? "");
     const preDispatch = pauseStopped || recovery.providerWorkStarted !== true &&
-      (recovery.providerWorkStarted === false || hasNativePreDispatchFailureRecord(result)) &&
+      (recovery.providerWorkStarted === false || hasNativePreDispatchFailureRecord(result) || claimedNativeFailure) &&
       !row.run.sessionIdAfter && (inheritedProcess || !row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt) &&
       !(await hasNativeExecutionStartEvidence(tx, row.run)) &&
       !(await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(

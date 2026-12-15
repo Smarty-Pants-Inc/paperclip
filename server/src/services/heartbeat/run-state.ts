@@ -1298,7 +1298,7 @@ export function createHeartbeatRunState(db: Db) {
     taskKey: string,
     reader: Pick<Db, "select"> = db,
   ) {
-    return reader
+    const byKey = (key: string) => reader
       .select()
       .from(agentTaskSessions)
       .where(
@@ -1306,10 +1306,22 @@ export function createHeartbeatRunState(db: Db) {
           eq(agentTaskSessions.companyId, companyId),
           eq(agentTaskSessions.agentId, agentId),
           eq(agentTaskSessions.adapterType, adapterType),
-          eq(agentTaskSessions.taskKey, taskKey),
+          eq(agentTaskSessions.taskKey, key),
         ),
       )
       .then((rows) => rows[0] ?? null);
+    const row = await byKey(taskKey);
+    if (!isUuidLike(taskKey)) return row;
+    // Sessions saved before issue-scoped runs were keyed by the issue id may sit under the issue's identifier
+    // (chat wakes). Read the newer of the two rows that holds a session, so this change itself starts no new session.
+    const [issue] = await reader.select({ identifier: issues.identifier }).from(issues)
+      .where(and(eq(issues.id, taskKey), eq(issues.companyId, companyId))).limit(1);
+    if (!issue?.identifier) return row;
+    const alias = await byKey(issue.identifier);
+    const holdsSession = (candidate: typeof row) => Boolean(candidate && (candidate.sessionParamsJson || candidate.sessionDisplayId));
+    if (!holdsSession(alias)) return row;
+    if (!holdsSession(row)) return alias;
+    return alias!.updatedAt > row!.updatedAt ? alias : row;
   }
 
   async function getLatestRunForSession(

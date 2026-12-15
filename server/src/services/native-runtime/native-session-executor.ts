@@ -14,7 +14,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statu
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
-import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
+import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
@@ -373,6 +373,7 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { documentService } from "../documents.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueService } from "../issues.js";
+import { nativeFinishRefusedReplyResult } from "./native-finish-refused.js";
 import {
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   type NativeAuthoritativeIssueStatus,
@@ -3489,28 +3490,65 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   return backupLifecycle === "absent" ? "indeterminate" : backupLifecycle;
 }
 
+/** True when the journal's last turn.start (any status) completed and nothing after it asked the Runner to close: no
+ * runner.drain, runner.suspend or runner.shutdown, in any state. The Runner may still have suspended itself on its
+ * own idle timer, so this alone never opens the gate: the box must also read `ready` (boxRunnerReadsReady). */
+function runnerNeverClosedAfterLastTurn(control: Record<string, unknown>): boolean {
+  if (!Array.isArray(control.commands)) return false;
+  const commands = control.commands.map(record);
+  const lastTurn = commands.findLast(command => command.type === "turn.start");
+  const lastTurnSeq = Number(lastTurn?.controllerSeq);
+  if (!lastTurn || lastTurn.status !== "completed" || !Number.isSafeInteger(lastTurnSeq) || lastTurnSeq < 0) return false;
+  return !commands.some(command => ["runner.drain", "runner.suspend", "runner.shutdown"].includes(String(command.type))
+    && !(Number(command.controllerSeq) < lastTurnSeq));
+}
+
+/** The box Runner's own state, read on the resumed sandbox: `ready` for exactly this Runner identity (the state the
+ * resumed branch refuses as resumed_not_suspended). Any failed or other read is false. */
+async function boxRunnerReadsReady(target: Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>,
+  identity: RunnerdDurableIdentity): Promise<boolean> {
+  if (!target.runner || typeof target.remoteCwd !== "string" || !target.remoteCwd) return false;
+  try {
+    const state = await readRemoteRunnerState({ runner: target.runner,
+      stateDirectory: remoteRunnerStateDirectory(target.remoteCwd, identity.normalizedSessionId) });
+    return state.lifecycle === "ready" && REMOTE_RUNNER_IDENTITY_FIELDS.every(field => state[field] === identity[field]);
+  } catch {
+    return false;
+  }
+}
+
 /** An idle warm capture is also published as the custody backup, marked `suspended` while the Runner on the box
  * stays live and `ready` (stageWarmCustodyBackup). On a resumed sandbox that copy does not speak for the Runner when
  * this root holds no Runner state of its own (warm restore read the box, and it was not suspended) and the journal
- * still owes the Runner its close (withoutOwedRunnerClose). Warm recovery then decides by its proofs: adoption of the
- * live Runner or the exited-idle relaunch, each completing the close before the saved conversation resumes.
+ * either still owes the Runner its close (withoutOwedRunnerClose), or never asked it to close and the box Runner
+ * itself reads `ready` for this identity: a controller restart only detaches a released warm owner
+ * (detachReleasedWarmNativeSession), so its box Runner stays `ready`, live or, once the box was stopped, gone. A Runner
+ * that suspended itself on its idle timer reads `suspended` and keeps the ordinary suspended resume. Warm recovery
+ * then decides by its proofs: adoption of the live Runner or the exited-idle relaunch (suspend and save first), each
+ * on the same conversation; before, the copy won and the resumed branch refused the `ready` box
+ * (resumed_not_suspended).
  * Only a command-reached sandbox Runner (runner, no plugin task) has a custody copy. Never throws: false keeps the gate. */
 async function custodyCopyOverOwedClose(root: string, identity: RunnerdDurableIdentity,
   target: AdapterExecutionTarget, portableSourceTaskId: string | undefined,
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>): Promise<boolean> {
   if (portableSourceTaskId || target.kind !== "remote" || target.transport !== "sandbox" || !target.runner || target.runnerTask
     || target.sandboxLeaseAcquisition?.outcome !== "resumed" || runnerdAuthorityLifecycle(root, identity) !== "absent") return false;
+  let owed: boolean;
   try {
     const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
       NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
     // One parsed object: the helper returns that same object unless it stripped exactly the owed close.
-    if (withoutOwedRunnerClose(control) === control) return false;
+    owed = withoutOwedRunnerClose(control) !== control;
+    if (!owed && !runnerNeverClosedAfterLastTurn(control)) return false;
   } catch {
     return false;
   }
+  // Never asked to close is not proof it did not suspend itself (its idle timer): only the box's own `ready` is.
+  if (!owed && !await boxRunnerReadsReady(target, identity)) return false;
   try {
     await onLog?.("stdout", "[paperclip-runner] The saved copy of this conversation's idle turn reads as suspended, but its "
-      + "warm Runner never received its close. Verifying that Runner before the conversation resumes.\n");
+      + (owed ? "warm Runner never received its close" : "warm Runner was never asked to close")
+      + ". Verifying that Runner before the conversation resumes.\n");
   } catch { /* The line is diagnostic; the gate's answer does not depend on it. */ }
   return true;
 }
@@ -14843,7 +14881,7 @@ async function executePaperclipNativeSessionAttempt(
                   .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
                 if (saved) completedConversationReply = record(record(saved.payload).prpEvent) as unknown as PrpEvent;
               }
-              return nativeConversationReplyResult({
+              const conversationReply = nativeConversationReplyResult({
                 conversation: conversation?.agentId === input.execution.binding.agentId
                   || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
                   || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined,
@@ -14851,6 +14889,18 @@ async function executePaperclipNativeSessionAttempt(
                 replyEvent: completedConversationReply,
                 completionContract: input.execution.completionContract.contract,
               });
+              if (conversationReply || isConversation) return conversationReply;
+              // A task turn that replied but had every completion report refused ends without an accepted
+              // finish, as a non-failure: no same-run disposition retry, no new-session recovery.
+              const refusedFinish = await nativeFinishRefusedReplyResult(input.db, input.execution.binding, terminalEvent,
+                input.execution.completionContract.contract);
+              // The reply stays the agent's own; the Board is told separately that the turn ended without an accepted finish.
+              if (refusedFinish) await appendHeartbeatRunEvent(input.db, { companyId: input.execution.binding.companyId,
+                agentId: input.execution.binding.agentId, runId: input.execution.binding.runId,
+                eventType: "lifecycle", stream: "system", level: "warn",
+                message: "The agent replied but ended without an accepted finish: every completion report it made was refused as a wait this task cannot hold. The task keeps its status and waits for the next input.",
+                payload: { reason: "native_finish_refused", turnId: terminalEvent.turnId ?? null } });
+              return refusedFinish;
             },
             existingSession: existingWarmSession,
             dynamicTools: runnerdBackend?.dynamicTools,
@@ -15556,8 +15606,16 @@ async function executePaperclipNativeSessionAttempt(
         throw error;
       }
       const now = new Date();
-      const startupClassifiedFailureCode = nativeSessionFailureSourceCode(error,
-        attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved()));
+      const sandboxDiskFullObserved = attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
+      // Ours: the Runner can die on a full disk after the run's result was accepted (its process exit names ENOSPC and
+      // its restored turn fails with no provider cause). Such a failure is finalized from the accepted result, not from
+      // this error, so mark the run for that finalizer to name the full disk (native-run-finalizer.ts).
+      if (sandboxDiskFullObserved) await input.db.update(heartbeatRuns).set({
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ sandboxDiskFull: { observedAt: now.toISOString() } })}::jsonb`,
+      }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+        eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'sandboxDiskFull')`))
+        .catch(() => undefined);
+      const startupClassifiedFailureCode = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
       // A timed-out session.open may still have opened a provider session
       // before its runner stopped. The same-run retry must not reuse it.
       const classifiedFailureCode = startupClassifiedFailureCode === "provider_session_open_timeout" &&
@@ -16572,6 +16630,9 @@ async function executePaperclipNativeSessionAttempt(
   const providerExplanation = acceptedOutcome ? null : providerFailureObservation.providerFailureForTerminal(native.turnId, native.terminal);
   // Keep the generic failure behavior, but record why the turn failed.
   const unclassifiedTurnFailure = providerFailureObservation.unclassifiedTurnFailure(native.turnId, terminal);
+  // Ours: this attempt's Runner hit a full sandbox disk, and no provider named the cause. Only the message of an
+  // unsuccessful turn names it; the code stays the ordinary one, so the usual continuation (a fresh computer) applies.
+  const sandboxDiskFull = !providerFailure && attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
@@ -16579,7 +16640,8 @@ async function executePaperclipNativeSessionAttempt(
     errorMessage:
       terminal.runTerminalState === "succeeded"
         ? null
-        : providerFailure?.errorMessage ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error
+        : providerFailure?.errorMessage ?? (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE : null)
+          ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error
           ?? `Native session ${terminal.runTerminalState}`,
     ...(providerFailure ? { errorCode: providerFailure.errorCode } : {}),
     resultJson: {
