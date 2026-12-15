@@ -89,6 +89,12 @@ type FreshIssueRunInput = {
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
+/** A Pause's handback of a stopped run's own request: its exact receipt, not any comment saved at the Pause. */
+function isPauseHandback(wake: DeferredCommentCandidate): boolean {
+  return Boolean(wake.idempotencyKey?.startsWith("continuous-unanswered:")) &&
+    parseObject(parseObject(wake.payload).executionWait).savedAtPauseStop === true;
+}
+
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
@@ -98,6 +104,8 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
     payload.preDispatchInputOnly !== true &&
+    // A Pause's handback stands for the stopped run's own request: it runs by its own wake, never folded into another run.
+    !isPauseHandback(wake) &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
@@ -143,9 +151,23 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
+    // A Pause's handback runs the stopped request alone: messages saved after it get their own run. A task
+    // Retry pressed while the handback waits is that request's retry, so it takes the handback and nothing after it.
+    const handbackOnly = candidates.some((wake) => wake.id === executionWaitRequestId && isPauseHandback(wake));
+    const handbackIndex = candidates.findIndex(isPauseHandback);
+    const handback = handbackIndex < 0 ? undefined : candidates[handbackIndex];
+    const foldable = new Set((handbackIndex < 0 ? candidates : candidates.slice(0, handbackIndex)).map((wake) => wake.id));
+    // An unpaid handback is consumed only into a Retry that carries its still-owed messages.
+    // A Retry, or a wake that brings no message of its own (a task page's Resume sends an assignment wake), is the
+    // stopped request's continuation: it takes the handback that still owes messages, and nothing saved after it.
+    const ownsNoMessage = queuedCommentIdsFromRunContext(contextSnapshot).length === 0 && !executionWaitRequestId;
+    const handbackOwes = (Boolean(input.boardRetryReceiptId) || ownsNoMessage) && handback !== undefined &&
+      (await store.readUndeliveredLegacyCommentIds(issue.id, agentId, queuedCommentIdsFromWakePayload(handback.payload))).length > 0;
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
+      wake.id === input.boardRetryReceiptId ||
+      (handbackOwes && wake.id === handback?.id) ||
+      (!input.retryOnlySource && !handbackOnly && foldable.has(wake.id) && isOrdinaryBoardComment(wake)));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 

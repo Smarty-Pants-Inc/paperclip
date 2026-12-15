@@ -269,7 +269,7 @@ export async function claimFirstTurnQueuedInput(
       assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
       conversationSessionGeneration: issues.conversationSessionGeneration })
       .from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update").limit(1);
-    const wakes = !issue ? [] : await tx.select().from(agentWakeupRequests).where(and(
+    let wakes = !issue ? [] : await tx.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.agentId, binding.agentId),
       eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
       sql`${agentWakeupRequests.payload} ->> 'issueId' = ${binding.issueId}`,
@@ -283,6 +283,16 @@ export async function claimFirstTurnQueuedInput(
       eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
       eq(heartbeatRuns.agentId, binding.agentId))).for("update").limit(1);
     if (!run || run.status !== "running" || run.runtimeMode !== "native" || !run.responsibleUserId) return null;
+    // A Pause's handback run answers the stopped request alone: no later saved message joins its first turn;
+    // each waits for its own run.
+    const sourceWakeIds = Array.isArray(record(run.contextSnapshot).queuedCommentSourceWakeIds)
+      ? (record(run.contextSnapshot).queuedCommentSourceWakeIds as unknown[]).filter((id): id is string => typeof id === "string") : [];
+    if (sourceWakeIds.length && (await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, binding.companyId), inArray(agentWakeupRequests.id, sourceWakeIds),
+      sql`${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'`,
+      sql`${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb`)).limit(1)).length) {
+      wakes = wakes.filter(wake => record(wake.payload).preDispatchInputOnly === true);
+    }
     const receipt = readFirstTurnQueuedInputReceipt(run);
     const opening = parkedInputOpeningIds(run);
     // A restart before the provider accepted the turn repeats the sealed input.
