@@ -92,9 +92,12 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       const chatDeliveryIntent = existing.chatDeliveryIntent?.mode === "interrupt" && existing.chatDeliveryIntent.state === "pending"
         ? { ...existing.chatDeliveryIntent, state: "withdrawn" as const }
         : existing.chatDeliveryIntent;
+      // A save that leaves the text as it was is not an edit: the comment keeps its revision, so nothing
+      // treats it as input that arrived now.
+      const textChanged = body !== existing.body;
       const updated = await tx
         .update(issueComments)
-        .set({ body, chatDeliveryIntent, updatedAt })
+        .set({ body, chatDeliveryIntent, ...(textChanged ? { updatedAt } : {}) })
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning({ id: issueComments.id })
         .then((rows) => rows[0] ?? null);
