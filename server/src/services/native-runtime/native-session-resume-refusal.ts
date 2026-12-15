@@ -1,4 +1,4 @@
-import { and, eq, gte, isNotNull, ne, sql } from "drizzle-orm";
+import { and, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 
@@ -23,8 +23,12 @@ export type NativeSessionResumeRefusal = { runId: string; normalizedSessionId: s
   driverKind: string | null; ownerAgentId: string; identityConflict: boolean };
 
 const checkpointProviderSessionId = sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}'`;
-// A refused run's owner: the provider session its own refusal named as bound (the requirement it was stopped by), else its checkpoint's.
-const refusalOwnerSessionId = sql<string | null>`coalesce(${heartbeatRuns.resultJson}#>>'{checkpointResumeRefusal,boundProviderSessionId}', ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}')`;
+// A refused run's owner. A run whose refusal receipt names its bound provider session says it explicitly, a null included ("the requirement was
+// checked and there was NO trusted owner"): that is never replaced by the run's incidental or inherited checkpoint. Only a run with no such
+// receipt (an older refusal, a typed Pi refusal that recorded none) falls back to its own checkpoint's provider session.
+const refusalOwnerSessionId = sql<string | null>`case when jsonb_exists(${heartbeatRuns.resultJson}#>'{checkpointResumeRefusal}', 'boundProviderSessionId')
+  then ${heartbeatRuns.resultJson}#>>'{checkpointResumeRefusal,boundProviderSessionId}'
+  else ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' end`;
 // Microsecond, database-side ordering keys: a JS Date is millisecond and would put a same-millisecond success on either side of a refusal.
 const finishedKey = sql<string>`to_char(${heartbeatRuns.finishedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US')`;
 const createdKey = sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US')`;
@@ -79,39 +83,33 @@ export async function readNativeSessionResumeRefusal(db: Db | Parameters<Paramet
   return open ? { ...open, providerSessionId: owner?.id ?? null, identityConflict: conflict } : null;
 }
 
-/** The conversation a task's next run would continue and the refusal standing on it: the saved task session's id, or, when the pointer
- * is missing, the session of the task's newest finished native run by this agent (the scoped identity, not a new UUID). */
+/** The refused conversation a task's next run must not be moved off, and its standing refusal. Candidates are the saved pointer's session and the
+ * task's refused sessions (newest first). Moving off a refused session needs an AUTHORIZED transition, whatever the pointer now names and
+ * whatever succeeded since: a person's explicit start-fresh aimed at exactly that refusal, recorded on a run of this agent and task that
+ * its own request created (an on_demand wake by that user, not a retry) and that opened another session. A later success in another
+ * session (an old pointer restored, an automatic replacement) is not one. */
 export async function refusalTargetForTask(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], agent: { id: string; companyId: string },
   issueId: string | null | undefined, savedSessionId: string | null): Promise<{ sessionId: string; refusal: NativeSessionResumeRefusal } | null> {
-  if (isSessionUuid(savedSessionId)) {
-    const refusal = await readNativeSessionResumeRefusal(db, agent.companyId, savedSessionId);
-    if (refusal) return { sessionId: savedSessionId, refusal };
-    // A pointer to an unrefused session has authority only if that session has run to success. One that never has (a failed run with no
-    // work moved the pointer) does not shadow the task's own outstanding refusal, which is searched for below.
-    const [succeeded] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, agent.companyId),
-      eq(heartbeatRuns.nativeSessionId, savedSessionId), eq(heartbeatRuns.status, "succeeded"))).limit(1);
-    if (succeeded) return null;
+  const candidates: string[] = isSessionUuid(savedSessionId) ? [savedSessionId] : [];
+  if (isSessionUuid(issueId)) {
+    const refused = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED), isNotNull(heartbeatRuns.nativeSessionId),
+      isNotNull(heartbeatRuns.finishedAt))).orderBy(sql`${heartbeatRuns.finishedAt} desc`).limit(50);
+    for (const row of refused) if (isSessionUuid(row.sessionId) && !candidates.includes(row.sessionId)) candidates.push(row.sessionId);
   }
-  if (!isSessionUuid(issueId)) return null;
-  // No usable pointer: search the task's refused sessions (newest first) for one whose refusal still stands, not just its newest run.
-  // A refusal the person moved on from by an explicit start-fresh aimed at it is not held again.
-  const refused = await db.select({ sessionId: heartbeatRuns.nativeSessionId, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
-    eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED), isNotNull(heartbeatRuns.nativeSessionId),
-    isNotNull(heartbeatRuns.finishedAt))).orderBy(sql`${heartbeatRuns.finishedAt} desc`).limit(50);
-  const seen = new Set<string>();
-  for (const row of refused) {
-    const sessionId = row.sessionId;
-    if (!isSessionUuid(sessionId) || seen.has(sessionId) || sessionId === savedSessionId) continue;
-    seen.add(sessionId);
+  for (const sessionId of candidates) {
     const refusal = await readNativeSessionResumeRefusal(db, agent.companyId, sessionId);
     if (!refusal) continue;
-    // Only an AUTHORIZED change moves the task off a refused session: a person's explicit start-fresh aimed at exactly this refusal (recorded
-    // on the run it created). A later success in another session (an automatic replacement, an overlapping legacy run) is not one.
-    const [authorized] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
-      isNotNull(heartbeatRuns.nativeSessionId), ne(heartbeatRuns.nativeSessionId, sessionId),
-      sql`${heartbeatRuns.contextSnapshot}#>>'{explicitStartFresh,refusedRunId}' = ${refusal.runId}`)).limit(1);
+    const [authorized] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .innerJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId)).where(and(
+        eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
+        ...(isSessionUuid(issueId) ? [eq(heartbeatRuns.nativeIssueId, issueId)] : []),
+        isNotNull(heartbeatRuns.nativeSessionId), ne(heartbeatRuns.nativeSessionId, sessionId), isNull(heartbeatRuns.retryOfRunId),
+        eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.source, "on_demand"),
+        sql`${agentWakeupRequests.requestedByActorId} = ${heartbeatRuns.contextSnapshot}#>>'{explicitStartFresh,actorId}'`,
+        sql`${heartbeatRuns.contextSnapshot}#>>'{explicitStartFresh,sessionId}' = ${sessionId}`,
+        sql`${heartbeatRuns.contextSnapshot}#>>'{explicitStartFresh,refusedRunId}' = ${refusal.runId}`)).limit(1);
     if (!authorized) return { sessionId, refusal };
   }
   return null;

@@ -1713,11 +1713,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
           // A refused conversation stopped before any provider work names the provider session it enforced, on the run itself: the refusal
           // reader prefers it over whatever checkpoint the run happened to carry (an inherited or locked one of another session).
-          ...((err as { code?: unknown })?.code === "native_resume_requirement_unmet" ? { checkpointResumeRefusal: {
-            reason: "pi_history_resume_refused", providerCode: "native_resume_requirement_unmet",
-            ...((err as { requirement?: { providerSessionId?: string | null } }).requirement?.providerSessionId
-              ? { boundProviderSessionId: (err as { requirement: { providerSessionId: string } }).requirement.providerSessionId } : {}),
-          } } : {}),
+          ...((err as { code?: unknown })?.code === "native_resume_requirement_unmet" ? { checkpointResumeRefusal: (() => {
+            // Explicit about the owner it enforced, null included (the requirement was checked and had NO trusted owner): the reader never
+            // reads such a stop's incidental or inherited checkpoint as an owner. A more specific typed reason recorded earlier is kept.
+            const earlier = parseObject(parseObject(stopSnapshot?.resultJson).checkpointResumeRefusal);
+            return { ...earlier, reason: earlier.reason ?? "pi_history_resume_refused", providerCode: earlier.providerCode ?? "native_resume_requirement_unmet",
+              boundProviderSessionId: (err as { requirement?: { providerSessionId?: string | null } }).requirement?.providerSessionId ?? null };
+          })() } : {}),
           ...(providerFailure ? { providerFailure: { ...providerFailure,
             message: redactCurrentUserText(identityRedactor.redact(providerFailure.message), currentUserRedactionOptions) } } : {}),
           ...(interruptedExactResume ? { nativeExactResumeRefusal: {
