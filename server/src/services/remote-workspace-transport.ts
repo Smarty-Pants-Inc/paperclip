@@ -812,7 +812,7 @@ export type RemoteWorkspaceSavePhaseTiming = {
   transferMs?: number;
   /** The tree's metadata matched the last full capture, so its receipt was reused without reading the files. */
   unchangedTree?: boolean;
-  /** A refused capture waited this long for a resumed sandbox's restored disk; restoreRetried says whether it then ran once more. */
+  /** A refused capture waited this long for a resumed sandbox's restored disk, then ran once more. */
   restoreWaitMs?: number; restoreRetried?: boolean;
   byteSize?: number;
   entries?: number;
@@ -1016,9 +1016,7 @@ async function captureSandboxWorkspaceArchive(input: {
   catch (error) {
     if (!(error instanceof Error) || error.message !== REMOTE_WORKSPACE_RESTORE_PENDING) throw error;
     // Each step keeps its own limit: the wait polls the sandbox's mount table for up to 120 s, then the capture runs once more.
-    const waitStarted = performance.now();
-    const waited = JSON.parse(await command(input.target, "capture", ["-e", RESTORE_WAIT_SCRIPT, input.remoteCwd], undefined, 150_000)
-      .catch((error: unknown) => { Object.assign(timing, { restoreWaitMs: elapsedSince(waitStarted), restoreRetried: false }); throw error; })) as { waitedMs?: unknown };
+    const waited = JSON.parse(await command(input.target, "capture", ["-e", RESTORE_WAIT_SCRIPT, input.remoteCwd], undefined, 150_000)) as { waitedMs?: unknown };
     if (Number.isSafeInteger(waited.waitedMs) && (waited.waitedMs as number) >= 0) Object.assign(timing, { restoreWaitMs: waited.waitedMs, restoreRetried: true });
     output = await runCapture().catch((retry: unknown) => {
       throw retry instanceof Error && retry.message === REMOTE_WORKSPACE_RESTORE_PENDING ? new Error(REMOTE_WORKSPACE_SANDBOX_RESTORING) : retry;

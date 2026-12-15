@@ -75,12 +75,6 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       evidence: { runId, continuationDelivery: "not_requested" } }).where(eq(issueRecoveryActions.id, action.id));
     expect(await hasCommittedIssueDeliveryOwner(db, companyId, issue.id)).toBe(false);
     expect(await project()).toMatchObject({ state: "failed", canRetry: true });
-    // A person's message deferred behind that blocked execution runs only after the action is settled, so it owns
-    // nothing: counting it would hide the very Retry that releases it.
-    await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution", requestedByActorType: "user",
-      requestedAt: new Date(Date.now() - 30_000) }).where(eq(agentWakeupRequests.id, wake.id));
-    expect(await hasCommittedIssueDeliveryOwner(db, companyId, issue.id)).toBe(false);
-    expect(await project()).toMatchObject({ state: "failed", canRetry: true });
     // A passive pre-dispatch receipt preserves input, not an automatic start.
     await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution", requestedByActorType: "user", requestedAt: new Date(), payload: {
       issueId: issue.id, preDispatchInputOnly: true, _paperclipWakeContext: { wakeCommentIds: [message.id] },

@@ -7,7 +7,7 @@ export const PROVIDER_PERFORMANCE_PHASES = [
   "provider.tools.resolve", "provider.model.resolve", "provider.model.stream",
   "provider.workspace.snapshot.track", "provider.workspace.snapshot.patch", "provider.workspace.snapshot.diff",
   "provider.workspace.git.discover", "provider.workspace.git.default_branch",
-  "provider.dependencies.install", "provider.plugins.initialize", "provider.turn.prepare", "provider.turn.trailer", "provider.turn.admission",
+  "provider.dependencies.install", "provider.plugins.initialize",
 ] as const;
 export type ProviderPerformancePhase = typeof PROVIDER_PERFORMANCE_PHASES[number];
 export interface ProviderPerformanceSpan {

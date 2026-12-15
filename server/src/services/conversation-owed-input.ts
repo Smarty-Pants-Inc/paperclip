@@ -11,13 +11,7 @@ function committedDeliveryOwner() {
     exists (select 1 from agent_wakeup_requests w
       where w.company_id = issues.company_id and w.agent_id = issues.assignee_agent_id
         and w.payload->>'issueId' = issues.id::text
-        and (w.status = 'queued' or (w.status = 'deferred_issue_execution'
-          -- Ours: a wake deferred behind the issue's blocked execution runs only after that block clears. While a
-          -- recovery action only a person can settle (owner board) is open, it owns nothing: counting it hid that
-          -- action's own Retry, which is what would release the wake.
-          and not exists (select 1 from issue_recovery_actions board_action
-            where board_action.company_id = issues.company_id and board_action.source_issue_id = issues.id
-              and board_action.owner_type = 'board' and board_action.status in ('active', 'escalated'))))
+        and w.status in ('queued', 'deferred_issue_execution')
         and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
         -- A completion report carries no person input and its reply answers none (chat-completion-delivery.ts).
         and not (w.requested_by_actor_type = 'system' and coalesce(w.payload ? 'chatCompletionDeliveryIds', false)))
