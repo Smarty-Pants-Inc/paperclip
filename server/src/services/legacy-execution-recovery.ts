@@ -19,12 +19,13 @@ import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isUnclassifiedExitFailure } from "./heartbeat/run-failure-cause.js";
 import { normalizeMaxTurnStopReason } from "./heartbeat-stop-metadata.js";
 import { preservePersonStopResultSql } from "./person-stop-result.js";
-import { claimedAdapterType, hasConversationContinuationPolicy } from "./conversation-continuation.js";
+import { claimedAdapterType, CONVERSATION_ADAPTER_TYPES, CONVERSATION_CONTINUATION_POLICY, hasConversationContinuationPolicy } from "./conversation-continuation.js";
+import { legacyControllerBootId, legacyControllerProvenGone } from "./legacy-controller-lease.js";
 import { isClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, getTableColumns, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { controllerInstances, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { readRunFailureStage } from "./run-failure-stage.js";
@@ -595,9 +596,15 @@ export async function settleCancelledLegacyPreparation(
  * execution record never reached provider work (the same proof as
  * legacy-shutdown-before-dispatch.ts). The run's preparer must also be unable
  * to unwind: either this boot's executor of the claim has not started, or the
- * claim's lease has expired (its boot may be gone).
+ * claim's lease has expired and its owner cannot still be preparing: it is this
+ * boot (the caller checked nothing runs it here), the shared prover proved it
+ * gone, or its controller instance is stopped, fenced or past its lease. A live
+ * or unknown foreign owner fails closed. Conversation-adapter runs are left at
+ * `preparing`: the stop check accepts that shape for them, not `settled`.
  */
-function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_expired") {
+function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_expired", ownerProvenGone = false) {
+  const instanceUntil = sql`greatest(${controllerInstances.leaseExpiresAt}, case when ${controllerInstances.dispatchingAt} is not null
+    then ${controllerInstances.dispatchLeaseExpiresAt} end)`;
   return and(
     eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "cancelled"),
     sql`${heartbeatRuns.startedAt} is not null`, eq(heartbeatRuns.executionStage, "preparing"),
@@ -607,6 +614,8 @@ function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_ex
     sql`coalesce(${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}', 'false'::jsonb) = 'false'::jsonb`,
     sql`${heartbeatRuns.resultJson}->'workspaceRestoreFailure' is null`,
     sql`${heartbeatRuns.resultJson}->'workspaceRestoreRecovery' is null`,
+    notInArray(sql`coalesce(${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType', '')`, [...CONVERSATION_ADAPTER_TYPES]),
+    sql`${heartbeatRuns.resultJson}->>'conversationContinuation' is distinct from ${CONVERSATION_CONTINUATION_POLICY}`,
     sql`not (coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) ?| array[
       'nativeExecutionInput', 'nativeWorkspaceSync', 'remoteWorkspace', 'nativeWorkspaceFinalizationOwner', 'sessionCheckpoint'])`,
     sql`not exists (select 1 from ${nativeRunFinalizations}
@@ -616,7 +625,11 @@ function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_ex
         eq(heartbeatRunEvents.runId, heartbeatRuns.id), executionStartedEventPredicate())})`,
     owner === "lease_expired"
       ? and(sql`${heartbeatRuns.controllerLeaseExpiresAt} <= clock_timestamp()`,
-        sql`${heartbeatRuns.resultJson}->'cancellation'->'expected' = 'true'::jsonb`)
+        sql`${heartbeatRuns.resultJson}->'cancellation'->'expected' = 'true'::jsonb`,
+        ownerProvenGone ? undefined : or(eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
+          sql`exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${heartbeatRuns.controllerBootId}::text
+            and (${controllerInstances.stoppedAt} is not null or ${controllerInstances.fencedAt} is not null
+              or ${instanceUntil} <= clock_timestamp()))`))
       : eq(heartbeatRuns.controllerBootId, owner.bootId),
   )!;
 }
@@ -631,21 +644,34 @@ export async function settleUnstartedCancelledLegacyRun(
   db: Db, run: Run, owner: { bootId: string } | "lease_expired",
 ): Promise<{ stamped: boolean; settled: Run | null }> {
   const scope = and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId));
-  const [eligible] = await db.select().from(heartbeatRuns).where(and(scope, unstartedCancelledLegacyCondition(owner)));
-  if (!eligible) return { stamped: false, settled: null };
-  const leases = await db.select().from(environmentLeases)
-    .where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
-  if (leases.some(lease => lease.metadata?.pendingCleanupInFlight === true || (lease.provider === "local"
-    ? !lease.releasedAt || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed"
-    : !hasRemoteTerminationReceipt(lease)))) return { stamped: false, settled: null };
-  const settled = await settleCancelledLegacyPreparation(db, { run: eligible, providerDispatchStarted: false });
-  const beforeSelection = (eligible.resultJson?.startupCancellation as Record<string, unknown> | undefined)?.beforeNativeSelection === true;
-  const stamped = await db.update(heartbeatRuns).set({
-    executionStage: "settled", controllerLeaseExpiresAt: null,
-    ...(beforeSelection ? { resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
-      ${JSON.stringify({ startupPreparationSettledAt: new Date().toISOString() })}::jsonb` } : {}),
-  }).where(and(scope, unstartedCancelledLegacyCondition(owner))).returning({ id: heartbeatRuns.id });
-  return { stamped: stamped.length > 0, settled };
+  // The owner is judged after this read, and again under the lock below.
+  const [candidate] = await db.select().from(heartbeatRuns).where(and(scope, unstartedCancelledLegacyCondition(owner, true)));
+  const none = { stamped: false, settled: null };
+  if (!candidate) return none;
+  const ownerProvenGone = owner === "lease_expired" && await legacyControllerProvenGone(candidate);
+  const issueId = candidate.issueId ?? candidate.contextSnapshot?.issueId;
+  // Every guard is checked again under the run lock, in the transaction that
+  // confirms the Stop and writes the stage (task before run, as that settle locks).
+  return db.transaction(async tx => {
+    if (typeof issueId === "string") await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update");
+    const condition = and(scope, unstartedCancelledLegacyCondition(owner, ownerProvenGone));
+    const [eligible] = await tx.select().from(heartbeatRuns).where(condition).for("update");
+    if (!eligible) return none;
+    const leases = await tx.select().from(environmentLeases)
+      .where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
+    if (leases.some(lease => lease.metadata?.pendingCleanupInFlight === true || (lease.provider === "local"
+      ? !lease.releasedAt || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed"
+      : !hasRemoteTerminationReceipt(lease)))) return none;
+    const settled = await settleCancelledLegacyPreparation(tx as unknown as Db, { run: eligible, providerDispatchStarted: false });
+    const beforeSelection = (eligible.resultJson?.startupCancellation as Record<string, unknown> | undefined)?.beforeNativeSelection === true;
+    const stamped = await tx.update(heartbeatRuns).set({
+      executionStage: "settled", controllerLeaseExpiresAt: null,
+      ...(beforeSelection ? { resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+        ${JSON.stringify({ startupPreparationSettledAt: new Date().toISOString() })}::jsonb` } : {}),
+    }).where(condition).returning({ id: heartbeatRuns.id });
+    return { stamped: stamped.length > 0, settled };
+  });
 }
 
 /** Capture the required-file obligation before unrelated host writes. Keeps

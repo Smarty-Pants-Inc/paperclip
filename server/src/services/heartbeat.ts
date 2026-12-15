@@ -4996,8 +4996,10 @@ export function heartbeatService(
       }
       // A run cancelled after its claim whose executor never unwound it (that
       // executor returned early, or its boot is gone) is settled here once its
-      // claim's lease has expired; nothing else would ever record its proof.
-      if (run.status === "cancelled" && run.runtimeMode === "legacy" && run.executionStage === "preparing") {
+      // claim's lease has expired and its owner is this boot or proven gone;
+      // nothing else would ever record its proof.
+      if (run.status === "cancelled" && run.runtimeMode === "legacy" && run.executionStage === "preparing"
+          && !activeRunExecutions.has(run.id)) {
         await settleUnstartedCancelledRun(run, "lease_expired");
       }
     }
