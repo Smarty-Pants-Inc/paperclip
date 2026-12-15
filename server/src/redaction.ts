@@ -1092,13 +1092,16 @@ export function sanitizeRecord(
 /**
  * A native run's structured result, with its text masked as run-event text is (sanitizeValue's string rule). Only
  * string leaves change; keys, numbers, booleans and every subtree without a masked string are returned as they were,
- * so an ordinary result is the same object.
+ * so an ordinary result is the same object. A masked string is never longer than the original (its tail is cut), so a
+ * result that met the protocol's length limits (a 12,000-character summary, for one) still meets them.
  */
 export function redactNativeResultText<T>(value: T): T {
   if (typeof value === "string") {
     const masked = looksLikeCredentialJwt(value) && !isPublicExecutorToolSelector(value)
       ? REDACTED_EVENT_VALUE : redactSensitiveText(value);
-    return (masked === value ? value : masked) as T;
+    if (masked === value) return value;
+    const limit = Array.from(value).length, points = Array.from(masked);
+    return (points.length > limit ? points.slice(0, limit).join("") : masked) as T;
   }
   if (Array.isArray(value)) {
     const items = value.map((item) => redactNativeResultText(item));
