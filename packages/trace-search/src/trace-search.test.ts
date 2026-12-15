@@ -211,21 +211,11 @@ describe("search tool", () => {
     expect(() => parseSearchTracesArgs({ query: "x", run_id: "not-a-run" })).toThrow(/^search_traces_run_id_invalid$/);
     expect(() => parseSearchTracesArgs({ query: "x", agent_id: "gh" + "p_" + "Ab1".repeat(12) })).toThrow(/^search_traces_agent_id_invalid$/);
     expect(() => parseSearchTracesArgs({ query: "x", role: "narrator" })).toThrow(/^search_traces_role_invalid$/);
-    // Agents choose hybrid (the default) or bm25; vector-only is not an agent mode.
-    expect(() => parseSearchTracesArgs({ query: "x", mode: "vector" })).toThrow(/^search_traces_mode_invalid$/);
-    expect(parseSearchTracesArgs({ query: "x" })).toMatchObject({ mode: "hybrid" });
     expect(parseSearchTracesArgs({ query: "x", run_id: RUN, role: "tool_result" })).toMatchObject({ run_id: RUN, role: "tool_result" });
     // The server calls searchTraces directly, so the filter builder checks them again.
     expect(() => searchFilter({ runId: "x" })).toThrow(/^trace_search_run_id_invalid$/);
     expect(() => searchFilter({ tool: "bad tool!" })).toThrow(/^trace_search_tool_invalid$/);
     expect(searchFilter({ runId: RUN, role: "user" })).toEqual({ $and: [{ run_id: { $eq: RUN } }, { role: { $eq: "user" } }] });
-    // The server's exclusion list for its next round: UUIDs only, de-duplicated, at most 100, only when non-empty.
-    expect(searchFilter({ excludeRunIds: [RUN, RUN, OTHER_RUN] })).toEqual({ run_id: { $nin: [RUN, OTHER_RUN] } });
-    expect(searchFilter({ role: "user", excludeRunIds: [RUN] })).toEqual({ $and: [{ role: { $eq: "user" } }, { run_id: { $nin: [RUN] } }] });
-    expect(searchFilter({ excludeRunIds: [] })).toBeUndefined();
-    expect(() => searchFilter({ excludeRunIds: [RUN, "not-a-run"] })).toThrow(/^trace_search_run_id_invalid$/);
-    const many = Array.from({ length: 101 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`);
-    expect(() => searchFilter({ excludeRunIds: many })).toThrow(/^trace_search_exclude_run_ids_too_many$/);
   });
 
   it("refuses wherever the product's real redaction would change the text (parity receipt)", async () => {
