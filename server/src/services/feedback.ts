@@ -39,7 +39,7 @@ import {
   type FeedbackVoteValue,
 } from "@paperclipai/shared";
 import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { notFound, unprocessable } from "../errors.js";
+import { forbidden, notFound, unprocessable } from "../errors.js";
 import { agentInstructionsBundleMode, agentInstructionsService } from "./agent-instructions.js";
 import {
   createFeedbackRedactionState,
@@ -161,6 +161,14 @@ function contentTypeForPath(filePath: string) {
   if (lower.endsWith(".json")) return "application/json";
   if (lower.endsWith(".md")) return "text/markdown; charset=utf-8";
   return "text/plain; charset=utf-8";
+}
+
+/** The instance's effective feedback-sharing preference, operator defaults applied. */
+async function effectiveFeedbackSharingPreference(db: Pick<Db, "select">) {
+  const settings = await db.select({ general: instanceSettings.general }).from(instanceSettings)
+    .where(eq(instanceSettings.singletonKey, DEFAULT_INSTANCE_SETTINGS_SINGLETON_KEY)).then((rows) => rows[0] ?? null);
+  return applyOperatorGeneralDefaults(normalizeInstanceGeneralSettings(settings?.general), getOperatorSettingDefaults())
+    .feedbackDataSharingPreference;
 }
 
 function normalizeInstanceGeneralSettings(raw: unknown) {
@@ -1907,6 +1915,11 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           failed: rows.length,
         };
       }
+      // Nothing leaves the instance unless its effective preference is
+      // "allowed"; queued traces stay pending until it is.
+      if (await effectiveFeedbackSharingPreference(db) !== "allowed") {
+        return { attempted: 0, sent: 0, failed: 0 };
+      }
 
       const limit = Math.max(1, Math.min(input?.limit ?? 25, 200));
       const filters = [
@@ -2013,6 +2026,9 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           .where(eq(companies.id, issue.companyId))
           .then((rows) => rows[0] ?? null);
         if (!existingCompany) throw notFound("Company not found");
+        if (input.allowSharing === true && await effectiveFeedbackSharingPreference(tx) !== "allowed") {
+          throw forbidden("Feedback sharing is not allowed on this instance. An instance admin can allow it in instance settings.");
+        }
 
         const now = new Date();
         const normalizedReason = normalizeReason(input.vote, input.reason);
