@@ -1,5 +1,5 @@
 import { and, desc, eq, gte, isNotNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, chatConversations, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 
 /**
@@ -76,25 +76,41 @@ export class NativeSessionResumeBlockedError extends Error {
   }
 }
 
+/** What a person's explicit start-fresh request is aimed at, read when the request is CREATED (the wakeup route, under the same
+ * authenticated actor): the task's saved session id and the refusal standing on it. Both null when nothing was refused. */
+export type ExplicitStartFreshIntent = { actorId: string; sessionId: string | null; refusedRunId: string | null };
+
+export async function explicitStartFreshIntent(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], agent: { id: string; companyId: string; adapterType: string },
+  taskKey: string | null, actorId: string): Promise<ExplicitStartFreshIntent> {
+  const none = { actorId, sessionId: null, refusedRunId: null };
+  if (!taskKey) return none;
+  const [saved] = await db.select({ params: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions).where(and(
+    eq(agentTaskSessions.companyId, agent.companyId), eq(agentTaskSessions.agentId, agent.id),
+    eq(agentTaskSessions.adapterType, agent.adapterType), eq(agentTaskSessions.taskKey, taskKey))).limit(1);
+  const sessionId = typeof saved?.params?.sessionId === "string" ? saved.params.sessionId : null;
+  const refusal = sessionId ? await readNativeSessionResumeRefusal(db, agent.companyId, sessionId) : null;
+  return { actorId, sessionId, refusedRunId: refusal?.runId ?? null };
+}
+
 /**
- * A person's own explicit start-fresh, the way out of a refused conversation. The wakeup route marks the intent when it creates
- * the request (explicitStartFresh, set from the authenticated board actor and an explicit body flag, never from a later flag
- * such as a Retry's forceFreshSession). It counts only for the run that request created: an original on-demand wake requested
- * by that same user, not a retry, a successor, a task Retry or another actor's request.
+ * A person's own explicit start-fresh, the way out of a refused conversation. The wakeup route records the intent when it creates
+ * the request (explicitStartFresh, from the authenticated board actor and an explicit body flag, never from a later flag such as a
+ * Retry's forceFreshSession), aimed at the exact saved session and the exact refusal standing then. It lifts the hold only for the
+ * run that request created (an original on-demand wake requested by that same user, not a retry, successor or task Retry) and only
+ * while that same refusal on that same session still stands: a different session id or a newer refusal is held.
  */
 export async function isPersonExplicitStartFresh(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string, runId: string,
-  context: Record<string, unknown>): Promise<Date | null> {
-  const intent = context.explicitStartFresh as { actorId?: unknown } | null | undefined;
+  context: Record<string, unknown>, current: { sessionId: string; refusedRunId: string }): Promise<boolean> {
+  const intent = context.explicitStartFresh as Partial<ExplicitStartFreshIntent> | null | undefined;
   const actorId = intent && typeof intent === "object" && typeof intent.actorId === "string" ? intent.actorId : null;
-  if (!actorId || context.forceFreshSession !== true || context.taskRetryRequestId || context.retryOfRunId || context.previousRunId) return null;
+  if (!actorId || context.forceFreshSession !== true || context.taskRetryRequestId || context.retryOfRunId || context.previousRunId) return false;
+  if (intent!.sessionId !== current.sessionId || intent!.refusedRunId !== current.refusedRunId) return false;
   const [row] = await db.select({ retryOfRunId: heartbeatRuns.retryOfRunId, actorType: agentWakeupRequests.requestedByActorType,
-    actorId: agentWakeupRequests.requestedByActorId, source: agentWakeupRequests.source, reason: agentWakeupRequests.reason,
-    requestedAt: agentWakeupRequests.createdAt })
+    actorId: agentWakeupRequests.requestedByActorId, source: agentWakeupRequests.source, reason: agentWakeupRequests.reason })
     .from(heartbeatRuns).innerJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId))
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
-  // Returns when the person asked: it lifts the fence only if that was after the refusal it would lift (see the caller).
-  return row && row.retryOfRunId === null && row.actorType === "user" && row.actorId === actorId
-    && row.source === "on_demand" && row.reason !== "task_retry" ? row.requestedAt : null;
+  return Boolean(row && row.retryOfRunId === null && row.actorType === "user" && row.actorId === actorId
+    && row.source === "on_demand" && row.reason !== "task_retry");
 }
 
 /** A task bound to an external chat (GitHub) continues a person's Retry in a fresh session as that person, never with the

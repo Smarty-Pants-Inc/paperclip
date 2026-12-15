@@ -249,10 +249,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
-  // A person's own explicit start-fresh is the way out of a refused conversation, so it is never held. It is the intent the
-  // wakeup route recorded for this very run's request, not a forceFreshSession flag (a board Retry, a successor and
-  // refreshTools set that flag too); read before refreshTools below can set it.
-  const personFreshAt = await isPersonExplicitStartFresh(db, agent.companyId, run.id, context);
   if (context.refreshTools === true && agent.adapterType !== "paperclip_runner") {
     const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
@@ -265,8 +261,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // explicit start-fresh, /new and a reset session are not held.
   const refusedSessionId = taskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
   const refusal = isNativeSessionId(refusedSessionId) ? await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId) : null;
-  // The person's request lifts only the refusal that already stood when they asked (a request older than the refusal is held).
-  const refusedResume = refusal !== null && !(personFreshAt && refusal.finishedAt && personFreshAt > refusal.finishedAt)
+  // A person's own explicit start-fresh lifts the hold only if it was aimed at THIS saved session and THIS refusal (recorded when the
+  // request was created) and this run is the one that request created; anything newer or different is held.
+  const personFresh = refusal !== null && isNativeSessionId(refusedSessionId)
+    && await isPersonExplicitStartFresh(db, agent.companyId, run.id, context, { sessionId: refusedSessionId, refusedRunId: refusal.runId });
+  const refusedResume = refusal !== null && !personFresh
     && !await isConnectedTaskRetry(db, agent.companyId, issueRef?.id, context);
   const wakeSessionResetReason = refusedResume ? null : describeSessionResetReason(context);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
