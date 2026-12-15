@@ -4,7 +4,7 @@ import {
   decideQueuedCommentReorder,
 } from "../domain/policy.js";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../domain/values.js";
-import { ownWorkRunContextFromWakePayload } from "../../../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, ownWorkRunContextFromWakePayload } from "../../../lib/queued-comment-context.js";
 import type {
   QueuedCommentActivityPublication,
   QueuedCommentActor,
@@ -413,9 +413,11 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
             await tx.touchIssueUpdatedAt({ issueId: input.issue.id, updatedAt: input.now });
           }
         } else {
+          // A deferred wake starts its run later from its own context, so the assignment's reason goes back there too.
+          const wakeContext = locked.wake.payload[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined;
           nextWake = await tx.updateWakeQueuedCommentIds({
             wakeId: locked.wake.id,
-            payload: locked.wake.payload,
+            payload: ownWork ? { ...locked.wake.payload, [DEFERRED_WAKE_CONTEXT_KEY]: { ...wakeContext, ...ownWork } } : locked.wake.payload,
             ids: remainingIds,
             updatedAt: input.now,
           });

@@ -16,7 +16,7 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
   const h = createIssueQueuedCommentsHarness("paperclip-cancel-queued-assignment-");
 
   async function seed(db: QueuedCommentsDb, options: {
-    wakeStatus?: "queued" | "claimed";
+    wakeStatus?: "queued" | "claimed" | "deferred_issue_execution";
     wakeContext?: Record<string, unknown>;
     runContext?: Record<string, unknown>;
     note?: string;
@@ -38,11 +38,16 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     const wakeContext = { issueId: taskId, taskId, ...assignment, ...ids(options.wakeContext) };
     const runContext = { issueId: taskId, taskId, ...assignment, ...ids(options.runContext ?? options.wakeContext) };
     await db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, source: "assignment",
-      triggerDetail: "system", reason: "issue_assigned", status: options.wakeStatus ?? "queued", runId,
+      triggerDetail: "system", reason: "issue_assigned", status: options.wakeStatus ?? "queued",
+      runId: options.wakeStatus === "deferred_issue_execution" ? null : runId,
       requestedByActorType: "user", requestedByActorId: "queue-owner",
       payload: { issueId: taskId, mutation: "create", _paperclipWakeContext: wakeContext } });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "assignment",
-      triggerDetail: "system", status: "queued", wakeupRequestId: wakeId, contextSnapshot: runContext });
+    // A deferred wake waits behind a live run of the task itself; a queued or claimed one owns a queued run.
+    await db.insert(heartbeatRuns).values(options.wakeStatus === "deferred_issue_execution"
+      ? { id: runId, companyId, agentId, invocationSource: "on_demand", status: "running", runtimeMode: "native",
+        startedAt: new Date(), contextSnapshot: { issueId: taskId } }
+      : { id: runId, companyId, agentId, invocationSource: "assignment", triggerDetail: "system", status: "queued",
+        wakeupRequestId: wakeId, contextSnapshot: runContext });
     await db.insert(issues).values({ id: taskId, companyId, identifier: "CAN-2", title: "Task", status: "todo",
       priority: "medium", assigneeAgentId: agentId, executionRunId: runId, executionLockedAt: new Date() });
     if (options.note) await db.insert(issueComments).values({ id: noteId, companyId, issueId: taskId, authorType: "user",
@@ -83,6 +88,19 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     expect(run).toMatchObject({ status: "queued", contextSnapshot: expect.objectContaining({ wakeReason: "issue_assigned" }) });
     expect(JSON.stringify(run.contextSnapshot)).not.toContain(f.noteId);
     expect(wake.status).toBe("queued");
+  });
+
+  // Still deferred behind a live run of the task: the wake starts its run later from its own context.
+  it("restores the assignment on a deferred merged wake when its last message is discarded", async () => {
+    const merged = { wakeReason: "issue_commented", wakeReasons: ["issue_assigned", "issue_commented"], source: "issue.comment",
+      wakeCommentId: "NOTE", commentId: "NOTE", wakeCommentIds: ["NOTE"] };
+    const f = await seed(h.db, { wakeStatus: "deferred_issue_execution", wakeContext: merged, note: "TEST deferred note" });
+    const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${f.noteId}?mode=cancel`);
+    expect(cancel.status).toBe(200);
+    const { wake } = await read(f);
+    expect(wake).toMatchObject({ status: "deferred_issue_execution",
+      payload: { _paperclipWakeContext: expect.objectContaining({ wakeReason: "issue_assigned" }) } });
+    expect(JSON.stringify(wake.payload)).not.toContain(f.noteId);
   });
 
   // Written before this change: the message is on the queued run, but the assignment's wake does not list it.
