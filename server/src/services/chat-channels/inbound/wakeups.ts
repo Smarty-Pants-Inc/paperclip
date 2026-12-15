@@ -8,7 +8,7 @@ import { enqueueFastResponse } from "../../fast-responses.js";
 import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { retryChatControlAdmission } from "../../chat-control-admission-retry.js";
 import type { Db } from "@paperclipai/db";
-import { createDurableChatWakeupRequest, assertDurableChatWakeupReceipt, registerDeferredChatWakeOwner, CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS, type DeferredChatWakeDecline } from "../../durable-chat-wakeup.js";
+import { createDurableChatWakeupRequest, assertDurableChatWakeupReceipt, registerDeferredChatWakeOwner, recordDeferredChatWakeDecline, CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS, type DeferredChatWakeDecline } from "../../durable-chat-wakeup.js";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, heartbeatRuns, issues } from "@paperclipai/db";
 import { issueService } from "../../issues.js";
 import { forbidden } from "../../../errors.js";
@@ -489,6 +489,8 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     const saved = await db.select().from(chatActions).where(and(
       eq(chatActions.id, scope.requestId), eq(chatActions.companyId, scope.companyId),
     )).then(rows => rows[0] ?? null);
+    // This owner handles only a linked chat's inbound message (its chat action); every rule below, including the
+    // cancellation withdrawal, applies to chat-sourced receipts alone.
     if (!saved || saved.kind !== "inbound_wakeup") return;
     const source = saved;
     const [receipt] = await db.select().from(agentWakeupRequests).where(and(
@@ -552,7 +554,13 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
           finishedAt: now, updatedAt: now }).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
           inArray(agentWakeupRequests.id, withdrawnIds), eq(agentWakeupRequests.status, "deferred_issue_execution")));
         for (let i = candidates.length - 1; i >= 0; i--) if (withdrawnIds.includes(candidates[i]!.receipt.id)) candidates.splice(i, 1);
-        if (withdrawn(receipt)) return null;
+        // The withdrawn source is settled here, under this lock, whichever caller reached it (a later reopen of the task
+        // must not revive it), with the declined-input notice the caller's own settlement would give.
+        if (withdrawn(receipt)) {
+          await recordDeferredChatWakeDecline(tx as unknown as Db, { companyId: scope.companyId, issueId: scope.issueId,
+            requestId: receipt.id }, { settle: "task_closed" });
+          return null;
+        }
       }
       if (closed || task?.status === "cancelled") await reopenClosedChatTask(tx as unknown as Db, source);
       const authorized = await authorizeAction(tx as unknown as Db, source);
