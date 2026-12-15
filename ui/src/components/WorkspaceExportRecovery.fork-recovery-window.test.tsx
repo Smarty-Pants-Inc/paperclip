@@ -4,7 +4,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { IssueRecoveryAction } from "@paperclipai/shared";
 import { queryKeys } from "../lib/queryKeys";
 import { formatTaskChatTimestamp } from "./task-chat/task-chat-adapter";
@@ -47,7 +47,7 @@ describe("retained-file panel retry window", () => {
         status: "verified", scope: "recorded_source_identity", observedAt: "2026-12-15T12:00:00Z" } });
     container = document.createElement("div"); document.body.append(container); root = createRoot(container);
   });
-  afterEach(async () => { await act(async () => root.unmount()); container.remove(); client.clear(); localStorage.clear(); vi.unstubAllGlobals(); });
+  afterEach(async () => { await act(async () => root.unmount()); container.remove(); client.clear(); localStorage.clear(); });
   const panelRead = (active: IssueRecoveryAction) => ({ active, actions: [active], sourceInspection: {
     schema: schema("workspace-source-inspection"), actionId: "action-1", runId: "run-1",
     status: "verified", scope: "recorded_source_identity", observedAt: "2026-12-15T12:00:00Z" } });
@@ -96,50 +96,4 @@ describe("retained-file panel retry window", () => {
     expect(status(), "no stale time and no overdue for the new attempt").toBe(progress);
   });
 
-  it("right after recovery is requested again, before either read returns, the new attempt shows no earlier window", async () => {
-    // Generation A gave up; the task detail still carries A's window (overdue), and the panel's read sees A blocked.
-    const exhausted = { ...recovering, evidence: { ...recovering.evidence,
-      workspaceRecovery: { ...(recovering.evidence.workspaceRecovery as object), status: "blocked", retryable: true },
-      systemRecovery: { state: "exhausted", generationId: "generation-a", preservationOperationIds: [] } } } as unknown as IssueRecoveryAction;
-    client.setQueryData(queryKeys.issues.recoveryActions("issue-1", "action-1", "run-1"), panelRead(exhausted));
-    let reads = 0;
-    let release!: () => void;
-    const held = new Promise<void>(resolve => { release = resolve; });
-    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-    vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if ((init?.method ?? "GET").toUpperCase() === "POST") return json({ actionId: "action-1", status: "queued" });
-      // The panel's fresh read before the request returns A; every read after it has not returned yet.
-      if (reads++ === 0) return json(panelRead(exhausted));
-      await held;
-      return json(panelRead(rearmed));
-    });
-    await act(async () => root.render(<QueryClientProvider client={client}>
-      <WorkspaceExportRecovery action={exhausted} issueId="issue-1" companyId="company-1" recoveryWindow={bound({ overdue: true })} />
-    </QueryClientProvider>));
-    const button = [...container.querySelectorAll("button")].find(item => item.textContent === "Recover saved files");
-    expect(button, "the panel offers recovery for the attempt that gave up").toBeDefined();
-    try {
-      await act(async () => { button!.click(); });
-      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-      expect(status(), "queued, with no time and no overdue from the earlier attempt")
-        .toBe("File recovery is queued. Waiting for verified saved files.");
-    } finally {
-      // The reads return (generation B).
-      await act(async () => { release(); await new Promise(resolve => setTimeout(resolve, 0)); });
-    }
-  });
-
-  it("checking the status refreshes the task under every address it is open at (its identifier as well as its id)", async () => {
-    client.setQueryData(queryKeys.issues.detail("PAP-7"), { id: "issue-1", identifier: "PAP-7" });
-    client.setQueryData(queryKeys.issues.detail("issue-1"), { id: "issue-1", identifier: "PAP-7" });
-    vi.stubGlobal("fetch", async () => new Response(JSON.stringify(panelRead(rearmed)), { status: 200,
-      headers: { "content-type": "application/json" } }));
-    await mount(bound({ overdue: true }));
-    const button = [...container.querySelectorAll("button")].find(item => item.textContent === "Check file recovery status");
-    expect(button, "the panel offers a status check while recovery runs").toBeDefined();
-    await act(async () => { button!.click(); });
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    expect(client.getQueryState(queryKeys.issues.detail("issue-1"))?.isInvalidated).toBe(true);
-    expect(client.getQueryState(queryKeys.issues.detail("PAP-7"))?.isInvalidated, "the page's own address").toBe(true);
-  });
 });

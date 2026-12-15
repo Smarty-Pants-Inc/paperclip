@@ -423,11 +423,11 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   const unverified = Boolean(current && !verified && !saved && !waiting);
   // The window applies only to the recovery it was read for: this action and run, and the generation this panel's own
   // read shows. A person's later request starts another generation, which has its own window (none until it fails).
-  const window = recoveryWindow && current && recoveryWindow.recoveryActionId === current.id && recoveryWindow.runId === runId
+  const boundWindow = recoveryWindow && current && recoveryWindow.recoveryActionId === current.id && recoveryWindow.runId === runId
     && typeof system.generationId === "string" && recoveryWindow.generationId === system.generationId ? recoveryWindow : undefined;
   // While recovery runs here, name when its retry window ends; once passed, say it is taking longer (no past time).
-  const windowEnds = window?.overdue ? undefined : recoveryWindowEnds(window?.waitUntil, windowPassed);
-  const windowOverdue = Boolean(window?.overdue || (!windowEnds && Number.isFinite(Date.parse(window?.waitUntil ?? ""))));
+  const windowEnds = boundWindow?.overdue ? undefined : recoveryWindowEnds(boundWindow?.waitUntil, windowPassed);
+  const windowOverdue = Boolean(boundWindow?.overdue || (!windowEnds && Number.isFinite(Date.parse(boundWindow?.waitUntil ?? ""))));
   // Only while the matched action itself is queued or recovering: a request this panel just sent (acknowledged, its
   // read not back yet) starts a new attempt, which has no window of its own until it fails.
   const recoveryWindowText = !(restoring && !saved && !failedReceipt && !userActionSaveRest) ? ""
