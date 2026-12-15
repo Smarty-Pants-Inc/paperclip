@@ -1013,13 +1013,16 @@ describe("deferred receipt durable dispatch", () => {
   it("reactivates a held task Retry when the authorized subtree hold is released without wakeAgents", async () => {
     const f = await fixture(), tree = issueTreeControlService(db);
     const actor = { actorType: "user" as const, actorId: f.actorId, userId: f.actorId };
-    const hold = await tree.createHold(f.companyId, f.issue.id, { mode: "pause", actor });
-    await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain).ready;
-    await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;
-    await heartbeat.registerScheduledRetryCancellationWork(coordinator, () => !drain).ready;
+    // Retry is refused under a board hold, so the hold arrives after this Retry was accepted and before it dispatched.
     const request = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issue.id, actorId: f.actorId,
       observedRunId: f.source.id, idempotencyKey: randomUUID() });
     expect(request.requestId).toBeTruthy();
+    const hold = await tree.createHold(f.companyId, f.issue.id, { mode: "pause", actor });
+    await expect(requestTaskRetry({ db, companyId: f.companyId, issueId: f.issue.id, actorId: f.actorId,
+      observedRunId: f.source.id, idempotencyKey: randomUUID() })).rejects.toMatchObject({ status: 409, details: { code: "task_retry_held" } });
+    await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain).ready;
+    await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;
+    await heartbeat.registerScheduledRetryCancellationWork(coordinator, () => !drain).ready;
     await waitForReal(async () => {
       const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request.requestId!));
       expect(wake.payload?.executionWait).toMatchObject({ reason: "issue_tree_hold_active" });
