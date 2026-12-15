@@ -3686,9 +3686,13 @@ function IssueDetailActivityTab({
  * Otherwise the task notice gets the blocker and shows the window. The window is shown in exactly one place.
  */
 export function retainedRecoveryDisplay(executionBlocker: ExecutionBlocker | null | undefined, panelOwnsRetry: boolean) {
+  const recovery = executionBlocker?.workspaceRecovery;
   return {
     noticeBlocker: panelOwnsRetry ? null : executionBlocker ?? null,
-    panelRecoveryWaitUntil: panelOwnsRetry ? executionBlocker?.workspaceRecovery?.waitUntil : undefined,
+    // The window as the server gives it: a time still ahead, or overdue (expired); neither while no deadline is known.
+    panelRecoveryWindow: panelOwnsRetry && recovery && (recovery.waitUntil || recovery.overdue)
+      ? { ...(recovery.waitUntil ? { waitUntil: recovery.waitUntil } : {}), ...(recovery.overdue ? { overdue: true as const } : {}) }
+      : undefined,
   };
 }
 
@@ -9307,7 +9311,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               showStatus={!issue.interruption && !issue.executionBlocker?.workspaceRecovery}
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               retryHeld={Boolean(issue.interruption?.retryRefusal)}
-              recoveryWaitUntil={recoveryDisplay.panelRecoveryWaitUntil}
+              recoveryWindow={recoveryDisplay.panelRecoveryWindow}
               action={issue.activeRecoveryAction ?? null} />
           )}
           {resolvedDetailTab === "chat" && continuationHold ? (

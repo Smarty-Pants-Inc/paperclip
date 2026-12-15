@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import { formatTaskChatTimestamp } from "./task-chat/task-chat-adapter";
 
+/** A saved-work recovery's retry window as the server gives it: when it ends (a time still ahead), or overdue. */
+export type RecoveryWindow = { waitUntil?: string; overdue?: true };
+
 /** The line after a saved-work recovery in progress once its retry window has passed. */
 export const RECOVERY_TAKING_LONGER = "This is taking longer than expected.";
 

@@ -14,7 +14,7 @@ import { asObject, cn } from "../lib/utils";
 import { createUuid } from "../lib/uuid";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/textarea";
-import { RECOVERY_TAKING_LONGER, recoveryWindowEnds, useRecoveryWindowPassed } from "./RecoveryWindow";
+import { RECOVERY_TAKING_LONGER, recoveryWindowEnds, useRecoveryWindowPassed, type RecoveryWindow } from "./RecoveryWindow";
 
 /** Reports whether this surface owns the task's next recovery action. The task's
  * generic Retry stays hidden only while this surface offers its own control. */
@@ -66,10 +66,11 @@ export function isPreviousServerStopCause(cause: string | null | undefined) {
 }
 
 /** Requests preservation; the existing worker owns stop, copyback and verification. */
-export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange, retryHeld = false, settleOnOwnRead = false, recoveryWaitUntil }: {
+export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange, retryHeld = false, settleOnOwnRead = false, recoveryWindow }: {
   className?: string; action: IssueRecoveryAction | null; issueId?: string; companyId?: string; showStatus?: boolean;
-  /** When the saved-work recovery's retry window ends (the task's execution blocker), shown while recovery runs here. */
-  recoveryWaitUntil?: string;
+  /** The saved-work recovery's retry window (the task's execution blocker), shown while recovery runs here: when it
+   * ends, or that it has already ended (overdue). */
+  recoveryWindow?: RecoveryWindow;
   onRecoveryControlChange?: (owns: boolean) => void;
   /** A board hold refuses Retry (the task's notice names it): never say Retry is the way on. */
   retryHeld?: boolean;
@@ -91,7 +92,7 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
     return <RetainedFilesRecovery key={`${companyId}:${issueId}:${action.id}:${action.evidence.runId}`}
       action={action} issueId={issueId} companyId={companyId} className={className}
       onRecoveryControlChange={onRecoveryControlChange} retryHeld={retryHeld} settleOnOwnRead={settleOnOwnRead}
-      recoveryWaitUntil={recoveryWaitUntil} />;
+      recoveryWindow={recoveryWindow} />;
   }
   // An ephemeral server cannot judge a pre-upgrade controller row by PID.
   if (action?.cause === CONTROLLER_HOST_UNVERIFIED && issueId && companyId
@@ -266,11 +267,11 @@ function unverifiedSourceText(inspected: WorkspaceSourceInspection | undefined):
     : `Paperclip can’t verify the saved files’ recorded source (${code}).`;
 }
 
-function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange, retryHeld, settleOnOwnRead, recoveryWaitUntil }: {
+function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange, retryHeld, settleOnOwnRead, recoveryWindow }: {
   action: IssueRecoveryAction; issueId: string; companyId: string; className?: string;
-  onRecoveryControlChange?: (owns: boolean) => void; retryHeld: boolean; settleOnOwnRead: boolean; recoveryWaitUntil?: string;
+  onRecoveryControlChange?: (owns: boolean) => void; retryHeld: boolean; settleOnOwnRead: boolean; recoveryWindow?: RecoveryWindow;
 }) {
-  const windowPassed = useRecoveryWindowPassed(recoveryWaitUntil);
+  const windowPassed = useRecoveryWindowPassed(recoveryWindow?.waitUntil);
   const runId = action.evidence.runId as string;
   const owner = useDraftOwner();
   const readOwner = useDraftOwnerReader();
@@ -419,10 +420,10 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // visible after a failed attempt and hides only while recovery is running.
   const unverified = Boolean(current && !verified && !saved && !waiting);
   // While recovery runs here, name when its retry window ends; once passed, say it is taking longer (no past time).
-  const windowEnds = recoveryWindowEnds(recoveryWaitUntil, windowPassed);
-  const recoveryWindowText = (restoring || waiting) && !saved && !failedReceipt && !userActionSaveRest && recoveryWaitUntil
-    ? windowEnds ? ` Its retry window ends at ${windowEnds}.` : Number.isFinite(Date.parse(recoveryWaitUntil)) ? ` ${RECOVERY_TAKING_LONGER}` : ""
-    : "";
+  const windowEnds = recoveryWindow?.overdue ? undefined : recoveryWindowEnds(recoveryWindow?.waitUntil, windowPassed);
+  const windowOverdue = Boolean(recoveryWindow?.overdue || (!windowEnds && Number.isFinite(Date.parse(recoveryWindow?.waitUntil ?? ""))));
+  const recoveryWindowText = !((restoring || waiting) && !saved && !failedReceipt && !userActionSaveRest) ? ""
+    : windowEnds ? ` Its retry window ends at ${windowEnds}.` : windowOverdue ? ` ${RECOVERY_TAKING_LONGER}` : "";
   // With no task detail to follow, this panel's own read of the restore settles it (the run page).
   if (settleOnOwnRead && sourceSawRestore) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
   return <div className={cn("flex flex-col gap-2 text-sm", className)} data-testid="retained-file-recovery">

@@ -582,9 +582,9 @@ function withoutRetryAdvice(text: string): string {
 const OVERDUE_RECOVERY_MESSAGE = "Still recovering saved work; this is taking longer than expected.";
 
 /** A stop time still ahead is shown; one already past is never shown as a promise: the recovery is named as overdue. */
-function recoveryStop(stopAt: number | null): { waitUntil: string } | { message: string } | Record<string, never> {
+function recoveryStop(stopAt: number | null): { waitUntil: string } | { message: string; overdue: true } | Record<string, never> {
   if (stopAt === null || !Number.isFinite(stopAt) || Math.abs(stopAt) > 8.64e15) return {};
-  return stopAt > Date.now() ? { waitUntil: new Date(stopAt).toISOString() } : { message: OVERDUE_RECOVERY_MESSAGE };
+  return stopAt > Date.now() ? { waitUntil: new Date(stopAt).toISOString() } : { message: OVERDUE_RECOVERY_MESSAGE, overdue: true };
 }
 
 function projectExecutionBlocker(input: {

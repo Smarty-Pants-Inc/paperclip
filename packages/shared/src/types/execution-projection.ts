@@ -28,6 +28,8 @@ export interface ExecutionBlocker {
     message: string;
     /** While queued or recovering: when the recovery's retry window ends (ISO time). */
     waitUntil?: string;
+    /** While queued or recovering: the retry window has already ended (no time is given then). */
+    overdue?: true;
   };
 }
 
