@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useId, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { AlertCircle, ChevronDown } from "lucide-react";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { SystemNoticeMetadataSections } from "@/components/SystemNotice";
@@ -120,8 +120,8 @@ export type TaskChatRunClock = { startedAtMs: number; finishedAtMs: number | nul
 export const SAVED_ANSWER_WAIT_MS = 2_000;
 
 // Answers whose saved copy came late on this screen keep the native end they showed, through the
-// copy's arrival and the run's settling, until the page reloads. Keyed by run and answer text,
-// which the native and the saved copy share.
+// copy's arrival and the run's settling, until the page reloads. Keyed by run and answer id; the
+// footer that showed it carries the entry to the saved copy's id when that copy arrives.
 const lateSaveEnds = new Map<string, number>();
 const LATE_SAVE_ENDS_MAX = 200;
 
@@ -144,9 +144,14 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runCloc
   // finished answer without its ending. Past the bound the native completion ends the clock, and
   // this screen keeps that number when the copy lands later; a reload reads the saved time.
   const ownEnd = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
-  const lateSaveKey = runId ? `${runId}:${answer.text}` : null;
+  const lateSaveKey = runId ? `${runId}:${answer.id}` : null;
   const [, setLateSave] = useState(0);
+  const shownLateSave = useRef<{ key: string; end: number } | null>(null);
+  if (lateSaveKey && shownLateSave.current && shownLateSave.current.key !== lateSaveKey && !lateSaveEnds.has(lateSaveKey)) {
+    lateSaveEnds.set(lateSaveKey, shownLateSave.current.end);
+  }
   const lateSaveEnd = lateSaveKey ? lateSaveEnds.get(lateSaveKey) : undefined;
+  shownLateSave.current = lateSaveKey && lateSaveEnd != null ? { key: lateSaveKey, end: lateSaveEnd } : null;
   useEffect(() => {
     if (!awaitingSave || !lateSaveKey || lateSaveEnd != null || ownEnd == null || !Number.isFinite(ownEnd)) return;
     const timer = window.setTimeout(() => {
