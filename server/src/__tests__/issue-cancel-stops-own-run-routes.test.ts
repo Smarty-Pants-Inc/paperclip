@@ -1,0 +1,81 @@
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+
+// A parent agent cancels a duplicate child task while the child's agent works on two child tasks at once. The
+// cancelled task did not name its live run (no executionRunId), and the route looked only at the agent's newest
+// running run, which belonged to the sibling. The cancelled task's run went on to succeed, and its lock stayed set.
+(support.supported ? describe : describe.skip)("cancelling a task stops that task's own run", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("paperclip-cancel-own-run-");
+    db = createDb(temporary.connectionString, { maxConnections: 4 });
+  }, 60_000);
+  afterAll(async () => { await temporary?.cleanup(); });
+
+  async function fixture(canceller: "person" | "parent_agent") {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Cancel own run", issuePrefix: `C${companyId.slice(0, 6)}` });
+    const [parentAgent] = await db.insert(agents).values({ companyId, name: "Parent", role: "engineer", adapterType: "process",
+      status: "active" }).returning();
+    // The parent manages the child's agent, so it may change the child's task while that agent's run holds it.
+    const [childAgent] = await db.insert(agents).values({ companyId, name: "Child worker", role: "engineer", adapterType: "process",
+      status: "active", reportsTo: parentAgent!.id, runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } } }).returning();
+    const [parentIssue] = await db.insert(issues).values({ companyId, title: "Parent task", status: "in_progress",
+      assigneeAgentId: parentAgent!.id }).returning();
+    const [parentRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: parentAgent!.id, issueId: parentIssue!.id,
+      status: "running", invocationSource: "automation", triggerDetail: "system", startedAt: new Date(),
+      contextSnapshot: { issueId: parentIssue!.id } }).returning();
+    const started = Date.now() - 60_000;
+    const [duplicate] = await db.insert(issues).values({ companyId, title: "Duplicate child", status: "in_progress",
+      parentId: parentIssue!.id, createdByAgentId: parentAgent!.id, assigneeAgentId: childAgent!.id,
+      // As observed: the lock is set, but the task does not name its live run.
+      executionRunId: null, executionLockedAt: new Date(started) }).returning();
+    const [sibling] = await db.insert(issues).values({ companyId, title: "Sibling child", status: "in_progress",
+      parentId: parentIssue!.id, createdByAgentId: parentAgent!.id, assigneeAgentId: childAgent!.id }).returning();
+    const [duplicateRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: childAgent!.id, issueId: duplicate!.id,
+      status: "running", invocationSource: "assignment", triggerDetail: "system", startedAt: new Date(started),
+      contextSnapshot: { issueId: duplicate!.id } }).returning();
+    // The sibling's run started 1.6 s later, so it is the agent's newest running run.
+    const [siblingRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: childAgent!.id, issueId: sibling!.id,
+      status: "running", invocationSource: "assignment", triggerDetail: "system", startedAt: new Date(started + 1_600),
+      contextSnapshot: { issueId: sibling!.id } }).returning();
+    await db.update(issues).set({ executionRunId: siblingRun!.id, executionLockedAt: new Date(started + 1_600) })
+      .where(eq(issues.id, sibling!.id));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      // A person's Cancel in the board UI and an agent's task tool both send PATCH /issues/:id with status=cancelled.
+      req.actor = canceller === "person"
+        ? { type: "board", userId: "board-user", companyIds: [companyId], isInstanceAdmin: true, source: "local_implicit" }
+        : { type: "agent", agentId: parentAgent!.id, companyId, runId: parentRun!.id, source: "agent_jwt" };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as any));
+    app.use(errorHandler);
+    return { app, duplicate: duplicate!, duplicateRun: duplicateRun!, siblingRun: siblingRun! };
+  }
+
+  const run = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
+
+  it.each(["person", "parent_agent"] as const)("a %s's Cancel stops the cancelled task's live run, not the agent's newest run", async canceller => {
+    const f = await fixture(canceller);
+    const response = await request(f.app).patch(`/api/issues/${f.duplicate.id}`).send({ status: "cancelled" });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(await run(f.duplicateRun.id)).toMatchObject({ status: "cancelled", errorCode: "issue_cancelled" });
+    expect((await run(f.siblingRun.id)).status).toBe("running");
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.duplicate.id));
+    // Stopping the task's own run also releases the task's execution lock.
+    expect(task).toMatchObject({ status: "cancelled", executionRunId: null, executionLockedAt: null });
+  }, 60_000);
+});
