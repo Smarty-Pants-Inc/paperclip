@@ -97,6 +97,31 @@ function readWakeReasons(context: unknown): string[] {
   return [...listed, parsed.wakeReason].flatMap((value) => readNonEmptyString(value) ?? []);
 }
 
+const EXECUTION_STAGE_WAKE_REASONS = new Set(["execution_review_requested", "execution_approval_requested", "execution_changes_requested"]);
+const COMMENT_WAKE_REASONS = new Set(["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"]);
+
+/** A stage hand-off's wake: it asks its participant to review, approve or address changes for the stage. */
+export function isExecutionStageWakeContext(context: unknown): boolean {
+  const reason = readNonEmptyString(parseObject(context).wakeReason);
+  return reason !== null && EXECUTION_STAGE_WAKE_REASONS.has(reason);
+}
+
+/** A person's comment (or a mention or reopening comment) joining a stage wake, held or as its queued run. */
+export function isCommentJoiningExecutionStage(existing: unknown, incoming: unknown): boolean {
+  return isExecutionStageWakeContext(existing) && readWakeReasons(incoming).every((reason) => COMMENT_WAKE_REASONS.has(reason));
+}
+
+/**
+ * A comment that joins a stage wake adds only its comment ids: the merged wake
+ * keeps the stage wake's own source and reason, so every check that reads the
+ * latest reason still sees the stage's request. Any other merge is unchanged.
+ */
+export function withExecutionStageKept(merged: Record<string, unknown>, existing: unknown, incoming: unknown): Record<string, unknown> {
+  if (!isCommentJoiningExecutionStage(existing, incoming)) return merged;
+  const own = parseObject(existing);
+  return { ...merged, source: own.source, wakeReason: own.wakeReason };
+}
+
 export function withMergedWakeReasons(
   merged: Record<string, unknown>,
   existing: unknown,
