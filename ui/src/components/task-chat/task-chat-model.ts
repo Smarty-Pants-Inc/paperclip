@@ -127,6 +127,8 @@ export interface TaskChatTokenUsage {
 export interface TaskChatMessageItem {
   /** This answer's native final completion; independent of the run's tail. */
   completedAtMs?: number;
+  /** The native item this answer is (or was saved from); the same for its native and saved copies. */
+  nativeItemId?: string;
   origin?: "comment" | "fast_response";
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;

@@ -3747,11 +3747,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // completion, never at that slot's opening timestamp.
         // A saved answer ends at its saved time in every view: a compact or cold read has no
         // transcript, so the native completion would give the same answer a second clock.
-        if (ownedItem) return { ...ownedItem, atMs: final?.atMs ?? toMs(ownedItem.createdAtIso) };
+        if (ownedItem) return { ...ownedItem, nativeItemId: finalItemId, atMs: final?.atMs ?? toMs(ownedItem.createdAtIso) };
         // The server's reply map owns the saved answer even with empty/partial
         // history. A recovered transcript item uses that same question slot.
         if (mappedReply) {
-          return { ...mappedReply, atMs: final?.atMs ?? toMs(mappedReply.createdAtIso) };
+          return { ...mappedReply, nativeItemId: nativeReplyKeysByCommentId.get(mappedReply.id)?.itemId ?? finalItemId,
+            atMs: final?.atMs ?? toMs(mappedReply.createdAtIso) };
         }
         if (deferredAnswer && segmentIndex === projectedSegments.length - 1) return sourcePresentationItem;
         if (openSegments && !final) return undefined;
@@ -3782,7 +3783,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               combinedBoardFinalId = final.id;
               // A standalone row retained under a different client key keeps its anchor.
               if ((comment.clientId ?? saved.id) === saved.id) combinedBoardCommentAnchor = saved.id;
-              return { ...saved, atMs: final.atMs ?? toMs(saved.createdAtIso) };
+              return { ...saved, nativeItemId: final.nativeItemId, atMs: final.atMs ?? toMs(saved.createdAtIso) };
             }
           }
         }
@@ -3803,7 +3804,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // A steering anchor puts an accepted response wake here too. With no saved reply and no
           // authored final, its whole-run answer below must still render (#26319).
           if (saved || final || !sourceAcceptedResponseWake) {
-            return saved ? { ...saved, atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
+            return saved ? { ...saved, nativeItemId: final?.nativeItemId ?? nativeReplyKeysByCommentId.get(saved.id)?.itemId,
+              atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
           }
         }
         if (sourceYielded) {
@@ -3931,7 +3933,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
-            return saved ? [{ ...saved, authoredAtMs: atMs }] : [];
+            return saved ? [{ ...saved, nativeItemId: nativeReplyKeysByCommentId.get(id)?.itemId, authoredAtMs: atMs }] : [];
           }),
           items: finalResponse && !paperclipRunnerFinalResponse(parsed, yieldedOptions)
             ? [...parsed, { ...finalResponse, channel: "final", interstitial: false }]
