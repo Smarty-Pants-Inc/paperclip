@@ -1,4 +1,5 @@
 import { runWorkPreview } from "./heartbeat/run-work-preview.js";
+import { runNativeAnswerCompletions } from "./heartbeat/run-answer-completions.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueStatusProjectionFields } from "./issue-display-status.js";
@@ -650,6 +651,7 @@ export function activityService(db: Db) {
         .select({
           runId: heartbeatRuns.id,
           workPreview: runWorkPreview,
+          nativeAnswerCompletions: runNativeAnswerCompletions,
           runtimeMode: heartbeatRuns.runtimeMode,
           wakeupRequestId: heartbeatRuns.wakeupRequestId,
           status: heartbeatRuns.status,

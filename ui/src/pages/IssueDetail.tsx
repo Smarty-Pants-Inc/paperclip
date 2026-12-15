@@ -1799,6 +1799,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const history = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
     const byId = new Map(history.map(run => [run.runId, run]));
     // The poll owns receipts, but a stale non-terminal row cannot undo completion.
+    // Proven answer clocks come from either read; neither can drop the other's.
+    const answerClocks = (...rows: (typeof history)[number][]) => {
+      const merged = new Map<string, NonNullable<(typeof history)[number]["nativeAnswerCompletions"]>[number]>();
+      for (const row of rows) for (const completion of row.nativeAnswerCompletions ?? []) {
+        merged.set(`${completion.commentId ?? ""}:${completion.itemId ?? ""}`, completion);
+      }
+      return merged.size ? [...merged.values()] : rows.find(row => row.nativeAnswerCompletions)?.nativeAnswerCompletions;
+    };
     for (const run of historyExpanded ? [] : conversationMode ? commentRuns.data ?? [] : steeredRunIds.length ? steeredRuns.data ?? [] : []) {
       const polled = byId.get(run.runId);
       if (!polled) byId.set(run.runId, run);
@@ -1807,7 +1815,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           ...polled,
           status: run.status,
           finishedAt: run.finishedAt,
+          nativeAnswerCompletions: answerClocks(polled, run),
         });
+      } else if (run.nativeAnswerCompletions?.length) {
+        byId.set(run.runId, { ...polled, nativeAnswerCompletions: answerClocks(polled, run) });
       }
     }
     return [...byId.values()];

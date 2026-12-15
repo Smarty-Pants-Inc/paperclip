@@ -55,6 +55,8 @@ export interface IssueChatLinkedRun {
   firstTurnCommentIds?: string[] | null;
   retryOfRunId?: string | null;
   workPreview?: import("@/api/activity").RunWorkMark[];
+  /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
+  nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";
