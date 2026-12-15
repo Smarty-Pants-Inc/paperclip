@@ -73,6 +73,8 @@ type FreshIssueRunInput = {
   boardRetryReceiptId?: string;
   /** Server-validated source questions still owed by this person's Retry, not undelivered legacy input. */
   retryQuestionCommentIds?: string[];
+  /** The new comment that won admission over an interrupted, ordered batch. */
+  interruptedFollowupCommentId?: string;
   failedChatRetryReceiptId?: string;
   ownsReconstructionContinuation: boolean;
   conversationResetCommentId?: string | null;
@@ -164,8 +166,19 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
     // independently validated owed-question attribution after legacy filtering.
     const carried = input.retryQuestionCommentIds ?? [];
-    if (carried.length) commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
-    if (carried.length) Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
+    if (carried.length) {
+      const current = input.interruptedFollowupCommentId;
+      if (current) {
+        // Both batches already have a saved queue order. Do not reconstruct it
+        // from creation times, or add back an ID removed by the filter above.
+        const merged = new Set([...carried, ...commentIds]);
+        if (merged.delete(current)) merged.add(current);
+        commentIds = [...merged];
+      } else {
+        commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
+      }
+      Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
+    }
 
     await store.notifyRunMilestones(issue.id);
     const responsibleUserId = await input.resolveResponsibleUserId();

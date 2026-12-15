@@ -5756,6 +5756,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const retryQuestionCommentIds = owedBySource ?? [];
           let liveRestartIds: string[] = [];
           let heldRunId: string | null = null;
+          let interruptedFollowupCommentId: string | undefined;
           if (restartCommentIds.length && taskRetryActorId) {
             const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
               eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
@@ -5770,13 +5771,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const interrupted = await interruptedCommentsForFollowup(tx, {
               companyId: issue.companyId, issueId: issue.id, agentId, userId: opts.requestedByActorId,
             });
-            liveRestartIds = interrupted?.ids ?? [];
-            heldRunId = interrupted?.heldRunId ?? null;
+            if (interrupted) {
+              liveRestartIds = interrupted.ids;
+              heldRunId = interrupted.heldRunId;
+              interruptedFollowupCommentId = wakeCommentId;
+            }
           }
           if (liveRestartIds.length) {
             if (isConversation(issue)) {
               const { unansweredHandedInputs } = await import("../conversation-owed-input.js");
-              liveRestartIds = await unansweredHandedInputs(tx, issue.companyId, issue.id, liveRestartIds);
+              const owed = await unansweredHandedInputs(tx, issue.companyId, issue.id, liveRestartIds);
+              // The answer check returns chronological order. For a follow-up it
+              // decides membership only: the user may have reordered the queue.
+              if (interruptedFollowupCommentId) {
+                const remaining = new Set(owed);
+                liveRestartIds = liveRestartIds.filter(id => remaining.has(id));
+              } else liveRestartIds = owed;
             } else {
               const delivered = await deliveredQueuedCommentIds(tx, {
                 companyId: issue.companyId, issueId: issue.id, agentId, commentIds: liveRestartIds,
@@ -5808,6 +5818,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentRequestId: opts.queuedCommentRequestId,
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
+            interruptedFollowupCommentId,
             failedChatRetryReceiptId: failedChatRetry ? opts.taskRetryRequestId : undefined,
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),
             conversationResetCommentId: recovery.conversationResetCommentId,
@@ -5845,7 +5856,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const [notice] = await insertIssueComment(tx, {
               companyId: issue.companyId, issueId: issue.id, authorType: "system",
               body: `Paperclip could not confirm whether the failed run acted on ${links}. ` +
-                "Your new message was sent separately. Check the failed run before resending the earlier request.",
+                "The new message was queued separately. Check the failed run before resending the earlier request.",
               presentation: { kind: "system_notice", tone: "warning", title: "Check before resending", detailsDefaultOpen: true },
               // A run status disappears when another run starts. This is a
               // message for the person, with a link to the run, not its status.
