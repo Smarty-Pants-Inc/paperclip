@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { hashKey, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 
 /**
@@ -12,21 +12,13 @@ export function useRereadAfterJoinedInvalidation(
   queryKey: QueryKey,
   enabled: boolean,
 ): void {
-  const keyRef = useRef(queryKey);
-  keyRef.current = queryKey;
   const hash = hashKey(queryKey);
   useEffect(() => {
     if (!enabled) return undefined;
-    let joined = false;
     return queryClient.getQueryCache().subscribe((event) => {
       if (event.type !== "updated" || event.query.queryHash !== hash) return;
-      const { action } = event;
-      if (action.type === "invalidate" && event.query.state.fetchStatus === "fetching") {
-        joined = true;
-      } else if (joined && (action.type === "success" || action.type === "error")) {
-        joined = false;
-        void queryClient.invalidateQueries({ queryKey: keyRef.current, exact: true });
-      }
+      // One shared read-again per in-flight read, whoever joined it first.
+      if (event.action.type === "invalidate") readAgainAfterInFlightRead(queryClient, event.query);
     });
   }, [queryClient, hash, enabled]);
 }
@@ -40,8 +32,9 @@ export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Quer
   const cache = queryClient.getQueryCache();
   const unsubscribe = cache.subscribe((event) => {
     if (event.query !== query) return;
-    const settled = event.type === "removed" ||
-      (event.type === "updated" && (event.action.type === "success" || event.action.type === "error"));
+    // A manual cache write is not the in-flight read settling.
+    const settled = event.type === "removed" || (event.type === "updated" &&
+      ((event.action.type === "success" && !event.action.manual) || event.action.type === "error"));
     if (!settled) return;
     unsubscribe();
     rereadAfterInFlight.delete(query);

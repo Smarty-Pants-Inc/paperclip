@@ -100,7 +100,7 @@ import { invalidateAfterInFlightRead, readAgainAfterInFlightRead } from "../lib/
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
 const TOAST_COOLDOWN_MAX = 3;
 const RECONNECT_SUPPRESS_MS = 2000;
-/** Reads that can miss a change made before the socket subscribed while they were in flight (#27070). */
+/** Reads that can miss a change made before the socket subscribed while they were in flight. */
 const READ_AGAIN_AFTER_OPEN = [["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"]] as const;
 const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
@@ -3018,7 +3018,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
           : isLiveReconciledQuery;
         // A card, queue or email read already in flight was sent before this subscription, and the reconcile
         // below joins it. When an invalidation started that read, joining it records no new invalidation, so
-        // nothing reads again after it settles: read once more then, and only then (#27070).
+        // nothing reads again after it settles: read once more then, and only then.
         for (const query of queryClient.getQueryCache().findAll({ type: "active", predicate: reconcile })) {
           if (READ_AGAIN_AFTER_OPEN.some(prefix => startsWithQueryKey(query.queryKey, prefix))) {
             readAgainAfterInFlightRead(queryClient, query);
