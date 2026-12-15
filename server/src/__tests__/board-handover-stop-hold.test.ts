@@ -8,6 +8,8 @@ import {
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { releaseDecisionHeldExecution, writeDeferredExecutionWait } from "../services/deferred-execution-wait.js";
+import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
 import { adoptSystemRecovery } from "../services/system-recovery.js";
@@ -361,8 +363,73 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
     await saveFiles(f, hold);
     for (let i = 0; i < 2; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
-    expect((await receiverRuns(f)).filter(run => ["queued", "scheduled_retry"].includes(run.status)),
-      "the receiver gets one run after the save").toHaveLength(1);
+    const after = (await receiverRuns(f)).filter(run => ["queued", "scheduled_retry"].includes(run.status));
+    expect(after, "the receiver gets one run after the save").toHaveLength(1);
+    expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId],
+      "that run delivers the board note").toContain(f.commentId);
+  }, 60_000);
+
+  it("a parked hand-over whose wait a declined confirmation removed still runs once, after a restart", async () => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    const [parked] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+    // During the slow save the request was held for a person's pending decision; the person declined it, which
+    // releases every decision-held request of the task by removing its wait.
+    await writeDeferredExecutionWait(db, { companyId: f.companyId, requestId: parked!.id, issueId: f.issueId },
+      { reason: "decision_pending", message: "Waiting for your decision." }, { replace: true });
+    await db.transaction(tx => releaseDecisionHeldExecution(tx, { companyId: f.companyId, issueId: f.issueId }));
+    const [released] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked!.id));
+    expect(released, "still saved").toMatchObject({ status: "deferred_issue_execution" });
+    expect(released!.payload?.executionWait, "the decline removed its wait").toBeUndefined();
+    await saveFiles(f, hold);
+    // A restarted server: a new service over the same database.
+    const restarted = heartbeatService(db);
+    for (let i = 0; i < 3; i++) {
+      await restarted.resumeDeferredExecutionReceipts({});
+      await restarted.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    }
+    const after = (await receiverRuns(f)).filter(run => run.id !== queued.id && ["queued", "scheduled_retry"].includes(run.status));
+    expect(after, "the hand-over runs once").toHaveLength(1);
+    expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId]).toContain(f.commentId);
+  }, 60_000);
+
+  it("another agent's comment while the receiver runs does not join the parked request", async () => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    const [parked] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+    await saveFiles(f, hold);
+    // Before the parked hand-over is picked up, the person's fresh message starts the receiver.
+    const freshId = randomUUID();
+    await db.insert(issueComments).values({ id: freshId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Also check the last line.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, {
+      source: "on_demand", triggerDetail: "manual", reason: "issue_commented", payload: { issueId: f.issueId, commentId: freshId },
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: freshId, wakeCommentId: freshId, wakeCommentIds: [freshId] },
+    });
+    const [running] = (await receiverRuns(f)).filter(run => run.status === "queued");
+    expect(running, "the fresh message queued a receiver run").toBeDefined();
+    // Dispatch claims it: the run is live and owns the task's execution.
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, running!.id));
+    await db.update(issues).set({ executionRunId: running!.id, status: "in_progress" }).where(eq(issues.id, f.issueId));
+    // The sender comments during that run and wakes the receiver.
+    const agentCommentId = randomUUID();
+    await db.insert(issueComments).values({ id: agentCommentId, companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+      authorAgentId: f.senderId, body: "Handing over: count.md has 20 lines so far.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: agentCommentId }, requestedByActorType: "agent", requestedByActorId: f.senderId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: agentCommentId, wakeCommentId: agentCommentId, wakeCommentIds: [agentCommentId] },
+    });
+    const [still] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked!.id));
+    expect(queuedCommentIdsFromWakePayload(still!.payload), "the parked request keeps only the person's note")
+      .toEqual([f.commentId]);
   }, 60_000);
 
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
