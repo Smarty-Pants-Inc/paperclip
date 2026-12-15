@@ -82,7 +82,7 @@ import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-wo
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime } from "./heartbeat/runtime-selection.js";
-import { createHeartbeatRunCompletion } from "./heartbeat/run-completion.js";
+import { type createHeartbeatRunCompletion, withRunCompletionHandoff } from "./heartbeat/run-completion.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 export {
   MAX_TURN_CONTINUATION_WAKE_REASON,
@@ -1973,7 +1973,7 @@ export function heartbeatService(
     nativeSessionResumeDispatchTimers.set(runId, timer);
   }
 
-  const runCompletion = createHeartbeatRunCompletion(db, {
+  const completionDeps = {
     getRun,
     getAgent,
     resolveNormalizedUsageForSession,
@@ -2008,7 +2008,7 @@ export function heartbeatService(
     traceStore,
     processRunCancellationSettlements,
     failedProcessRunCancellations,
-  });
+  };
 
   async function executeRun(
     runId: string,
@@ -2022,8 +2022,10 @@ export function heartbeatService(
   ) {
     const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
       activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
-      try { await runInRunAttemptScope(() => executeRunAttempt(runId, runOptions)); }
-      finally {
+      try {
+        await runInRunAttemptScope(() => withRunCompletionHandoff(db, completionDeps,
+          completion => executeRunAttempt(runId, runOptions, completion)));
+      } finally {
         const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;
         if (remaining) activeRunEntryScopes.set(runId, remaining);
         else activeRunEntryScopes.delete(runId);
@@ -2062,6 +2064,7 @@ export function heartbeatService(
     runId: string,
     runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
       onNativeExecutionLeaseAcquired?: () => Promise<void>; claim?: typeof heartbeatRuns.$inferSelect },
+    runCompletion: ReturnType<typeof createHeartbeatRunCompletion>,
   ) {
     const attemptStartedAtMs = Date.now();
     let attestedQuestionResponseAtMs: number | null = null;

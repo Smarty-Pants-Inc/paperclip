@@ -1673,7 +1673,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         const issueId = current.issueId && /^[0-9a-f-]{36}$/i.test(current.issueId) ? current.issueId : undefined;
         // A long-running review can outlive the bounded check recovery window. This receipt may be
         // the last live work, committed separately from the terminal run milestone.
-        if (current.status !== nextStatus && ["completed", "failed", "cancelled", "skipped"].includes(nextStatus)) {
+        if (current.status !== nextStatus && ["completed", "failed", "timed_out", "cancelled", "skipped"].includes(nextStatus)) {
           await notifyGitHubReviewSettlement(tx, { companyId: current.companyId, issueId, runId: runId ?? undefined });
         }
         await notifyExternalConversationSettlement(tx, issueId || runId
