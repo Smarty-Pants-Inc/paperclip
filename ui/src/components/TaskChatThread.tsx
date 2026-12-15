@@ -2482,7 +2482,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Unknown reserves a slot but cannot split output or release the pin.
       const readMs = read?.atMs ?? Infinity;
       const interaction = interactionsById.get(commentId);
-      const atMs = toMs(commentsById.get(commentId)?.createdAt ?? interaction?.resolvedAt ?? interaction?.createdAt) || read?.atMs;
+      const sentMs = toMs(commentsById.get(commentId)?.createdAt ?? interaction?.resolvedAt ?? interaction?.createdAt) || read?.atMs;
+      // A read steer's slot is where the agent took it: never before its read point (#21499). Before that read it is
+      // pinned below the live run; drawing it at its send time once read would move it above work done before the read.
+      const atMs = read && sentMs !== undefined ? Math.max(sentMs, read.atMs) : sentMs;
       steeringAnchorByCommentId.set(commentId, readMs);
       const slots = steeringSlotsByRun.get(runId) ?? [];
       slots.push({ id: commentId, atMs, readMs, afterEventSeq: read?.afterEventSeq });
@@ -2765,6 +2768,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // receipt always sits directly after its message (#26328). Person input keeps send order (J87).
     const commentAnchor = (comment: (typeof visibleComments)[number], item: (typeof commentItems)[number] | undefined) => {
       const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
+      const readMs = steeringAnchorByCommentId.get(comment.id);
       const useSavedAnchor = (item?.kind === "marker" && item.variant === "session_start") ||
         (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
       return {
@@ -2774,6 +2778,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? replyPlacementByCommentId.get(comment.id)!.atMs
           : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
             ? toMs(comment.conversationAnchorAt)
+            // A read steer sits where it was read, as its slot does; send order among inputs still holds (J87).
+            : readMs !== undefined && Number.isFinite(readMs) ? Math.max(toMs(comment.createdAt), readMs)
             : toMs(comment.createdAt),
         // A standalone opening reply can share its request's exact send time.
         // Input wins that tie even when the saved reply has no sequence yet.
