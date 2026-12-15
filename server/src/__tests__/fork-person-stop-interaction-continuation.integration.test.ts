@@ -3,10 +3,14 @@ import { randomUUID as id } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
-  agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs, issues, issueThreadInteractions, type Db,
+  agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs, issueComments, issueRecoveryActions, issues,
+  issueThreadInteractions, type Db,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { admitExplicitNativeContinuation } from "../services/explicit-native-continuation.js";
+import { settleCancelledLegacyPreparation } from "../services/legacy-execution-recovery.js";
+import { legacyControllerBootId } from "../services/legacy-controller-lease.js";
 
 let database: EmbeddedPostgresTestDatabase;
 let db: Db;
@@ -73,5 +77,82 @@ describe("an answered question after a person's Stop", () => {
   it("in_review without a Stop: an answer no run consumed still gets its continuation", async () => {
     expect(await afterAnsweredQuestion({ status: "in_review", stopped: false, contextNamesCard: false }))
       .toEqual({ requeued: 1, exempted: 0, continuations: [{ retryOfR1: true }] });
+  });
+});
+
+describe("a message sent just after a startup Stop", () => {
+  // A person presses Stop while their first chat message is still starting, then sends the next one. The stopped run is
+  // already cancelled, but the controller that owned it is still unwinding: the terminal write recorded a reconciliation
+  // hold, and the controller settles it as "stopped before its adapter started" only when its own cleanup ends. A message
+  // that arrives in that window must wait for that settlement, not be told that Retry cannot continue.
+  async function seedStartupStop(controller: "unwinding" | "gone") {
+    const companyId = id(), agentId = id(), issueId = id(), runId = id();
+    const commentId = id();
+    const now = Date.now(), stopAt = new Date(now - 2_000), finishedAt = new Date(now - 1_500);
+    await db.insert(companies).values({ id: companyId, name: "Startup stop", defaultResponsibleUserId: "board",
+      issuePrefix: "S" + companyId.replaceAll("-", "").slice(0, 8) });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Chat agent", role: "general",
+      adapterType: "paperclip_runner", status: "idle", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: "in_review",
+      assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: "board", conversationState: "waiting" });
+    // The run was stopped during startup: its runtime never resolved, so it is still a legacy row.
+    await db.insert(runs).values({ id: runId, companyId, agentId, issueId, runtimeMode: "legacy",
+      status: "cancelled", errorCode: "cancelled", startedAt: new Date(now - 2_500), finishedAt,
+      contextSnapshot: { issueId }, executionStage: "preparing",
+      controllerBootId: legacyControllerBootId,
+      controllerLeaseExpiresAt: controller === "unwinding" ? new Date(now + 60_000) : new Date(now - 1_000),
+      resultJson: { stopReason: "cancelled", cancellation: { source: "operator", expected: true,
+        initiator: { type: "user", userId: "board" }, reason: "Stopped", recordedAt: stopAt.toISOString() } } });
+    // The terminal write's automatic disposition: an unknown-outcome hold on the stopped run.
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${runId}`, status: "active",
+      ownerType: "board", nextAction: "Check the stopped run.", evidence: { runId } });
+    await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user",
+      authorUserId: "board", body: "Second message", createdAt: new Date(now - 1_000) });
+    return { companyId, agentId, issueId, runId, commentId };
+  }
+
+  async function admitMessage(f: Awaited<ReturnType<typeof seedStartupStop>>) {
+    const reasons: string[] = [];
+    const admitted = await admitExplicitNativeContinuation({ db, companyId: f.companyId, issueId: f.issueId,
+      agentId: f.agentId, actorType: "user", actorId: "board", reason: "issue_commented", commentId: f.commentId,
+      successorRunId: id(), dryRun: true, onBlocked: reason => { reasons.push(reason); } });
+    return { admitted, reasons };
+  }
+
+  it("waits for the stopped run's controller instead of saying Retry can't continue", async () => {
+    const f = await seedStartupStop("unwinding");
+    expect((await admitMessage(f)).reasons).toEqual(["execution_settling"]);
+
+    // The controller settles the never-dispatched preparation: the hold is a false positive and the message continues.
+    const [run] = await db.select().from(runs).where(eq(runs.id, f.runId));
+    expect(await settleCancelledLegacyPreparation(db, { run, providerDispatchStarted: false })).not.toBeNull();
+    await db.update(runs).set({ executionStage: "settled", controllerLeaseExpiresAt: null })
+      .where(eq(runs.id, f.runId));
+    const after = await admitMessage(f);
+    expect(after.reasons).not.toContain("previous_execution_unverified");
+    expect(after.reasons).not.toContain("execution_settling");
+  });
+
+  it.each(["failed", "provider_cancellation", "dispatched_stop"] as const)(
+    "keeps the usual verdict for a %s legacy ending its controller is still unwinding", async ending => {
+      const f = await seedStartupStop("unwinding");
+      const [run] = await db.select().from(runs).where(eq(runs.id, f.runId));
+      await db.update(runs).set(ending === "failed"
+        ? { status: "failed", errorCode: "adapter_failed", resultJson: { stopReason: "adapter_failed" } }
+        : ending === "provider_cancellation"
+          ? { resultJson: { stopReason: "cancelled", cancellation: { source: "provider", expected: false,
+            initiator: { type: "provider" }, reason: "Provider stopped" } } }
+          // The person's Stop came after the adapter was handed the turn: a process ran.
+          : { executionStage: "dispatching", processPid: 999_999, processStartedAt: run.startedAt })
+        .where(eq(runs.id, f.runId));
+      const before = await admitMessage(f);
+      expect(before.reasons).not.toContain("execution_settling");
+      expect(before.admitted).toBeNull();
+    });
+
+  it("still says it can't confirm the stop once no controller owns the stopped run", async () => {
+    const f = await seedStartupStop("gone");
+    expect((await admitMessage(f)).reasons).toEqual(["previous_execution_unverified"]);
   });
 });
