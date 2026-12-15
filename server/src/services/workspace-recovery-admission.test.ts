@@ -40,6 +40,9 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import request from "supertest";
+import express from "express";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { resumePreservedResultFinalization } from "./preserved-result-finalization.js";
@@ -693,6 +696,151 @@ describe("automatic retained workspace recovery", () => {
         expect(reasons).toContain("remote_cleanup");
       }
     }
+  }, 30_000);
+
+  /** The run was cancelled by the system after provider work and its files were
+   * recovered, so a no-replay hold keeps the task for a person ("Saved work recovered. Send a message to
+   * continue."). The active action is the agent's interrupted-session hold. A board user presses Try again
+   * on it: POST /recovery-actions/resolve {restored, todo}. */
+  async function tryAgainOnStoppedTask(options: { stopReceipt: boolean; stoppedBy?: "system" | "person" }) {
+    const f = await seed();
+    const source = await run(f.runId);
+    const personStop = options.stoppedBy === "person";
+    await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: personStop ? "operator_interrupted" : "cancelled",
+      finishedAt: new Date(Date.now() - 60_000),
+      resultJson: { ...source.resultJson,
+        ...(personStop ? { operatorInterrupted: true, interruptionSource: "issue_comment_interrupt" } : {}),
+        nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId: f.runId, companyId: f.companyId,
+          issueId: f.issueId, scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged",
+          dispatched: true, intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() } },
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await recoverRetainedWorkspace(f.input);
+    expect(readSystemRecovery((await action(f.actionId)).evidence)).toMatchObject({ state: "complete" });
+    await scheduleRecoveredWorkspaceCleanup(db, await run(f.runId));
+    const [queued] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.lease.id));
+    const cleanup = queued!.metadata!.workspaceRecoveryCleanup as Record<string, unknown>;
+    const recordedStopReceipt = cleanup.stopReceipt;
+    expect(recordedStopReceipt, "recovery recorded the sandbox stop").toBeDefined();
+    if (!options.stopReceipt) await db.update(environmentLeases).set({ metadata: { ...queued!.metadata,
+      workspaceRecoveryCleanup: { ...cleanup, stopReceipt: undefined } } }).where(eq(environmentLeases.id, f.lease.id));
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "blocked", resolvedAt: new Date(),
+      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ automaticRecovery: { policy: "preserve_without_replay_v1",
+        replay: "blocked", runId: f.runId } })}::jsonb` })
+      .where(and(eq(issueRecoveryActions.companyId, f.companyId), eq(issueRecoveryActions.sourceIssueId, f.issueId),
+        eq(issueRecoveryActions.status, "active")));
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+      kind: "active_run_watchdog", status: "active", ownerType: "agent", ownerAgentId: source.agentId,
+      returnOwnerAgentId: source.agentId, cause: "native_session_interrupted", fingerprint: `try-again:${f.runId}`,
+      evidence: { runId: f.runId, latestRunId: f.runId, latestRunStatus: "cancelled", providerSessionEstablished: false,
+        recoveryCause: "native_session_interrupted" },
+      nextAction: "The run stopped before it finished. Try again to continue." }).returning();
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({
+      nextAction: "Saved work recovered. Send a message to continue." });
+    // Nothing continues the stopped run by itself before the person asks.
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+      .filter(row => row.id !== f.runId)).toEqual([]);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = { type: "board", source: "local_implicit" }; next(); });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    const tryAgain = () => request(app).post(`/api/issues/${f.issueId}/recovery-actions/resolve`)
+      .send({ actionId: hold!.id, outcome: "restored", sourceIssueStatus: "todo" });
+    const resolved = await tryAgain();
+    expect(resolved.status, JSON.stringify(resolved.body)).toBe(200);
+    const read = async () => {
+      const wakes = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`))).filter(wake => wake.requestedByActorType === "user");
+      const newRuns = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+        .filter(row => row.id !== f.runId);
+      const seen = JSON.stringify({ wakes: wakes.map(wake => ({ reason: wake.reason, status: wake.status, error: wake.error,
+        wait: (wake.payload as Record<string, unknown> | null)?.executionWait })), newRuns: newRuns.length });
+      return { wakes, newRuns, seen };
+    };
+    return { f, read, recordedStopReceipt, hold: hold!.id, agentId: source.agentId, tryAgain };
+  }
+
+  it("keeps a board user's Try again on a stopped task with recovered files as that person's request, never a skipped wake", async () => {
+    const { f, read, hold } = await tryAgainOnStoppedTask({ stopReceipt: true });
+    // Admission runs after the reply; wait (bounded) until the person's request has settled into a run.
+    await vi.waitFor(async () => { const now = await read(); expect(now.newRuns.length, now.seen).toBeGreaterThan(0); },
+      { timeout: 10_000, interval: 50 });
+    const { wakes, newRuns, seen } = await read();
+    // The person's request is never recorded as a skipped wait that nothing promotes.
+    expect(wakes.filter(wake => wake.status === "skipped"), seen).toEqual([]);
+    // It is that person's Retry of the stopped run, and it continues the task once: one new run, no second.
+    // The person's one receipt (and the admission it caused) is bound to exactly that one run.
+    const retries = wakes.filter(wake => wake.reason === "task_retry");
+    expect(retries.length, seen).toBeGreaterThan(0);
+    expect(newRuns, seen).toHaveLength(1);
+    expect(new Set(retries.map(wake => wake.runId)), seen).toEqual(new Set([newRuns[0]!.id]));
+    const reserved = retries.filter(wake => wake.idempotencyKey === `task-retry:recovery-restore:${hold}`);
+    expect(reserved, seen).toHaveLength(1);
+    // The receipt is the person's own Retry of the stopped run: the user who pressed it, from their session.
+    expect(reserved[0], seen).toMatchObject({ requestedByActorType: "user", payload: { issueId: expect.any(String),
+      taskRetry: { sourceRunId: expect.any(String), actorSource: "local_implicit", actorId: reserved[0]!.requestedByActorId } } });
+    expect((reserved[0]!.payload as { taskRetry: { sourceRunId: string } }).taskRetry.sourceRunId, seen).toBe(f.runId);
+  }, 30_000);
+
+  it("shows a board user's Try again waiting while the stopped sandbox is unconfirmed, then starts it once when the stop is confirmed", async () => {
+    const { f, read, recordedStopReceipt, hold, tryAgain } = await tryAgainOnStoppedTask({ stopReceipt: false });
+    // Admission runs after the reply; wait (bounded) until it has recorded the Retry's wait.
+    await vi.waitFor(async () => { const now = await read(); expect(now.wakes.some(wake => wake.reason === "task_retry"
+      && (wake.payload as Record<string, unknown> | null)?.executionWait), now.seen).toBe(true); }, { timeout: 10_000, interval: 50 });
+    const waiting = await read();
+    expect(waiting.wakes.filter(wake => wake.status === "skipped"), waiting.seen).toEqual([]);
+    const receipt = waiting.wakes.find(wake => wake.reason === "task_retry" && wake.status === "deferred_issue_execution");
+    expect(receipt, waiting.seen).toBeDefined();
+    expect(waiting.newRuns, waiting.seen).toHaveLength(0);
+    // The task says what it waits for and that the request will start by itself.
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const presentation = await taskInterruptionPresentation(db, issueRow!);
+    expect(presentation?.retryWait, JSON.stringify(presentation)).toMatchObject({ reason: "remote_cleanup",
+      message: "Retry is waiting for the previous environment to stop. Your message is saved." });
+    // The same Try again again (a double click or a retried request) replays: one receipt, still waiting.
+    const replayed = await tryAgain();
+    expect(replayed.status, JSON.stringify(replayed.body)).toBe(200);
+    const afterReplay = await read();
+    expect(afterReplay.wakes.filter(wake => wake.idempotencyKey === `task-retry:recovery-restore:${hold}`), afterReplay.seen)
+      .toHaveLength(1);
+    expect(afterReplay.wakes.filter(wake => wake.status === "skipped"), afterReplay.seen).toEqual([]);
+    expect(afterReplay.newRuns, afterReplay.seen).toHaveLength(0);
+    // The person also sends a message while the Retry waits; it must not become a second run.
+    const { agentId } = await (async () => ({ agentId: (await run(f.runId)).agentId }))();
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorType: "user", authorUserId: receipt!.requestedByActorId!, body: "Please continue from the saved files." }).returning();
+    await heartbeatService(db).wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: comment!.id }, requestedByActorType: "user",
+      requestedByActorId: receipt!.requestedByActorId!, contextSnapshot: { issueId: f.issueId, taskId: f.issueId,
+        wakeReason: "issue_commented", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] } });
+    const messageWakes = (await read()).wakes.filter(wake => wake.reason !== "task_retry");
+    expect(messageWakes.length, (await read()).seen).toBeGreaterThan(0);
+    // The stop is confirmed: the same receipt is promoted, once.
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.lease.id));
+    const cleanup = lease!.metadata!.workspaceRecoveryCleanup as Record<string, unknown>;
+    await db.update(environmentLeases).set({ metadata: { ...lease!.metadata,
+      workspaceRecoveryCleanup: { ...cleanup, stopReceipt: recordedStopReceipt } } })
+      .where(eq(environmentLeases.id, f.lease.id));
+    for (let pass = 0; pass < 2; pass += 1) await heartbeatService(db).resumeTaskRetry(f.companyId, receipt!.id);
+    const started = await read();
+    expect(started.wakes.filter(wake => wake.status === "skipped"), started.seen).toEqual([]);
+    expect(started.newRuns, started.seen).toHaveLength(1);
+    // The same receipt was promoted, once, into that run.
+    const [promoted] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt!.id));
+    expect(promoted?.runId, started.seen).toBe(started.newRuns[0]!.id);
+  }, 30_000);
+
+  it("takes a board user's Try again after their own Stop as one explicit Retry, never an automatic redo", async () => {
+    // Control: the person stopped the run. Nothing restarted it (checked in the helper); their Try again
+    // is their explicit request, and it continues the task once.
+    const { read, hold } = await tryAgainOnStoppedTask({ stopReceipt: true, stoppedBy: "person" });
+    await vi.waitFor(async () => { const now = await read(); expect(now.newRuns.length, now.seen).toBeGreaterThan(0); },
+      { timeout: 10_000, interval: 50 });
+    const { wakes, newRuns, seen } = await read();
+    expect(wakes.filter(wake => wake.status === "skipped"), seen).toEqual([]);
+    expect(newRuns, seen).toHaveLength(1);
+    expect(wakes.filter(wake => wake.idempotencyKey === `task-retry:recovery-restore:${hold}`), seen).toHaveLength(1);
   }, 30_000);
 
   it.each(["verified-stop", "no-stop-receipt"] as const)

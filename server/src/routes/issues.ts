@@ -10793,6 +10793,54 @@ export function issueRoutes(
     });
   });
 
+  type PersonRestoreRetry = { requestId: string; finalizeRunId?: string; chatActionId?: string };
+
+  /** A board user's Try again (resolve as restored) on a task that another hold still keeps: that person's
+   * Retry of the run the resolved hold followed, reserved in the resolve's own transaction (task locked)
+   * through the same receipt as POST /issues/:id/retry. It binds to the original run: the hold that still
+   * keeps the task must be that run's, and Retry requires it to be the assignee's latest run. An expected
+   * Retry refusal (a hold, a newer run, a saved-files wait) leaves the ordinary wake; any other failure
+   * fails the resolve, so a request is never answered as done and then dropped. */
+  async function reservePersonRestoreRetry(tx: Db, input: { companyId: string; issueId: string; actorId: string;
+    actorSource?: string; action: { id: string; evidence: Record<string, unknown> } }): Promise<PersonRestoreRetry | null> {
+    const sourceRunId = [input.action.evidence.runId, input.action.evidence.sourceRunId]
+      .find((value): value is string => typeof value === "string" && isUuidLike(value));
+    if (!sourceRunId) return null;
+    const blocker = await getExecutionBlocker(tx, input.companyId, input.issueId);
+    if (!blocker || blocker.runId !== sourceRunId) return null;
+    const { requestTaskRetry } = await import("../services/task-retry.js");
+    let receipt: Awaited<ReturnType<typeof requestTaskRetry>>;
+    try {
+      receipt = await tx.transaction(savepoint => requestTaskRetry({ db: savepoint as unknown as Db,
+        companyId: input.companyId, issueId: input.issueId, actorId: input.actorId, actorSource: input.actorSource,
+        observedRunId: sourceRunId, idempotencyKey: `recovery-restore:${input.action.id}`,
+        prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry }));
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 409) return null;
+      throw error;
+    }
+    if (!receipt.accepted || !receipt.requestId) return null;
+    return { requestId: receipt.requestId,
+      ...("finalizeRunId" in receipt && receipt.finalizeRunId ? { finalizeRunId: receipt.finalizeRunId } : {}),
+      ...("chatActionId" in receipt && receipt.chatActionId ? { chatActionId: receipt.chatActionId } : {}) };
+  }
+
+  /** After the resolve commits: dispatch the person's Retry receipt as POST /issues/:id/retry does.
+   * The receipt is durable; maintenance redelivers its admission after a crash. */
+  async function dispatchPersonRestoreRetry(companyId: string, issueId: string, retry: PersonRestoreRetry) {
+    if (retry.finalizeRunId) {
+      const { refinalizeSavedNativeResult } = await import("../services/native-runtime/exhausted-finalization-retry.js");
+      void refinalizeSavedNativeResult(db, { companyId, runId: retry.finalizeRunId }).catch(err =>
+        logger.warn({ err, issueId, runId: retry.finalizeRunId }, "Saved result finalization remains queued"));
+    } else if (retry.chatActionId) {
+      void opts.chatRunRetries?.processFailedChatRunRetry(retry.chatActionId).catch(err =>
+        logger.warn({ err, issueId }, "Connected task Retry remains queued"));
+    } else {
+      void heartbeat.resumeTaskRetry(companyId, retry.requestId).catch(err =>
+        logger.warn({ err, issueId }, "Task Retry remains queued"));
+    }
+  }
+
   router.post("/issues/:id/retry", validate(taskRetrySchema), async (req, res) => {
     // An agent holding a board user's tasks:retry grant presses Retry as that
     // person, so the person's gates apply, within a per-task daily cap.
@@ -11606,9 +11654,28 @@ export function issueRoutes(
         );
         if (!recoveryAction) throw notFound("Active recovery action not found");
 
-        return { issue, recoveryAction, chatRetry };
+        // A board user's Try again on a task that another hold still keeps is that person's Retry:
+        // reserve its receipt here, with the resolve, so it is never answered as done and then dropped.
+        const personRetry = !chatRetry && !executionReconciliation && req.actor.type === "board"
+          && actor.actorType === "user" && outcome === "restored" && sourceIssueStatus === "todo"
+          && issue.status === "todo" && issue.assigneeAgentId
+          && (existing.status !== issue.status || existing.assigneeAgentId !== issue.assigneeAgentId)
+          ? await reservePersonRestoreRetry(tx as unknown as Db, { companyId: existing.companyId, issueId: existing.id,
+            actorId: actor.actorId, actorSource: req.actor.source, action: activeRecoveryAction })
+          : null;
+
+        return { issue, recoveryAction, chatRetry, personRetry };
       });
       if (result.replayed) {
+        // A repeated Try again re-dispatches the person's Retry receipt that its first request reserved,
+        // if admission has not taken it yet.
+        if (result.recoveryAction?.id && !("workspaceRepairOnly" in result)) {
+          const [reserved] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, result.issue.companyId),
+            eq(agentWakeupRequests.idempotencyKey, `task-retry:recovery-restore:${result.recoveryAction.id}`),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId))).limit(1);
+          if (reserved) await dispatchPersonRestoreRetry(result.issue.companyId, result.issue.id, { requestId: reserved.id });
+        }
         res.json({
           issue: "workspaceRepairOnly" in result
             ? { ...result.issue, activeRecoveryAction: await recoveryActionsSvc.getActiveForIssue(result.issue.companyId, result.issue.id) }
@@ -11687,7 +11754,14 @@ export function issueRoutes(
         (existing.status !== result.issue.status ||
           existing.assigneeAgentId !== result.issue.assigneeAgentId)
       ) {
-        try {
+        // A person's Try again on a task that another hold still keeps (for example "Saved work
+        // recovered. Send a message to continue.") was reserved above as that person's Retry: a wake
+        // without a comment or a Retry receipt would meet that hold as a skipped wait that nothing
+        // promotes. Its receipt starts once the hold allows it and shows its wait until then. With no
+        // remaining hold, or when Retry refused it, the ordinary wake below is unchanged.
+        const personRetry = "personRetry" in result ? result.personRetry : null;
+        if (personRetry) await dispatchPersonRestoreRetry(result.issue.companyId, result.issue.id, personRetry);
+        else try {
           await enqueueRecoveryActionWakeup(result.issue.assigneeAgentId, {
             source: "automation",
             triggerDetail: "system",
