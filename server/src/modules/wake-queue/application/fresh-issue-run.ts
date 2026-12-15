@@ -158,7 +158,10 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const handback = handbackIndex < 0 ? undefined : candidates[handbackIndex];
     const foldable = new Set((handbackIndex < 0 ? candidates : candidates.slice(0, handbackIndex)).map((wake) => wake.id));
     // An unpaid handback is consumed only into a Retry that carries its still-owed messages.
-    const handbackOwes = Boolean(input.boardRetryReceiptId) && handback !== undefined &&
+    // A Retry, or a wake that brings no message of its own (a task page's Resume sends an assignment wake), is the
+    // stopped request's continuation: it takes the handback that still owes messages, and nothing saved after it.
+    const ownsNoMessage = queuedCommentIdsFromRunContext(contextSnapshot).length === 0 && !executionWaitRequestId;
+    const handbackOwes = (Boolean(input.boardRetryReceiptId) || ownsNoMessage) && handback !== undefined &&
       (await store.readUndeliveredLegacyCommentIds(issue.id, agentId, queuedCommentIdsFromWakePayload(handback.payload))).length > 0;
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||

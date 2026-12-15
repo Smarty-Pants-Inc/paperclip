@@ -254,7 +254,13 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     if (!ids.length) return;
     const [earlierHandback] = pauseStopped ? await tx.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests)
       .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, row.run.agentId),
-        eq(agentWakeupRequests.runId, scope.id), eq(agentWakeupRequests.status, "coalesced"),
+        // This run, or a run it retries (a workspace wait retries a run as a new one), took the earlier handback.
+        sql`${agentWakeupRequests.runId} in (with recursive retried(id) as (
+          select ${scope.id}::uuid
+          union
+          select heartbeat_runs.retry_of_run_id from retried join heartbeat_runs on heartbeat_runs.id = retried.id
+            where heartbeat_runs.retry_of_run_id is not null and heartbeat_runs.company_id = ${scope.companyId})
+          select id from retried)`, eq(agentWakeupRequests.status, "coalesced"),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
         sql`${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'`,
         sql`${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb`))

@@ -137,16 +137,23 @@ export async function undeliveredLegacyUserCommentIds(
         and pause_handback.idempotency_key = 'continuous-unanswered:' || heartbeat_runs.id::text
         and pause_handback.status = 'deferred_issue_execution'
         and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)`,
-    // A repeated Pause: a handback that went into a run a later Pause stopped again, at any depth, leaves the
-    // first stopped run's input owed while the chain ends at an unpaid handback. UNION over run ids ends on a cycle.
+    // A repeated Pause: a handback that went into a run a later Pause stopped again (or into a run retried as a
+    // new run), at any depth, leaves the first stopped run's input owed while the chain ends at an unpaid handback.
+    // UNION over run ids ends on a cycle.
     sql`not exists (with recursive pause_chain(run_id) as (
         select heartbeat_runs.id
         union
-        select taken.run_id from pause_chain join ${agentWakeupRequests} taken
-          on taken.company_id = heartbeat_runs.company_id
-          and taken.idempotency_key = 'continuous-unanswered:' || pause_chain.run_id::text
-          and taken.status = 'coalesced' and taken.run_id is not null
-          and coalesce(taken.payload#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb, false))
+        -- The run that took a handback, or a retry of a run in the chain (a workspace wait retries it as a new run).
+        select next_run.id from pause_chain cross join lateral (
+          select taken.run_id as id from ${agentWakeupRequests} taken
+            where taken.company_id = heartbeat_runs.company_id
+              and taken.idempotency_key = 'continuous-unanswered:' || pause_chain.run_id::text
+              and taken.status = 'coalesced' and taken.run_id is not null
+              and coalesce(taken.payload#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb, false)
+          union all
+          select retried.id from heartbeat_runs retried
+            where retried.company_id = heartbeat_runs.company_id and retried.retry_of_run_id = pause_chain.run_id
+              and pause_chain.run_id <> heartbeat_runs.id) next_run)
       select 1 from pause_chain join ${agentWakeupRequests} unpaid
         on unpaid.company_id = heartbeat_runs.company_id
         and unpaid.idempotency_key = 'continuous-unanswered:' || pause_chain.run_id::text
