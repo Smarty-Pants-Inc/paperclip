@@ -25,7 +25,7 @@ import { isClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { controllerInstances, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { readRunFailureStage } from "./run-failure-stage.js";
@@ -588,9 +588,6 @@ export async function settleCancelledLegacyPreparation(
   });
 }
 
-/** Outlasts a managed clone plus its checkout (10 minutes each), which no Stop aborts. */
-const LONGEST_UNINTERRUPTIBLE_PREPARATION = sql`interval '30 minutes'`;
-
 /**
  * Every legacy dispatch first renews its controller lease with stage
  * `dispatching`, and the dispatch gate writes `budgetDispatch.handedOffAt`
@@ -599,22 +596,13 @@ const LONGEST_UNINTERRUPTIBLE_PREPARATION = sql`interval '30 minutes'`;
  * execution record never reached provider work (the same proof as
  * legacy-shutdown-before-dispatch.ts). The run's preparer must also be unable
  * to unwind: either this boot's executor of the claim has not started, or the
- * claim's lease has expired and its owner cannot still be preparing: it is this
- * boot (the caller checked nothing runs it here), the shared prover proved it
- * gone, or its controller instance is stopped or fenced, or is past its lease
- * with the run started over 30 minutes ago. A foreign owner the prover finds
- * alive is never settled, whatever its instance row says (the caller returns
- * before this condition): a controller whose event loop stalled past every
- * deadline is alive and can still publish its checkout. The instance row
- * decides only when the prover cannot judge the owner. An idle controller's lease lapses by
- * design while it is still alive, and its clone and checkout (10 minutes each,
- * not abortable) can still publish the workspace; 30 minutes outlasts them. A
- * live or unknown foreign owner fails closed. Conversation-adapter runs are left at
- * `preparing`: the stop check accepts that shape for them, not `settled`.
+ * claim's lease has expired and its owner is `ownerBootId`, which the caller
+ * found to be this boot (with nothing running it here) or proved gone with the
+ * shared prover. Without `ownerBootId` the owner is not checked (the first read).
+ * Conversation-adapter runs are left at `preparing`: the stop check accepts
+ * that shape for them, not `settled`.
  */
-function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_expired", ownerProvenGone = false) {
-  const instanceUntil = sql`greatest(${controllerInstances.leaseExpiresAt}, case when ${controllerInstances.dispatchingAt} is not null
-    then ${controllerInstances.dispatchLeaseExpiresAt} end)`;
+function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_expired", ownerBootId?: string) {
   return and(
     eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "cancelled"),
     sql`${heartbeatRuns.startedAt} is not null`, eq(heartbeatRuns.executionStage, "preparing"),
@@ -636,11 +624,7 @@ function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_ex
     owner === "lease_expired"
       ? and(sql`${heartbeatRuns.controllerLeaseExpiresAt} <= clock_timestamp()`,
         sql`${heartbeatRuns.resultJson}->'cancellation'->'expected' = 'true'::jsonb`,
-        ownerProvenGone ? undefined : or(eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
-          sql`exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${heartbeatRuns.controllerBootId}::text
-            and (${controllerInstances.stoppedAt} is not null or ${controllerInstances.fencedAt} is not null
-              or (${instanceUntil} <= clock_timestamp()
-                and ${heartbeatRuns.startedAt} <= clock_timestamp() - ${LONGEST_UNINTERRUPTIBLE_PREPARATION})))`))
+        ownerBootId === undefined ? undefined : eq(heartbeatRuns.controllerBootId, ownerBootId))
       : eq(heartbeatRuns.controllerBootId, owner.bootId),
   )!;
 }
@@ -655,21 +639,24 @@ export async function settleUnstartedCancelledLegacyRun(
   db: Db, run: Run, owner: { bootId: string } | "lease_expired",
 ): Promise<{ stamped: boolean; settled: Run | null }> {
   const scope = and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId));
-  // The owner is judged after this read, and again under the lock below.
-  const [candidate] = await db.select().from(heartbeatRuns).where(and(scope, unstartedCancelledLegacyCondition(owner, true)));
+  // The owner is judged after this read; the lock below pins the judged owner.
+  const [candidate] = await db.select().from(heartbeatRuns).where(and(scope, unstartedCancelledLegacyCondition(owner)));
   const none = { stamped: false, settled: null };
-  if (!candidate) return none;
-  const proof = owner === "lease_expired" ? await proveLegacyController(candidate) : null;
-  // A live foreign owner keeps its run, whatever its instance lease and the run's age say.
-  if (proof?.verdict === "alive" && candidate.controllerBootId !== legacyControllerBootId) return none;
-  const ownerProvenGone = proof?.verdict === "gone";
+  if (!candidate?.controllerBootId) return none;
+  // Proof only for this boot's own claim (the caller checked nothing runs it
+  // here) or an owner the shared prover proves gone, which includes a stopped
+  // or fenced controller instance. Alive and every "cannot judge" verdict keep
+  // the run held: an unprovable owner may be a live preparer.
+  if (owner === "lease_expired" && candidate.controllerBootId !== legacyControllerBootId
+    && (await proveLegacyController(candidate))?.verdict !== "gone") return none;
+  const ownerBootId = owner === "lease_expired" ? candidate.controllerBootId : undefined;
   const issueId = candidate.issueId ?? candidate.contextSnapshot?.issueId;
   // Every guard is checked again under the run lock, in the transaction that
   // confirms the Stop and writes the stage (task before run, as that settle locks).
   return db.transaction(async tx => {
     if (typeof issueId === "string") await tx.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update");
-    const condition = and(scope, unstartedCancelledLegacyCondition(owner, ownerProvenGone));
+    const condition = and(scope, unstartedCancelledLegacyCondition(owner, ownerBootId));
     const [eligible] = await tx.select().from(heartbeatRuns).where(condition).for("update");
     if (!eligible) return none;
     const leases = await tx.select().from(environmentLeases)
@@ -684,7 +671,10 @@ export async function settleUnstartedCancelledLegacyRun(
       ...(beforeSelection ? { resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
         ${JSON.stringify({ startupPreparationSettledAt: new Date().toISOString() })}::jsonb` } : {}),
     }).where(condition).returning({ id: heartbeatRuns.id });
-    return { stamped: stamped.length > 0, settled };
+    // The row is locked and was eligible above, so this is not expected; if it
+    // happens, roll back the Stop acknowledgement written just above with it.
+    if (stamped.length === 0) throw new Error(`Run ${run.id} lost its stop-proof eligibility before its stage was written`);
+    return { stamped: true, settled };
   });
 }
 

@@ -2,7 +2,7 @@
 // never-dispatched proof once its owner is proven gone, so a later Pause settles.
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { agents, applyPendingMigrations, closeRegisteredClients, companies, controllerInstances, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
@@ -11,14 +11,19 @@ import { createAgentLifecycle, configureAgentLifecycle } from "../../../services
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
 import { agentExecutionStopBlocker } from "../../../services/agent-execution-stop.js";
 import { currentProcessSpaceHash, observedProcessStartedAt } from "../../../services/controller-process-identity.js";
+import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../../../services/controller-instance-lease.js";
+import { legacyControllerBootId } from "../../../services/legacy-controller-lease.js";
+import { settleUnstartedCancelledLegacyRun } from "../../../services/legacy-execution-recovery.js";
 
 // A claim by a controller boot that is now gone, cancelled before its executor
 // unwound it, so it is still "preparing" with its Stop "requested". The Stop is
 // requested, then recorded as a cancellation, then marked as a startup
 // cancellation, then the run finishes; the claim's 60 s lease lapsed long ago.
-// Its controller is gone: its instance lease lapsed and its recorded process is
-// in another PID space, which the prover cannot judge (a killed container), or
-// its recorded process here has exited.
+// Proof is written only when the shared prover proves its controller gone (its
+// recorded process here has exited, or its instance row is stopped or fenced) or
+// the claim is this boot's own with nothing running it here. An owner the prover
+// cannot judge, such as one in another PID space whose instance lease merely
+// lapsed (a killed container), stays held.
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_AGENT_LIFECYCLE_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a legacy run left at startup by a gone executor", () => {
@@ -27,12 +32,19 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   beforeAll(async () => {
     if (external) { await applyPendingMigrations(external); db = createDb(external); }
     else { database = await startEmbeddedPostgresTestDatabase("paperclip-abandoned-legacy-startup-"); db = createDb(database.connectionString); }
+    // As the server does at startup: the prover reads other boots' instance rows.
+    registerControllerInstanceDb(db);
   }, 90_000);
-  afterAll(async () => { if (external) await closeRegisteredClients(external); else await database?.cleanup(); });
+  afterAll(async () => {
+    resetControllerInstanceLeaseForTests();
+    if (external) await closeRegisteredClients(external); else await database?.cleanup();
+  });
 
   const userId = randomUUID();
-  type Owner = "instance lapsed" | "process exited" | "instance live" | "instance lapsed, process alive" | "unknown";
-  async function fixture(stop: "person" | "agent pause" = "person", owner: Owner = "instance lapsed", adapterType = "paperclip_runner") {
+  type Owner = "instance lapsed" | "instance fenced" | "instance stopped" | "process exited" | "this boot" | "instance live"
+    | "instance lapsed, process alive" | "instance lapsed, process start unreadable" | "instance lapsed, process start inconsistent"
+    | "instance lapsed, no process";
+  async function fixture(stop: "person" | "agent pause" = "person", owner: Owner = "process exited", adapterType = "paperclip_runner") {
     const id = randomUUID();
     const [company] = await db.insert(companies).values({ name: "Abandoned startup", issuePrefix: `A${id.slice(0, 7)}` }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company.id, name: "TEST agent",
@@ -41,18 +53,25 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       assigneeAgentId: agent.id }).returning();
     const started = new Date(Date.now() - 31 * 60_000);
     const at = (ms: number) => new Date(started.getTime() + ms).toISOString();
-    const bootId = randomUUID();
-    if (owner !== "process exited" && owner !== "unknown") await db.insert(controllerInstances).values({ bootId,
-      processSpace: "another-host", pid: 4242, leaseExpiresAt: new Date(Date.now() + (owner === "instance live" ? 90_000 : -20 * 60_000)) });
+    const bootId = owner === "this boot" ? legacyControllerBootId : randomUUID();
+    if (owner !== "process exited" && owner !== "this boot") await db.insert(controllerInstances).values({ bootId,
+      processSpace: "another-host", pid: 4242, leaseExpiresAt: new Date(Date.now() + (owner === "instance live" ? 90_000 : -20 * 60_000)),
+      ...(owner === "instance fenced" ? { fencedAt: new Date(), fencedByEpoch: 1 } : {}),
+      ...(owner === "instance stopped" ? { stoppedAt: new Date() } : {}) });
+    // This live process, under another boot unless it is this one.
+    const live = { bootId, pid: process.pid, hostHash: currentProcessSpaceHash() };
+    const liveStartedAt = new Date((await observedProcessStartedAt(process.pid))!).toISOString();
     const controllerProcess = owner === "process exited"
       // A PID of this process space that has exited: the shared prover proves its owner gone.
       ? { bootId, pid: spawnSync(process.execPath, ["-e", ""]).pid, hostHash: currentProcessSpaceHash(), processStartedAt: started.toISOString() }
-      : owner === "instance lapsed, process alive"
-        // This live process, under another boot: the shared prover finds the owner alive.
-        ? { bootId, pid: process.pid, hostHash: currentProcessSpaceHash(),
-          processStartedAt: new Date((await observedProcessStartedAt(process.pid))!).toISOString() }
-        // Another PID space: the prover cannot judge it.
-        : owner === "unknown" ? null : { bootId, pid: 4242, hostHash: "another-host", processStartedAt: started.toISOString() };
+      : owner === "this boot" || owner === "instance lapsed, process alive" ? { ...live, processStartedAt: liveStartedAt }
+        // A live PID here whose recorded start is missing, or later than its real start: the prover cannot judge it.
+        : owner === "instance lapsed, process start unreadable" ? live
+          : owner === "instance lapsed, process start inconsistent"
+            ? { ...live, processStartedAt: new Date(Date.now() + 60 * 60_000).toISOString() }
+            : owner === "instance lapsed, no process" ? null
+              // Another PID space: only the owner's instance row answers for it.
+              : { bootId, pid: 4242, hostHash: "another-host", processStartedAt: started.toISOString() };
     const cancellation = stop === "person"
       ? { reason: "Cancelled by a user", source: "operator", expected: true, initiator: { type: "user", id: userId }, recordedAt: at(200) }
       : { reason: "Cancelled due to agent pause", source: "control_plane", expected: true, initiator: { type: "system" }, recordedAt: at(200) };
@@ -90,29 +109,80 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     return (await db.select().from(agents).where(eq(agents.id, agentId)))[0];
   }
 
-  it.each([["person", "instance lapsed"], ["agent pause", "instance lapsed"], ["person", "process exited"]] as const)(
-    "settles a later Pause after a %s stop whose owner's %s, and Resume brings the agent back", async (stop, owner) => {
+  async function expectSettled(agentId: string, runId: string, stop: "person" | "agent pause") {
+    const [current] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect({ lifecycleState: current?.lifecycleState, blocker: await agentExecutionStopBlocker(db, [agentId]),
+      executionStage: stopped?.executionStage, controllerLeaseExpiresAt: stopped?.controllerLeaseExpiresAt,
+      startupPreparationSettledAt: typeof stopped?.resultJson?.startupPreparationSettledAt,
+      executionCancellation: (stopped?.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state,
+    }).toEqual({ lifecycleState: "paused", blocker: null, executionStage: "settled", controllerLeaseExpiresAt: null,
+      startupPreparationSettledAt: "string", executionCancellation: stop === "person" ? "acknowledged" : undefined });
+  }
+
+  it.each([["person", "process exited"], ["agent pause", "process exited"], ["person", "instance fenced"],
+    ["agent pause", "instance stopped"], ["person", "this boot"]] as const)(
+    "settles a later Pause after a %s stop whose owner is proven gone or this boot (%s), and Resume brings the agent back", async (stop, owner) => {
     const { agent, run, work } = await fixture(stop, owner);
     try {
       expect(await agentExecutionStopBlocker(db, [agent.id])).toBe("legacy_stop_unproven");
       await createAgentLifecycle(db).pauseAgent(agent.id);
-      const paused = await processUntil(work, agent.id, "paused");
-      const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
-      expect({ lifecycleState: paused?.lifecycleState, blocker: await agentExecutionStopBlocker(db, [agent.id]),
-        executionStage: stopped?.executionStage, controllerLeaseExpiresAt: stopped?.controllerLeaseExpiresAt,
-        startupPreparationSettledAt: typeof stopped?.resultJson?.startupPreparationSettledAt,
-        executionCancellation: (stopped?.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state,
-      }).toEqual({ lifecycleState: "paused", blocker: null, executionStage: "settled", controllerLeaseExpiresAt: null,
-        startupPreparationSettledAt: "string", executionCancellation: stop === "person" ? "acknowledged" : undefined });
+      await processUntil(work, agent.id, "paused");
+      await expectSettled(agent.id, run.id, stop);
       await createAgentLifecycle(db).resumeAgent(agent.id);
       expect((await processUntil(work, agent.id, "ready"))?.lifecycleState).toBe("ready");
     } finally { await work.stop(); }
   }, 60_000);
 
+  // A killed container's owner cannot be judged from here, so its run stays held
+  // with the typed blocker. Once the dead controller's instance row is fenced (the
+  // row the fence writes), the prover proves it gone and the next pass settles.
+  it("holds a run whose owner cannot be judged until its controller instance is fenced, then settles", async () => {
+    const { agent, run, work } = await fixture("person", "instance lapsed");
+    try {
+      await createAgentLifecycle(db).pauseAgent(agent.id);
+      await work.process(agent.id);
+      await work.process(agent.id);
+      const [held] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      expect({ lifecycleState: (await db.select().from(agents).where(eq(agents.id, agent.id)))[0]?.lifecycleState,
+        blocker: await agentExecutionStopBlocker(db, [agent.id]), executionStage: held?.executionStage,
+        executionCancellation: (held?.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state })
+        .toEqual({ lifecycleState: "pausing", blocker: "legacy_stop_unproven", executionStage: "preparing",
+          executionCancellation: "requested" });
+      await db.update(controllerInstances).set({ fencedAt: new Date(), fencedByEpoch: 1 })
+        .where(eq(controllerInstances.bootId, run.controllerBootId!));
+      await processUntil(work, agent.id, "paused");
+      await expectSettled(agent.id, run.id, "person");
+    } finally { await work.stop(); }
+  }, 60_000);
+
+  // The stage write is the last statement of the transaction that acknowledged
+  // the person's Stop. Here the database skips it (a trigger stands in for a
+  // concurrent change), so the call throws and nothing of the proof remains.
+  it("rolls the Stop acknowledgement back when the final stage write updates no row", async () => {
+    const { run, work } = await fixture("person", "process exited");
+    const name = `skip_settle_${run.id.replaceAll("-", "")}`;
+    await db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin
+      if new.id = '${run.id}' and new.execution_stage = 'settled' then return null; end if; return new; end $$;
+      create trigger ${name} before update on heartbeat_runs for each row execute function ${name}();`));
+    try {
+      await expect(settleUnstartedCancelledLegacyRun(db, run, "lease_expired")).rejects.toThrow(/lost its stop-proof eligibility/);
+      const [kept] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      expect({ executionStage: kept?.executionStage, executionRecovery: kept?.resultJson?.executionRecovery,
+        executionCancellation: (kept?.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state,
+        startupPreparationSettledAt: kept?.resultJson?.startupPreparationSettledAt })
+        .toEqual({ executionStage: "preparing", executionRecovery: undefined, executionCancellation: "requested",
+          startupPreparationSettledAt: undefined });
+    } finally {
+      await db.execute(sql.raw(`drop trigger ${name} on heartbeat_runs; drop function ${name}();`));
+      await work.stop();
+    }
+  }, 60_000);
+
   // A conversation adapter's stop check accepts this cancelled, still-preparing
   // run of a gone boot; writing 'settled' would take that proof away.
   it("keeps a conversation adapter's run as it is, and its later Pause still settles", async () => {
-    const { agent, run, work } = await fixture("agent pause", "instance lapsed", "codex_local");
+    const { agent, run, work } = await fixture("agent pause", "process exited", "codex_local");
     try {
       await createAgentLifecycle(db).pauseAgent(agent.id);
       const paused = await processUntil(work, agent.id, "paused");
@@ -129,14 +199,16 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     ["a controller lease still held", () => ({ run: { controllerLeaseExpiresAt: new Date(Date.now() + 60_000) } })],
     // A live controller can still be preparing (say, a long checkout) after the claim's lease lapsed.
     ["an owner controller still live", () => ({ owner: "instance live" })],
-    ["an owner nothing can prove gone", () => ({ owner: "unknown" })],
     // A stalled controller can outlive every deadline and still publish its checkout:
     // a live recorded process wins over a lapsed instance lease, however old the run.
     ["an owner whose instance lease lapsed but whose process is alive", () => ({ owner: "instance lapsed, process alive" })],
-    // An idle controller's instance lease lapses by design while its clone or checkout
-    // (10 min each, no abort) can still publish: a lapsed lease alone needs a 30-min-old run.
-    ["an owner's instance lease lapsed while it may still be preparing", () => ({
-      run: { startedAt: new Date(Date.now() - 5 * 60_000), finishedAt: new Date(Date.now() - 5 * 60_000 + 400) } })],
+    // An owner the prover cannot judge may be a live preparer: an idle controller's
+    // instance lease lapses by design, and its clone or checkout has no abort. No
+    // age of the run stands in for proof.
+    ["an owner in another PID space whose instance lease lapsed", () => ({ owner: "instance lapsed" })],
+    ["an owner with no recorded process whose instance lease lapsed", () => ({ owner: "instance lapsed, no process" })],
+    ["a live owner process whose recorded start is missing", () => ({ owner: "instance lapsed, process start unreadable" })],
+    ["a live owner process whose recorded start is later than its real one", () => ({ owner: "instance lapsed, process start inconsistent" })],
     ["a recorded process", () => ({ run: { processPid: process.pid } })],
     ["a recorded process group", () => ({ run: { processGroupId: process.pid } })],
     ["a recorded process start", () => ({ run: { processStartedAt: new Date() } })],
