@@ -663,6 +663,8 @@ describeEmbeddedPostgres("Slice 3: end-to-end RED->GREEN across §1, §4.1-§4.5
       excludedLostRunIds: [runBId], skippedCompletedRunIds: [],
     });
     await persistPiHistoryBranchBinding(db, binding!);
+    // Immutability guard: a second write for the same successor run C cannot overwrite the bound branch record.
+    await persistPiHistoryBranchBinding(db, { ...binding!, baseRunId: randomUUID() });
     const [rowC] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runCId));
     expect((rowC!.profile as Record<string, unknown>)[PI_HISTORY_BRANCH_BINDING_KEY]).toEqual(binding);
 

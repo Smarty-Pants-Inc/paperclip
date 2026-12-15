@@ -1201,7 +1201,7 @@ export function buildPiHistoryBranchBinding(input: {
   };
 }
 
-/** Persist (or enrich with settledReceipt) C's N2 host binding on `heartbeat_runs.runner_profile_json`. */
+/** Persist C's host branch binding write-once on `heartbeat_runs.runner_profile_json` (immutable once set). */
 export async function persistPiHistoryBranchBinding(
   db: Pick<Db, "update">,
   binding: PiHistoryBranchBinding,
@@ -1217,6 +1217,7 @@ export async function persistPiHistoryBranchBinding(
         eq(heartbeatRuns.id, binding.successorRunId),
         eq(heartbeatRuns.companyId, binding.companyId),
         eq(heartbeatRuns.agentId, binding.agentId),
+        sql`not (coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) ? ${PI_HISTORY_BRANCH_BINDING_KEY})`,
       ),
     );
 }

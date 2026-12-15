@@ -1239,7 +1239,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           runnerProfileJson: {
             ...nativeRuntimeResolution.profile,
             ...lockedProfile,
-            ...(lossExactOrRewind
+            ...(lossExactOrRewind && !(PI_HISTORY_BRANCH_BINDING_KEY in lockedProfile)
               ? (() => {
                   const branchBinding = buildPiHistoryBranchBinding({
                     disposition: lossExactOrRewind.disposition,
