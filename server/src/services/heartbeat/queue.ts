@@ -241,6 +241,7 @@ import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { HeartbeatRetryDependencies } from "./retries.js";
 import type { HeartbeatRecoveryDependencies, createHeartbeatRecovery } from "./recovery.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./recovery.js";
+import { admitReviewStageRestore, REVIEW_STAGE_RESTORE_KEY_PREFIX } from "./review-stage-restore-admission.js";
 import { executeIssuePostCommitActions, type IssuePostCommitAction, type issueService } from "../issues.js";
 import type { issueTreeControlService } from "../issue-tree-control.js";
 import type { budgetService } from "../budgets.js";
@@ -4305,6 +4306,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               finishedAt: new Date(),
             });
             return { kind: "skipped" as const };
+          }
+
+          // Send for review on a reviewer-boundary stage: one live wake per
+          // action, only for the stage, reviewer and refusal it answered.
+          if (opts.idempotencyKey?.startsWith(REVIEW_STAGE_RESTORE_KEY_PREFIX)) {
+            const restore = await admitReviewStageRestore(tx as unknown as Db, {
+              issue, agentId, idempotencyKey: opts.idempotencyKey, payload });
+            if (restore) return restore;
           }
 
           if (opts.failedRunId) {

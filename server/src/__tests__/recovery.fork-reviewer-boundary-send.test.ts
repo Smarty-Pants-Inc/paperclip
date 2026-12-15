@@ -1,15 +1,15 @@
 // test-budget:allow-standalone-db: fork-only caught RED; the owning suite (issue-recovery-actions.test.ts) is an upstream file that fork cases may not extend
 // Fork-only: a review stage blocked because its low-trust reviewer has no boundary. A person sets the boundary and
-// chooses Send for review. The resolve route restores in_review in one transaction and queues the reviewer's stage
-// wake after it commits. The stranded check that the restore's own commit hints can run in between; it must not
-// block the stage again on the refusal the person just answered.
+// chooses Send for review. The route restores in_review, keeps the recovery action open until the reviewer's stage
+// wake is admitted, then resolves it. The stranded check that the restore's own commit hints can run in between; it
+// must not block the stage again on the refusal the person just answered.
 import { randomUUID } from "node:crypto";
 import express, { type Request } from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
+  activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
   issueRecoveryActions, issues, projects,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -113,24 +113,41 @@ const support = await getEmbeddedPostgresTestSupport();
 
   type Fixture = Awaited<ReturnType<typeof blockedForBoundary>>;
   type Wake = NonNullable<Parameters<typeof issueRoutes>[2]>["recoveryActionEnqueueWakeup"];
+  const realWake: Wake = (agentId, opts) => heartbeat.wakeup(agentId, opts);
   const sweep = (f: { companyId: string; issueId: string }) => heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId,
     issueId: f.issueId, skipExternalConversationSettlement: true, skipRelatedRecovery: true });
-  const send = (f: Fixture, wake: Wake) => request(app(f.board, { recoveryActionEnqueueWakeup: wake }))
+  const send = (f: Fixture, wake: Wake, actionId = f.action.id) => request(app(f.board, { recoveryActionEnqueueWakeup: wake }))
     .post(`/api/issues/${f.issueId}/recovery-actions/resolve`)
-    .send({ actionId: f.action.id, outcome: "restored", sourceIssueStatus: "in_review" });
+    .send({ actionId, outcome: "restored", sourceIssueStatus: "in_review" });
   const boundaryActions = (issueId: string) => db.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.cause, "execution_review_participant_recovery")));
   const boundaryNotices = async (issueId: string) => (await db.select({ body: issueComments.body }).from(issueComments)
     .where(eq(issueComments.issueId, issueId))).filter(row => row.body.includes(REVIEWER_NEEDS_BOUNDARY_NEXT_ACTION));
-  const sendWakes = (f: Fixture) => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-    eq(agentWakeupRequests.idempotencyKey, `review-stage-restored:${f.action.id}`)));
+  const sendWakes = (f: Fixture, actionId = f.action.id) => db.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.idempotencyKey, `review-stage-restored:${actionId}`)));
   const reviewerRuns = async (f: Fixture) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.reviewer.id)))
     .filter(run => run.id !== f.refusal.id);
+  /** issue.updated (the restore) and issue.recovery_action_resolved entries recorded by Send for review. */
+  const sendActivity = async (f: Fixture) => {
+    const rows = await db.select().from(activityLog).where(eq(activityLog.entityId, f.issueId));
+    const restores = rows.filter(row => row.action === "issue.updated"
+      && (row.details as Record<string, unknown> | null)?.source === "recovery_action_resolution").length;
+    return { restores, resolutions: rows.filter(row => row.action === "issue.recovery_action_resolved").length };
+  };
   /** The task page's read of the task, as the boundary card predicate sees it. */
   const cardAction = async (f: Fixture) => {
     const page = await request(app(f.board)).get(`/api/issues/${f.issueId}`);
     expect(page.status, JSON.stringify(page.body)).toBe(200);
     return reviewerBoundaryRecoveryAction(page.body);
+  };
+  /** As the executor settles a run the trust step refused. */
+  const refuseRun = async (runId: string) => {
+    const at = new Date();
+    const [refused] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "setup_failed",
+      error: MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL, startedAt: at, finishedAt: at,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } })
+      .where(eq(heartbeatRuns.id, runId)).returning();
+    return refused!;
   };
 
   it("keeps the stage in review with one reviewer run when the stranded check runs before the reviewer wake", async () => {
@@ -160,56 +177,72 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(wake).toMatchObject({ agentId: f.reviewer.id, reason: "execution_review_requested", status: "queued" });
     expect((wake!.payload as { executionStage?: { stageId?: string } }).executionStage?.stageId).toBe(f.stageId);
     expect((await reviewerRuns(f)).map(run => run.id)).toEqual([wake!.runId]);
+    expect(await sendActivity(f)).toEqual({ restores: 1, resolutions: 1 });
     // The next pass leaves the queued review alone.
     expect((await sweep(f)).escalated).toBe(0);
     expect((await reviewerRuns(f)).map(run => run.id)).toEqual([wake!.runId]);
   });
 
-  it("blocks again when the reviewer refuses the wake that Send for review queued", async () => {
+  it("blocks again when the reviewer refuses the Send's wake, with the remedy offered for the same stage", async () => {
     startTaskDrain();
     const f = await blockedForBoundary();
     // No boundary is set, so the reviewer refuses the Send's own wake at setup.
-    expect((await send(f, (agentId, opts) => heartbeat.wakeup(agentId, opts))).status).toBe(200);
+    expect((await send(f, realWake)).status).toBe(200);
     const [wake] = await sendWakes(f);
     expect(wake?.runId).toBeTruthy();
-    const at = new Date();
-    // As the executor settles that run when the trust step refuses it.
-    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "setup_failed", error: MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL,
-      startedAt: at, finishedAt: at, resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } })
-      .where(eq(heartbeatRuns.id, wake!.runId!));
-    await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: at }).where(eq(agentWakeupRequests.id, wake!.id));
+    await refuseRun(wake!.runId!);
+    await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, wake!.id));
 
     expect((await sweep(f)).escalated).toBe(1);
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(issue?.status).toBe("blocked");
-    const active = (await boundaryActions(f.issueId)).filter(action => action.status === "active");
-    expect(active).toEqual([expect.objectContaining({ evidence: expect.objectContaining({ latestRunId: wake!.runId }) })]);
+    const [next, ...others] = (await boundaryActions(f.issueId)).filter(action => action.status === "active");
+    expect(others).toEqual([]);
+    expect(next).toMatchObject({ evidence: expect.objectContaining({ latestRunId: wake!.runId }),
+      fingerprint: expect.stringMatching(`:missing_low_trust_boundary:${f.stageId}$`) });
     expect(await boundaryNotices(f.issueId)).toHaveLength(2);
+    // The page offers Send for review on that action, and it asks the reviewer.
+    expect(await cardAction(f)).toMatchObject({ id: next!.id });
+    await setBoundary(f.reviewer.id, f.projectId);
+    expect((await send(f, realWake, next!.id)).status).toBe(200);
+    const [second] = await sendWakes(f, next!.id);
+    expect(second).toMatchObject({ status: "queued" });
+    expect((await reviewerRuns(f)).map(run => run.id).sort()).toEqual([wake!.runId, second!.runId].sort());
   });
 
-  it("leaves the action open when the stage is blocked again before Send for review resolves it", async () => {
+  it("leaves the action open when the stage is blocked again before Send resolves it, and the next Send starts a new run", async () => {
     startTaskDrain();
     const f = await blockedForBoundary();
     const recovery = recoveryService(db, { enqueueWakeup: heartbeat.wakeup });
     // The reviewer's run is refused and the stage blocked again after its wake
-    // was queued and before the route resolves the action.
+    // was admitted and before the route resolves the action. The wake row is
+    // left queued: a receipt whose run has ended.
+    let refusedRunId = "";
     const response = await send(f, async (agentId, opts) => {
       const run = await heartbeat.wakeup(agentId, opts);
-      const at = new Date();
-      const [refused] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "setup_failed",
-        error: MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL, startedAt: at, finishedAt: at,
-        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } })
-        .where(eq(heartbeatRuns.id, run!.id)).returning();
+      const refused = await refuseRun(run!.id);
+      refusedRunId = refused.id;
       const [current] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-      await recovery.escalateStrandedAssignedIssue({ issue: current!, previousStatus: "in_review", latestRun: refused!,
+      await recovery.escalateStrandedAssignedIssue({ issue: current!, previousStatus: "in_review", latestRun: refused,
         notice: buildExecutionReviewParticipantBoundaryNoticeSeed(), recoveryCause: "execution_review_participant_recovery" });
       return run;
     });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(issue?.status).toBe("blocked");
-    expect(await boundaryActions(f.issueId)).toEqual([expect.objectContaining({ id: f.action.id, status: "active" })]);
+    expect(await boundaryActions(f.issueId)).toEqual([expect.objectContaining({ id: f.action.id, status: "active",
+      evidence: expect.objectContaining({ latestRunId: refusedRunId }) })]);
     expect(await cardAction(f)).toMatchObject({ id: f.action.id });
+    expect(await sendActivity(f)).toEqual({ restores: 1, resolutions: 0 });
+
+    // The ended run's receipt does not answer the next Send: a new run asks the reviewer.
+    await setBoundary(f.reviewer.id, f.projectId);
+    expect((await send(f, realWake)).status).toBe(200);
+    const live = (await sendWakes(f)).filter(wake => wake.runId !== refusedRunId);
+    expect(live).toEqual([expect.objectContaining({ status: "queued" })]);
+    expect((await reviewerRuns(f)).map(run => run.id).sort()).toEqual([refusedRunId, live[0]!.runId].sort());
+    expect(await boundaryActions(f.issueId)).toEqual([expect.objectContaining({ id: f.action.id, status: "resolved", outcome: "restored" })]);
+    expect(await sendActivity(f)).toEqual({ restores: 2, resolutions: 1 });
   });
 
   it("keeps the recovery open and offered when the reviewer wake is not queued, and a later Send asks once", async () => {
@@ -228,45 +261,78 @@ const support = await getEmbeddedPostgresTestSupport();
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(issue?.status).toBe("in_review");
     expect(await boundaryActions(f.issueId)).toEqual([expect.objectContaining({ id: f.action.id, status: "active" })]);
+    expect(await sendActivity(f)).toEqual({ restores: 1, resolutions: 0 });
     expect((await sweep(f)).escalated).toBe(0);
     expect(await cardAction(f)).toMatchObject({ id: f.action.id });
     expect(await reviewerRuns(f)).toEqual([]);
 
     // Send again: the skipped wake does not hold it back.
-    expect((await send(f, (agentId, opts) => heartbeat.wakeup(agentId, opts))).status).toBe(200);
+    expect((await send(f, realWake)).status).toBe(200);
     expect((await sendWakes(f)).map(wake => wake.status).sort()).toEqual(["queued", "skipped"]);
     expect(await reviewerRuns(f)).toHaveLength(1);
     expect(await boundaryActions(f.issueId)).toEqual([expect.objectContaining({ id: f.action.id, status: "resolved", outcome: "restored" })]);
     expect(await cardAction(f)).toBeNull();
+    expect(await sendActivity(f)).toEqual({ restores: 1, resolutions: 1 });
   });
 
   it("asks the reviewer once for two Send for review clicks at the same time", async () => {
     startTaskDrain();
     const f = await blockedForBoundary();
     await setBoundary(f.reviewer.id, f.projectId);
-    const wake: Wake = (agentId, opts) => heartbeat.wakeup(agentId, opts);
-    const responses = await Promise.all([send(f, wake), send(f, wake)]);
+    const responses = await Promise.all([send(f, realWake), send(f, realWake)]);
     expect(responses.map(response => response.status)).toEqual([200, 200]);
     expect((await sendWakes(f)).filter(row => row.status !== "skipped")).toHaveLength(1);
     expect(await reviewerRuns(f)).toHaveLength(1);
     expect(await boundaryActions(f.issueId)).toEqual([expect.objectContaining({ id: f.action.id, status: "resolved" })]);
+    expect(await sendActivity(f)).toEqual({ restores: 1, resolutions: 1 });
   });
 
-  it("replays Send for review once a reviewer run already took the stage over", async () => {
+  it("replays a late second click after the first click's reviewer run has ended", async () => {
     startTaskDrain();
     const f = await blockedForBoundary();
     await setBoundary(f.reviewer.id, f.projectId);
-    // Another path (a task Retry, say) already runs the reviewer on this task,
-    // so the recovery sweep ends the action as restored by that run.
-    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.reviewer.id, issueId: f.issueId,
-      invocationSource: "on_demand", triggerDetail: "manual", status: "running", startedAt: new Date(),
-      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "task_retry" } });
-    await recoveryService(db, { enqueueWakeup: heartbeat.wakeup }).reconcileActiveRecoveryActions({ companyId: f.companyId });
-    expect(await boundaryActions(f.issueId)).toEqual([expect.objectContaining({ id: f.action.id, status: "resolved" })]);
-
-    const response = await send(f, (agentId, opts) => heartbeat.wakeup(agentId, opts));
-    expect(response.status, JSON.stringify(response.body)).toBe(200);
-    expect(await sendWakes(f)).toEqual([]);
+    // The second click restores first and reaches the reviewer wake only after
+    // the first click asked, resolved, and its run ended.
+    let releaseLate: () => void = () => {};
+    const lateMayWake = new Promise<void>(resolve => { releaseLate = resolve; });
+    let lateWakeReached: () => void = () => {};
+    const lateAtWake = new Promise<void>(resolve => { lateWakeReached = resolve; });
+    const late = send(f, async (agentId, opts) => { lateWakeReached(); await lateMayWake; return heartbeat.wakeup(agentId, opts); })
+      .then(response => response);
+    await lateAtWake;
+    const first = await send(f, realWake);
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    const [wake] = await sendWakes(f);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, wake!.runId!));
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, wake!.id));
+    releaseLate();
+    const second = await late;
+    expect(second.status, JSON.stringify(second.body)).toBe(200);
+    expect(second.body.recoveryAction).toMatchObject({ id: f.action.id, status: "resolved" });
     expect(await reviewerRuns(f)).toHaveLength(1);
+    expect((await sendWakes(f)).filter(row => row.status !== "skipped")).toHaveLength(1);
+    expect(await sendActivity(f)).toEqual({ restores: 1, resolutions: 1 });
+  });
+
+  it("gives a reviewer that is already running a turn on the task one distinct Send wake, not a merge into that turn", async () => {
+    startTaskDrain();
+    const f = await blockedForBoundary();
+    await setBoundary(f.reviewer.id, f.projectId);
+    // The reviewer is running a turn on this task (started elsewhere) and holds its execution.
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.reviewer.id, issueId: f.issueId,
+      invocationSource: "on_demand", triggerDetail: "manual", status: "running", startedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "task_retry" } }).returning();
+    await db.update(issues).set({ executionRunId: busy!.id, executionAgentNameKey: "reviewer", executionLockedAt: new Date() })
+      .where(eq(issues.id, f.issueId));
+
+    const response = await send(f, realWake);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const [wake, ...extra] = await sendWakes(f);
+    expect(extra).toEqual([]);
+    expect(wake!.status).not.toBe("coalesced");
+    expect(wake!.runId).not.toBe(busy!.id);
+    const [running] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, busy!.id));
+    expect(running!.contextSnapshot).not.toHaveProperty("recoveryActionId");
+    expect(await boundaryActions(f.issueId)).toEqual([expect.objectContaining({ id: f.action.id, status: "resolved" })]);
   });
 });

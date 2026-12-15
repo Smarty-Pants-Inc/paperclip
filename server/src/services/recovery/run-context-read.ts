@@ -11,6 +11,9 @@ const recoveryContextKeys = [
   "clearReason", "monitorAttemptCount", "wakeCommentIds", "wakeCommentId", "commentId",
   "externalChatContinuation", "paperclipWake", "paperclipWorkspace",
   "strandedSucceededAttempt", "strandedSucceededMaxAttempts", "strandedSucceededSourceRunId",
+  // The review stage a reviewer run served: only its id, so a refused stage's
+  // recovery stays bound to that stage.
+  "currentStageId", "executionStage",
 ] as const;
 
 export const recoveryRunContextColumn = sql<Record<string, unknown> | null>`
@@ -19,6 +22,7 @@ export const recoveryRunContextColumn = sql<Record<string, unknown> | null>`
       when 'paperclipWake' then jsonb_build_object(
         'externalInteractionContinuation', field.value->'externalInteractionContinuation')
       when 'paperclipWorkspace' then jsonb_build_object('mode', field.value->'mode')
+      when 'executionStage' then jsonb_build_object('stageId', field.value->'stageId')
       else field.value end), '{}'::jsonb)
     from jsonb_each(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
       then ${heartbeatRuns.contextSnapshot} else '{}'::jsonb end) as field(key, value)
