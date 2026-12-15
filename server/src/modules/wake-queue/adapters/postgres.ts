@@ -989,13 +989,20 @@ export function waitedOnSettledHoldSql(holdId: SQL | string, runId: SQL | string
 }
 
 /** The owner's saved wakes that waited behind the settled hold, in dispatch order, up to the first saved request
- * that did not (a person's or a linked chat's, or any other wait): that one keeps its place and its own path. */
+ * that did not (a person's or a linked chat's, or any other wait): that one keeps its place and its own path. A
+ * person's request that waits as "owner changed" has no such path (nothing re-admits that wait), so it never holds
+ * the others back: it stays saved and untouched, and the wakes behind it proceed. */
 async function wakesWaitingOnSettledHold(tx: Db, input: { companyId: string; issueId: string; runId: string; holdId: string }) {
   const rows = await tx.select({ id: agentWakeupRequests.id,
     owned: sql<boolean>`coalesce(${agentWakeupRequests.requestedByActorType}, '') <> 'user'
       and coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'
       and ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null
-      and ${waitedOnSettledHoldSql(input.holdId, input.runId)}` })
+      and ${waitedOnSettledHoldSql(input.holdId, input.runId)}`,
+    withoutResumer: sql<boolean>`coalesce(${agentWakeupRequests.requestedByActorType}, '') = 'user'
+      and ${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'source_unavailable'
+      and coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'
+      and coalesce(${agentWakeupRequests.reason}, '') <> 'task_retry'
+      and ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null` })
     .from(agentWakeupRequests).innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
       sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`, eq(issues.assigneeAgentId, agentWakeupRequests.agentId)))
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
@@ -1004,8 +1011,8 @@ async function wakesWaitingOnSettledHold(tx: Db, input: { companyId: string; iss
     .orderBy(...wakeDispatchOrder);
   const owned: string[] = [];
   for (const row of rows) {
-    if (!row.owned) break;
-    owned.push(row.id);
+    if (row.owned) owned.push(row.id);
+    else if (!row.withoutResumer) break;
   }
   return owned;
 }
