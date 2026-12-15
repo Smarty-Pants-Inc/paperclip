@@ -11,7 +11,8 @@
  * - defaultSearchTracesDeps(): S3VectorsClient (query role assumed from the host role when
  *   PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN is set) + lazy local embedder + the bucket from
  *   PAPERCLIP_TRACE_SEARCH_BUCKET (required; no default).
- * - ingestPassageLines(lines, options) -> IngestReport: reader NDJSON -> batched PutVectors.
+ * - ingestPassagesAllOrNothing(open, options) -> IngestReport: reader NDJSON -> batched PutVectors, all or
+ *   nothing: every line is checked first and one refusal stops the whole input before any write.
  * - provisionTraceSearch(...): bucket and per-company index creation (dry run by default).
  */
 export * from "./spec.js";

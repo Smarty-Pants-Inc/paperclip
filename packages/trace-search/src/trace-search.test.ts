@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
-import { ingestPassageLines, ingestPassagesAllOrNothing, type Notice, type PutRecord } from "./ingest.js";
+import { ingestPassagesAllOrNothing, type Notice, type PutRecord } from "./ingest.js";
 import { lineHash, passageIdHash, type Passage } from "./passage.js";
 import { credentialMatches } from "./credential-check.js";
 import { PRODUCT_PATTERN_NAMES } from "./product-patterns.js";
@@ -133,13 +133,19 @@ describe("ingest guards", () => {
     const puts: PutRecord[] = [];
     const notices: Notice[] = [];
     // A dry run builds the same PutVectors batches as a write and hands each to onPut before the
-    // send it skips, so the batches below are exactly what a write would store.
-    const report = await ingestPassageLines(lines, { embedder, bucket: "example-trace-search", dryRun: true,
+    // send it skips, so the batches below are exactly what a write would store. Every write is all or
+    // nothing: this input has refusals, so nothing of it is stored.
+    const report = await ingestPassagesAllOrNothing(() => lines, { embedder, bucket: "example-trace-search", dryRun: true,
       onPut: put => puts.push(put), onRefused: notice => notices.push(notice), onWarning: notice => notices.push(notice) });
-    const stored = puts.flatMap(put => put.vectors.map(({ key, metadata }) => ({ key, metadata })));
+    expect(puts).toEqual([]);
+    expect(report).toMatchObject({ stoppedBeforeWrite: true, vectors: 0, refusedSecret: inText.length + inField.length + 2,
+      refusedMetadata: 0, refusedInvalid: 3, droppedClientLines: 1, emptyLines: 1 });
+    // Its clean lines alone are stored, and a passage's unstored fields never reach a vector.
+    const cleanPuts: PutRecord[] = [];
+    await ingestPassagesAllOrNothing(() => [lines[0]!, ...unstored], { embedder, bucket: "example-trace-search", dryRun: true,
+      onPut: put => cleanPuts.push(put) });
+    const stored = cleanPuts.flatMap(put => put.vectors.map(({ key, metadata }) => ({ key, metadata })));
     expect(stored.map(vector => vector.key)).toEqual([`${RUN}#1`, `${RUN}#50`]);
-    expect(report).toMatchObject({ vectors: 2, refusedSecret: inText.length + inField.length + 2, refusedMetadata: 0,
-      refusedInvalid: 3, droppedClientLines: 1, emptyLines: 1 });
     expect(report.invalid).toEqual({ id: 1, run_id: 1, text_blank: 1 });
     for (const [i, reason] of ["invalid:id", "invalid:run_id", "invalid:text_blank"].entries()) {
       expect(notices).toContainEqual({ idHash: lineHash(invalidLines[i]!), reason });
@@ -163,7 +169,7 @@ describe("ingest guards", () => {
     const notices: Notice[] = [];
     const puts: PutRecord[] = [];
     const vault = "Vault" + "Item" + "Name";
-    const report = await ingestPassageLines([
+    const report = await ingestPassagesAllOrNothing(() => [
       line(passage(1, "a clean passage")),
       line(passage(2, `items: ${vault}`, { role: "tool_result", tool: "mcp__one" + "password__list_items" })),
       line(passage(3, `items: ${vault}`, { role: "tool_result", tool: "mcp__paperclip__app_mcp_app_gallery_1pas_list_vaults_ab12cd34" })),
@@ -179,8 +185,8 @@ describe("ingest guards", () => {
       line(passage(9, "clean", { secret_tool: true })),
       line({ ...passage(10, "clean"), secret_tool: undefined }),
     ], { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => puts.push(put), onRefused: notice => notices.push(notice) });
-    expect(puts.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#1`, `${RUN}#6`, `${RUN}#8`]);
-    expect(report).toMatchObject({ refusedSecret: 8, vectors: 3, mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256,
+    expect(puts).toEqual([]);
+    expect(report).toMatchObject({ stoppedBeforeWrite: true, refusedSecret: 8, vectors: 0, mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256,
       secretPatterns: { mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 } });
     expect(notices.map(notice => notice.reason)).toEqual([
       "secret_tool:secret_tool_name", "secret_tool:secret_tool_name",
@@ -188,28 +194,31 @@ describe("ingest guards", () => {
       "secret_tool:secret_tool_call",
       "secret_tool:secret_tool_field", "secret_tool:secret_tool_field"]);
     expect(JSON.stringify({ notices, report })).not.toContain(vault);
-    // The CLI's path is all or nothing: one refused line stops the whole input before any PutVectors of it.
-    const lines = [line(passage(1, "a clean passage")), line(passage(2, "another clean passage")),
-      line(passage(3, `items: ${vault}`, { role: "tool_result", tool: "mcp__one" + "password__list_items" }))];
-    const stopped: PutRecord[] = [];
-    const stoppedReport = await ingestPassagesAllOrNothing(() => lines, { embedder, bucket: "example-trace-search", dryRun: true,
-      onPut: put => stopped.push(put) });
-    expect(stopped).toEqual([]);
-    expect(stoppedReport).toMatchObject({ stoppedBeforeWrite: true, refusedSecret: 1, vectors: 0, puts: 0 });
+    // Prose that only mentions the product, or a term outside a tool call, is stored when the input is clean.
     const written: PutRecord[] = [];
-    await ingestPassagesAllOrNothing(() => lines.slice(0, 2), { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => written.push(put) });
-    expect(written.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#1`, `${RUN}#2`]);
+    await ingestPassagesAllOrNothing(() => [line(passage(1, "a clean passage")),
+      line(passage(6, "Connect 1Password with a service account", { role: "assistant" })),
+      line(passage(8, "the list_items helper returned three rows", { role: "assistant" }))],
+    { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => written.push(put) });
+    expect(written.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#1`, `${RUN}#6`, `${RUN}#8`]);
   });
 
-  it("refuses a stored field outside its shape even without a credential in it", async () => {
+  it("writes nothing of an input with a field out of shape or a passage over the token or field limit", async () => {
     const puts: PutRecord[] = [];
-    const report = await ingestPassageLines([
+    const long = Array.from({ length: 300 }, (_, i) => `word${i} detail`).join(" ");
+    const report = await ingestPassagesAllOrNothing(() => [
       line(passage(1, "clean", { role: "narrator" })),
       line(passage(2, "clean", { source: "https://example.com/a b" })),
       line(passage(3, "clean", { tool: "bash" })),
+      line(passage(4, long)),
+      line(passage(5, "x".repeat(100 * 1024 + 1))),
     ], { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => puts.push(put) });
-    expect(puts.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#3`]);
-    expect(report).toMatchObject({ refusedMetadata: 2, vectors: 1 });
+    expect(puts).toEqual([]);
+    expect(report).toMatchObject({ stoppedBeforeWrite: true, refusedMetadata: 2, overTokenLimit: 2, vectors: 0 });
+    const clean: PutRecord[] = [];
+    await ingestPassagesAllOrNothing(() => [line(passage(3, "clean", { tool: "bash" }))],
+      { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => clean.push(put) });
+    expect(clean.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#3`]);
   });
 });
 
