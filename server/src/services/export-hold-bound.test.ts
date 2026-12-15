@@ -9,6 +9,7 @@ import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/e
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "./environment-runtime.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
+import { HELD_RECOVERY_BOUND_MS, heldRecoveryStopAt } from "./held-recovery-stop-at.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
 import { exhaustedSystemRecoveryAction, readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "./system-recovery-state.js";
 import { nextWorkspaceRecoveryAt } from "./system-recovery.js";
@@ -140,6 +141,19 @@ describe("an export-repair hold whose saving gave up", () => {
     expect((await getExecutionBlocker(db, f.companyId, f.issueId))?.recoveryActionId).toBe(f.actionId);
   }, 60_000);
 
+  it("with no deadline recorded, its bound is its first failure plus the window: the time the task page shows", async () => {
+    const f = await exhaustedExportHold(Date.now() - 60_000, "transient");
+    const current = await action(f.actionId);
+    const state = readSystemRecovery(current.evidence)!;
+    const firstFailureAt = Date.now() - HELD_RECOVERY_BOUND_MS - 60_000;
+    await db.update(issueRecoveryActions).set({ evidence: { ...current.evidence,
+      systemRecovery: { ...state, firstFailureAt, deadlineAt: null } } }).where(eq(issueRecoveryActions.id, f.actionId));
+    expect(heldRecoveryStopAt((await action(f.actionId)).evidence), "the task page's stop time").toBe(firstFailureAt + HELD_RECOVERY_BOUND_MS);
+    expect(await nextWorkspaceRecoveryAt(db), "the recovery worker is due for it").toBeLessThanOrEqual(Date.now());
+    await worker(f);
+    expect(await action(f.actionId)).toMatchObject({ status: "resolved", resolutionNote: RETAINED_SOURCE_FALLBACK_OUTCOME });
+  }, 60_000);
+
   it("keeps waiting before its bound, and the worker is due again exactly at the bound", async () => {
     const deadlineAt = Date.now() + 10 * 60_000;
     const f = await exhaustedExportHold(deadlineAt);
@@ -148,5 +162,6 @@ describe("an export-repair hold whose saving gave up", () => {
     expect(waiting).toMatchObject({ status: "active", ownerType: "board" });
     expect(readSystemRecovery(waiting.evidence)?.state).toBe("exhausted");
     expect(await nextWorkspaceRecoveryAt(db), "the worker returns when the bound passes").toBe(deadlineAt);
+    expect(heldRecoveryStopAt(waiting.evidence), "the time the task page shows").toBe(deadlineAt);
   }, 60_000);
 });
