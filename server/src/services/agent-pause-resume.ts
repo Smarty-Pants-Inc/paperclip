@@ -142,7 +142,8 @@ const runnerEvent = (runId: string) => sql`${heartbeatRunEvents.protocolSchemaVe
  * The person's opening that a manual Pause's interrupt stopped before any answer, proven by the run's own
  * records, never by the reply's text or by events that are absent: a manual-only Pause (pauseStop) whose
  * turn stop (pauseTurnStop) the run's one turn acknowledged after the press (its interrupt_acknowledgement
- * item), and whose only final reply and presented comment are that turn's stop item (<turn>:stopped). Any
+ * item), and whose only final reply and presented comment are that turn's stop item (<turn>:stopped), presented as
+ * created, or as reused when the reused comment is this run's own comment of the stop item's text. Any
  * other turn, final reply, presented comment or tool run is work on the input: nothing is carried. A tool run is
  * any tool.execution.* record. After the run's first turn.started every item started or completed must be of a kind
  * such a stopped turn records (STOPPED_TURN_ITEM_KINDS), its agentMessage only the stop item itself; any other item
@@ -159,11 +160,11 @@ async function pauseAckOnlyOpening(db: Db, run: { companyId: string; agentId: st
   const result = parseObject(run.resultJson), stop = parseObject(result.pauseStop), shown = parseObject(result.presentationDecision);
   const pressedAt = parseObject(result.pauseTurnStop).requestedAt;
   if (JSON.stringify(stop.holds) !== '["manual"]' || stop.companyPauseReason != null || typeof pressedAt !== "string"
-    || shown.schema !== "paperclip.run_presentation_decision.v1" || shown.commentAction !== "create"
+    || shown.schema !== "paperclip.run_presentation_decision.v1" || shown.commentAction !== "create" && shown.commentAction !== "reuse"
     || shown.chosenSource !== "final_agent_message" || typeof shown.sourceEventId !== "string" || typeof shown.commentId !== "string") return [];
   const events = await db.select({ type: heartbeatRunEvents.eventType, sourceEventId: heartbeatRunEvents.sourceEventId,
     at: heartbeatRunEvents.createdAt, turn: sql<string | null>`${prp}->>'turnId'`, item: sql<string | null>`${prp}->>'itemId'`,
-    kind: sql<string | null>`${prp}#>>'{payload,kind}'`, channel: sql<string | null>`${prp}#>>'{payload,channel}'`,
+    kind: sql<string | null>`${prp}#>>'{payload,kind}'`, text: sql<string | null>`${prp}#>>'{payload,text}'`, channel: sql<string | null>`${prp}#>>'{payload,channel}'`,
     status: sql<string | null>`${prp}#>>'{payload,status}'`, code: sql<string | null>`${prp}#>>'{payload,code}'`,
     classification: sql<string | null>`${prp}#>>'{payload,classification}'`,
     runner: sql<boolean>`coalesce(${runnerEvent(run.runId)}, false)` })
@@ -184,9 +185,14 @@ async function pauseAckOnlyOpening(db: Db, run: { companyId: string; agentId: st
       && (event.kind === null || !STOPPED_TURN_ITEM_KINDS.has(event.kind) || event.kind === "agentMessage" && event !== marker))
     || !events.some(event => event.runner && event.turn === turn && event.type === "item.completed"
       && event.kind === "interrupt_acknowledgement" && event.status === "acknowledged" && event.at >= new Date(pressedAt))) return [];
-  const presented = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, run.companyId),
+  const presented = await db.select({ id: issueComments.id, body: issueComments.body, authorAgentId: issueComments.authorAgentId })
+    .from(issueComments).where(and(eq(issueComments.companyId, run.companyId),
     sql`${issueComments.issueId}::text = ${run.issueId}`, eq(issueComments.createdByRunId, run.runId), isNull(issueComments.deletedAt)));
   if (presented.length !== 1 || presented[0]!.id !== shown.commentId) return [];
+  // A "reuse" is carried only for the stop comment this run created itself: the committed-response presenter can post
+  // the stop item as the run's comment before live completion resolves it, which then records reuse of that comment.
+  if (shown.commentAction === "reuse" && (presented[0]!.authorAgentId !== run.agentId || typeof marker.text !== "string"
+    || presented[0]!.body.trim() !== marker.text.trim())) return [];
   const context = parseObject(run.contextSnapshot);
   const ids = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId])]
     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
