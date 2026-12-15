@@ -69,7 +69,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const tree = issueTreeControlService(db);
     const created = await tree.createHold(f.companyId, f.rootId, { mode: "pause", reason: "operator pause", actor: operator });
     await (tree.cancelUnclaimedWakeupsForTree as (...args: unknown[]) => Promise<unknown>)(f.companyId, f.rootId,
-      "Cancelled because an active subtree pause hold was created", { keepInteractionWakes: true });
+      "Cancelled because an active subtree pause hold was created", { keepInteractionWakes: true, carryForPauseHoldId: created.hold.id });
     await between?.();
     const released = await tree.releaseHold(f.companyId, f.rootId, created.hold.id, { reason: "operator resumed", actor: operator });
     await resumePass(f, released.id);

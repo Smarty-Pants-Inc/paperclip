@@ -1378,17 +1378,22 @@ export function issueTreeControlService(db: Db) {
    * Only the member's assignee's wakes are carried (the release wakes the current assignee). A task
    * outside the hold's snapshot has no member row and is not carried. A chat-inbound wake is not
    * carried: it resumes through its own live authorization (queue.ts), so carrying it would send it twice.
+   * Nor is an Agent Chat conversation's message (a task with a conversation agent, or a
+   * `conversation-comment:` wake): its own delivery re-sends every undelivered message
+   * (agent-conversations.ts), so carrying it too would deliver it twice.
    */
   async function recordPauseCarriedMessages(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string,
     holdId: string, cancelled: Array<{ agentId: string; reason: string | null; payload: Record<string, unknown> | null;
-      requestedByActorType: string | null; idempotencyKey: string | null }>) {
+      requestedByActorType: string | null; idempotencyKey: string | null }>, conversationIssueIds: Set<string>) {
     const byIssue = new Map<string, Array<{ agentId: string; ids: string[] }>>();
     const runCarries: Array<{ runId: string; agentId: string; ids: string[] }> = [];
     for (const wake of cancelled) {
       const issueId = wake.payload?.issueId;
       const ids = queuedCommentIdsFromWakePayload(wake.payload);
+      const key = wake.idempotencyKey ?? "";
       if (wake.requestedByActorType !== "user" || typeof issueId !== "string" || !ids.length
-        || (wake.idempotencyKey ?? "").startsWith("chat-inbound:") || wake.reason === EXTERNAL_CHAT_MESSAGE_WAKE_REASON) continue;
+        || key.startsWith("chat-inbound:") || key.startsWith("conversation-comment:")
+        || wake.reason === EXTERNAL_CHAT_MESSAGE_WAKE_REASON || conversationIssueIds.has(issueId)) continue;
       byIssue.set(issueId, [...(byIssue.get(issueId) ?? []), { agentId: wake.agentId, ids }]);
     }
     for (const [issueId, wakes] of byIssue) {
@@ -1424,8 +1429,8 @@ export function issueTreeControlService(db: Db) {
   }
 
   /**
-   * `carryForPauseHoldId` names the pause whose start this is; null records nothing (a cancel). When it is
-   * not given, the newest active pause on this root is the one that just started.
+   * `carryForPauseHoldId` names the pause whose start this is (the route passes the hold it just created).
+   * Null or not given records nothing: a cancel, or any caller that does not name its pause.
    */
   async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string,
     options: { carryForPauseHoldId?: string | null } = {}) {
@@ -1433,10 +1438,8 @@ export function issueTreeControlService(db: Db) {
     const issueIds = treeIssues.map((issue) => issue.id);
     if (issueIds.length === 0) return [];
     const now = new Date();
-    const carryForPauseHoldId = options.carryForPauseHoldId !== undefined ? options.carryForPauseHoldId
-      : (await db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(eq(issueTreeHolds.companyId, companyId),
-        eq(issueTreeHolds.rootIssueId, rootIssueId), eq(issueTreeHolds.mode, "pause"), eq(issueTreeHolds.status, "active")))
-        .orderBy(sql`${issueTreeHolds.createdAt} desc`).limit(1))[0]?.id ?? null;
+    const carryForPauseHoldId = options.carryForPauseHoldId ?? null;
+    const conversationIssueIds = new Set(treeIssues.filter(issue => issue.conversationAgentId).map(issue => issue.id));
     let runCarries: Array<{ runId: string; agentId: string; ids: string[] }> = [];
     const result = await db.transaction(async tx => {
       const unclaimed = and(
@@ -1474,7 +1477,8 @@ export function issueTreeControlService(db: Db) {
           requestedByActorType: agentWakeupRequests.requestedByActorType,
           idempotencyKey: agentWakeupRequests.idempotencyKey,
         });
-      if (carryForPauseHoldId) runCarries = await recordPauseCarriedMessages(tx, companyId, carryForPauseHoldId, cancelled);
+      if (carryForPauseHoldId) runCarries = await recordPauseCarriedMessages(tx, companyId, carryForPauseHoldId, cancelled,
+        conversationIssueIds);
       return cancelled;
     });
     // The member row is the durable carry (the restart's dispatch reads it too), so a failed append loses nothing.

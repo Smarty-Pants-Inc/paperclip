@@ -281,6 +281,9 @@ async function settleHoldCarries(db: Db, carries: HoldCarry[], state: "delivered
       sql`not (${issueTreeHoldMembers.returnedCommentIds} ? 'settled')`));
 }
 
+/** A carry still owed this long after its pause started is given up (settled 'abandoned', reason 'expired'). */
+export const HOLD_CARRY_HORIZON_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** One saved resume wake per carried set; the existing tree-hold-resume index makes it unique. */
 export function holdCarryWakeKey(holdId: string, issueId: string, commentIds: string[]) {
   const digest = createHash("sha256").update([...commentIds].sort().join(",")).digest("hex").slice(0, 16);
@@ -293,7 +296,10 @@ export function holdCarryWakeKey(holdId: string, issueId: string, commentIds: st
  * the current assignee, so no person-wake admission (such as a stale owner's continuation) applies.
  * A message already delivered (a steer, the watchdog restore's run), deleted, or handed back by a
  * person's Stop is dropped. The carry stays pending while a pause, a blocker or a live run of the task
- * stands, and settles once delivered or once the task is done or cancelled.
+ * stands, and settles once delivered. It is abandoned, with a reason, when the task is done or cancelled
+ * (task_closed), assigned to a person (task_user_assigned), every carried message was deleted
+ * (comments_deleted), or the pause started more than HOLD_CARRY_HORIZON_MS ago (expired); so no carry
+ * keeps the continuation sweep armed for ever.
  */
 async function deliverHoldCarry(db: Db, input: {
   companyId: string; issueId: string; actor: ResumeActor; wakeup: Wakeup; rootIssueId: string | null;
@@ -301,12 +307,32 @@ async function deliverHoldCarry(db: Db, input: {
   quiet?: boolean;
 }) {
   const { companyId, issueId } = input;
-  const carries = await pendingHoldCarries(db, companyId, issueId);
+  let carries = await pendingHoldCarries(db, companyId, issueId);
   if (!carries.length) return;
   const [issue] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
   if (!issue || issue.status === "done" || issue.status === "cancelled") {
     await settleHoldCarries(db, carries, "abandoned", "task_closed");
+    return;
+  }
+  // A person holds the task: the release wakes no agent for it.
+  if (issue.assigneeUserId) {
+    await settleHoldCarries(db, carries, "abandoned", "task_user_assigned");
+    return;
+  }
+  const horizon = Date.now() - HOLD_CARRY_HORIZON_MS;
+  const expired = carries.filter(carry => carry.holdCreatedAt.getTime() < horizon);
+  if (expired.length) {
+    await settleHoldCarries(db, expired, "abandoned", "expired");
+    carries = carries.filter(carry => !expired.includes(carry));
+    if (!carries.length) return;
+  }
+  const allIds = [...new Set(carries.flatMap(carry => carry.commentIds))];
+  const live = new Set((allIds.length ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, allIds),
+    isNull(issueComments.deletedAt))) : []).map(row => row.id));
+  if (!live.size) {
+    await settleHoldCarries(db, carries, "abandoned", "comments_deleted");
     return;
   }
   const treeControl = issueTreeControlService(db);
@@ -320,10 +346,7 @@ async function deliverHoldCarry(db: Db, input: {
     or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
       sql`${heartbeatRuns.resultJson}->'treeHoldResume'->>'state' = 'pending'`))).limit(1);
   if (liveOrClaimed) return;
-  const ids = [...new Set(carries.flatMap(carry => carry.commentIds))];
-  const live = new Set((ids.length ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, ids),
-    isNull(issueComments.deletedAt))) : []).map(row => row.id));
+  const ids = allIds;
   // A person's Stop handed these back to the input box, or a saved resume wake already carries them.
   const taken = new Set<string>();
   for (const run of await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
@@ -406,8 +429,14 @@ async function deliverPendingHoldCarries(db: Db, wakeup: Wakeup) {
     const treeControl = issueTreeControlService(db);
     for (const row of rows) {
       try {
-        // An owed interrupted run is resumed by release or settlement, and its restart carries these.
-        if (await treeControl.findOwedPauseResume(row.companyId, row.issueId)) continue;
+        // An owed interrupted run is resumed by release or settlement, and its restart carries these;
+        // past the horizon they are given up here too, so a restart that never comes keeps nothing armed.
+        if (await treeControl.findOwedPauseResume(row.companyId, row.issueId)) {
+          const horizon = Date.now() - HOLD_CARRY_HORIZON_MS;
+          await settleHoldCarries(db, (await pendingHoldCarries(db, row.companyId, row.issueId))
+            .filter(carry => carry.holdCreatedAt.getTime() < horizon), "abandoned", "expired");
+          continue;
+        }
         await deliverHoldCarry(db, { companyId: row.companyId, issueId: row.issueId, actor: SYSTEM_ACTOR, wakeup,
           rootIssueId: null, quiet: true });
       } catch (error) {

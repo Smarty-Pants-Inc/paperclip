@@ -2,13 +2,15 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueTreeHoldMembers, workspaceOperations,
+  agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueTreeHoldMembers,
+  issueTreeHolds, workspaceOperations,
 } from "@paperclipai/db";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
-import { deliverPendingPauseResumes, resumePauseInterruptedWork } from "../services/issue-tree-resume.js";
+import { deliverPendingPauseResumes, hasPendingPauseResume, HOLD_CARRY_HORIZON_MS, resumePauseInterruptedWork }
+  from "../services/issue-tree-resume.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -52,14 +54,15 @@ const support = await getEmbeddedPostgresTestSupport();
 
   /** A person's comment and its verified waiting wake (saved, no run). */
   async function personMessage(f: { companyId: string; agentId: string }, issueId: string,
-    options: { chatInbound?: boolean } = {}) {
+    options: { chatInbound?: boolean; conversation?: boolean } = {}) {
     const commentId = randomUUID(), requestedAt = new Date(Date.now() - 60_000);
     await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId, authorType: "user",
       authorUserId: "board-user", body: "Please also check the second file.", createdAt: requestedAt });
     await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",
       triggerDetail: "manual", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user",
       requestedByActorId: "board-user", requestedAt,
-      idempotencyKey: options.chatInbound ? `chat-inbound:${commentId}` : `issue-comment:${commentId}`,
+      idempotencyKey: options.chatInbound ? `chat-inbound:${commentId}`
+        : options.conversation ? `conversation-comment:${commentId}` : `issue-comment:${commentId}`,
       payload: { issueId, commentId, _paperclipWakeContext: { issueId, taskId: issueId, source: "issue.comment",
         wakeReason: "issue_commented", commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] } } });
     return commentId;
@@ -102,6 +105,73 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(wake).toMatchObject({ reason: "issue_tree_resumed", requestedByActorType: "system" });
   }
 
+  // First in the file: the sweep's arming (hasPendingPauseResume) is read across the whole database.
+  it("abandons, once, a carry still owed past the horizon behind a standing blocker, and disarms the sweep", async () => {
+    const f = await seedTask();
+    const commentId = await personMessage(f, f.taskId);
+    const holdId = await pause(f);
+    const [source] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      status: "failed", finishedAt: new Date(Date.now() - 90_000), createdAt: new Date(Date.now() - 90_000),
+      contextSnapshot: { issueId: f.taskId } }).returning();
+    // A blocker that never clears.
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.taskId,
+      kind: "active_run_watchdog", status: "active", ownerType: "board", returnOwnerAgentId: f.agentId,
+      cause: "legacy_execution_requires_reconciliation", fingerprint: source!.id, evidence: { runId: source!.id },
+      nextAction: "Verify execution outcome" });
+    await release(f, holdId);
+    await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 120_000));
+    const member = async () => (await db.select().from(issueTreeHoldMembers).where(eq(issueTreeHoldMembers.issueId, f.taskId)))[0]!
+      .returnedCommentIds;
+    // Within the horizon the blocker keeps it owed, and the sweep stays armed for it.
+    expect(await member()).toEqual({ commentIds: [commentId] });
+    expect(await hasPendingPauseResume(db)).toBe(true);
+    // The pause started past the horizon.
+    await db.update(issueTreeHolds).set({ createdAt: new Date(Date.now() - HOLD_CARRY_HORIZON_MS - 60_000) })
+      .where(eq(issueTreeHolds.id, holdId));
+    await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 240_000));
+    const abandoned = await member();
+    expect(abandoned).toMatchObject({ commentIds: [commentId], settled: "abandoned", reason: "expired" });
+    expect(await hasPendingPauseResume(db)).toBe(false);
+    // A later sweep settles nothing again, and nothing ran or waits for the message.
+    await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 360_000));
+    expect(await member()).toEqual(abandoned);
+    const { runs, waiting } = await carried(f.companyId, commentId);
+    expect(runs).toEqual([]);
+    expect(waiting).toEqual([]);
+  }, 60_000);
+
+  it("abandons the carry when the task is assigned to a person during the pause", async () => {
+    const f = await seedTask();
+    const commentId = await personMessage(f, f.taskId);
+    const holdId = await pause(f);
+    await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: "board-user" }).where(eq(issues.id, f.taskId));
+    await release(f, holdId);
+    const [member] = await db.select().from(issueTreeHoldMembers).where(eq(issueTreeHoldMembers.issueId, f.taskId));
+    expect(member!.returnedCommentIds).toMatchObject({ commentIds: [commentId], settled: "abandoned", reason: "task_user_assigned" });
+    expect((await carried(f.companyId, commentId)).runs).toEqual([]);
+  }, 60_000);
+
+  it("does not carry an Agent Chat conversation's message under the tree (its own delivery sends it)", async () => {
+    const f = await seedTask();
+    const chatId = randomUUID();
+    await db.insert(issues).values({ id: chatId, companyId: f.companyId, parentId: f.rootId, title: "Chat", status: "todo",
+      priority: "medium", assigneeAgentId: f.agentId, conversationAgentId: f.agentId, conversationUserId: "board-user",
+      conversationState: "active" });
+    // The conversation's own wake key, and a plain comment wake on the same conversation task.
+    const keyed = await personMessage(f, chatId, { conversation: true });
+    const plain = await personMessage(f, chatId);
+    const holdId = await pause(f);
+    const [member] = await db.select().from(issueTreeHoldMembers).where(eq(issueTreeHoldMembers.issueId, chatId));
+    // The conversation task is in the pause's snapshot, so only the exclusion keeps the messages off it.
+    expect(member).toMatchObject({ skipped: false, assigneeAgentId: f.agentId });
+    expect(member!.returnedCommentIds ?? null).toBeNull();
+    await release(f, holdId);
+    await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 120_000));
+    for (const commentId of [keyed, plain]) {
+      expect((await carried(f.companyId, commentId)).wakes.filter(wake => wake.reason === "issue_tree_resumed")).toEqual([]);
+    }
+  }, 60_000);
+
   it("delivers once across two pause and release cycles", async () => {
     const f = await seedTask();
     const commentId = await personMessage(f, f.taskId);
@@ -121,6 +191,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const { runs, waiting } = await carried(f.companyId, commentId);
     expect(runs).toEqual([]);
     expect(waiting).toEqual([]);
+    const [member] = await db.select().from(issueTreeHoldMembers).where(eq(issueTreeHoldMembers.issueId, f.taskId));
+    expect(member!.returnedCommentIds).toMatchObject({ settled: "abandoned", reason: "comments_deleted" });
   }, 60_000);
 
   it("does not carry a message a person's Stop handed back during the pause", async () => {
