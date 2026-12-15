@@ -231,10 +231,10 @@ async function runReleaseDrain(
     // resolved-hold resumer. While it is still owed to the task's owner it keeps its place at the head of the queue:
     // nothing behind it is promoted past it. One delivered meanwhile, or saved for an earlier owner, is left for the
     // resumer and admission to settle.
-    const parked = await ports.transaction.parkedPersonRequest({ companyId: run.companyId, issueId: issue.id,
-      agentId: candidate.agentId, payload: candidate.payload });
+    const parked = await ports.transaction.parkedPersonRequest?.({ companyId: run.companyId, issueId: issue.id,
+      agentId: candidate.agentId, payload: candidate.payload }) ?? null;
     if (parked === "owed" && candidate.agentId === issue.assigneeAgentId) {
-      await ports.transaction.hintDeferredRequest({ companyId: run.companyId, requestId: candidate.id });
+      await ports.transaction.hintDeferredRequest?.({ companyId: run.companyId, requestId: candidate.id });
       return { outcome: { kind: "released" }, postCommitEffects };
     }
     if (parked) {
