@@ -207,6 +207,7 @@ import {
   ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
   classifyIssueTreeControlInteractionWake,
   isVerifiedIssueTreeControlInteractionWake,
+  pauseHeldWakeIds,
   pauseSuppressionResult,
 } from "../issue-tree-control.js";
 import {
@@ -4033,6 +4034,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
             }
+            // Rechecked under the task's lock, before the busy and fresh paths: a pause that committed after the first
+            // check holds this saved receipt. It is neither coalesced into a run nor admitted; it waits as it is.
+            if ((await pauseHeldWakeIds(tx as unknown as Db, agent.companyId, issueId, [pending])).has(pending.id))
+              return { kind: "deferred" as const };
             incomingRequestedAt = pending.requestedAt;
             if (opts.taskRetryRequestId && durableRequest?.failedRunRetry) {
               if (pending.id !== durableRequest.id || pending.payload?.taskRetryRequestId !== opts.taskRetryRequestId)
