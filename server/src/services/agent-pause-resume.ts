@@ -121,6 +121,15 @@ export async function resumeAgentPauseTurnStops(db: Db, input: { companyId: stri
 }
 
 const prp = sql`${heartbeatRunEvents.payload}->'prpEvent'`;
+
+/**
+ * The tool call item kinds the Runner records on item.started and item.completed: the Codex driver's dynamic tool
+ * call (recorded before its handler runs, with no tool.execution.* record of its own), the Codex ThreadItem kinds it
+ * passes through (builtinToolCall from the OpenCode and Cursor app-server proxies) and the Cursor Cloud driver's
+ * `tool`. Such an item is a tool started on the input.
+ */
+const RUNNER_TOOL_ITEM_KINDS: ReadonlySet<string> = new Set(["dynamicToolCall", "commandExecution", "fileChange",
+  "mcpToolCall", "builtinToolCall", "collabAgentToolCall", "webSearch", "imageView", "imageGeneration", "tool"]);
 const runnerEvent = (runId: string) => sql`${heartbeatRunEvents.protocolSchemaVersion} in (1, 2, 3) and ${prp} @> jsonb_build_object(
   'schema', 'paperclip.prp.event.v' || ${heartbeatRunEvents.protocolSchemaVersion}, 'schemaVersion', ${heartbeatRunEvents.protocolSchemaVersion},
   'sourceKind', 'runner', 'runId', ${runId}::text)`;
@@ -130,7 +139,9 @@ const runnerEvent = (runId: string) => sql`${heartbeatRunEvents.protocolSchemaVe
  * records, never by the reply's text or by events that are absent: a manual-only Pause (pauseStop) whose
  * turn stop (pauseTurnStop) the run's one turn acknowledged after the press (its interrupt_acknowledgement
  * item), and whose only final reply and presented comment are that turn's stop item (<turn>:stopped). Any
- * other turn, final reply, presented comment or tool run is work on the input: nothing is carried. The ids
+ * other turn, final reply, presented comment or tool run is work on the input: nothing is carried. A tool run is
+ * any tool.execution.* record, or any tool call item (RUNNER_TOOL_ITEM_KINDS) started or completed after the run's
+ * first turn.started, even without a tool.execution.* record of it. The ids
  * are the run's own opening ids, re-read as the chat owner's current, undeleted messages of this session.
  *
  * Not another turn: the Runner's own startup diagnostics (harness.diagnostic, code provider_startup_ownership)
@@ -161,6 +172,8 @@ async function pauseAckOnlyOpening(db: Db, run: { companyId: string; agentId: st
   if (!marker || !turn || marker.item !== `${turn}:stopped` || !isFinal(marker)
     || events.some(event => event.turn && event.turn !== turn && !startup.has(event)) || events.some(event => event !== marker && isFinal(event))
     || events.some(event => event.type.startsWith("tool.execution."))
+    || events.some((event, index) => index > firstTurn && (event.type === "item.started" || event.type === "item.completed")
+      && event.kind !== null && RUNNER_TOOL_ITEM_KINDS.has(event.kind))
     || !events.some(event => event.runner && event.turn === turn && event.type === "item.completed"
       && event.kind === "interrupt_acknowledgement" && event.status === "acknowledged" && event.at >= new Date(pressedAt))) return [];
   const presented = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, run.companyId),
