@@ -794,8 +794,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issues.executionRunId))
       .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)));
     const ownerLive = Boolean(owner && !isHeartbeatRunTerminalStatus(owner.status));
-    for (const wake of pending) {
-      if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
+    // The system stopped this review because a newer head's review is saved.
+    // Its saved chat requests are tried newest first, so an older one (an
+    // older push, or one whose steering never answered) cannot take the turn
+    // ahead of the newest head. The others keep their receipts.
+    const chatWake = (wake: typeof pending[number]) => wake.idempotencyKey?.startsWith("chat-inbound:") === true;
+    const newestReviewFirst = run.runtimeMode === "native" && run.status === "cancelled" &&
+      run.errorCode === "github_review_superseded" && !run.resultJson?.cancelledByActorType && !run.resultJson?.cancelledByUserId;
+    const newestChat = newestReviewFirst ? pending.filter(chatWake).reverse() : [];
+    const ordered = newestReviewFirst ? pending.map(wake => chatWake(wake) ? newestChat.shift()! : wake) : pending;
+    for (const wake of ordered) {
+      if (chatWake(wake)) {
         await resumeDeferredChatWake(db, { companyId: run.companyId, agentId: run.agentId,
           issueId, requestId: wake.id }).catch(() => {
           logger.warn({ requestId: wake.id }, "saved chat source could not resume after cleanup");
