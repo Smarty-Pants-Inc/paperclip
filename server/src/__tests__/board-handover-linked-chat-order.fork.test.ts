@@ -449,6 +449,35 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
     } finally { await service.shutdown(); }
   }, 60_000);
 
+  it("with the receiver busy, a correction sent after the first linked message never runs before it", async () => {
+    const { f, refused } = await parkedAndCleared();
+    const chat = await linkChat(f);
+    const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
+    try {
+      // A waits behind the parked hand-over; the hand-over is re-admitted into a run that cannot start yet (admission is
+      // closed here, as for a receiver busy with another run).
+      const first = await chatMessage(f, chat, service, "Add a heading to count.md.");
+      // The same person corrects it before anything is dispatched.
+      const second = await chatMessage(f, chat, service, "Correction: make the heading level two.");
+      for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+      const runs = (await receiverRuns(f)).filter(run => run.id !== refused.id && ["queued", "running", "scheduled_retry"].includes(run.status));
+      const saved = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")
+        .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload));
+      const label = (id: string) => id === f.commentId ? "hand-over" : id === first.commentId ? "A" : id === second.commentId ? "B" : "other";
+      const observed = { runs: runs.map(run => carried(run).map(label)), saved: saved.map(label) };
+      // B never rides in a run that does not carry A ahead of it.
+      for (const run of runs) {
+        const ids = carried(run);
+        if (ids.includes(second.commentId)) expect(ids.includes(first.commentId) && ids.indexOf(first.commentId) < ids.indexOf(second.commentId),
+          `the correction runs only after the first message; observed ${JSON.stringify(observed)}`).toBe(true);
+      }
+      // Each message is in exactly one place, run or saved.
+      for (const id of [first.commentId, second.commentId])
+        expect(runs.filter(run => carried(run).includes(id)).length + saved.filter(savedId => savedId === id).length,
+          `${label(id)} once; observed ${JSON.stringify(observed)}`).toBe(1);
+    } finally { await service.shutdown(); }
+  }, 60_000);
+
   it("control: a new linked chat message after the Cancel is declined by its own authorization, as before; nothing runs", async () => {
     const { f, refused } = await parkedAndCleared();
     const chat = await linkChat(f);
