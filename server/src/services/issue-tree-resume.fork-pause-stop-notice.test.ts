@@ -640,7 +640,7 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
 
     /** #1's turn stopped by a task Pause with the agent paused too, the task resumed first, then #2 sent by `author`
      * while the agent is still paused. The agent's resume releases #2 first; the restart sweep comes after. */
-    async function drainSecondFirst(f: Turn, author: string) {
+    async function drainSecondFirst(f: Turn, author: string, newerTookFirst = false) {
       const holdId = await pauseTask(f);
       await endStoppedTurn(f, { stop: "task_pause", holdId });
       await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
@@ -657,6 +657,10 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
           wakeCommentId: second, source: "issue.comment", wakeReason: "issue_commented" } }).catch(() => null);
       await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
       await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      // The newer run took #1 in as well, so it is that run's to answer.
+      if (newerTookFirst) await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot}
+        || ${JSON.stringify({ wakeCommentIds: [f.first, second], wakeCommentId: second })}::jsonb` })
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")));
       await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 120_000));
       const live = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
         eq(heartbeatRuns.status, "queued")));
@@ -675,6 +679,33 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 240_000));
       expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
         eq(heartbeatRuns.status, "queued")))).toHaveLength(1);
+    }, 60_000);
+
+    it("sends no restart for #1 when the newer run that drained first already took it in", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      const { second, live } = await drainSecondFirst(f, f.userId, true);
+      expect(live.map(run => queuedCommentIdsFromRunContext(run.contextSnapshot ?? {})), "#1 and #2, once, in the newer run")
+        .toEqual([[f.first, second]]);
+      expect((await restartReceipts(f)).filter(r => r.status !== "skipped"), "no restart beside it").toEqual([]);
+    }, 60_000);
+
+    it("keeps another person's steer that a person's Stop readmitted, through the joining Pause's release", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      const other = `user-${randomUUID()}`;
+      await db.insert(authUsers).values({ id: other, name: "Another person", email: `${other}@example.test`,
+        createdAt: f.t0, updatedAt: f.t0 });
+      await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: other,
+        status: "active", membershipRole: "member" });
+      const steer = await sendSecond(f);
+      await db.update(issueComments).set({ authorUserId: other }).where(eq(issueComments.id, steer));
+      const holdId = await pauseTask(f);
+      await endStoppedTurn(f, { stop: "stop_then_pause", holdId, handedBack: [steer] });
+      const wakes = await resumeTask(f, holdId);
+      expect(wakes, "the person's Stop is not restarted").toEqual([]);
+      const owners = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+        .filter(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(steer)
+          && ["queued", "deferred_issue_execution"].includes(wake.status));
+      expect(owners.map(wake => wake.requestedByActorId), "exactly one live owner, the steer's author").toEqual([other]);
     }, 60_000);
 
     it("does not batch #1 into another person's newer run that drained first", async () => {
