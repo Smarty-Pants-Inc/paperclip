@@ -6,7 +6,7 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
-import { isPersonExplicitStartFresh, readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
+import { isConnectedTaskRetry, isPersonExplicitStartFresh, readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -266,7 +266,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const refusedSessionId = taskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
   const refusal = isNativeSessionId(refusedSessionId) ? await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId) : null;
   // The person's request lifts only the refusal that already stood when they asked (a request older than the refusal is held).
-  const refusedResume = refusal !== null && !(personFreshAt && refusal.finishedAt && personFreshAt > refusal.finishedAt);
+  const refusedResume = refusal !== null && !(personFreshAt && refusal.finishedAt && personFreshAt > refusal.finishedAt)
+    && !await isConnectedTaskRetry(db, agent.companyId, issueRef?.id, context);
   const wakeSessionResetReason = refusedResume ? null : describeSessionResetReason(context);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
     && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)

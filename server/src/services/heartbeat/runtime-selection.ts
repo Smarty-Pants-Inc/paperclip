@@ -3,6 +3,7 @@ import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
 import { antigravityForcesSameSessionRecovery } from "../native-runtime/antigravity-release.js";
+import { readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
@@ -1040,6 +1041,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       nativeSessionId = selectedNativeExecution.normalizedSessionId;
     }
     if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
+      nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
+    }
+    // Ours: a refused conversation resumes the SAME provider session or stops by name; the Runner never replaces it after a
+    // failed resume (same_session_only turns off its replacement routes; the executor's confirmed-state-loss route must
+    // honour the policy too, providerSessionReplaceableAfterStateLoss).
+    if (nativeResumeCheckpoint && nativeResumeCheckpoint.providerRecoveryPolicy !== "same_session_only" && nativeSessionId
+        && await readNativeSessionResumeRefusal(db, agent.companyId, nativeSessionId)) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
     }
     const nativeSandboxLifecycle = resolveNativeSandboxLifecycle({

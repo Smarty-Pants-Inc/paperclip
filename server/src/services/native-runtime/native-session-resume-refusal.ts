@@ -1,5 +1,5 @@
-import { and, desc, eq, isNotNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq, exists, isNotNull, not, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 
 /**
@@ -9,11 +9,16 @@ import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-sto
  *
  * No new state: the control plane already holds the evidence. A typed refusal (stale or missing checkpoint, a restore the
  * store could not serve) fails its run with NATIVE_CHECKPOINT_RESUME_REFUSED (native-checkpoint-resume-stop.ts), and only
- * that typed code sets it. The conversation is refused while that run is the newest of its runs that either succeeded or
- * was refused. A later run that resumes it and succeeds lifts the fence by itself; a run that failed for another reason, was
- * cancelled, or is still queued or running neither sets nor lifts it. A /new or a reset session has another id.
+ * that typed code sets it. The conversation is refused while that run is the newest of its runs that was refused or that
+ * succeeded BY RESUMING (a session.resumed event and no session.started: a success that opened a fresh or replacement
+ * provider session restored nothing and lifts nothing). A run that failed for another reason, was cancelled, is still
+ * queued or running, or succeeded in a replacement neither sets nor lifts it. A /new or a reset session has another id.
  */
 export type NativeSessionResumeRefusal = { runId: string; finishedAt: Date | null };
+
+const runHasEvent = (runId: typeof heartbeatRuns.id, companyId: typeof heartbeatRuns.companyId, eventType: string) =>
+  exists(sql`(select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${runId}
+    and ${heartbeatRunEvents.companyId} = ${companyId} and ${heartbeatRunEvents.eventType} = ${eventType})`);
 
 export async function readNativeSessionResumeRefusal(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string,
   normalizedSessionId: string | null | undefined): Promise<NativeSessionResumeRefusal | null> {
@@ -23,7 +28,10 @@ export async function readNativeSessionResumeRefusal(db: Db | Parameters<Paramet
     eq(heartbeatRuns.companyId, companyId),
     eq(heartbeatRuns.nativeSessionId, normalizedSessionId),
     isNotNull(heartbeatRuns.finishedAt),
-    or(eq(heartbeatRuns.status, "succeeded"), and(eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED))),
+    or(
+      and(eq(heartbeatRuns.status, "succeeded"), runHasEvent(heartbeatRuns.id, heartbeatRuns.companyId, "session.resumed"),
+        not(runHasEvent(heartbeatRuns.id, heartbeatRuns.companyId, "session.started"))),
+      and(eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED))),
   )).orderBy(sql`${heartbeatRuns.finishedAt} desc`, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   return latest && latest.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED ? { runId: latest.id, finishedAt: latest.finishedAt } : null;
 }
@@ -47,4 +55,14 @@ export async function isPersonExplicitStartFresh(db: Db | Parameters<Parameters<
   // Returns when the person asked: it lifts the fence only if that was after the refusal it would lift (see the caller).
   return row && row.retryOfRunId === null && row.actorType === "user" && row.actorId === actorId
     && row.source === "on_demand" && row.reason !== "task_retry" ? row.requestedAt : null;
+}
+
+/** A task bound to an external chat (GitHub) continues a person's Retry in a fresh session as that person, never with the
+ * external requester's authority: required identity isolation, not an ordinary reset, so the fence does not hold it. */
+export async function isConnectedTaskRetry(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string,
+  issueId: string | null | undefined, context: Record<string, unknown>): Promise<boolean> {
+  if (!issueId || !context.taskRetryRequestId) return false;
+  const [connected] = await db.select({ id: chatConversations.id }).from(chatConversations).where(and(
+    eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId))).limit(1);
+  return Boolean(connected);
 }
