@@ -46,11 +46,33 @@ function readNonEmptyString(value: unknown): string | null {
 
 /**
  * SQL predicate for a confirmed in-turn person Stop that actually interrupted
- * a succeeded native run's turn (requiring an acknowledged interrupt attempt
- * or a persisted `turn.interrupted` event). Excludes finalization /
- * accepted_result Stop marks written after a turn already completed, as well
- * as empty-pending returned-input marks.
+ * a succeeded native run's turn: an acknowledged interrupt attempt, a
+ * persisted `turn.interrupted` event, or the turn-bound Pi Stop marker event
+ * (`stopped-final-comment-receipt.ts`, covering single-process Pi Stops that
+ * finish via `turn.completed` with `itemId = <turnId>:stopped` and `'Stopped.'`).
+ * Excludes finalization / accepted_result Stop marks written after a turn
+ * already completed, as well as empty-pending returned-input marks.
  */
+function turnBoundStopMarkerEventSql(runId: SQLWrapper): SQL<boolean> {
+  return sql<boolean>`(
+    ${heartbeatRunEvents.eventType} = 'item.completed'
+    and ${heartbeatRunEvents.protocolSchemaVersion} in (1, 2, 3)
+    and ${heartbeatRunEvents.payload}->'prpEvent' @> jsonb_build_object(
+      'schema', 'paperclip.prp.event.v' || ${heartbeatRunEvents.protocolSchemaVersion},
+      'schemaVersion', ${heartbeatRunEvents.protocolSchemaVersion},
+      'eventType', 'item.completed',
+      'sourceKind', 'runner',
+      'runId', ${runId}::text
+    )
+    and jsonb_typeof(${heartbeatRunEvents.payload}#>'{prpEvent,turnId}') = 'string'
+    and ${heartbeatRunEvents.payload}#>>'{prpEvent,turnId}' ~ '[^[:space:]]'
+    and ${heartbeatRunEvents.payload}#>'{prpEvent,itemId}' = to_jsonb((${heartbeatRunEvents.payload}#>>'{prpEvent,turnId}') || ':stopped')
+    and ${heartbeatRunEvents.payload}#>>'{prpEvent,payload,kind}' in ('agentMessage', 'assistant_message')
+    and ${heartbeatRunEvents.payload}#>>'{prpEvent,payload,channel}' = 'final'
+    and ${heartbeatRunEvents.payload}#>>'{prpEvent,payload,text}' = 'Stopped.'
+  )`;
+}
+
 export function confirmedNativePersonStopSql(input: {
   companyId: SQLWrapper;
   runId: SQLWrapper;
@@ -61,6 +83,8 @@ export function confirmedNativePersonStopSql(input: {
   return sql<boolean>`coalesce(${input.status} = 'succeeded'
     and ${input.runtimeMode} = 'native'
     and jsonb_typeof(${input.resultJson}->'personStop') = 'object'
+    and jsonb_typeof(${input.resultJson}#>'{personStop,requestedAt}') = 'string'
+    and ${input.resultJson}#>>'{personStop,requestedAt}' ~ '[^[:space:]]'
     and not (${input.resultJson}->'personStop' ? 'pending')
     and (
       ${input.resultJson}#>>'{personStop,interrupt,state}' = 'acknowledged'
@@ -72,7 +96,26 @@ export function confirmedNativePersonStopSql(input: {
         select 1 from ${heartbeatRunEvents} stop_ev
         where stop_ev.company_id = ${input.companyId}
           and stop_ev.run_id = ${input.runId}
-          and stop_ev.event_type = 'turn.interrupted'
+          and (
+            stop_ev.event_type = 'turn.interrupted'
+            or (
+              stop_ev.event_type = 'item.completed'
+              and stop_ev.protocol_schema_version in (1, 2, 3)
+              and stop_ev.payload->'prpEvent' @> jsonb_build_object(
+                'schema', 'paperclip.prp.event.v' || stop_ev.protocol_schema_version,
+                'schemaVersion', stop_ev.protocol_schema_version,
+                'eventType', 'item.completed',
+                'sourceKind', 'runner',
+                'runId', ${input.runId}::text
+              )
+              and jsonb_typeof(stop_ev.payload#>'{prpEvent,turnId}') = 'string'
+              and stop_ev.payload#>>'{prpEvent,turnId}' ~ '[^[:space:]]'
+              and stop_ev.payload#>'{prpEvent,itemId}' = to_jsonb((stop_ev.payload#>>'{prpEvent,turnId}') || ':stopped')
+              and stop_ev.payload#>>'{prpEvent,payload,kind}' in ('agentMessage', 'assistant_message')
+              and stop_ev.payload#>>'{prpEvent,payload,channel}' = 'final'
+              and stop_ev.payload#>>'{prpEvent,payload,text}' = 'Stopped.'
+            )
+          )
       )
     ), false)`;
 }
@@ -87,6 +130,7 @@ export async function isStoppedAcceptedConfirmationRun(
   }
   const result = readObject(run.resultJson);
   const stop = readObject(result.personStop);
+  if (!readNonEmptyString(stop.requestedAt)) return false;
   const interrupt = readObject(stop.interrupt);
   if (interrupt.state === "acknowledged") return true;
   if (
@@ -102,7 +146,7 @@ export async function isStoppedAcceptedConfirmationRun(
       and(
         eq(heartbeatRunEvents.companyId, run.companyId),
         eq(heartbeatRunEvents.runId, run.id),
-        eq(heartbeatRunEvents.eventType, "turn.interrupted"),
+        sql`(${heartbeatRunEvents.eventType} = 'turn.interrupted' or ${turnBoundStopMarkerEventSql(sql`${run.id}::uuid`)})`,
       ),
     )
     .limit(1);
@@ -169,6 +213,8 @@ export function acceptedConfirmationConsumedSql(input: {
     or exists (
       select 1 from ${activityLog} effect_log
       where effect_log.company_id = ${input.companyId}
+        and effect_log.entity_type = 'issue'
+        and effect_log.entity_id = ${input.issueIdText}
         and effect_log.run_id is not null
         and effect_log.run_id is distinct from ${input.sourceRunId}
         and effect_log.details->>'interactionId' = ${input.interactionId}::text
