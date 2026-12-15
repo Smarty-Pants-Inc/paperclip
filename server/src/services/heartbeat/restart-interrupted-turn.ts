@@ -144,6 +144,23 @@ async function wakeMessageStillOwed(db: Db, companyId: string, issueId: string, 
   return comment !== undefined;
 }
 
+/** The wake comments of the failed run that are still the person's own, undeleted messages on the task. */
+async function unansweredWakeCommentIds(db: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string, userId: string | null,
+  turnStarted: boolean) {
+  // A turn that started may have acted on the message: its Retry continues the task, never re-asks it.
+  if (turnStarted) return [];
+  const context = run.contextSnapshot ?? {};
+  const ids = [...new Set([...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []), context.wakeCommentId, context.commentId]
+    .filter((id): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id)))].slice(0, 20);
+  if (!ids.length || !userId) return [];
+  const rows = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, ids),
+    eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, userId),
+    isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId)));
+  const present = new Set(rows.map(row => row.id));
+  return ids.filter(id => present.has(id));
+}
+
 type Outcome ={ requested: true; requestId: string } | { requested: false; reason: string };
 
 /**
@@ -233,10 +250,14 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
   if (!issue || issue.assigneeAgentId !== run.agentId || ["done", "cancelled"].includes(issue.status))
     return { requested: false, reason: "task_changed" };
   if (unknownTurn && runnerExit) await recordUnknownTurnOutcome(db, run, unknownTurn, runnerExit);
+  // The run's own message, never acted on, is the Retry's wake: the fresh session answers it rather than
+  // finding it only in the history it is handed (#26983). Only the person's own, still-present comments.
+  const wakeCommentIds = await unansweredWakeCommentIds(db, run, issueId, userActorId ?? actorId, Boolean(lastTurn));
   try {
     const receipt = await requestTaskRetry({ db, companyId: run.companyId, issueId, actorId,
       actorSource: actorId === "local-board" ? "local_implicit" : "session",
       idempotencyKey: `${RESTART_RETRY_KEY_PREFIX}${run.id}`, observedRunId: run.id, initiatedBy: "restart_recovery",
+      ...(wakeCommentIds.length ? { wakeCommentIds } : {}),
       prepareChatRetry: interruptedTurnChatRetry });
     return receipt.accepted && receipt.requestId
       ? { requested: true, requestId: receipt.requestId } : { requested: false, reason: "retry_stale" };

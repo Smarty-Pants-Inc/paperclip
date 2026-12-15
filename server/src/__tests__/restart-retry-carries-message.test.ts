@@ -81,11 +81,13 @@ describeDatabase("the automatic Retry after a lost runner", () => {
       // receipt: resumeTaskRetry), and a fresh session's handoff leaves it out of history (session preparation).
       const [receipt] = await fixture.$client`select payload from agent_wakeup_requests where id=${requestId}`;
       expect((receipt!.payload as { taskRetry?: { wakeCommentIds?: string[] } }).taskRetry?.wakeCommentIds).toEqual([comment!.id]);
-      // A Retry a person clicks carries no message of its own: only the restart hook names the unanswered one.
+      // A person's click on the same failed run joins that Retry; it adds no message of its own.
       const clicked = await server.api<{ accepted: boolean; requestId: string }>("POST", `/issues/${task!.id}/retry`,
         { observedRunId: sourceRunId, idempotencyKey: randomUUID() });
-      const [clickedReceipt] = await fixture.$client`select payload from agent_wakeup_requests where id=${clicked.requestId}`;
-      expect((clickedReceipt?.payload as { taskRetry?: { wakeCommentIds?: string[] } } | undefined)?.taskRetry?.wakeCommentIds).toBeUndefined();
+      expect(clicked.accepted).toBe(true);
+      const retries = await fixture.$client`select payload from agent_wakeup_requests where company_id=${company.id} and reason='task_retry'
+        and payload->'taskRetry' ? 'wakeCommentIds'`;
+      expect(retries).toHaveLength(1);
     } finally { await server.stop(); await fixture.$client.end(); }
   }, 150_000);
 });

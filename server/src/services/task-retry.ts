@@ -70,6 +70,8 @@ const taskRetryIntentSchema = z.object({
   queuedChatRequestId: z.string().uuid().optional(),
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
+  /** The person's message(s) the failed run woke for and never acted on: the Retry's run answers them (#26983). */
+  wakeCommentIds: z.array(z.string().uuid()).min(1).max(20).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({
     interactionId: z.string().uuid(),
@@ -268,6 +270,8 @@ type TaskRetryRequest = {
    * unstarted turn, once a provider usage limit it waited on has reset, or
    * when a person's comment meets a hold that only a Retry clears. */
   initiatedBy?: "restart_recovery" | "provider_limit_reset" | "person_comment";
+  /** Set only by Paperclip's own restart Retry: the failed run's unanswered message(s), which become the Retry's wake. */
+  wakeCommentIds?: string[];
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
     failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
   /** Checks a model Retry's effective Pi selection (the chosen model, and the chosen or inherited reasoning level)
@@ -537,7 +541,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
-      ...(input.initiatedBy && !active ? { initiatedBy: input.initiatedBy } : {}) };
+      ...(input.initiatedBy && !active ? { initiatedBy: input.initiatedBy } : {}),
+      ...(input.initiatedBy === "restart_recovery" && !active && input.wakeCommentIds?.length
+        ? { wakeCommentIds: [...new Set(input.wakeCommentIds)].slice(0, 20) } : {}) };
     // Preserve external chat authority through its existing admission owner.
     // Generic board Retry must never manufacture a chat-inbound request.
     const [chat] = await tx.select({ id: chatConversations.id }).from(chatConversations)

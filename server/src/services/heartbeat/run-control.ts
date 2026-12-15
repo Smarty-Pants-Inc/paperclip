@@ -1037,8 +1037,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     await enqueueWakeup(wake.agentId, { source: "on_demand", triggerDetail: "manual", reason: "task_retry",
       requestedByActorType: "user", requestedByActorId: intent.actorId, taskRetryRequestId: wake.id,
       payload: { issueId, ...(acceptedWake?.payload ?? {}) },
-      contextSnapshot: { issueId, triggeredBy: "board", actorId: intent.actorId,
-        responsibleUserId: intent.actorId, ...(acceptedWake?.contextSnapshot ?? {}) },
+      // A restart Retry's unanswered message is its run's own wake (#26983).
+      contextSnapshot: withQueuedCommentIdsInRunContext({ issueId, triggeredBy: "board", actorId: intent.actorId,
+        responsibleUserId: intent.actorId, ...(acceptedWake?.contextSnapshot ?? {}) }, intent.wakeCommentIds ?? []),
       issueStateGuard: { assigneeAgentId: wake.agentId, statuses: ["todo", "in_progress", "in_review", "blocked"] },
       idempotencyKey: `task-retry-dispatch:${wake.id}` }, wake.id);
     // Admission held this Retry because its source run's files are saved and
