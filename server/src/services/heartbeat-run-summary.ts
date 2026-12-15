@@ -512,6 +512,14 @@ function decision(
   };
 }
 
+/** The text holds every line of `part`, as whole lines in order (spacing ignored). A short answer such as
+ * "42" is not held by "Checking ticket 142": a part inside another word or line does not count. */
+function holdsWholeLines(text: string, part: string): boolean {
+  const lines = (value: string) => value.split(/\r?\n/).map(line => line.trim().replace(/\s+/g, " ")).filter(Boolean).join("\n");
+  const whole = lines(part);
+  return whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`);
+}
+
 /**
  * Resolve durable user-facing prose independently from the semantic run status.
  * The returned text is never truncated. Callers may persist only the bounded
@@ -742,7 +750,7 @@ export function resolveHeartbeatRunResponse(input: {
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
   // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
   const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
-    !isStructuredSemanticResultText(finalAgentText) && !existingText.includes(finalAgentText.trim()) &&
+    !isStructuredSemanticResultText(finalAgentText) && !holdsWholeLines(existingText, finalAgentText) &&
     !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
   if (input.existingComment && existingText && !finalOutsideExisting) {
     return {

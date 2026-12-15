@@ -67,6 +67,12 @@ suite("a task's final answer after the agent's earlier comment", () => {
     return { bodies: comments.map(comment => comment.body), decision: (run!.resultJson as Record<string, unknown> | null)?.presentationDecision };
   }
 
+  it("saves a short final answer that only appears inside a word of the earlier comment", async () => {
+    const settled = await finishedRun("Checking ticket 142 now.", "42");
+    expect(settled.bodies).toEqual(["Checking ticket 142 now.", "42"]);
+    expect(settled.decision).toMatchObject({ chosenSource: "final_agent_message", commentAction: "create" });
+  }, 60_000);
+
   it("saves a final answer that differs from the earlier comment as its own reply", async () => {
     const settled = await finishedRun("I received the hand-over. I'll create count.md now.", "41 42 43 44 45 46 47 48 49 50");
     expect(settled.bodies).toEqual(["I received the hand-over. I'll create count.md now.", "41 42 43 44 45 46 47 48 49 50"]);
@@ -74,8 +80,8 @@ suite("a task's final answer after the agent's earlier comment", () => {
   }, 60_000);
 
   it("keeps the earlier comment as the answer when it already holds the final text", async () => {
-    const settled = await finishedRun("Done. The count is: 41 42 43 44 45 46 47 48 49 50", "41 42 43 44 45 46 47 48 49 50");
-    expect(settled.bodies).toEqual(["Done. The count is: 41 42 43 44 45 46 47 48 49 50"]);
+    const settled = await finishedRun("Done. The count is:\n\n41 42 43 44 45 46 47 48 49 50", "41 42 43 44 45 46 47 48 49 50");
+    expect(settled.bodies).toEqual(["Done. The count is:\n\n41 42 43 44 45 46 47 48 49 50"]);
     expect(settled.decision).toMatchObject({ chosenSource: "existing_issue_comment", commentAction: "reuse" });
   }, 60_000);
 });
