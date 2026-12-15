@@ -2740,39 +2740,59 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       seen.add(wake.id);
       const key = `${wake.companyId}:${issue.id}:${wake.agentId}`;
       try {
-        if (issue.status === "done" || issue.status === "cancelled") {
-          // One statement rechecks the receipt, its task and the holds together, so a reopen or a new hold
-          // between the read above and this write leaves the wake waiting.
-          const now = new Date();
-          const [closed] = await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
-            error: TERMINAL_TASK_DEFERRED_WAKE_REASON }).where(and(eq(agentWakeupRequests.companyId, wake.companyId),
-            eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-            isNull(agentWakeupRequests.runId),
-            sql`exists (select 1 from issues closed_task where closed_task.company_id = ${wake.companyId}
-              and closed_task.id = ${issue.id} and closed_task.status in ('done', 'cancelled')
-              and closed_task.assignee_agent_id = ${wake.agentId})`,
-            sql`exists (select 1 from issue_recovery_actions settled_hold where settled_hold.company_id = ${wake.companyId}
-              and settled_hold.id = ${holdId} and settled_hold.status in ('resolved', 'cancelled'))`,
-            sql`not exists (select 1 from issue_recovery_actions open_hold where open_hold.company_id = ${wake.companyId}
-              and open_hold.source_issue_id = ${issue.id} and open_hold.status in ('active', 'escalated'))`))
-            .returning({ id: agentWakeupRequests.id });
-          if (closed) await upsertParkedAgentMessageNotice(db, { companyId: wake.companyId, issueId: issue.id });
-          continue;
+        // The settled hold's run releases the task's queue once, through the release drain's own rules: order,
+        // adoption, Stop boundaries, blockers (including recovery that has not really settled yet), a later run
+        // owning the next turn, and on a done or cancelled task the drain's own reopen-or-close rule.
+        if (holdRunId && isUuidLike(holdRunId) && !released.has(key) && !personQueues.has(key)) {
+          released.add(key);
+          // Each pass visits the least recently tried saved wake first, as the stranded-queue drain does.
+          await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id),
+            eq(agentWakeupRequests.status, "deferred_issue_execution")));
+          await releaseIssueExecutionAndPromote({ id: holdRunId, companyId: wake.companyId },
+            { suppressImmediateRecovery: true, resumeStrandedQueue: true, settledRecoveryHoldId: holdId });
         }
-        // The settled hold's run releases the task's queue once, through the release drain's own rules (order,
-        // adoption, Stop boundaries, blockers, and a later run owning the next turn).
-        if (released.has(key) || personQueues.has(key) || !holdRunId || !isUuidLike(holdRunId)) continue;
-        released.add(key);
-        // Each pass visits the least recently tried saved wake first, as the stranded-queue drain does.
-        await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id),
-          eq(agentWakeupRequests.status, "deferred_issue_execution")));
-        await releaseIssueExecutionAndPromote({ id: holdRunId, companyId: wake.companyId },
-          { suppressImmediateRecovery: true, resumeStrandedQueue: true, settledRecoveryHoldId: holdId });
+        // A wake on a done or cancelled task that the drain left (a person's Stop of that run, a pending cleanup, a hold
+        // that names no run) can never run: it is closed out once recovery has really settled.
+        if ((issue.status === "done" || issue.status === "cancelled") && await closeOutSettledHoldWake(wake, issue.id, holdId))
+          await upsertParkedAgentMessageNotice(db, { companyId: wake.companyId, issueId: issue.id });
       } catch (err) {
         scope.onError?.(err);
         logger.warn({ err, requestId: wake.id }, "a saved wake could not be released after its hold settled");
       }
     }
+  }
+
+  /** Under the task lock: the task is still done or cancelled and the wake agent's, the exact receipt still waits,
+   * its hold is still settled, no hold is open and nothing (such as a copy-back still in progress) blocks execution, and
+   * the wake carries no person's message (a person's message is never closed out here: its own path owns it). */
+  async function closeOutSettledHoldWake(wake: typeof agentWakeupRequests.$inferSelect, issueId: string, holdId: string) {
+    return db.transaction(async tx => {
+      const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+        .where(and(eq(issues.companyId, wake.companyId), eq(issues.id, issueId))).for("update");
+      if (!task || !["done", "cancelled"].includes(task.status) || task.assigneeAgentId !== wake.agentId) return false;
+      const [receipt] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, wake.companyId),
+        eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        isNull(agentWakeupRequests.runId))).for("update");
+      if (!receipt || receipt.requestedByActorType === "user") return false;
+      const holds = await tx.select({ id: issueRecoveryActions.id, status: issueRecoveryActions.status }).from(issueRecoveryActions)
+        .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+      if (!holds.some(hold => hold.id === holdId && ["resolved", "cancelled"].includes(hold.status))
+        || holds.some(hold => ["active", "escalated"].includes(hold.status))) return false;
+      if (await getExecutionBlocker(tx as unknown as Db, wake.companyId, issueId)) return false;
+      const commentIds = queuedCommentIdsFromWakePayload(receipt.payload).filter(isUuidLike);
+      const [personMessage] = commentIds.length ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, wake.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, commentIds),
+        isNull(issueComments.deletedAt), isNotNull(issueComments.authorUserId), isNull(issueComments.createdByRunId),
+        isNull(issueComments.authorAgentId), isNull(issueComments.derivedAuthorAgentId),
+        sql`coalesce(${issueComments.authorType}, 'user') = 'user'`)).limit(1) : [];
+      if (personMessage) return false;
+      const now = new Date();
+      const closed = await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
+        error: TERMINAL_TASK_DEFERRED_WAKE_REASON }).where(and(eq(agentWakeupRequests.companyId, wake.companyId),
+        eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        isNull(agentWakeupRequests.runId))).returning({ id: agentWakeupRequests.id });
+      return closed.length > 0;
+    });
   }
 
   async function resumeQueuedRuns() {
