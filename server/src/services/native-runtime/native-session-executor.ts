@@ -92,8 +92,8 @@ import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from 
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
-import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
-  nativeCheckpointResumeRefusalEvidence,
+import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointResumeRefusedAction,
+  nativeCheckpointResumeRefusalEvidence, nativeCheckpointRefusalProviderFailure,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
@@ -15637,6 +15637,9 @@ async function executePaperclipNativeSessionAttempt(
       const providerFailure = providerFailureFromError(error);
       const checkpointResumeRefusal = sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
         ? nativeCheckpointResumeRefusalEvidence(error) : null;
+      // This refusal's own typed Pi startup failure is the run's providerFailure receipt.
+      const refusalProviderFailure = checkpointResumeRefusal
+        ? outputRedactor.redact(nativeCheckpointRefusalProviderFailure(error)) as Record<string, unknown> | null : null;
       // A failed resume carries its typed refusal as evidence only (native-session-runtime.ts); nothing below decides on it.
       const recoveryProviderFailure = providerFailure ? null : nativeRecoveryProviderFailure(error);
       const providerFailedStage = providerFailure || recoveryProviderFailure ? providerStartupFailedStage(error) : null;
@@ -15823,7 +15826,14 @@ async function executePaperclipNativeSessionAttempt(
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
               || ${checkpointResumeRefusal
                 // Ours (T11c): the refused resume stays on the run; a later attempt's error never displaces it.
-                ? sql`jsonb_build_object('checkpointResumeRefusal', coalesce(${heartbeatRuns.resultJson}->'checkpointResumeRefusal', ${JSON.stringify(checkpointResumeRefusal)}::jsonb))`
+                ? sql`jsonb_build_object('checkpointResumeRefusal', ${JSON.stringify(checkpointResumeRefusal)}::jsonb)`
+                : sql`'{}'::jsonb`}
+              || ${refusalProviderFailure
+                // The terminal refusal's receipt is current; an earlier attempt's different failure is kept beside it.
+                ? sql`jsonb_build_object('providerFailure', ${JSON.stringify(refusalProviderFailure)}::jsonb)
+                  || case when ${heartbeatRuns.resultJson}->'providerFailure' is not null
+                      and ${heartbeatRuns.resultJson}->'providerFailure' <> ${JSON.stringify(refusalProviderFailure)}::jsonb
+                    then jsonb_build_object('earlierProviderFailure', ${heartbeatRuns.resultJson}->'providerFailure') else '{}'::jsonb end`
                 : sql`'{}'::jsonb`}
               || ${startupProviderLimit && phase === "terminal_failure"
                 // providerFailure keeps an earlier attempt's failure; this names the limit that ended the run.
@@ -15943,7 +15953,7 @@ async function executePaperclipNativeSessionAttempt(
                   : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                     ? NATIVE_SANDBOX_DISK_FULL_ACTION
                   : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-                    ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+                    ? nativeCheckpointResumeRefusedAction(error)
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                     ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
                   : sourceFailureCode === "native_provider_terminal_failed"
@@ -16169,7 +16179,7 @@ async function executePaperclipNativeSessionAttempt(
               : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                 ? NATIVE_SANDBOX_DISK_FULL_ACTION
               : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-                ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+                ? nativeCheckpointResumeRefusedAction(error)
               : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                 ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
               : sourceFailureCode === "native_provider_terminal_failed"
@@ -22519,11 +22529,22 @@ async function createRunnerdBackendWithinSessionClaim(
       cursorCloudRuntime?.register({ cleanupOnly: true });
       transientResumeProviderStateReadFailure = undefined;
       try {
-        const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
-        // Ours (T11c): the resume was refused because the saved checkpoint is stale or missing. Fail
-        // the run here, before the runtime may archive the saved state and open a replacement.
+        const logRefusal = (refused: unknown) => logger.warn({ runId: input.execution.binding.runId,
+          nativeSessionId: snapshot.identity.sessionId, ...nativeCheckpointResumeRefusalEvidence(refused) },
+          "native session resume refused by provider");
+        let result: Awaited<ReturnType<NonNullable<typeof backend.recoverSession>>>;
+        try {
+          result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        } catch (thrown) {
+          // A thrown typed refusal never reaches the runtime's replacement; name it here and keep the
+          // classifier's precedence (integrity, terminal, side-effect) by rethrowing the original.
+          if (findNativeCheckpointResumeRefusal(thrown)) logRefusal(thrown);
+          throw thrown;
+        }
+        // Ours (T11c): the resume was refused (stale or missing checkpoint, or the history store refused it).
+        // Fail the run here, before the runtime may archive the saved state and open a replacement.
         const checkpointRefusal = nativeCheckpointRefusalInRecovery(result as Parameters<typeof nativeCheckpointRefusalInRecovery>[0]);
-        if (checkpointRefusal) throw checkpointRefusal;
+        if (checkpointRefusal) { logRefusal(checkpointRefusal); throw checkpointRefusal; }
         // The reason says only "Provider request failed" for a typed refusal:
         // name it in the server log whether the run then fails or replaces.
         const refusal = result.recovered ? null

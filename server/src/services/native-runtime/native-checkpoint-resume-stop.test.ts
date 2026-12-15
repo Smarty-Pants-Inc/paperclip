@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION, findNativeCheckpointResumeRefusal,
-  nativeCheckpointRefusalInRecovery, nativeCheckpointRefusalInText, nativeCheckpointResumeRefusalEvidence } from "./native-checkpoint-resume-stop.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED, findNativeCheckpointResumeRefusal, nativeCheckpointRefusalInRecovery,
+  nativeCheckpointRefusalInStoredRunText, nativeCheckpointRefusalInText, nativeCheckpointRefusalProviderFailure,
+  nativeCheckpointResumeRefusalEvidence, nativeCheckpointResumeRefusedAction } from "./native-checkpoint-resume-stop.js";
 import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
 
 // The Pi driver refuses to resume a
@@ -46,7 +47,11 @@ describe("a Pi history restore refusal stops the run", () => {
     const refusal = nativeCheckpointRefusalInRecovery({ recovered: false, reason: "Provider request failed",
       providerFailure: piStartup("pi_history_restore_refused", RESTORE_MESSAGE) });
     expect(refusal?.reason).toBe("pi_history_restore_refused");
-    expect(NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION).toMatch(/history store/);
+    // The person's text names the safe cause and never promises a fresh start.
+    const action = nativeCheckpointResumeRefusedAction(refusal);
+    expect(action).toBe("The saved conversation could not be restored (pi_history_restore_response_403). No new conversation was started. "
+      + "Repair the restore source, then retry this conversation.");
+    expect(action).not.toMatch(/may start a new conversation/);
   });
 
   // What the run row keeps (resultJson.checkpointResumeRefusal), from the hook's refusal and from runnerd's failure.
@@ -61,12 +66,20 @@ describe("a Pi history restore refusal stops the run", () => {
     expect(nativeCheckpointResumeRefusalEvidence(new AggregateError([new Error("replacement failed"), runnerdStartupFailure(failure)],
       "native_session_recovery_failed"))).toEqual(expected);
     expect(nativeCheckpointResumeRefusalEvidence(new Error("runnerd exited while waiting for session.open"))).toBeNull();
+    // The run row's providerFailure receipt is this refusal's own typed startup failure.
+    expect(nativeCheckpointRefusalProviderFailure(runnerdStartupFailure(failure))).toMatchObject({ provider: "pi_rpc",
+      phase: "startup", providerCode: "pi_history_restore_refused" });
   });
 
-  it("is a checkpoint refusal by its own words when a wrapper lost the providerFailure", () => {
-    expect(nativeCheckpointRefusalInText(`Codex thread/resume failed: pi_startup_refused: ${RESTORE_MESSAGE}`))
+  // Only the authenticated typed startup failure counts for a live run; quoted words or a turn-phase code never do.
+  it("never classifies a store refusal by its words or outside Pi startup", () => {
+    expect(nativeCheckpointRefusalInText(`Codex thread/resume failed: pi_startup_refused: ${RESTORE_MESSAGE}`)).toBeNull();
+    expect(nativeSessionFailureSourceCode(new Error(`pi_startup_refused: ${RESTORE_MESSAGE}`))).not.toBe(NATIVE_CHECKPOINT_RESUME_REFUSED);
+    const turn = runnerdStartupFailure({ ...piStartup("pi_history_restore_refused", RESTORE_MESSAGE), phase: "turn" });
+    expect(findNativeCheckpointResumeRefusal(turn)).toBeNull();
+    // A run already recorded with those words (before the refusal was typed) is still read as refused.
+    expect(nativeCheckpointRefusalInStoredRunText(`native_session_recovery_failed: pi_startup_refused: ${RESTORE_MESSAGE}`))
       .toBe("pi_history_restore_refused");
-    expect(nativeSessionFailureSourceCode(new Error(`pi_startup_refused: ${RESTORE_MESSAGE}`))).toBe(NATIVE_CHECKPOINT_RESUME_REFUSED);
   });
 
   // An unreadable refusal record is a store refusal too: stop, never replace.
@@ -74,7 +87,7 @@ describe("a Pi history restore refusal stops the run", () => {
     const words = "pi_history_resume_refused: this conversation's resume was refused; not replaced by a new conversation";
     const error = runnerdStartupFailure(piStartup("pi_history_resume_refused", words));
     expect(nativeSessionFailureSourceCode(error)).toBe(NATIVE_CHECKPOINT_RESUME_REFUSED);
-    expect(nativeCheckpointRefusalInText(`pi_startup_refused: ${words}`)).toBe("pi_history_resume_refused");
+    expect(nativeCheckpointRefusalInStoredRunText(`pi_startup_refused: ${words}`)).toBe("pi_history_resume_refused");
   });
 
   it("keeps the stale and missing refusals", () => {

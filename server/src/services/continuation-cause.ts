@@ -3,7 +3,7 @@ import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE } from "./workspace-provider-failure.js";
-import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInStoredRunText } from "./native-runtime/native-checkpoint-resume-stop.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -57,7 +57,7 @@ export const PERMANENT_FAILURE_CODES = [
 /**
  * Ours (T11c). A stale failover backup is recorded as `native_event_replay_conflict`, and earlier
  * releases recorded the Pi refusals under other codes, sometimes inside a wrapper's message. Their
- * own words name them; the stable start of each, as `nativeCheckpointRefusalInText` matches it
+ * own words name them; the stable start of each, as `nativeCheckpointRefusalInStoredRunText` matches it
  * (here as POSIX regular expressions).
  */
 const CHECKPOINT_REFUSAL_TEXT_SQL = [
@@ -120,7 +120,7 @@ export function isSystemOwnedFailureCode(code: string | null | undefined): boole
 
 export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson">): boolean {
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
-  if (nativeCheckpointRefusalInText(run.error)) return false;
+  if (nativeCheckpointRefusalInStoredRunText(run.error)) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
   if (run.errorCode !== REUSABLE_SANDBOX_RESUME_FAILED) return true;

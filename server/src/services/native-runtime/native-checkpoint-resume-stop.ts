@@ -15,9 +15,17 @@ import { readProviderFailure } from "@paperclipai/shared";
  */
 export const NATIVE_CHECKPOINT_RESUME_REFUSED = "native_checkpoint_resume_refused";
 
-/** What the person sees on the stopped task. */
+/** What the person sees on the stopped task when its reason is not known (a stale or missing checkpoint). */
 export const NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION =
-  "Paperclip stopped instead of starting a new conversation: the saved conversation could not be resumed exactly, because its checkpoint is older than (or missing beside) what was already saved, or the history store could not restore it. Nothing was re-sent and the conversation was not replaced. Repair the saved checkpoint or the history store before you retry: a Retry that cannot resume it may start a new conversation.";
+  "Paperclip stopped instead of starting a new conversation: the saved conversation could not be resumed exactly, because its checkpoint is older than (or missing beside) what was already saved. Nothing was re-sent and no new conversation was started. Repair the saved checkpoint, then retry this conversation.";
+
+/** The person's text for this refusal: a protected restore names its safe cause; nothing promises a fresh start. */
+export function nativeCheckpointResumeRefusedAction(error: unknown): string {
+  const evidence = nativeCheckpointResumeRefusalEvidence(error);
+  if (evidence?.reason === "pi_history_restore_refused" || evidence?.reason === "pi_history_resume_refused")
+    return `The saved conversation could not be restored${evidence.cause ? ` (${evidence.cause})` : ""}. No new conversation was started. Repair the restore source, then retry this conversation.`;
+  return NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION;
+}
 
 /** Pi history store: `pi_history_restore_refused`, the history store could not restore a
  * pi_history_v1 conversation on this machine; `pi_history_resume_refused`, this conversation's earlier
@@ -38,6 +46,8 @@ export class NativeCheckpointResumeRefusedError extends Error {
 /** The Pi proxy names the driver's refusal by this providerCode (paperclip-pi-driver, Store 2026-12-14). */
 const PI_REFUSAL_CODES = new Set<NativeCheckpointResumeRefusalReason>(["pi_history_checkpoint_stale", "pi_history_checkpoint_missing",
   "pi_history_restore_refused", "pi_history_resume_refused"]);
+/** The history store's refusals count only as the proxy's authenticated startup failure, never by quoted words. */
+const PI_STORE_REFUSAL_CODES = new Set<NativeCheckpointResumeRefusalReason>(["pi_history_restore_refused", "pi_history_resume_refused"]);
 
 /** The stable start of each refusal's own words. A wrapper may stringify the error, and the Pi
  * driver appends diagnostics after its prefix, so only these prefixes are matched. */
@@ -45,14 +55,28 @@ const REFUSAL_TEXT: ReadonlyArray<[RegExp, NativeCheckpointResumeRefusalReason]>
   [/native_event_replay_conflict: failover backup is behind the controller cursor/, "stale_backup"],
   [/\bpi_history_checkpoint_stale: session /, "pi_history_checkpoint_stale"],
   [/\bpi_history_checkpoint_missing: session /, "pi_history_checkpoint_missing"],
+];
+
+/** A run already recorded with a store refusal's words (before the refusal was typed) is never continued
+ * automatically. Only recorded runs are read this way; a live error is classified by its typed failure. */
+const STORED_RUN_REFUSAL_TEXT: ReadonlyArray<[RegExp, NativeCheckpointResumeRefusalReason]> = [
+  ...REFUSAL_TEXT,
   [/\bpi_history_restore_refused: this conversation's saved history could not be restored\b/, "pi_history_restore_refused"],
   [/\bpi_history_resume_refused: this conversation's resume was refused\b/, "pi_history_resume_refused"],
 ];
 
-export function nativeCheckpointRefusalInText(text: string | null | undefined): NativeCheckpointResumeRefusalReason | null {
+function refusalIn(patterns: typeof REFUSAL_TEXT, text: string | null | undefined): NativeCheckpointResumeRefusalReason | null {
   if (typeof text !== "string" || !text) return null;
-  for (const [pattern, reason] of REFUSAL_TEXT) if (pattern.test(text)) return reason;
+  for (const [pattern, reason] of patterns) if (pattern.test(text)) return reason;
   return null;
+}
+
+export function nativeCheckpointRefusalInText(text: string | null | undefined): NativeCheckpointResumeRefusalReason | null {
+  return refusalIn(REFUSAL_TEXT, text);
+}
+
+export function nativeCheckpointRefusalInStoredRunText(text: string | null | undefined): NativeCheckpointResumeRefusalReason | null {
+  return refusalIn(STORED_RUN_REFUSAL_TEXT, text);
 }
 
 /** A Pi provider failure that names the driver's refusal: its providerCode, or before the proxy set one, its message. */
@@ -60,6 +84,7 @@ export function piCheckpointRefusalInProviderFailure(value: unknown): NativeChec
   const failure = readProviderFailure(value);
   if (!failure || failure.provider !== "pi_rpc") return null;
   const code = failure.providerCode as NativeCheckpointResumeRefusalReason | undefined;
+  if (code && PI_STORE_REFUSAL_CODES.has(code)) return failure.phase === "startup" ? code : null;
   if (code && PI_REFUSAL_CODES.has(code)) return code;
   const reason = nativeCheckpointRefusalInText(failure.message);
   return reason && PI_REFUSAL_CODES.has(reason) ? reason : null;
@@ -128,4 +153,9 @@ export function nativeCheckpointResumeRefusalEvidence(error: unknown): NativeChe
   const words = `${failure?.message ?? ""} ${refusal.message}`;
   const cause = /\(cause: ([a-z0-9_]{1,80})\)/.exec(words)?.[1];
   return { reason: refusal.reason, ...(failure?.providerCode ? { providerCode: failure.providerCode } : {}), ...(cause ? { cause } : {}) };
+}
+
+/** The refusal's own Pi startup failure, for the run row's providerFailure (this refusal's receipt). */
+export function nativeCheckpointRefusalProviderFailure(error: unknown): Record<string, unknown> | null {
+  return findNativeCheckpointResumeRefusal(error) ? piRefusalFailure(error) as Record<string, unknown> | null : null;
 }
