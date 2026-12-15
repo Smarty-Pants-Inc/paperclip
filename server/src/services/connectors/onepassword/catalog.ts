@@ -20,16 +20,11 @@ const itemChanges = {
   fields: z.array(field).max(100).optional(), tags: z.array(z.string().max(128)).max(50).optional(),
 };
 const target = { vaultId: id, itemId: id };
-export const ONEPASSWORD_LIST_ITEMS_DEFAULT_LIMIT = 50;
-const listItems = z.object({
-  vaultId: id,
-  title: z.string().min(1).max(1024).optional(),
-  limit: z.number().int().min(1).max(200).optional(),
-}).strict();
+const listItems = z.object({ vaultId: id, title: z.string().max(1024).optional() }).strict();
 const operations = [
   { name: "onepassword_list_vaults", description: "Only when you do not know the vault's name: list the vaults this service account can access.", risk: "read", schema: z.object({}).strict() },
-  { name: "onepassword_list_items", description: "Only when you do not know an item's exact title: list item summaries (id, title, category; no secret values) in an accessible vault, filtered by title. Pass a title: matching is case-insensitive, exact titles come first, then titles that contain it. With a title or limit, returns { items, matched, truncated } with at most limit items (default 50, up to 200). Do not list a whole vault to find one item.", risk: "read", schema: listItems },
-  { name: "onepassword_get_item", description: "After a filtered onepassword_list_items, read one item, including its secret fields, by vaultId and itemId. The result holds secret values: use a value only inside the call that needs it, and never print, log or echo it, or put it in a reply, comment or file.", risk: "read", schema: z.object(target).strict() },
+  { name: "onepassword_list_items", description: "Only when you do not know an item's exact title: find an item's id by its title. Pass the vaultId and the title: returns at most one item summary (id, title, category; no secret values), the one whose title is exactly that title, ignoring case and surrounding spaces; no match returns an empty list. If several items have that title, it says so: list the vault and use the item id. Without a title it lists every item summary in the vault; do not list a whole vault to find one item.", risk: "read", schema: listItems },
+  { name: "onepassword_get_item", description: "After onepassword_list_items with a title, read one item, including its secret fields, by vaultId and itemId. The result holds secret values: use a value only inside the call that needs it, and never print, log or echo it, or put it in a reply, comment or file.", risk: "read", schema: z.object(target).strict() },
   { name: "onepassword_resolve_secret", description: "Fastest way to read one field: when you know the vault name and the item title, call this once with op://<vault name>/<item title>/<field> (for example op://Engineering/Example API key/credential); a field inside a section is op://<vault name>/<item title>/<section>/<field>. The vault name is usually in the connection's name. Do not list vaults or items first. Names may use letters, digits, spaces, '-', '_' and '.'; for any other character use the IDs from onepassword_list_items. Returns that one value: use it only inside the call that needs it, and never print, log or echo it, or put it in a reply, comment or file.", risk: "read", schema: z.object({ reference: z.string().min(8).max(2048).regex(/^op:\/\/[^\r\n\t]+$/) }).strict() },
   { name: "onepassword_create_item", description: "Create a Login, Password, API Credentials, or Secure Note item in an accessible vault.", risk: "write", schema: z.object({ ...itemChanges, vaultId: id, title: z.string().min(1).max(1024), category: z.enum(["Login", "Password", "ApiCredentials", "SecureNote"]) }).strict() },
   { name: "onepassword_update_item", description: "Update specified item properties. Supplied fields and tags replace their existing arrays; omitted properties are preserved.", risk: "write", schema: z.object({ ...target, ...itemChanges }).strict() },
@@ -60,6 +55,10 @@ export function onePasswordArguments(tool: string, parameters: unknown): Record<
   const parsed = operation?.schema.safeParse(parameters);
   if (!parsed?.success || JSON.stringify(parameters).length > 64 * 1024) {
     throw badRequest("Invalid 1Password action arguments", { code: "onepassword_arguments_invalid" });
+  }
+  const title = (parsed.data as { title?: unknown }).title;
+  if (tool === "onepassword_list_items" && typeof title === "string" && !title.trim()) {
+    throw badRequest("The title is blank. Pass the item's title, or leave the title out to list the vault.", { code: "onepassword_arguments_invalid" });
   }
   if (tool === "onepassword_update_item" && !Object.keys(itemChanges).some(key => key in parsed.data)) {
     throw badRequest("Specify at least one item property to update", { code: "onepassword_arguments_invalid" });
