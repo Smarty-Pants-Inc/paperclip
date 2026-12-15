@@ -245,10 +245,8 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
     expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
   }, 60_000);
 
-  // The Resume commits with the cancel (a trigger on the run's cancel write), so the agent is no longer paused
-  // when the release hook decides on the hand-back. Only what the claim saw when it cancelled can prove the Pause.
-  it("answers ORIGINAL exactly once when the Resume lands before the hand-back is decided", async () => {
-    const f = await seed();
+  /** The Resume, committed with the claim's cancel of the chat's first run (a trigger on the run's cancel write). */
+  async function resumeAtCancel(f: Chat) {
     await db.execute(sql.raw(`create or replace function pause_claim_resume_at_cancel() returns trigger language plpgsql as $$
       begin
         update agents set status = 'idle', lifecycle_state = 'ready', lifecycle_holds = '[]'::jsonb, pause_reason = null,
@@ -259,6 +257,13 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
     await db.execute(sql.raw(`create trigger pause_claim_resume_at_cancel after update of status on heartbeat_runs
       for each row when (old.status = 'queued' and new.status = 'cancelled' and new.id = '${(await firstRun(f)).id}')
       execute function pause_claim_resume_at_cancel()`));
+  }
+
+  // The Resume commits with the cancel (a trigger on the run's cancel write), so the agent is no longer paused
+  // when the release hook decides on the hand-back. Only what the claim saw when it cancelled can prove the Pause.
+  it("answers ORIGINAL exactly once when the Resume lands before the hand-back is decided", async () => {
+    const f = await seed();
+    await resumeAtCancel(f);
     try {
       await dispatchWith(f, () => pausePerson(f));
     } finally {
@@ -270,6 +275,54 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
     const nextId = await sendNext(f);
     await deliverConversationComments(db, f.chat, heartbeat.wakeup);
     await report("resumed at the cancel, then NEXT:", f, nextId);
+    expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
+    expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+  }, 60_000);
+
+  // A fast Resume: stranded recovery reaches the cancelled run while the release hook is still writing the Pause's
+  // hand-back. The Resume commits with the claim's cancel (as above), so recovery does not stand down for the Pause,
+  // and the receipt's insert is held uncommitted (a test trigger waits on a lock the test holds) until recovery's
+  // retry waits on the task row the hand-back holds. The hand-back commits first; ORIGINAL keeps one owner.
+  it("keeps ORIGINAL one owner when stranded recovery starts while the Pause's hand-back is still uncommitted", async () => {
+    const f = await seed();
+    await resumeAtCancel(f);
+    await db.execute(sql.raw(`create or replace function pause_handback_hold_insert() returns trigger language plpgsql as $$
+      begin perform pg_advisory_xact_lock_shared(52183); return new; end $$`));
+    await db.execute(sql.raw(`create trigger pause_handback_hold_insert after insert on agent_wakeup_requests
+      for each row when (new.idempotency_key = 'continuous-unanswered:${(await firstRun(f)).id}')
+      execute function pause_handback_hold_insert()`));
+    let release!: () => void, held!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const holding = new Promise<void>(resolve => { held = resolve; });
+    const holder = db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(52183)`);
+      held();
+      await released;
+    });
+    await holding;
+    try {
+      const pass = dispatchWith(f, () => pausePerson(f));
+      await untilWaitingOn(["advisory"]);
+      expect(await handBacks(f)).toEqual([]);
+      const recovery = heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      await untilWaitingOn(["transactionid", "tuple"]);
+      release();
+      await holder;
+      await pass;
+      await recovery;
+    } finally {
+      release();
+      await db.execute(sql.raw("drop trigger if exists pause_claim_resume_at_cancel on heartbeat_runs"));
+      await db.execute(sql.raw("drop trigger if exists pause_handback_hold_insert on agent_wakeup_requests"));
+    }
+    await report("recovery during the uncommitted hand-back:", f);
+    expect(await firstRun(f)).toMatchObject({ status: "cancelled", error: GATE_CANCEL });
+    // The receipt is ORIGINAL's one path (the agent is already resumed, so its release may have started it); no
+    // retry of the cancelled run carries ORIGINAL as well.
+    expect(await handBacks(f)).toHaveLength(1);
+    expect((await liveRunsCarrying(f, f.originalId)).length + (await unboundWakesCarrying(f, f.originalId)).length).toBe(1);
+    await resume(f, { lifecycle: false });
+    await report("recovery during the uncommitted hand-back, resumed:", f);
     expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
     expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
   }, 60_000);
