@@ -289,10 +289,12 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Structured recovery ownership, not reassuring hold wording, means wait.
   const repairSource = (blocker?.workspaceRepairRequired ? blocker.nextAction : repairWait?.message) ?? "";
   const repairStatus = blocker?.workspaceRecovery?.status;
-  // A recovery in progress names when it stops waiting; it is never an open-ended wait.
-  const recoveryStopsAt = repairStatus === "queued" || repairStatus === "recovering"
-    ? formatTaskChatTimestamp(blocker?.workspaceRecovery?.waitUntil) : undefined;
-  const recoveryStopText = recoveryStopsAt ? `It stops waiting by ${recoveryStopsAt} at the latest.` : "";
+  // A recovery in progress names the latest time it stops waiting. A time already past is never shown as a promise.
+  const recoveryStopAt = repairStatus === "queued" || repairStatus === "recovering"
+    ? Date.parse(blocker?.workspaceRecovery?.waitUntil ?? "") : Number.NaN;
+  const recoveryStopText = !Number.isFinite(recoveryStopAt) ? ""
+    : recoveryStopAt > Date.now() ? `It stops waiting by ${formatTaskChatTimestamp(new Date(recoveryStopAt))} at the latest.`
+      : "This is taking longer than expected.";
   const repairStateText = blocker?.workspaceRecovery?.message
     ? [blocker.workspaceRecovery.message, recoveryStopText].filter(Boolean).join(" ") : undefined;
   // A recovered receipt supersedes the old progress sentence, not the saved

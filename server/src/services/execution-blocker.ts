@@ -547,10 +547,33 @@ async function canRetryStoppedRunIds(db: Db, companyId: string, runs: readonly B
   return retryable;
 }
 
-/** Retry advice belongs only beside an offered Retry: drop each sentence that advises it, keep the facts. */
+/** An instruction to use Retry inside a clause: "press Retry", "then retry the task", "Retry to ...". */
+const RETRY_INSTRUCTION = /\b(?:press|use|click|choose|select|then|can)\s+retry\b|\bretry\s+to\b/i;
+const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+/**
+ * Retry advice belongs only beside an offered Retry. Without one, each clause that advises Retry is removed, and the
+ * facts around it stay: what already happened ("Retry restored ..."), each outcome after a semicolon, and any other
+ * route ("Retry, or your next message, tries ..." keeps "Your next message tries ..."). A sentence with no Retry in it is
+ * kept word for word.
+ */
 function withoutRetryAdvice(text: string): string {
-  return text.replace(EXECUTION_BLOCKER_PERSON_RETRY_ACTION, " ").replace(/\s+/g, " ").trim().split(/(?<=[.!?…])\s+/u)
-    .filter((sentence) => !/\bRetry\b|\bretry\s+to\b/.test(sentence)).join(" ");
+  if (!/retry/i.test(text)) return text;
+  const source = text.split(EXECUTION_BLOCKER_PERSON_RETRY_ACTION).join(" ").replace(/\s+/g, " ").trim();
+  return source.split(/(?<=[.!?…])\s+/u).flatMap((sentence) => {
+    if (!/\bretry\b/i.test(sentence)) return [sentence];
+    return sentence.split(/(?<=;)\s*/u).map((part) => {
+      const clause = part.trim().replace(/;$/u, ".");
+      if (/^retry\s+\w+ed\b/i.test(clause)) return clause;
+      const alternative = /^retry,?\s+or\s+(.+?)(?:,\s+(.+))?$/i.exec(clause);
+      if (alternative) return capitalized(alternative[2] ? `${alternative[1]} ${alternative[2]}` : alternative[1]);
+      if (/^retry\b/i.test(clause)) return "";
+      const instruction = RETRY_INSTRUCTION.exec(clause);
+      if (!instruction) return capitalized(clause);
+      const fact = clause.slice(0, instruction.index).replace(/(?:,?\s*\b(?:or|and|alternatively))?[,;\s]*$/iu, "").trim();
+      return fact ? capitalized(/[.!?…]$/u.test(fact) ? fact : `${fact}.`) : "";
+    }).filter(Boolean);
+  }).join(" ");
 }
 
 /** The fresh-continuation fallback's longest wait. Until the drain side's leaf module
@@ -561,14 +584,22 @@ const evidenceObject = (value: unknown): Record<string, unknown> =>
 
 /** When a held saved-work recovery stops waiting, at the latest: the fallback's first pending check plus the bound;
  * else saved-work recovery's own deadline; else its first failure plus the bound; else the hold's creation plus it. */
-function recoveryWaitUntil(action: BlockerAction): string {
+function recoveryWaitUntil(action: BlockerAction): number {
   const check = evidenceObject(action.evidence?.freshContinuationCheck);
   const recovery = evidenceObject(action.evidence?.systemRecovery);
   const at = check.kind === "exact_recovery_pending" && typeof check.firstPendingAt === "number" ? check.firstPendingAt + HELD_RECOVERY_BOUND_MS
     : typeof recovery.deadlineAt === "number" ? recovery.deadlineAt
       : typeof recovery.firstFailureAt === "number" ? recovery.firstFailureAt + HELD_RECOVERY_BOUND_MS
         : action.createdAt.getTime() + HELD_RECOVERY_BOUND_MS;
-  return new Date(at).toISOString();
+  return at;
+}
+
+const OVERDUE_RECOVERY_MESSAGE = "Still recovering saved work; this is taking longer than expected.";
+
+/** A stop time still ahead is shown; one already past is never shown as a promise: the recovery is named as overdue. */
+function recoveryStop(stopAt: number): { waitUntil: string } | { message: string } | Record<string, never> {
+  if (!Number.isFinite(stopAt) || Math.abs(stopAt) > 8.64e15) return {};
+  return stopAt > Date.now() ? { waitUntil: new Date(stopAt).toISOString() } : { message: OVERDUE_RECOVERY_MESSAGE };
 }
 
 function projectExecutionBlocker(input: {
@@ -596,7 +627,7 @@ function projectExecutionBlocker(input: {
     ? { ...workspaceRecoveryState, message: recoveredWorkMessage(run?.status, retryOffered) }
     : workspaceRecoveryState && { ...workspaceRecoveryState, canRetry: workspaceRecoveryState.canRetry && retryOffered,
       ...(workspaceRecoveryState.status === "queued" || workspaceRecoveryState.status === "recovering"
-        ? { waitUntil: recoveryWaitUntil(action) } : {}) };
+        ? recoveryStop(recoveryWaitUntil(action)) : {}) };
   const workspaceRecovery = recoveryState && !recoveryState.canRetry && !retryOffered
     ? { ...recoveryState, message: withoutRetryAdvice(recoveryState.message) } : recoveryState;
   let nextAction = action.status === "active" && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
@@ -627,7 +658,7 @@ function projectExecutionBlocker(input: {
     recoveryActionId: action.id, runId, agentId: run?.agentId ?? null, cause: action.cause,
     nextAction: retryOffered ? shownAction : withoutRetryAdvice(shownAction),
     ...(workspaceRecovery ? { workspaceRecovery } : {}),
-    runStatus: run?.status ?? null, runError: runError?.slice(0, 1024) ?? null,
+    runStatus: run?.status ?? null, runError: (runError && !retryOffered ? withoutRetryAdvice(runError) : runError)?.slice(0, 1024) ?? null,
     canContinue: eligibleContinuation && !chatBinding, canRetry: retryOffered,
     ...(restoreHold ? { workspaceRepairRequired, canRecordWorkspaceRepair: workspaceRepairRequired && hasRequiredWorkspaceRecovery(action.evidence) } : {}),
     savedMessageCount,
