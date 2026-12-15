@@ -1,7 +1,7 @@
 // test-budget:allow-standalone-db: fork-only caught RED for paperclip#1718; the owning suite native-agent-blocker.integration.test.ts is an upstream file that fork cases may not extend
-// Fork-only (paperclip#1718): Paperclip's own continuation after an environment or agent blocker keeps the task
-// session. Its scheduled retry carries no forceFreshSession, so session preparation does not reset the task session for
-// the wake (shouldResetTaskSessionForWake). The provider-capacity and tool-receipt-limit lanes still start fresh.
+// Fork-only (paperclip#1718): for a Pi run, Paperclip's own continuation after an environment or agent blocker keeps
+// the task session. Its scheduled retry carries no forceFreshSession, so session preparation does not reset the task
+// session for the wake (shouldResetTaskSessionForWake). Other drivers, and the tool-receipt-limit lane, still start fresh.
 // Real PostgreSQL, the real materializers; nothing is mocked.
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -29,18 +29,18 @@ describe("native blocker continuation keeps the task session (fork)", () => {
   afterAll(async () => { await temporary?.cleanup(); });
 
   // A finished native run of a task whose own context asked for a fresh session (as an assignment wake can).
-  async function settledRun() {
+  async function settledRun(driverKind: string) {
     const issueId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Bounded task", status: "in_progress", workMode: "standard",
       assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native",
-      nativeIssueId: issueId, nativeSessionId: randomUUID(),
+      nativeIssueId: issueId, nativeSessionId: randomUUID(), driverKind,
       contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: "issue_assigned", forceFreshSession: true } });
     return { issueId, runId };
   }
 
-  async function retryContext(materialize: typeof materializeNativeEnvironmentBlockerRetry) {
-    const { issueId, runId } = await settledRun();
+  async function retryContext(materialize: typeof materializeNativeEnvironmentBlockerRetry, driverKind = "pi_rpc") {
+    const { issueId, runId } = await settledRun(driverKind);
     const retryId = await db.transaction(tx => materialize({ tx: tx as unknown as Db, companyId, issueId, runId, agentId }));
     const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retryId));
     return { retry, context: retry.contextSnapshot as Record<string, unknown> };
@@ -49,12 +49,15 @@ describe("native blocker continuation keeps the task session (fork)", () => {
   it.each([
     { lane: NATIVE_ENVIRONMENT_BLOCKER_CODE, materialize: materializeNativeEnvironmentBlockerRetry },
     { lane: NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, materialize: materializeNativeAgentBlockerContinuation },
-  ])("the $lane continuation resumes the task session", async ({ lane, materialize }) => {
+  ])("the $lane continuation of a Pi run resumes the task session; another driver's starts fresh", async ({ lane, materialize }) => {
     const { retry, context } = await retryContext(materialize);
     expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: lane });
     expect(context).toMatchObject({ wakeReason: lane, retryReason: lane });
     expect(context).not.toHaveProperty("forceFreshSession");
     expect(shouldResetTaskSessionForWake(context)).toBe(false);
+    const other = await retryContext(materialize, "codex_app_server");
+    expect(other.context).toMatchObject({ wakeReason: lane, forceFreshSession: true });
+    expect(shouldResetTaskSessionForWake(other.context)).toBe(true);
   }, 120_000);
 
   it("the tool-receipt-limit continuation still starts a fresh session", async () => {

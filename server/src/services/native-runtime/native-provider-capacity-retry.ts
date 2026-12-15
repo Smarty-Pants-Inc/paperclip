@@ -34,9 +34,10 @@ type NativeRetryLane = {
   exhaustedError: string;
   context?: (run: typeof heartbeatRuns.$inferSelect) => Record<string, unknown>;
   refuseStopped?: boolean;
-  /** Continue the same task session: no forceFreshSession, so session preparation reuses the saved task session
-   * when nothing else resets it. Since the continuous-session option was removed (04b7909ae2), forceFreshSession
-   * alone resets the task session, so a blocker continuation lost the task's conversation. */
+  /** For a Pi run, continue the same task session: no forceFreshSession, so session preparation reuses the saved task
+   * session when nothing else resets it. Since the continuous-session option was removed (04b7909ae2),
+   * forceFreshSession alone resets the task session, so a Pi blocker continuation lost the task's conversation.
+   * Other drivers keep stock's fresh session. */
   keepTaskSession?: boolean;
 };
 
@@ -159,13 +160,14 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
   const now = new Date();
   const dueAt = new Date(now.getTime() + lane.delayMs(attempt));
   const retryId = randomUUID();
+  const keepTaskSession = lane.keepTaskSession === true && run.driverKind === "pi_rpc";
   const predecessorContext = freshSessionRetryContext(run.contextSnapshot);
-  if (lane.keepTaskSession) delete predecessorContext.forceFreshSession;
+  if (keepTaskSession) delete predecessorContext.forceFreshSession;
   const contextSnapshot = {
     ...predecessorContext,
     issueId: input.issueId,
     taskId: input.issueId,
-    ...(lane.keepTaskSession ? {} : { forceFreshSession: true }),
+    ...(keepTaskSession ? {} : { forceFreshSession: true }),
     retryOfRunId: run.id,
     retryReason: lane.reason,
     wakeReason: lane.reason,
