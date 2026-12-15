@@ -4,7 +4,7 @@ import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 /** Queue custody, not cached run status, determines whether a request is held. */
 export function isRequestHeld(queue: Pick<IssueQueuedCommentQueue, "entries" | "executionWait"> | null | undefined, commentId?: string) {
   return Boolean(queue?.entries.length && queue.executionWait?.message.trim()
-    && !["first_turn_pending", "interrupt_handoff"].includes(queue.executionWait.reason)
+    && !["first_turn_pending", "interrupt_handoff", "earlier_message_reply"].includes(queue.executionWait.reason)
     && (!commentId || queue.entries.some(entry => entry.comment.id === commentId)));
 }
 

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
@@ -99,6 +99,98 @@ export function firstTurnClaimedCommentIds(run: { id: string; status?: string | 
   const receipt = readFirstTurnQueuedInputReceipt(run);
   return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? []), ...parkedInputOpeningIds(run),
     ...parkedInputTakenIds(run)]);
+}
+
+/** The comments a run was started for (its wake comments). */
+function runOwnInputIds(contextSnapshot: unknown): string[] {
+  const context = record(contextSnapshot);
+  return [...new Set([...queuedCommentIdsFromWakePayload({ [DEFERRED_WAKE_CONTEXT_KEY]: context }),
+    nonEmptyString(context.wakeCommentId)])].filter((id): id is string => typeof id === "string" && UUID.test(id));
+}
+
+/**
+ * Whether a task run still owes its first reply to a person's message it was started for. Until it posts a
+ * reply, a later message from a person neither joins its first turn nor is steered into it: that message
+ * waits and gets its own turn after the reply, so each message gets its own answer. A progress note
+ * (report_progress) is not a reply. A chat keeps steering a later message into its live turn.
+ */
+export async function runAwaitsFirstReply(
+  tx: Pick<Db, "select">,
+  run: { id: string; companyId: string; contextSnapshot?: unknown },
+): Promise<boolean> {
+  const ownInput = runOwnInputIds(run.contextSnapshot);
+  if (ownInput.length === 0) return false;
+  const [person] = await tx.select({ issueId: issueComments.issueId }).from(issueComments)
+    .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId)))
+    .where(and(eq(issueComments.companyId, run.companyId), inArray(issueComments.id, ownInput),
+      eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt), isNull(issues.conversationAgentId))).limit(1);
+  if (!person) return false;
+  const [reply] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, person.issueId),
+    eq(issueComments.authorType, "agent"), isNull(issueComments.deletedAt),
+    or(eq(issueComments.createdByRunId, run.id), eq(issueComments.derivedCreatedByRunId, run.id)),
+    // The same receipt test as conversation-owed-input.ts: written in the transaction that saves the note.
+    sql`not exists (select 1 from ${heartbeatRuns} progress_run, jsonb_each(case when jsonb_typeof(progress_run.result_json->'semanticToolReceipts') = 'object'
+      then progress_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
+      where progress_run.id = ${run.id} and progress_run.company_id = ${run.companyId}
+        and progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = ${issueComments.id}::text)`,
+  )).limit(1);
+  return !reply;
+}
+
+/**
+ * The people's messages saved for an agent on a task that this agent has not received: each waits in a saved
+ * wake for the task and no run of the agent delivered it. A reassignment cancels those wakes, so the agent's
+ * own run does not hand the task over while one waits (issues.ts): it receives the message first.
+ */
+export async function personInputNotYetReceived(
+  tx: Pick<Db, "select">,
+  input: { companyId: string; issueId: string; agentId: string; runId: string },
+): Promise<string[]> {
+  const [run] = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+  const own = new Set(run ? [...runOwnInputIds(run.contextSnapshot), ...firstTurnClaimedCommentIds({ id: input.runId, contextSnapshot: run.contextSnapshot })] : []);
+  const saved = (await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+    eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+    sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+  ))).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => UUID.test(id) && !own.has(id));
+  if (saved.length === 0) return [];
+  const people = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, saved),
+    eq(issueComments.authorType, "user"), isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt)))).map(row => row.id);
+  if (people.length === 0) return [];
+  const delivered = await deliveredQueuedCommentIds(tx, { ...input, commentIds: people });
+  return people.filter(id => !delivered.has(id));
+}
+
+/**
+ * The people's messages that a run still owing its first reply leaves for their own turns: each one that
+ * came in after the run was created, or that waits in a saved queue for this task, and that is not the run's
+ * own input. They stay out of the run's request and context, so their saved wakes deliver each of them
+ * once, after the reply (runAwaitsFirstReply).
+ */
+export async function messagesLeftForLaterTurns(
+  tx: Pick<Db, "select">,
+  input: { companyId: string; issueId: string; agentId: string; runId: string; contextSnapshot: unknown },
+): Promise<Set<string>> {
+  const [run] = await tx.select({ createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+  if (!run || !await runAwaitsFirstReply(tx, { id: input.runId, companyId: input.companyId, contextSnapshot: input.contextSnapshot })) {
+    return new Set();
+  }
+  const own = new Set([...runOwnInputIds(input.contextSnapshot), ...runOwnInputIds(run.contextSnapshot)]);
+  const saved = (await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+    eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+    sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+  ))).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => UUID.test(id));
+  const later = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+    eq(issueComments.authorType, "user"), isNull(issueComments.createdByRunId),
+    or(sql`${issueComments.createdAt} > ${run.createdAt.toISOString()}::timestamptz`,
+      saved.length ? inArray(issueComments.id, saved) : undefined)));
+  return new Set(later.map(row => row.id).filter(id => !own.has(id)));
 }
 
 export class ParkedOpeningNotSealedError extends Error {
@@ -292,7 +384,9 @@ export async function claimFirstTurnQueuedInput(
       return renderFirstTurnQueuedInput(await redact(messages));
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
-    const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
+    // A run started for a person's message takes no later message before its first reply (runAwaitsFirstReply).
+    const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run) &&
+      !await runAwaitsFirstReply(tx, { ...run, companyId: binding.companyId });
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
       record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
     const ownInput = new Set([
@@ -363,6 +457,7 @@ export async function runAcceptsFirstTurnQueuedInput(
   // A swarm run's only instruction is its recorded request: it never takes
   // queued input, so Interrupt must stop it and deliver the message instead.
   if (isAntigravitySwarmRun(run)) return false;
+  if (await runAwaitsFirstReply(tx, run)) return false;
   const [accepted] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
     inArray(heartbeatRunEvents.eventType, [...PROVIDER_TURN_ACCEPTED_EVENT_TYPES]))).limit(1);
@@ -427,6 +522,8 @@ export async function firstTurnQueuedCommentIds(
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
     conversationGeneration: sql<number | null>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
+    wakeCommentIds: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeCommentIds'`,
+    wakeCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeCommentId'`,
     executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
     assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
     conversationSessionGeneration: issues.conversationSessionGeneration,
@@ -436,6 +533,7 @@ export async function firstTurnQueuedCommentIds(
   if (!row || row.status !== "running" || row.agentId !== wake.agentId) return [];
   const run = { ...row, runnerProfileJson: { adapterDispatch: { adapterType: row.dispatchAdapterType } },
     contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt, conversationSessionGeneration: row.conversationGeneration,
+      wakeCommentIds: row.wakeCommentIds, wakeCommentId: row.wakeCommentId,
       ...(row.swarmCommentId == null ? {} : { antigravitySwarmCommentId: row.swarmCommentId }) } };
   const receipt = readFirstTurnQueuedInputReceipt(run);
   if (receipt) {

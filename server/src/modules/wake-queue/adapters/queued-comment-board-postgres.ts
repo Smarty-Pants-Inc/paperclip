@@ -33,6 +33,7 @@ import {
   firstTurnWakeColumns,
   firstTurnWakeContextFields,
   firstTurnWakePayloadFields,
+  runAwaitsFirstReply,
 } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { closeHeldNativeTurn, getNativeSessionSteeringState, NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
 import { INTERACTION_RESPONSE_READ_EVENT, queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
@@ -60,6 +61,11 @@ type IssueQueueState = {
 };
 
 const QUEUED_INTERRUPT_HANDOFF_WAIT = { reason: "interrupt_handoff", message: "Sending your messages." } as const;
+const EARLIER_MESSAGE_REPLY_WAIT = { reason: "earlier_message_reply", message: "Waiting for earlier messages." } as const;
+
+/** A person's message, as opposed to an agent's or the system's. */
+const isPersonComment = (comment: { authorType: string | null; authorAgentId: string | null }) =>
+  comment.authorType === "user" && !comment.authorAgentId;
 const localSteeringOwnerId = randomUUID();
 
 type ManualSteerAuthority = { userId: string; source: "session" | "local_implicit" };
@@ -348,6 +354,8 @@ export async function findAutomaticSteeringHead(
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
+  let awaitingFirstReply: Promise<boolean> | undefined;
+  const awaitsFirstReply = () => awaitingFirstReply ??= runAwaitsFirstReply(executor, { ...activeRun, companyId: issue.companyId });
   const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
@@ -382,6 +390,10 @@ export async function findAutomaticSteeringHead(
       continue;
     }
     if (!isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) continue;
+    // No steer before the first answer (tasks): while this run still owes its first reply to the person's
+    // message it was started for, a later person's message waits and gets its own turn after that reply, and
+    // nothing behind it is steered either. A chat keeps steering (runAwaitsFirstReply).
+    if (!parked && ordered.some(isPersonComment) && await awaitsFirstReply()) return null;
     if (ordered.some(comment => comment.chatDeliveryIntent?.state === "pending" &&
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
     if (wake.payload?.queuedCommentInterrupt) return null;
@@ -511,16 +523,22 @@ export async function readBoardQueuedComments(input: {
   // settling is not something to read about under the composer; the task
   // notice owns any wait that needs the user.
   const interruptHandoff = queueState?.state === "deferred" && parseObject(wake?.payload).queuedCommentInterrupt != null;
+  const savedWait = interruptHandoff ? QUEUED_INTERRUPT_HANDOFF_WAIT
+    : typeof wait.reason === "string" && typeof wait.message === "string"
+      ? { reason: wait.reason, message: wait.message } : null;
+  // A person's message behind a run that still owes its first reply waits for that reply (findAutomaticSteeringHead).
+  const earlierReply = !savedWait && queueState?.state === "deferred" && input.activeRun?.status === "running" &&
+    parseObject(wake?.payload).preDispatchInputOnly !== true && !queuedInteractionId(wake?.payload) &&
+    comments.some(isPersonComment) &&
+    await runAwaitsFirstReply(input.executor, { ...input.activeRun, companyId: input.issue.companyId });
   const queue = buildQueuedCommentQueueSnapshot({
     issueId: input.issue.id,
-    executionWait: interruptHandoff ? QUEUED_INTERRUPT_HANDOFF_WAIT
-      : typeof wait.reason === "string" && typeof wait.message === "string"
-        ? { reason: wait.reason, message: wait.message } : null,
+    executionWait: earlierReply ? EARLIER_MESSAGE_REPLY_WAIT : savedWait,
     queueId: wake?.id ?? null,
     state: queueState?.state ?? null,
     activeRunId: input.activeRun?.id ?? null,
     protocol: steering.protocol,
-    steeringDisposition,
+    steeringDisposition: earlierReply && steeringDisposition === "available" ? "temporarily_unavailable" : steeringDisposition,
     comments,
     actorType: input.actor.actorType,
     actorId: input.actor.actorId,

@@ -21,6 +21,7 @@ import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js"
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
+import { messagesLeftForLaterTurns } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -442,7 +443,11 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
-  const messages = rows.map((row) => {
+  // A later person's message waits for this run's first reply and gets its own turn: it is not this
+  // run's request, objective or completion requirement, and its saved wake delivers it once.
+  const leftForLaterTurns = input.runId ? await messagesLeftForLaterTurns(db, { companyId, issueId, agentId: input.agentId,
+    runId: input.runId, contextSnapshot: input.context }) : new Set<string>();
+  const messages = rows.filter(row => !leftForLaterTurns.has(row.id) || originCommentIds.includes(row.id)).map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);

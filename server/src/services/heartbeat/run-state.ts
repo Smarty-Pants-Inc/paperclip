@@ -394,8 +394,11 @@ const heartbeatRunIssueControlColumns = {
   status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
   runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt,
   startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt,
+  // The run's own wake comments say whether it still owes a person its first reply (runAwaitsFirstReply).
   contextSnapshot: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
     then jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')
+      || jsonb_strip_nulls(jsonb_build_object('wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds',
+        'wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId'))
       || case when ${heartbeatRuns.contextSnapshot} ? 'firstTurnQueuedInput'
         then jsonb_build_object('firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput') else '{}'::jsonb end
     else null end`,
