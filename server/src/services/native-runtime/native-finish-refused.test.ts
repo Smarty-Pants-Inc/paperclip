@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { nativeFinishRefusedReplyResult } from "./native-finish-refused.js";
+import { arbitrateNativeStatus } from "./status-arbiter.js";
+import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 
 const contract = { revision: 1, criteria: [{ id: "c1" }] } as never;
 const binding = { companyId: "company", runId: "run" };
@@ -51,5 +53,31 @@ describe("a task turn that replied but had every completion report refused", () 
     await expect(nativeCompletionFeedback(db, "run", { reportedWorkDisposition: "yielded",
       continuation: { kind: "response_wake", summary: "s", idempotencyKey: "native-finish-refused:run" } } as never))
       .rejects.toThrow(/reserved for Paperclip/);
+  });
+});
+
+describe("how a turn that ended without an accepted finish settles", () => {
+  const refusedFinish = {
+    objectiveClaimSatisfied: false, objectiveSatisfied: false, allCriteriaSatisfied: false, verificationPassed: true,
+    hasFailedVerification: false, hasBlockingRemainingWork: false, reportedDisposition: "yielded", summary: "s",
+    contractRevisionMatches: true, criterionAssessments: [], verificationAssessments: [], verificationCaveats: [],
+    acceptedEvidenceRefs: [], missingRequirements: [], rejectedEvidence: [], unverifiableEvidence: [], blocker: null,
+    continuation: { kind: "response_wake", summary: "Wait for the next input on this task.", idempotencyKey: "native-finish-refused:run" },
+    attentionRequests: [], ignoredAttentionRequests: [],
+  } as unknown as NativeEvidenceAssessment;
+  const arbitrate = (overrides: Partial<Parameters<typeof arbitrateNativeStatus>[0]>) => arbitrateNativeStatus({
+    assessment: refusedFinish, terminalState: "succeeded", workspaceFinalizeStatus: "succeeded", agentId: "agent",
+    priorIssueStatus: "in_progress", finishRefusedReply: true, ...overrides });
+
+  it("keeps a worker's task in progress, waiting for the next input, with no retry", () => {
+    const decision = arbitrate({});
+    expect(decision).toMatchObject({ statusAction: "in_progress", toStatus: "in_progress", reasonCode: "response_wake_waiting_for_input" });
+    expect(decision.effects).toEqual([{ kind: "release_checkout" }]);
+  });
+
+  it("keeps a reviewer on its unresolved-review recovery", () => {
+    const decision = arbitrate({ priorIssueStatus: "in_review", nativeReviewOutcome: "pending" });
+    expect(decision).toMatchObject({ statusAction: "preserve", toStatus: "in_review" });
+    expect(decision.effects).toContainEqual(expect.objectContaining({ kind: "record_recovery", cause: "native_review_unresolved" }));
   });
 });

@@ -189,6 +189,7 @@ export const drainRetainedRunnerdMaintenanceOperations =
   runner.drainRetainedRunnerdMaintenanceOperations;
 export const nativeRuntimePromptDigest = runner.nativeRuntimePromptDigest;
 export const normalizePrpResultSignals = runner.normalizePrpResultSignals;
+export const PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL = runner.PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL;
 export const parseCodexTurnDiff = runner.parseCodexTurnDiff;
 export const parseHarnessRuntimeRequestResolution =
   runner.parseHarnessRuntimeRequestResolution;

@@ -157,22 +157,6 @@ describe("native status authority", () => {
     expect(decision.effects.some((effect) => ["enqueue_continuation", "schedule_retry"].includes(effect.kind))).toBe(false);
   });
 
-  it("settles a worker turn that replied but had every finish refused as a wait, keeping the task's status, with no retry", () => {
-    const decision = arbitrate({ priorIssueStatus: "in_progress", finishRefusedReply: true,
-      assessment: assessment({ reportedDisposition: "yielded", objectiveSatisfied: false, objectiveClaimSatisfied: false,
-        continuation: { kind: "response_wake", summary: "Wait for the next input on this task.", idempotencyKey: "native-finish-refused:run" } }) });
-    expect(decision).toMatchObject({ statusAction: "in_progress", toStatus: "in_progress", reasonCode: "response_wake_waiting_for_input" });
-    expect(decision.effects).toEqual([{ kind: "release_checkout" }]);
-  });
-
-  it("keeps a reviewer whose finish was refused on its unresolved-review recovery, not the refused-finish wait", () => {
-    const decision = arbitrate({ priorIssueStatus: "in_review", nativeReviewOutcome: "pending", finishRefusedReply: true,
-      assessment: assessment({ reportedDisposition: "yielded", objectiveSatisfied: false, objectiveClaimSatisfied: false,
-        continuation: { kind: "response_wake", summary: "Wait for the next input on this task.", idempotencyKey: "native-finish-refused:run" } }) });
-    expect(decision).toMatchObject({ statusAction: "preserve", toStatus: "in_review" });
-    expect(decision.effects).toContainEqual(expect.objectContaining({ kind: "record_recovery", cause: "native_review_unresolved" }));
-  });
-
   it("lets a reviewer stopped by a tool-call loop continue through its queued review wake instead of a resume recovery", () => {
     const decision = arbitrate({ priorIssueStatus: "in_review", nativeReviewOutcome: "pending", toolCallLoopContinuation: true });
     expect(decision).toMatchObject({ statusAction: "preserve", toStatus: "in_review", reasonCode: "native_review_unresolved" });
