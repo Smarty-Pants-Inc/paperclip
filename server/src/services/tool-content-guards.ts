@@ -479,8 +479,36 @@ export function summarizeToolValue(value: unknown, display?: (text: string) => s
     summary: redactedText.length > 4000 ? `${cutWholeCharacters(redactedText, 3997)}...` : redactedText,
     sizeBytes: Buffer.byteLength(described, "utf8"),
     sha256: createHash("sha256").update(described).digest("hex"),
-    redactedFields: redactedText.includes(REDACTED_EVENT_VALUE) || masked !== redacted || redactedText !== sanitized ? ["sensitive_value"] : [],
+    redactedFields: [
+      ...(redactedText.includes(REDACTED_EVENT_VALUE) || masked !== redacted || redactedText !== sanitized ? ["sensitive_value"] : []),
+      ...(described === serialized ? [] : [WITHHELD_SHAPE_DIGEST]),
+    ],
   };
+}
+
+/** The hash and size of a value's withheld 1Password item shape, or null when it holds no withheld item. */
+export function withheldProviderShapeDigest(value: unknown): { sha256: string; sizeBytes: number } | null {
+  if (!containsWithheldProviderItem(value)) return null;
+  const shape = stableSerialize(maskProviderSecrets(value));
+  return { sha256: createHash("sha256").update(shape).digest("hex"), sizeBytes: Buffer.byteLength(shape, "utf8") };
+}
+
+/** Marks a summary whose hash and size describe a withheld 1Password item's shape (written by this release on). */
+export const WITHHELD_SHAPE_DIGEST = "withheld_shape_digest";
+
+/**
+ * The identities a stored request written before withheld items got a shape digest can hold for these arguments: the
+ * plain hash of the arguments (its request identity then) and that release's summary hash. A request's own stored
+ * summary decides: one this release wrote carries WITHHELD_SHAPE_DIGEST and gets none, so a plain hash is never accepted
+ * for it. The caller still compares the complete signed arguments.
+ */
+export function historicalToolRequestIdentities(value: unknown, storedSummary: { redactedFields?: string[] | null } | null | undefined): string[] {
+  if (storedSummary?.redactedFields?.includes(WITHHELD_SHAPE_DIGEST)) return [];
+  const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
+  return [...new Set([
+    createHash("sha256").update(canonicalToolArguments(value)).digest("hex"),
+    createHash("sha256").update(stableSerialize(redacted)).digest("hex"),
+  ])];
 }
 
 export async function validateToolContent(input: {

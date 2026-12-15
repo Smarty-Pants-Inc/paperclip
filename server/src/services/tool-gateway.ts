@@ -315,6 +315,7 @@ import {
   providerSecretValues,
   summarizeToolValue,
   toolRequestIdentityHash,
+  historicalToolRequestIdentities,
   TOOL_ACTION_REQUEST_SIGNING_GRACE_MS,
   ToolActionSigningSecretMissingError,
   ToolContentValidationError,
@@ -10791,9 +10792,11 @@ export function createToolGatewayService(
   }
 
   async function bindVerifiedApprovalArguments(invocation: typeof toolInvocations.$inferSelect, claim: ToolApprovalClaim, parameters: unknown) {
-    const preview = summarizeToolValue(parameters).sha256;
     const verified = toolRequestIdentityHash(parameters, options.toolActionSigningSecret);
-    if (invocation.argumentsHash === preview && invocation.argumentsHash !== verified &&
+    // A request saved before this release may hold the summary hash or the plain identity of its arguments.
+    const earlier = [summarizeToolValue(parameters).sha256, ...historicalToolRequestIdentities(parameters, invocation.argumentsSummary)];
+    const preview = earlier.find(hash => hash === invocation.argumentsHash);
+    if (preview && invocation.argumentsHash !== verified &&
       !await bindVerifiedToolApprovalArguments(db, claim, { preview, verified })) {
       throw new ToolGatewayHttpError(409, "Tool action execution claim is no longer current", "action_already_consumed");
     }
@@ -11382,6 +11385,7 @@ export function createToolGatewayService(
           // Historical approvals used the redacted preview hash. Their signature
           // still binds the complete canonical arguments checked below.
           summarizeToolValue(parameters).sha256,
+          ...historicalToolRequestIdentities(parameters, claimed.canonicalArgumentsSummary),
         ].includes(claimed.canonicalArgumentsHash) ||
         !verifyToolArgumentsSignature({
           signedArguments: claimed.signedArguments,
@@ -11645,7 +11649,8 @@ export function createToolGatewayService(
         and(
           eq(toolActionRequests.companyId, input.session.companyId),
           eq(toolActionRequests.issueId, input.session.issueId),
-          inArray(toolActionRequests.canonicalArgumentsHash, [input.argumentsHash, summarizeToolValue(input.parameters).sha256]),
+          inArray(toolActionRequests.canonicalArgumentsHash, [...new Set([input.argumentsHash, summarizeToolValue(input.parameters).sha256,
+            ...historicalToolRequestIdentities(input.parameters, null)])]),
           eq(toolInvocations.agentId, input.session.agentId),
           eq(toolInvocations.toolName, input.toolName),
           input.session.createdByUserId
@@ -11667,6 +11672,10 @@ export function createToolGatewayService(
       )
       .limit(1);
     if (!match) return null;
+    // A plain identity matches only a request saved before this release (its own stored summary says which).
+    if (![input.argumentsHash, summarizeToolValue(input.parameters).sha256,
+      ...historicalToolRequestIdentities(input.parameters, match.actionRequest.canonicalArgumentsSummary)]
+      .includes(match.actionRequest.canonicalArgumentsHash)) return null;
     if (match.actionRequest.signedArguments) {
       const signed = readSignedToolArgumentsPayload({
         signedArguments: match.actionRequest.signedArguments,
@@ -13603,8 +13612,11 @@ export function createToolGatewayService(
               consumeRateLimit: false,
             }),
             { admittedInvocationId: invocation.id, requiredGatewayAction: "tools/call",
-              admittedPreviewHash: [previewHash, toolRequestIdentityHash(signedPayload.arguments, options.toolActionSigningSecret)]
-                .includes(actionRequest.canonicalArgumentsHash) ? previewHash : undefined,
+              // A request saved before this release is admitted by the hash its invocation holds.
+              admittedPreviewHash: historicalToolRequestIdentities(signedPayload.arguments, actionRequest.canonicalArgumentsSummary)
+                .includes(actionRequest.canonicalArgumentsHash) ? actionRequest.canonicalArgumentsHash
+                : [previewHash, toolRequestIdentityHash(signedPayload.arguments, options.toolActionSigningSecret)]
+                  .includes(actionRequest.canonicalArgumentsHash) ? previewHash : undefined,
             },
           );
           if (!access.allowed && access.decision !== "require_approval")
@@ -14277,6 +14289,7 @@ export function createToolGatewayService(
           ![
             toolRequestIdentityHash(storedParameters, options.toolActionSigningSecret),
             summarizeToolValue(storedParameters).sha256,
+            ...historicalToolRequestIdentities(storedParameters, actionRequest.canonicalArgumentsSummary),
           ].includes(actionRequest.canonicalArgumentsHash) ||
           !verifyToolArgumentsSignature({
             signedArguments: actionRequest.signedArguments,
