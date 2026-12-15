@@ -1,20 +1,12 @@
 // Fork-only: keep real-server cases in small, independently shardable suites.
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
+import { eq } from "drizzle-orm";
 import { agents, authUsers, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { startMaintenanceServer } from "./helpers/maintenance/server-harness.js";
 import { expect } from "vitest";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../services/heartbeat/run-terminal-statuses.js";
 import { describeHeldRetry, heldTest, registerDrainOrders, until, withFailure } from "./held-task-retry-fixture.js";
-
-async function settleClock(server: Awaited<ReturnType<typeof startMaintenanceServer>>) {
-  for (let step = 0; step < 60; step++) {
-    if (server.proxy.pending === 0 && (await server.snapshot()).idle.active === 0) return server.settled(100);
-    if (server.proxy.pending === 0) await server.advance(1_000);
-    await delay(50);
-  }
-  return server.settled();
-}
 
 describeHeldRetry(() => {
   heldTest("backoff: Restore cannot revive a joined Retry after explicit Cancel", async ({ databaseUrl }) => {
@@ -53,10 +45,11 @@ describeHeldRetry(() => {
 
   for (const where of ["task", "parent"] as const) {
     heldTest(`parks an ordinary Retry under a subtree hold on the ${where} and runs it once after release`, async ({ databaseUrl, expect }) => {
-      const server = await startMaintenanceServer(databaseUrl, { clock: true });
+      // The controller lease expires on PostgreSQL time. Don't advance the server clock past it.
+      const server = await startMaintenanceServer(databaseUrl);
       const fixture = createDb(databaseUrl, { maxConnections: 1 });
       try {
-        await settleClock(server);
+        await server.settled(100);
         const company = await server.api<{ id: string }>("POST", "/companies", { name: "Held Retry" });
         await fixture.insert(authUsers).values({ id: "local-board", name: "Local operator", email: "held-retry-local@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
         await fixture.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: "local-board", status: "active", membershipRole: "owner" }).onConflictDoNothing();
@@ -68,20 +61,29 @@ describeHeldRetry(() => {
         const parentHold = where === "parent"
           ? await server.api<{ hold: { id: string } }>("POST", `/issues/${parent!.id}/tree-holds`, { mode: "pause", reason: "Custody hold for the review" })
           : null;
+        // Recovery schedules an automatic retry of an assigned task's failed run at once, and a
+        // Retry then joins it. Hold the task before it has an assignee and a failed run.
         const [task] = await fixture.insert(issues).values({ companyId: company.id, title: "Held task", status: "todo", parentId: parent!.id,
-          assigneeAgentId: agent!.id, responsibleUserId: "local-board" }).returning();
-        const [source] = await fixture.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent!.id, issueId: task!.id, status: "failed", finishedAt: new Date(), responsibleUserId: "local-board", errorCode: "process_failed",
-          contextSnapshot: { issueId: task!.id }, resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).returning();
+          responsibleUserId: "local-board" }).returning();
         const taskHold = parentHold
           ?? await server.api<{ hold: { id: string } }>("POST", `/issues/${task!.id}/tree-holds`, { mode: "pause", reason: "Custody hold for the review" });
+        await fixture.update(issues).set({ assigneeAgentId: agent!.id }).where(eq(issues.id, task!.id));
+        const [source] = await fixture.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent!.id, issueId: task!.id, status: "failed", finishedAt: new Date(), responsibleUserId: "local-board", errorCode: "process_failed",
+          contextSnapshot: { issueId: task!.id }, resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).returning();
         const holdRoot = where === "task" ? task! : parent!;
-        await settleClock(server);
+        const [hold] = await fixture.$client`select status from issue_tree_holds
+          where company_id=${company.id} and root_issue_id=${holdRoot.id} and id=${taskHold.hold.id}`;
+        expect(hold?.status).toBe("active");
 
         // An ordinary Retry (no saved-work recovery to start) is accepted under the hold and waits on it.
         const retry = await server.api<{ accepted: boolean; requestId: string }>("POST", `/issues/${task!.id}/retry`, { observedRunId: source!.id, idempotencyKey: randomUUID() });
         expect(retry.accepted).toBe(true);
-        await settleClock(server);
-        const [parked] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason from agent_wakeup_requests where id=${retry.requestId}`;
+        let parked: Record<string, unknown> | undefined;
+        await until(`Retry ${retry.requestId} parked on the hold`, async () => {
+          [parked] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason
+            from agent_wakeup_requests where id=${retry.requestId}`;
+          return parked?.status === "deferred_issue_execution" && parked.run_id === null && parked.reason === "issue_tree_hold_active";
+        });
         expect(parked).toMatchObject({ status: "deferred_issue_execution", run_id: null, reason: "issue_tree_hold_active" });
         const view = await server.api<{ interruption: { canRetry: boolean; retryRefusal?: { code: string; message: string };
           retryWait?: { reason: string; message: string } } | null }>("GET", `/issues/${task!.id}`);
@@ -94,14 +96,13 @@ describeHeldRetry(() => {
         if (where === "parent") expect(JSON.stringify(view)).not.toContain("Custody hold for the review");
 
         await server.api("POST", `/issues/${holdRoot.id}/tree-holds/${taskHold.hold.id}/release`, { reason: "Review done", metadata: { wakeAgents: false } });
-        await server.realtime();
+        // Release hints the saved receipt worker, which can hold that hint for its 30 s reconstruction
+        // interval after the click's own pass. Allow that bound, as the fixture's other release cases do.
         let executed: Record<string, unknown> | undefined;
-        for (let step = 0; step < 300; step++) {
-          await delay(100);
+        await until(`Retry ${retry.requestId} run outcome`, async () => {
           [executed] = await fixture.$client`select status, stdout_excerpt from heartbeat_runs where context_snapshot->>'taskRetryRequestId'=${retry.requestId}`;
-          if (executed?.status === "succeeded") break;
-        }
-        await server.freeze();
+          return (HEARTBEAT_RUN_TERMINAL_STATUSES as readonly unknown[]).includes(executed?.status);
+        });
         expect(executed, JSON.stringify(executed)).toMatchObject({ status: "succeeded", stdout_excerpt: expect.stringContaining("held-retry-proof") });
         const [count] = await fixture.$client`select count(*)::integer as count from heartbeat_runs where context_snapshot->>'taskRetryRequestId'=${retry.requestId}`;
         expect(count!.count).toBe(1);
