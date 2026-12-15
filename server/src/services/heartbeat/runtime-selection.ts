@@ -990,6 +990,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
         : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
+      // A Pi blocker continuation keeps its task session (native-provider-capacity-retry.ts keepTaskSession): it may
+      // resume only that exact session. A refused resume is reported and continued fresh by the resume-refused lane,
+      // never answered by archiving the session and opening a replacement.
+      const keptSessionBlockerContinuation = context.forceFreshSession !== true
+        && (context.livenessContinuationReason === "native_environment_blocker"
+          || context.livenessContinuationReason === "native_agent_blocker_continuation");
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         allowPiSkillVersionChange,
         allowPiInstructionChange,
@@ -999,6 +1005,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
+        requireSameSession: keptSessionBlockerContinuation,
         buildExecution,
       });
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
@@ -1026,6 +1033,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
           toolRefreshOnResume,
           refreshTools: context.refreshTools === true,
+          requireSameSession: keptSessionBlockerContinuation,
           buildExecution,
         });
         nativeExecution = selectedNativeExecution.execution;
