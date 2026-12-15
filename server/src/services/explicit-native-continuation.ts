@@ -17,6 +17,7 @@ import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { CONTINUE_FROM_SAVED_STATE_TEXT, gitStateSaveRest, gitStateSaveRestCauseText, readSystemRecovery,
   savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { GIT_STATE_RESTORED_KEY } from "./git-state-restore.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
@@ -232,6 +233,16 @@ export async function admitExplicitNativeContinuation(input: {
   ));
   if (!task || task.assigneeAgentId !== agentId || task.status === "cancelled"
     || task.status === "done" && !input.queuedCommentInterruptId) return null;
+  // R53: after a refused Git-state Retry restored the last saved files, the task
+  // waits for the person's message. Their message ends that wait and is the turn.
+  if (commentId && !input.taskRetryRequestId && !input.dryRun) {
+    const now = new Date();
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
+      ownerType: "system", resolutionNote: "person_message_continues" }).where(and(
+      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence} ? ${GIT_STATE_RESTORED_KEY}`));
+  }
   const [retryWake] = input.taskRetryRequestId ? await db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, input.taskRetryRequestId),
     eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),

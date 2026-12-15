@@ -3,6 +3,7 @@ import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js"
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { z } from "zod";
 import { userStopBoundaryAt } from "./run-cancellation.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
@@ -336,6 +337,13 @@ function admitTaskRetry(input: TaskRetryRequest) {
       eq(issues.id, input.issueId))).for("update");
     if (!issue) throw notFound("Task not found");
     await assertTaskNotHeld(db, issue);
+    // R53: a refused Git-state Retry already restored the last saved files; a turn
+    // with no new message would repeat the last request. The person's message continues.
+    const [restored] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence} ? ${GIT_STATE_RESTORED_KEY}`)).limit(1);
+    if (restored) throw conflict(GIT_STATE_RESTORED_TEXT, { code: "task_retry_saved_files_restored" });
     assertTaskRetryConversationAllowed(issue, input.actorId);
     const key = `task-retry:${input.idempotencyKey}`;
     const [sameRequest] = await tx.select().from(agentWakeupRequests).where(and(

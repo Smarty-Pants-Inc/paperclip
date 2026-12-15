@@ -23,6 +23,7 @@ import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueService } from "./issues.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
+import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
@@ -314,9 +315,7 @@ export function freshContinuationNote(input: { runId: string; unverified: string
 }
 
 const USER_TEXT = "The previous run was cut off. Paperclip continues the task in a fresh run from its last saved work.";
-/** R53: what a Retry did after a save the workspace's Git state refused again. */
-export const GIT_STATE_RESTORED_TEXT = "Retry restored the last saved files. The files that run did not save are kept aside for recovery, "
-  + "not applied, and the agent will not repeat its completed actions. Send a message to continue.";
+
 
 /** Abandons the source run's remote workspace epoch when it still owns it. */
 async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSelect) {
@@ -630,8 +629,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (firstWait) return firstWait;
   // Past the bound, a hold that workspace recovery still owns is settled too:
   // the continuation never uses that workspace (isolation below).
+  // A Git-state Retry receipt also settles the run's own export hold that rested on it.
   const owned = pastBound() ? holds.filter(hold => isOwnedReconciliationHold(hold, run)
-    || (isRestoreHold(hold) && blocksExecution(hold) && !isHumanGate(hold))) : ownedHolds;
+    || (isRestoreHold(hold) && blocksExecution(hold) && !isHumanGate(hold))
+    || (gitStateRetry && blocksExecution(hold) && gitStateSaveRest(readSystemRecovery(hold.evidence)) !== null)) : ownedHolds;
 
   const stopped = object(run.resultJson);
   const companyPause = input.trigger === "assigned_work" && input.assignedWorkClaim === true && run.runtimeMode === "native"
@@ -788,8 +789,25 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const continuationDelivery = delivery === "recorded" ? "pending" : "not_requested";
   if (ownerHold) {
     primaryId = ownerHold.id;
+    // After a restore without a turn, one hold stays active as the person's wait:
+    // no Retry, sweep or backlog starts a turn until the person's message (R53).
+    const personWait = delivery === "restore_only"
+      ? owned.find(hold => gitStateSaveRest(readSystemRecovery(hold.evidence)) !== null) ?? ownerHold : null;
     for (const hold of owned) {
       const primary = hold.id === ownerHold.id;
+      if (hold.id === personWait?.id) {
+        const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, ...evidence } = hold.evidence;
+        await tx.update(issueRecoveryActions).set({ status: "active", outcome: null, resolvedAt: null, updatedAt: now,
+          ownerType: "board", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
+          returnOwnerAgentId: run.agentId, nextAction: GIT_STATE_RESTORED_TEXT, resolutionNote: null,
+          evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
+            ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
+            [GIT_STATE_RESTORED_KEY]: { sourceRunId: run.id, restoredAt: now.toISOString() },
+            ...(primary ? { freshContinuation, continuationDelivery }
+              : { continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: ownerHold.id }) },
+        }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
+        continue;
+      }
       // The earlier no-replay decision stays on the hold as history, and the
       // fallback is recorded beside it as its own attributed system decision.
       const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, ...evidence } = hold.evidence;
