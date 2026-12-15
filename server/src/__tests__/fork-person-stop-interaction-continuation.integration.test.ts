@@ -10,6 +10,7 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { admitExplicitNativeContinuation } from "../services/explicit-native-continuation.js";
 import { settleCancelledLegacyPreparation } from "../services/legacy-execution-recovery.js";
 import { legacyControllerBootId } from "../services/legacy-controller-lease.js";
@@ -223,5 +224,39 @@ describe("a task's runs exclude another task's run that only wrote this task's a
       (await request(app).get(`/api/issues/${issueId}/runs`).expect(200)).body.map((row: { runId: string }) => row.runId);
     expect(await runIds(childId)).toEqual([childRun!.id, olderRun!.id]);
     expect(await runIds(parentId)).toEqual([parentRun!.id]);
+  });
+});
+
+// A person presses Stop while their message's run still waits in line. The Stop's request reads the run as queued;
+// the run may start before the Stop writes which messages go back to the box. Either way the message must go back.
+describe("a Stop of a run read as waiting in line", () => {
+  async function stoppedWhileQueued(startedMeanwhile: boolean) {
+    const companyId = id(), userId = id(), agentId = id(), issueId = id(), runId = id();
+    const sentAt = new Date(Date.now() - 2_000);
+    await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: sentAt, updatedAt: sentAt });
+    await db.insert(companies).values({ id: companyId, name: "Queue", issuePrefix: `Q${companyId.slice(0, 5).toUpperCase()}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Pi", role: "engineer", status: "idle", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Chat", assigneeAgentId: agentId });
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: userId, authorType: "user",
+      body: "reply with the single word KILO", createdAt: sentAt }).returning();
+    await db.insert(runs).values({ id: runId, companyId, agentId, issueId, status: "queued", invocationSource: "on_demand",
+      contextSnapshot: { issueId, wakeCommentId: message!.id } });
+    // What the Stop's request read before the run could start.
+    const [read] = await db.select().from(runs).where(eq(runs.id, runId));
+    // The run starts before the Stop records anything: no process and no turn yet.
+    if (startedMeanwhile) await db.update(runs).set({ status: "running", startedAt: new Date() }).where(eq(runs.id, runId));
+    await stopQueuedRun(db, read!, { pressedAt: new Date().toISOString(), userId });
+    const [after] = await db.select().from(runs).where(eq(runs.id, runId));
+    return { messageId: message!.id, returned: (after!.resultJson as { personStop?: { returned?: string[] } } | null)?.personStop?.returned };
+  }
+
+  it("returns the message when the run is still waiting", async () => {
+    const { messageId, returned } = await stoppedWhileQueued(false);
+    expect(returned).toEqual([messageId]);
+  });
+
+  it("returns the message when the run started while the Stop was handled", async () => {
+    const { messageId, returned } = await stoppedWhileQueued(true);
+    expect(returned).toEqual([messageId]);
   });
 });
