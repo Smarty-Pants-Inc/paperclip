@@ -101,18 +101,24 @@ export function firstTurnClaimedCommentIds(run: { id: string; status?: string | 
     ...parkedInputTakenIds(run)]);
 }
 
+/** The comments a run was started for (its wake comments). */
+function runOwnInputIds(contextSnapshot: unknown): string[] {
+  const context = record(contextSnapshot);
+  return [...new Set([...queuedCommentIdsFromWakePayload({ [DEFERRED_WAKE_CONTEXT_KEY]: context }),
+    nonEmptyString(context.wakeCommentId)])].filter((id): id is string => typeof id === "string" && UUID.test(id));
+}
+
 /**
  * Whether a run still owes its first reply to a person's message it was started for. Until it posts a
  * reply, a later message from a person neither joins its first turn nor is steered into it: that message
- * waits and gets its own turn after the reply, so each message gets its own answer.
+ * waits and gets its own turn after the reply, so each message gets its own answer. A progress note
+ * (report_progress) is not a reply.
  */
 export async function runAwaitsFirstReply(
   tx: Pick<Db, "select">,
   run: { id: string; companyId: string; contextSnapshot?: unknown },
 ): Promise<boolean> {
-  const context = record(run.contextSnapshot);
-  const ownInput = [...new Set([...queuedCommentIdsFromWakePayload({ [DEFERRED_WAKE_CONTEXT_KEY]: context }),
-    nonEmptyString(context.wakeCommentId)])].filter((id): id is string => typeof id === "string" && UUID.test(id));
+  const ownInput = runOwnInputIds(run.contextSnapshot);
   if (ownInput.length === 0) return false;
   const [person] = await tx.select({ issueId: issueComments.issueId }).from(issueComments).where(and(
     eq(issueComments.companyId, run.companyId), inArray(issueComments.id, ownInput),
@@ -121,8 +127,43 @@ export async function runAwaitsFirstReply(
   const [reply] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, person.issueId),
     eq(issueComments.authorType, "agent"), isNull(issueComments.deletedAt),
-    or(eq(issueComments.createdByRunId, run.id), eq(issueComments.derivedCreatedByRunId, run.id)))).limit(1);
+    or(eq(issueComments.createdByRunId, run.id), eq(issueComments.derivedCreatedByRunId, run.id)),
+    // The same receipt test as conversation-owed-input.ts: written in the transaction that saves the note.
+    sql`not exists (select 1 from ${heartbeatRuns} progress_run, jsonb_each(case when jsonb_typeof(progress_run.result_json->'semanticToolReceipts') = 'object'
+      then progress_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
+      where progress_run.id = ${run.id} and progress_run.company_id = ${run.companyId}
+        and progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = ${issueComments.id}::text)`,
+  )).limit(1);
   return !reply;
+}
+
+/**
+ * The people's messages that a run still owing its first reply leaves for their own turns: each one that
+ * came in after the run was created, or that waits in a saved queue for this task, and that is not the run's
+ * own input. They stay out of the run's request and context, so their saved wakes deliver each of them
+ * once, after the reply (runAwaitsFirstReply).
+ */
+export async function messagesLeftForLaterTurns(
+  tx: Pick<Db, "select">,
+  input: { companyId: string; issueId: string; agentId: string; runId: string; contextSnapshot: unknown },
+): Promise<Set<string>> {
+  const [run] = await tx.select({ createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+  if (!run || !await runAwaitsFirstReply(tx, { id: input.runId, companyId: input.companyId, contextSnapshot: input.contextSnapshot })) {
+    return new Set();
+  }
+  const own = new Set([...runOwnInputIds(input.contextSnapshot), ...runOwnInputIds(run.contextSnapshot)]);
+  const saved = (await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+    eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+    sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+  ))).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => UUID.test(id));
+  const later = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+    eq(issueComments.authorType, "user"), isNull(issueComments.createdByRunId),
+    or(sql`${issueComments.createdAt} > ${run.createdAt.toISOString()}::timestamptz`,
+      saved.length ? inArray(issueComments.id, saved) : undefined)));
+  return new Set(later.map(row => row.id).filter(id => !own.has(id)));
 }
 
 export class ParkedOpeningNotSealedError extends Error {

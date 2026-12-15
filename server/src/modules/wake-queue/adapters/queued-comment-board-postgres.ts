@@ -432,7 +432,7 @@ async function queueCommentsForWake(
 /** Release an idle hold for deferred work that cannot be person-message steering.
  * Keep every wake untouched: ordinary terminal cleanup/admission delivers it. */
 export async function closeConversationResetHold(executor: Db, scope: { companyId: string; issueId: string }): Promise<boolean> {
-  const [current] = await executor.select({ issue: issues, runId: heartbeatRuns.id }).from(issues)
+  const [current] = await executor.select({ issue: issues, runId: heartbeatRuns.id, runContext: heartbeatRuns.contextSnapshot }).from(issues)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId),
       eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.agentId, issues.conversationAgentId),
       eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native")))
@@ -453,7 +453,10 @@ export async function closeConversationResetHold(executor: Db, scope: { companyI
     const head = comments[0];
     if (head && isAutomaticSteeringComment(head, current.issue.conversationAgentId) &&
         isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) {
-      if (!head.authorAgentId) continue;
+      // A person's message is steered into the held turn, unless that run still owes an earlier message
+      // its first reply: then the message gets its own turn, so the idle hold closes.
+      if (!head.authorAgentId && !await runAwaitsFirstReply(executor,
+        { id: current.runId, companyId: scope.companyId, contextSnapshot: current.runContext })) continue;
     }
     return closeHeldNativeTurn(current.runId);
   }
