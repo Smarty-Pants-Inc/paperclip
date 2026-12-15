@@ -327,7 +327,8 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
     && system.preservationOperationIds.every(id => typeof id === "string" && id.length > 0);
   const retryable = recovery.status === "blocked" && recovery.retryable === true;
   const invalidate = () => {
-    // The task under every address it is open at (its identifier as well as its id).
+    void client.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) });
+    // And under every other address it is open at (its identifier).
     refreshTaskDetail(client, issueId);
     void client.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId) });
     void client.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
