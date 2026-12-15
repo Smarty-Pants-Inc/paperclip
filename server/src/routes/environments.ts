@@ -71,6 +71,7 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { closeWarmNativeSessionsForEnvironment } from "../services/native-runtime/native-session-executor.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
+import { hasBoundRemoteStopReceipt } from "../services/remote-execution-termination.js";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -117,7 +118,8 @@ const LEASE_METADATA_FIELDS: Record<string, (value: unknown) => boolean> = Objec
     .map(key => [key, (value: unknown) => typeof value === "string" && LEASE_ID.test(value)]),
   ...["remoteCwd", "remoteWorkspacePath"].map(key => [key, (value: unknown) => typeof value === "string" && LEASE_PATH.test(value)]),
   ["image", (value: unknown) => typeof value === "string" && LEASE_IMAGE.test(value)],
-  ...["reuseLease", "resumedLease", "archiveOnRelease", "sandboxProviderPlugin", "runnerTaskLease", "runnerTaskReused"]
+  ...["reuseLease", "resumedLease", "archiveOnRelease", "sandboxProviderPlugin", "runnerTaskLease", "runnerTaskReused",
+    "pendingCleanupInFlight", "runnerTaskDispatched", "runnerTaskExecutionStopped"]
     .map(key => [key, (value: unknown) => typeof value === "boolean"]),
   ...["timeoutMs", "ttlMinutes", "durationMs", "cpu", "memory", "disk", "gpu"]
     .map(key => [key, (value: unknown) => typeof value === "number" && Number.isFinite(value)]),
@@ -137,13 +139,35 @@ function projectLeaseSentinel(value: unknown): Record<string, unknown> | undefin
   return result;
 }
 
-function projectLeaseMetadata(value: Record<string, unknown>): Record<string, unknown> {
+/** A plugin task's admitted identity: only its ids, each of the lease id shape. */
+function projectRunnerTaskIdentity(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const result: Record<string, unknown> = {};
+  for (const key of ["runnerId", "runId", "sessionId", "leaseId", "turnId", "itemId"]) {
+    if (typeof value[key] === "string" && LEASE_ID.test(value[key] as string)) result[key] = value[key];
+  }
+  return result;
+}
+
+type LeaseReceiptIdentity = {
+  id: string; companyId: string; heartbeatRunId: string | null; provider: string | null; providerLeaseId: string | null;
+};
+
+/** With the lease's own identity, the provider's stop receipt is kept only when it is bound to that exact company, run,
+ * lease, provider and physical task (hasBoundRemoteStopReceipt), and then only as its state, "stopped" or "destroyed". */
+function projectLeaseMetadata(value: Record<string, unknown>, lease?: LeaseReceiptIdentity): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   for (const [key, check] of Object.entries(LEASE_METADATA_FIELDS)) {
     if (Object.hasOwn(value, key) && (value[key] === null || check(value[key]))) result[key] = value[key];
   }
   const sentinel = projectLeaseSentinel(value.workspaceSentinel);
   if (sentinel) result.workspaceSentinel = sentinel;
+  const task = projectRunnerTaskIdentity(value.runnerTaskIdentity);
+  if (task) result.runnerTaskIdentity = task;
+  if (lease && hasBoundRemoteStopReceipt({ ...lease, metadata: value })) {
+    const state = (value.remoteExecutionTermination as Record<string, unknown>).state;
+    if (state === "stopped" || state === "destroyed") result.remoteExecutionTermination = { state };
+  }
   return result;
 }
 
@@ -527,9 +551,9 @@ export function environmentRoutes(
    * without instance-admin access gets no `metadata`; an instance admin or local reader gets its typed safe fields
    * (projectLeaseMetadata). The runtime reads the row through the service, not through these routes.
    */
-  function presentLeaseForRead<T extends { metadata: Record<string, unknown> | null }>(req: Request, lease: T): T {
+  function presentLeaseForRead<T extends LeaseReceiptIdentity & { metadata: Record<string, unknown> | null }>(req: Request, lease: T): T {
     if (!canReadFullInstanceEnvironment(req)) return { ...lease, metadata: null };
-    return { ...lease, metadata: lease.metadata ? projectLeaseMetadata(lease.metadata) : null };
+    return { ...lease, metadata: lease.metadata ? projectLeaseMetadata(lease.metadata, lease) : null };
   }
 
   /** A sandbox probe's details carry the probe lease's metadata; it gets the same typed safe fields as a lease read. */
