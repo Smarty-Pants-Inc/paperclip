@@ -231,7 +231,7 @@ describe("a task's runs exclude another task's run that only wrote this task's a
 // the run may start before the Stop writes which messages go back to the box. Either way the message must go back.
 // A run that something else ended in the meantime keeps its own settlement, and its message is not handed back.
 describe("a Stop of a run read as waiting in line", () => {
-  type Meanwhile = "still_waiting" | "started" | "cancelled_for_retry" | "budget_cancelled";
+  type Meanwhile = "still_waiting" | "started" | "cancelled_for_retry" | "budget_cancelled" | "budget_fenced_running";
   async function stoppedWhileQueued(meanwhile: Meanwhile) {
     const companyId = id(), userId = id(), agentId = id(), issueId = id(), runId = id();
     const sentAt = new Date(Date.now() - 2_000);
@@ -258,6 +258,10 @@ describe("a Stop of a run read as waiting in line", () => {
     } else if (meanwhile === "budget_cancelled") {
       await db.update(runs).set({ status: "cancelled", finishedAt: new Date(),
         resultJson: { startupCancellation: budgetCancellation } }).where(eq(runs.id, runId));
+    } else if (meanwhile === "budget_fenced_running") {
+      // A budget pause fences the started run before it delivers the cancellation.
+      await db.update(runs).set({ status: "running", startedAt: new Date(),
+        resultJson: { startupCancellation: budgetCancellation } }).where(eq(runs.id, runId));
     }
     await stopQueuedRun(db, read!, { pressedAt: new Date().toISOString(), userId });
     const [after] = await db.select().from(runs).where(eq(runs.id, runId));
@@ -280,9 +284,37 @@ describe("a Stop of a run read as waiting in line", () => {
     expect(returned).toBeUndefined();
   });
 
-  it("keeps a budget pause's own cancellation record on a run it cancelled first", async () => {
-    const { returned, startupCancellation, budgetCancellation } = await stoppedWhileQueued("budget_cancelled");
+  it.each(["budget_cancelled", "budget_fenced_running"] as const)("keeps a budget pause's own cancellation record: %s", async (meanwhile) => {
+    const { returned, startupCancellation, budgetCancellation } = await stoppedWhileQueued(meanwhile);
     expect(returned).toBeUndefined();
     expect(startupCancellation).toEqual(budgetCancellation);
+  });
+});
+
+// After a person's Stop gave a run's message back, nothing may retry that run automatically: a retry copies the
+// run's input and could deliver the message the person now holds in their box.
+describe("an automatic retry of a run a person stopped", () => {
+  async function failedRun(personStopped: boolean) {
+    const companyId = id(), agentId = id(), runId = id(), now = new Date();
+    await db.insert(companies).values({ id: companyId, name: "Retry", issuePrefix: `R${companyId.slice(0, 5).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: "responsible-user" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer", status: "active", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
+    await db.insert(runs).values({ id: runId, companyId, agentId, invocationSource: "assignment", status: "failed",
+      error: "the runner exited", errorCode: "native_runner_process_exited", finishedAt: now, scheduledRetryAttempt: 0,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        ...(personStopped ? { personStop: { requestedAt: now.toISOString(), userId: "person", returned: [id()] } } : {}) },
+      contextSnapshot: { issueId: id(), wakeReason: "issue_assigned" }, updatedAt: now, createdAt: now });
+    const result = await heartbeatService(db).scheduleBoundedRetry(runId, { now, random: () => 0 });
+    const successors = await db.select().from(runs).where(eq(runs.retryOfRunId, runId));
+    return { outcome: result?.outcome, successors: successors.length };
+  }
+
+  it("schedules the usual retry when no person stopped the run", async () => {
+    expect(await failedRun(false)).toEqual({ outcome: "scheduled", successors: 1 });
+  });
+
+  it("creates no successor once a person's Stop is recorded on the run", async () => {
+    expect(await failedRun(true)).toEqual({ outcome: "not_scheduled", successors: 0 });
   });
 });
