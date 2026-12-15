@@ -38,7 +38,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & Partial<Pick<typeof heartbeatRuns.$inferSelect, "nativeSessionId">>;
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -331,6 +331,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
     taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
+  // The id handed to selection must be the refused conversation's: a pointer row that exists but cannot name it (no session id, a legacy
+  // one, no last run) would otherwise mint a new id unseen. A same-run persisted id counts.
+  if (target && refusedResume && taskResumeSessionId !== target.sessionId && run.nativeSessionId !== target.sessionId) {
+    throw new NativeSessionResumeBlockedError(target.refusal, "the saved task pointer cannot name the refused session");
+  }
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
