@@ -1181,6 +1181,10 @@ const NESTED_SECRET_VALUE_RE = new RegExp(
   "gi",
 );
 
+// An HTTP field line: a field-name token (RFC 9110), then a colon.
+const HTTP_FIELD_LINE_RE = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+):/;
+const SECRET_HEADER_NAME_RE = new RegExp(String.raw`^${SECRET_FIELD_NAME_PATTERN}$`, "i");
+
 const AUTH_SCHEME_RE =
   /^(?:basic|bearer|digest|token|negotiate|ntlm|hoba|mutual|vapid|scram-sha-\d+|aws4-hmac-sha256|api-?key|key|ssws|oauth|mac|hawk|signature|genie-?key|splunk|sso-key|sharedkey|dsn)$/i;
 
@@ -1205,9 +1209,18 @@ function redactCredentialShapes(input: string): string {
         ? whole : `${head}${REDACTED_EVENT_VALUE}`)
     .replace(URL_PASSWORD_RE, (whole, head: string, password: string, at: string) =>
       masked(password) ? whole : `${head}${REDACTED_EVENT_VALUE}${at}`)
-    // A continuation is a token-shaped line, never a plain word or prose ("Finished.").
-    .replace(AUTHORIZATION_CONTINUATION_RE, (whole, head: string, gap: string, value: string) =>
-      masked(value) || plainWord(value) || characterClasses(value) < 3 ? whole : `${head}${gap}${REDACTED_EVENT_VALUE}`)
+    // A continuation is a token-shaped line, never a plain word or prose ("Finished."). The next HTTP header
+    // ("Content-Type:application/json") is no continuation: it stays, and only a secret-named one's value is masked.
+    .replace(AUTHORIZATION_CONTINUATION_RE, (whole, head: string, gap: string, value: string) => {
+      if (masked(value) || plainWord(value)) return whole;
+      const field = HTTP_FIELD_LINE_RE.exec(value);
+      if (field) {
+        const fieldValue = value.slice(field[0].length);
+        return SECRET_HEADER_NAME_RE.test(field[1]!) && fieldValue.length > 0 && !masked(fieldValue)
+          ? `${head}${gap}${field[0]}${REDACTED_EVENT_VALUE}` : whole;
+      }
+      return characterClasses(value) < 3 ? whole : `${head}${gap}${REDACTED_EVENT_VALUE}`;
+    })
     .replace(JSON_ARGV_SECRET_FLAG_RE, (whole, head: string, value: string, tail: string) =>
       masked(value) ? whole : `${head}${REDACTED_EVENT_VALUE}${tail}`)
     .replace(NESTED_SECRET_VALUE_RE, (whole, head: string, value: string, tail: string) =>

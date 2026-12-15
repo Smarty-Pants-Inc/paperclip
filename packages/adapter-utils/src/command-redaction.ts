@@ -272,7 +272,9 @@ export function isOrdinaryDiagnosticEnvSetting(key: string, value: string): bool
     /^\d+$/.test(value)) return true;
   return (name === "BASE_URL" && value === "/") ||
     (/(?:^|_)MODE$/.test(name) && /^(?:test|development|production|safe)$/.test(value)) ||
-    (name === "PAPERCLIP_SENTRY_RUN_FAILURES" && /^(?:off|unexpected|all)$/.test(value));
+    (name === "PAPERCLIP_SENTRY_RUN_FAILURES" && /^(?:off|unexpected|all)$/.test(value)) ||
+    // Paperclip's own CLI prints it (`paperclipai env`); only the known provider names are public.
+    (name === "PAPERCLIP_SECRETS_PROVIDER" && /^(?:local_encrypted|aws_secrets_manager|gcp_secret_manager|vault)$/.test(value));
 }
 
 /** In the host process environment, an undeclared value under an
