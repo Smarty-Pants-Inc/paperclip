@@ -3026,9 +3026,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const ordered = [...runs].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
       for (const [index, run] of ordered.entries()) {
         const next = ordered[index + 1];
+        // Where that message is drawn: a queued follow-up sits at its consuming run's start, like its own entry.
         const sent = [...(next ? openingInputsByRun.get(next.id)?.questionIds ?? [] : [])]
           .map(id => commentsById.get(id)).filter(comment => comment?.authorType === "user")
-          .map(comment => toMs(comment!.createdAt)).filter(Number.isFinite);
+          .map(comment => toMs(conversationMode && comment!.followUpRequested && comment!.consumedByRunId &&
+            !comment!.steeredIntoRunId && comment!.conversationAnchorAt ? comment!.conversationAnchorAt : comment!.createdAt))
+          .filter(Number.isFinite);
         if (sent.length) nextRunInputMsByRun.set(run.id, Math.min(...sent) - 1);
       }
     }
