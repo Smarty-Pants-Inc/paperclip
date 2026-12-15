@@ -4487,8 +4487,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               },
             });
             // The hourly back-off paces only Paperclip's own attempts: once the
-            // person's message is saved, its backed-off task continues now.
-            if (opts.requestedByActorType === "user" && wakeCommentId) {
+            // person's own message or Retry is saved, its backed-off task continues now.
+            if (opts.requestedByActorType === "user") {
               await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
             }
             return deferred;

@@ -609,6 +609,11 @@ export async function deliverReconciledExecutions(
           ...Object.entries(parseObject(result.queuedSteeringAcknowledgements))
             .filter(([, receipt]) => parseObject(receipt).status === "acknowledged").map(([id]) => id),
           ...inheritedIds,
+          // A person's messages bound to this continuation when it skipped the hourly cap for them.
+          ...(() => {
+            const bound = (action.evidence.freshContinuation as { personInputCommentIds?: unknown } | undefined)?.personInputCommentIds;
+            return Array.isArray(bound) ? bound.filter((id): id is string => typeof id === "string") : [];
+          })(),
         ])].filter(id => !settled.has(id));
         const uuids = owedIds.filter(id => UUID.test(id));
         const cardIds = new Set(uuids.length ? (await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(

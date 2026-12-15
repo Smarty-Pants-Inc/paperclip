@@ -48,3 +48,17 @@ for (const kind of ["task", "chat"] as const) {
     console.log(`${kind}: person message to new run: ${Date.now() - sentAt} ms`);
   });
 }
+
+test("a person's own Retry through the API during the hourly back-off starts a run at once", async ({ page }) => {
+  test.setTimeout(330_000);
+  const api = page.request;
+  const { task, runs } = await inHourlyBackoff(api, "task");
+  const interruption = (await json(await api.get(`/api/issues/${task.id}`))).interruption;
+  const before = (await runs()).map(run => run.id);
+  const sentAt = Date.now();
+  await json(await api.post(`/api/issues/${task.id}/retry`, { data: {
+    idempotencyKey: randomUUID(), observedRunId: interruption.observedRunId } }));
+  await expect.poll(async () => (await runs()).filter(run => !before.includes(run.id)).length,
+    { timeout: 10_000, intervals: [250], message: "a run started for the person's Retry" }).toBeGreaterThan(0);
+  console.log(`task: person Retry to new run: ${Date.now() - sentAt} ms`);
+});

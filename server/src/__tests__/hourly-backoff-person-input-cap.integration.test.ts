@@ -2,11 +2,14 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentWakeupRequests, agents, authUsers, companies, createDb, heartbeatRuns, issueRecoveryActions, issues,
+  agentWakeupRequests, agents, authUsers, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_SCHEMA, ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { sharedContinuationAttempts } from "../services/recovery/continuation-ledger.js";
+import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -32,18 +35,20 @@ suite("hourly back-off and a person's own input", () => {
   }, 60_000);
 
   afterEach(async () => {
-    await db.execute(sql`truncate table issue_recovery_actions, agent_wakeup_requests, heartbeat_runs, issues cascade`);
+    await heartbeatService(db).drainActiveRunExecutions();
+    await db.execute(sql`truncate table issue_recovery_actions, activity_log, agent_wakeup_requests, heartbeat_runs, issue_comments, issues cascade`);
   });
 
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
   /** A failed legacy run held for recovery, on a task that may already have one. */
-  async function failedRun(existingIssueId?: string) {
+  async function failedRun(existingIssueId?: string, chat = false) {
     const issueId = existingIssueId ?? randomUUID(), runId = randomUUID();
     const finishedAt = new Date(Date.now() - 30_000);
     if (!existingIssueId) {
       await db.insert(issues).values({ id: issueId, companyId, title: "Keep going", status: "blocked",
-        assigneeAgentId: agentId, statusVersion: 4, blockedTransitionAt: finishedAt });
+        assigneeAgentId: agentId, statusVersion: 4, blockedTransitionAt: finishedAt,
+        ...(chat ? { scope: "chat", conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" as const } : {}) });
     }
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "assignment", issueId,
       runtimeMode: "legacy", status: "failed", errorCode: "process_lost", error: "process_lost",
@@ -109,11 +114,50 @@ suite("hourly back-off and a person's own input", () => {
     const refusedAt = new Date(Date.now() - 10_000);
     await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand", issueId: f.issueId,
       runtimeMode: "legacy", status: "cancelled", errorCode: "execution_reconciliation_required", finishedAt: refusedAt,
-      createdAt: refusedAt, wakeupRequestId: wake!.id, contextSnapshot: { issueId: f.issueId, wakeReason: "task_retry" } });
+      createdAt: refusedAt, contextSnapshot: { issueId: f.issueId, wakeReason: "task_retry", taskRetryRequestId: wake!.id } });
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
       .toMatchObject({ kind: "continued" });
     const [record] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${f.runId}`));
     expect(record!.evidence).toMatchObject({ freshContinuation: { personInput: true } });
+  }, 60_000);
+
+  it("paces a restart's automatic Retry that was refused at dispatch, though its dispatch is user-attributed", async () => {
+    const f = await failedRun();
+    await automaticContinuations(f.issueId, FRESH_CONTINUATIONS_PER_HOUR);
+    const [intent] = await retryWake(f.issueId, { observedRunId: f.runId, initiatedBy: "restart_recovery" },
+      { status: "completed", idempotencyKey: `restart-retry:${f.runId}` });
+    // The dispatch of any Retry is user-attributed and names no initiator.
+    const [dispatch] = await retryWake(f.issueId, {}, { status: "completed", idempotencyKey: `task-retry-dispatch:${intent!.id}` });
+    const refusedAt = new Date(Date.now() - 10_000);
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand", issueId: f.issueId,
+      runtimeMode: "legacy", status: "cancelled", errorCode: "execution_reconciliation_required", finishedAt: refusedAt,
+      createdAt: refusedAt, wakeupRequestId: dispatch!.id,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "task_retry", taskRetryRequestId: intent!.id } });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "backoff" });
+  }, 60_000);
+
+  it("gives the person's chat message to the isolated continuation that skipped the cap for it", async () => {
+    // A chat's run does not adopt its other saved messages by itself.
+    const f = await failedRun(undefined, true);
+    await automaticContinuations(f.issueId, FRESH_CONTINUATIONS_PER_HOUR);
+    // Another process space ran the failed turn: its end cannot be proven from here (split API/controller).
+    await db.update(heartbeatRuns).set({ processPid: 4242, processHostHash: "replaced-server",
+      processStartedAt: new Date(Date.now() - 120_000) }).where(eq(heartbeatRuns.id, f.runId));
+    const [message] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: userId, body: "Please try again now." }).returning();
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "issue_commented",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+      payload: withQueuedCommentIdsInWakePayload({ issueId: f.issueId, commentId: message!.id }, [message!.id]) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", isolation: "fresh_isolated_workspace", delivery: "recorded" });
+    // Keep the agent's one slot busy so the delivered continuation stays queued and readable.
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+    await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+    const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    expect(next).toBeDefined();
+    expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).toContain(message!.id);
   }, 60_000);
 });

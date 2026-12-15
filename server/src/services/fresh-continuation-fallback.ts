@@ -656,21 +656,25 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // A person's own message or Retry (not a receipt the system saved for them)
   // is the person's request: the hourly cap does not pace it.
   let personInput = false;
+  const personCommentIds: string[] = [];
   for (const wake of savedWakes) {
     const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
     if (refused && !commentIds.length && object(wake.payload).taskRetry) {
       personInput ||= wake.personOwn === true;
       continue;
     }
-    if (!commentIds.length || (await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds)).length) {
+    const undelivered = commentIds.length ? await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds) : [];
+    if (!commentIds.length || undelivered.length) {
       savedInput ??= wake;
       personInput ||= wake.personOwn === true;
+      if (wake.personOwn === true) personCommentIds.push(...undelivered);
     }
   }
   // A person's Retry that was refused at dispatch is still that person's request.
+  // The dispatch is user-attributed whoever asked, so read the Retry's own intent.
   if (refused && !personInput) {
     const [retry] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-      .innerJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId)).where(and(
+      .innerJoin(agentWakeupRequests, sql`${agentWakeupRequests.id}::text = ${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId'`).where(and(
         eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
         or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
           sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
@@ -717,6 +721,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       ? "writer_ended"
       : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
+  // An isolated continuation is recorded, not the saved wake: it carries the
+  // person's exact messages, so the run that skips the cap is the one that answers them.
+  const boundPersonInput = delivery === "recorded" && personCommentIds.length ? [...new Set(personCommentIds)] : [];
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -735,7 +742,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
           : `The previous writer of run ${run.id} is not proven stopped, so the continuation starts in a new isolated workspace; no unverified files are applied.`
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
-    failureCode: run.errorCode ?? null, delivery, ...(personInput ? { personInput: true } : {}), recordedAt: now.toISOString(), isolation,
+    failureCode: run.errorCode ?? null, delivery, ...(personInput ? { personInput: true } : {}),
+    ...(boundPersonInput.length ? { personInputCommentIds: boundPersonInput } : {}), recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
   const reconciliation = { ...decision, actorId: FRESH_CONTINUATION_ACTOR, recordedAt: now.toISOString() };
