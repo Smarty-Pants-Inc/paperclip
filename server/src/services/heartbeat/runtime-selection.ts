@@ -580,6 +580,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     // normalized session. Find the newest exact-session authority instead.
     // Rows that already acquired provider authority are progress barriers,
     // even when they do not contain a usable checkpoint.
+    // Ours: a refused conversation resumes only a checkpoint of the refused provider session, never another provider identity
+    // under the same normalized id (selection reads requiredProviderSessionId; a spread so this compiles before that parameter).
+    const resumeRefusal = requestedNativeSessionId
+      ? await readNativeSessionResumeRefusal(db, agent.companyId, requestedNativeSessionId) : null;
     const previousNativeRun =
       requestedNativeSessionId &&
       isUnusedNativeSessionBootstrap(
@@ -593,6 +597,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             normalizedSessionId: requestedNativeSessionId,
             currentRunId: run.id,
             beforeCreatedAt: run.createdAt,
+            ...(resumeRefusal?.providerSessionId ? { requiredProviderSessionId: resumeRefusal.providerSessionId } : {}),
           }))
         : null;
     nativeRunnerInstanceId =
