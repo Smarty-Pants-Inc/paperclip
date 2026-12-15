@@ -62,5 +62,9 @@ for (const kind of ["task", "chat"] as const) {
     await retry.click();
     await expect.poll(() => settled(runs, interruption), { timeout: 60_000, intervals: [1_000] })
       .toMatchObject({ ...failedWithRetry, runs: 2 });
+    // A person's message also runs the work again, once.
+    await json(await api.post(`/api/issues/${task.id}/comments`, { data: { body: "Please try once more.", clientRequestId: randomUUID() } }));
+    await expect.poll(() => settled(runs, interruption), { timeout: 60_000, intervals: [1_000] })
+      .toMatchObject({ ...failedWithRetry, runs: 3 });
   });
 }

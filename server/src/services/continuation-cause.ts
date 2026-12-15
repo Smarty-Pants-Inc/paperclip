@@ -3,7 +3,6 @@ import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE } from "./workspace-provider-failure.js";
-import { isUnclassifiedExitFailure } from "./heartbeat/run-failure-cause.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
 
 /**
@@ -116,10 +115,8 @@ export function isSystemOwnedFailureCode(code: string | null | undefined): boole
     && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code);
 }
 
-export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson" | "resultJson">): boolean {
+export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson">): boolean {
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
-  // A process that exited with an error code by itself fails the same way again: the person's Retry.
-  if (isUnclassifiedExitFailure(run)) return false;
   if (nativeCheckpointRefusalInText(run.error)) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
