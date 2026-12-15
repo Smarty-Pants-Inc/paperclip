@@ -3115,7 +3115,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           !paperclipRunnerFinalResponse(parsedSource, { runId: source.id, fallbackSummary: acceptedSummary })) {
         settledRunIds.add(source.id);
         emptyStoppedRunIds.add(source.id);
-        // The empty answer still owns a terminal footer. Keep assembling it.
+        const openingIds = openingInputsByRun.get(source.id)?.questionIds;
+        const returned = (meta?.resultJson?.personStop as { returned?: unknown } | undefined)?.returned;
+        if (source.status === "cancelled" && openingIds?.size && Array.isArray(returned) &&
+            !meta?.firstTurnCommentIds?.length && !meta?.workPreview?.length &&
+            entries.every(entry => !entry.steeringEvent && (entry.kind === "system" || entry.kind === "stderr"))) {
+          const returnedIds = new Set(returned);
+          if ([...openingIds].every(id => returnedIds.has(id))) continue;
+        }
       }
       // A workspace admission attempt never started provider work. Its live
       // successor owns the waiting indicator; retain this attempt in the run log.
