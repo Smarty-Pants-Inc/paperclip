@@ -543,6 +543,12 @@ async function promoteDeferredWake(
   delete promotedPayload["queuedCommentInterrupt"];
 
   const promotedContextSeed: Record<string, unknown> = { ...workingCandidate.deferredContextSeed };
+  // A wake deferred during a pause can carry that pause's interaction marks; promoted after the release, it is
+  // ordinary work again.
+  if (!pauseHold.activePauseHold) {
+    delete promotedContextSeed.treeHoldInteraction;
+    delete promotedContextSeed.activeTreeHold;
+  }
   if (pauseHold.activePauseHold) {
     promotedContextSeed.treeHoldInteraction = true;
     promotedContextSeed.activeTreeHold = {

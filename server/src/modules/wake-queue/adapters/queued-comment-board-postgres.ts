@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { isConversationReset } from "../../../services/agent-conversations.js";
+import { pauseHeldWakeIds } from "../../../services/issue-tree-control.js";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { loadConfig } from "../../../config.js";
@@ -348,6 +349,9 @@ export async function findAutomaticSteeringHead(
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
+  // A person's message a subtree pause holds waits for the release; it is never steered into a run the pause lets
+  // through (an agent's comment), and nothing behind it is steered either.
+  const pauseHeld = await pauseHeldWakeIds(executor as unknown as Db, issue.companyId, issue.id, wakes);
   const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
@@ -376,7 +380,7 @@ export async function findAutomaticSteeringHead(
     // will, nothing behind it is steered either. Unmarked parked input left out of this run's opening has
     // no such route (the drain skips it), so it keeps its steer; parked input never holds the queue.
     const parked = wake.payload?.preDispatchInputOnly === true;
-    if (pauseSaved(wake) || (!parked && issue.conversationAgentId && ordered.some(comment =>
+    if (pauseSaved(wake) || pauseHeld.has(wake.id) || (!parked && issue.conversationAgentId && ordered.some(comment =>
       isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? "") && comment.createdAt < activeRun.createdAt))) {
       if (wake.requestedByActorType === "user" && !parked) return null;
       continue;

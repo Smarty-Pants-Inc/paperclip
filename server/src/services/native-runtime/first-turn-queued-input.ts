@@ -9,6 +9,7 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
+import { pauseHeldWakeIds } from "../issue-tree-control.js";
 
 /**
  * Queued input for a run's first provider turn.
@@ -293,8 +294,10 @@ export async function claimFirstTurnQueuedInput(
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
+    // A person's message a subtree pause holds is never sealed into a turn during the pause.
+    const pauseHeld = !ownsIssue ? new Set<string>() : await pauseHeldWakeIds(tx as unknown as Db, binding.companyId, binding.issueId, wakes);
     const joining = !ownsIssue ? [] : wakes.filter(wake => deferredWakeJoinsFirstTurn(wake, run, issue) &&
-      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true);
+      record(record(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).forceFreshSession !== true && !pauseHeld.has(wake.id));
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,

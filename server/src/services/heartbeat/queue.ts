@@ -2429,6 +2429,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const commentIds = queuedCommentIdsFromWakePayload(receipt.payload);
         const delivered = await deliveredQueuedCommentIds(db, { companyId: wake.companyId, issueId: issueKeyId,
           agentId: wake.agentId, commentIds: commentIds.filter(isUuidLike) });
+        // A message a subtree pause held that a person's Stop returned to the composer since is theirs to send
+        // again; the held receipt never sends it.
+        if (parseObject(receipt.payload?.executionWait).reason === "issue_tree_hold_active" && commentIds.length > 0) {
+          const returned = await db.select({ ids: sql<unknown>`${heartbeatRuns.resultJson}#>'{personStop,returned}'` })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, wake.companyId),
+              sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueKeyId}`,
+              sql`${heartbeatRuns.resultJson}#>'{personStop,returned}' ?| ${sql.param(commentIds)}::text[]`));
+          for (const row of returned) if (Array.isArray(row.ids)) for (const id of row.ids) if (typeof id === "string") delivered.add(id);
+        }
         if (delivered.size === 0) continue;
         const remaining = commentIds.filter(commentId => !delivered.has(commentId));
         const now = new Date();
@@ -2502,6 +2511,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const [owner] = await db.select({ status: agents.status }).from(agents)
         .where(and(eq(agents.companyId, hinted.companyId), eq(agents.id, hinted.agentId)));
       if (!owner || ["paused", "terminated", "pending_approval"].includes(owner.status)) continue;
+      // Likewise a task under a subtree pause: its saved messages wait for the Resume, and no Retry notice is posted.
+      if (await treeControlSvc.getActivePauseHoldGate(hinted.companyId, issueId)) continue;
       // A later request hint is not permission to overtake an earlier person.
       const saved = await db.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, hinted.companyId), eq(agentWakeupRequests.agentId, hinted.agentId),
@@ -3921,7 +3932,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (interaction === "held") {
           if (executionWaitRequestId) return null;
           if (!caseRequest && !durableRequest && wakeCommentId && isUuidLike(issueId)) {
-            throw await saveDeferredMessage("issue_tree_hold_active", "This task is paused.", { holdId: activePauseHold.holdId });
+            await saveDeferredMessage("issue_tree_hold_active", "This task is paused.", { holdId: activePauseHold.holdId });
+            return null;
           }
         }
 

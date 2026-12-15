@@ -63,6 +63,7 @@ import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import {
   activeHoldModesCovering, classifyIssueTreeControlInteractionWake, isVerifiedIssueTreeControlInteractionWake, issueTreeControlService,
+  pauseHeldWakeIds,
 } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
@@ -391,6 +392,22 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // received would deliver them twice and can reopen finished work.
       const delivered = await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId: wakeAgentId,
         commentIds: liveAndUnauthored });
+      // A message the restart of a run a pause interrupted already carries (in its wake ids or its carried
+      // questions) belongs to that restart while it is queued or running: one owner per comment, never two runs.
+      if (!retainDeliveredCommentBindings && liveAndUnauthored.length > 0) {
+        const restarts = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, wakeAgentId),
+          inArray(heartbeatRuns.status, ["queued", "running"]), ne(heartbeatRuns.id, finishingRunId),
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+          sql`${heartbeatRuns.contextSnapshot} ? 'interruptedRunId'`));
+        for (const restart of restarts) {
+          const context = parseObject(restart.contextSnapshot);
+          for (const key of ["wakeCommentIds", "carriedQuestionCommentIds"]) {
+            const ids = context[key];
+            if (Array.isArray(ids)) for (const id of ids) if (typeof id === "string" && liveAndUnauthored.includes(id)) delivered.add(id);
+          }
+        }
+      }
       const liveNonSelfCommentIds = retainDeliveredCommentBindings
         ? liveAndUnauthored
         : liveAndUnauthored.filter(commentId => !delivered.has(commentId));
@@ -1836,21 +1853,15 @@ export function createFreshIssueRunStore(
         : [];
       // A run admitted during a pause (an agent's comment) never takes a person's message that the pause holds
       // until its release.
-      const [paused] = rows.length ? await tx.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
-        eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"))).limit(1) : [];
-      const candidates: typeof rows = [];
-      for (const row of rows) {
-        if (paused && await classifyIssueTreeControlInteractionWake(tx, { companyId, issueId, agentId: row.agentId,
-          contextSnapshot: parseObject(row.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
-          requestedByActorType: row.requestedByActorType, requestedByActorId: row.requestedByActorId }) === "held") continue;
-        candidates.push(row);
-      }
+      const held = await pauseHeldWakeIds(tx, companyId, issueId, rows);
+      const candidates = rows.filter(row => !held.has(row.id));
       const blocked = candidates.length > 0 && checkExecutionBlocker && await (
         conversationResetCommentId
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
           : getExecutionBlocker(tx, companyId, issueId)
       );
-      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
+      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates,
+        ...(held.size > 0 ? { pauseHeldWakeIds: [...held] } : {}) };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);

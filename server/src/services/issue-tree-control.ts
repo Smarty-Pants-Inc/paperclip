@@ -266,10 +266,12 @@ function interactionWakeCommentIds(record: unknown) {
  * A person's own message waiting when an active pause on its task (or an ancestor) started. Upstream
  * refuses a person's message to a paused task ("Resume it before sending a message"), so such a message
  * is not worked on during the pause: it is held until the last pause on the task is released.
- * Every comment id the wake carries is checked: each is a well-formed id of a comment on this task, the
- * requester is a person who wrote at least one of them, and all of them are older than an active pause
- * covering the task (a batch is held whole). A wake an agent or the system requested keeps today's rule.
- * An ancestry walk cut off by the depth limit fails closed (held).
+ * Every comment id the wake carries is checked: each is a well-formed id of a comment on this task, and the
+ * requester is a person who wrote at least one of them. The wake is held when one of the requester's own
+ * comments in it is older than an active pause covering the task. A batch is held whole, including a comment
+ * that was merged into the person's wake during the pause (an agent's, for example), so the merge never
+ * cancels the person's message. A wake an agent or the system requested keeps today's rule. An ancestry walk
+ * cut off by the depth limit fails closed (held). Comments and holds are compared by created_at.
  */
 async function isPersonMessageHeldByPause(
   dbOrTx: Pick<Db, "select" | "execute">,
@@ -279,12 +281,13 @@ async function isPersonMessageHeldByPause(
   const ids = interactionWakeCommentIds(input.contextSnapshot);
   if (ids.length === 0 || !ids.every((id) => isUuidLike(id))) return false;
   const comments = await dbOrTx.select({
-    authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId,
+    id: issueComments.id, authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId,
   }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids),
   ));
-  if (comments.length !== ids.length
-    || !comments.some((comment) => !comment.authorAgentId && comment.authorUserId === input.requestedByActorId)) return false;
+  const own = comments.filter((comment) => !comment.authorAgentId && comment.authorUserId === input.requestedByActorId)
+    .map((comment) => comment.id);
+  if (comments.length !== ids.length || own.length === 0) return false;
   const result = await dbOrTx.execute<{ held: boolean; truncated: boolean }>(sql`
     with recursive chain(id, depth, path) as (
       select ${input.issueId}::uuid, 1, array[${input.issueId}::uuid]
@@ -297,8 +300,8 @@ async function isPersonMessageHeldByPause(
     ), newer as (
       select hold.root_issue_id from issue_tree_holds hold
       where hold.company_id = ${input.companyId} and hold.status = 'active' and hold.mode = 'pause'
-        and hold.created_at > (select max(comment.created_at) from issue_comments comment
-          where comment.company_id = ${input.companyId} and comment.id = any(${sql.param(ids)}::uuid[]))
+        and hold.created_at > (select min(comment.created_at) from issue_comments comment
+          where comment.company_id = ${input.companyId} and comment.id = any(${sql.param(own)}::uuid[]))
     )
     select exists (select 1 from chain join newer on newer.root_issue_id = chain.id) as "held",
       (exists (select 1 from newer) and exists (select 1 from chain join issues deepest
@@ -306,6 +309,32 @@ async function isPersonMessageHeldByPause(
         where chain.depth >= ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH} and deepest.parent_id is not null)) as "truncated"`);
   const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ held: boolean; truncated: boolean }> }).rows ?? [];
   return rows[0]?.held === true || rows[0]?.truncated === true;
+}
+
+/**
+ * The ids of the given deferred wakes that a pause holds (classifyIssueTreeControlInteractionWake "held"). Every
+ * path that could hand a waiting message to a run during a pause (adoption into a new run, first-turn sealing,
+ * automatic steering) leaves these out. Costs one query when no pause is active in the company.
+ */
+export async function pauseHeldWakeIds(
+  dbOrTx: Pick<Db, "select" | "execute">,
+  companyId: string,
+  issueId: string,
+  wakes: Array<{ id: string; agentId: string; payload: unknown; requestedByActorType: string | null; requestedByActorId: string | null }>,
+): Promise<Set<string>> {
+  const held = new Set<string>();
+  if (wakes.length === 0) return held;
+  const [paused] = await dbOrTx.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
+    eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"))).limit(1);
+  if (!paused) return held;
+  for (const wake of wakes) {
+    const payload = wake.payload && typeof wake.payload === "object" ? wake.payload as Record<string, unknown> : {};
+    const context = payload[DEFERRED_WAKE_CONTEXT_KEY];
+    if (await classifyIssueTreeControlInteractionWake(dbOrTx, { companyId, issueId, agentId: wake.agentId,
+      contextSnapshot: context && typeof context === "object" ? context as Record<string, unknown> : null,
+      requestedByActorType: wake.requestedByActorType, requestedByActorId: wake.requestedByActorId }) === "held") held.add(wake.id);
+  }
+  return held;
 }
 
 /** A verified comment interaction. A run already admitted with one passes the claim and checkout gates of a pause. */
@@ -1506,14 +1535,21 @@ export function issueTreeControlService(db: Db) {
     if (issueIds.length === 0) return [];
     const now = new Date();
     return db.transaction(async tx => {
-      // The tasks' rows are the boundary admission and the release drain also lock: a promotion that runs
-      // after this sweep sees the committed hold and rechecks it (a cancel cancels a kept message there too).
-      await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)))
-        .orderBy(issues.id).for("update");
       const unclaimed = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
       );
+      // The task row is the boundary admission and the release drain also lock (task, then its wakes). Only the
+      // tasks with a comment wake this sweep may keep are locked, in id order, before any wake: a promotion that
+      // runs after this sweep sees the committed hold and rechecks it (a cancel cancels a kept message there too).
+      const candidateIssueIds = (await tx.selectDistinct({ issueId: sql<string>`${agentWakeupRequests.payload} ->> 'issueId'` })
+        .from(agentWakeupRequests).where(and(unclaimed,
+          sql`jsonb_typeof(${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text) = 'object'`)))
+        .map((row) => row.issueId).filter((id) => isUuidLike(id)).sort();
+      if (candidateIssueIds.length > 0) {
+        await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, candidateIssueIds)))
+          .orderBy(issues.id).for("update");
+      }
       const columns = { id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId, payload: agentWakeupRequests.payload,
         requestedByActorType: agentWakeupRequests.requestedByActorType, requestedByActorId: agentWakeupRequests.requestedByActorId };
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
@@ -1536,10 +1572,11 @@ export function issueTreeControlService(db: Db) {
       for (const wake of locked) {
         const issueId = typeof wake.payload?.issueId === "string" ? wake.payload.issueId : null;
         const context = wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY];
-        if (issueId && context && typeof context === "object" && await classifyIssueTreeControlInteractionWake(tx, {
+        const kind = issueId && context && typeof context === "object" ? await classifyIssueTreeControlInteractionWake(tx, {
           companyId, issueId, agentId: wake.agentId, contextSnapshot: context as Record<string, unknown>,
           requestedByActorType: wake.requestedByActorType, requestedByActorId: wake.requestedByActorId,
-        })) interactions.push({ id: wake.id, issueId });
+        }) : null;
+        if (issueId && kind) interactions.push({ id: wake.id, issueId });
       }
       const keptIds = new Set<string>();
       if (interactions.length > 0) {
