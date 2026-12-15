@@ -958,6 +958,10 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let latestContextUsedTokens: number | null = null;
   let awaitingPostCompaction: Record<string, unknown> | null = null;
   const seenCompactions = new Set<string>();
+  // A provider can report one compaction twice in its turn: as the compaction item, and as the
+  // thread's notice (whose id is the thread and turn). Within a turn, an item and a notice
+  // count as one compaction; the later receipt only adds token sizes the first lacked.
+  const unpairedCompactions = new Map<string, { notice: Record<string, unknown>[]; item: Record<string, unknown>[] }>();
   const proposalMarkdownById = new Map<string, string>();
   const completedProposalIds = new Set<string>();
   let lastAssistantDeltaIndex = -1;
@@ -1045,11 +1049,23 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       const key = JSON.stringify([payload.compactionId, providerEventId]);
       if (seenCompactions.has(key)) continue;
       seenCompactions.add(key);
+      const compactionTurnId = text(envelope.turnId)?.trim();
+      const unpaired = compactionTurnId
+        ? unpairedCompactions.get(compactionTurnId) ?? unpairedCompactions.set(compactionTurnId, { notice: [], item: [] }).get(compactionTurnId)!
+        : undefined;
+      const receipt = compactionTurnId && text(payload.compactionId)?.endsWith(`:${compactionTurnId}`) ? "notice" : "item";
+      const partner = unpaired?.[receipt === "notice" ? "item" : "notice"].shift();
+      if (partner) {
+        partner.preTokens ??= finiteCount(payload.preTokens);
+        partner.postTokens ??= finiteCount(payload.postTokens);
+        continue;
+      }
       const compaction: Record<string, unknown> = {
         ...payload,
         preTokens: finiteCount(payload.preTokens) ?? latestContextUsedTokens,
         postTokens: finiteCount(payload.postTokens),
       };
+      unpaired?.[receipt].push(compaction);
       if (compaction.postTokens === null) awaitingPostCompaction = compaction;
       append({
         kind: "provider_activity",

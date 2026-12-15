@@ -18,6 +18,8 @@ export interface WorkMark {
 interface WorkFact extends WorkMark {
   id: string;
   compactionId?: string | null;
+  /** The provider turn that reported a compaction. */
+  turnId?: string | null;
   firstSeq: number;
   execution: number | null;
   completed: number | null;
@@ -38,10 +40,25 @@ function compactMarks(facts: WorkFact[]): WorkMark[] {
   }
   const hasReasoning = facts.some(fact => fact.kind === "reasoning");
   // A compaction is one divider, however often its receipt was stored; it carries its token sizes.
+  // A provider can also report one compaction twice in its turn: as the compaction item, and as
+  // the thread's notice (whose id is the thread and turn). Within a turn an item and a notice
+  // count as one compaction; the later receipt only adds token sizes the first lacked.
   const seenCompactions = new Set<string>();
+  const unpaired = new Map<string, { notice: WorkFact[]; item: WorkFact[] }>();
+  const oneReceiptPerCompaction = (fact: WorkFact) => {
+    if (fact.compactionId && seenCompactions.has(fact.compactionId)) return false;
+    if (fact.compactionId) seenCompactions.add(fact.compactionId);
+    if (!fact.turnId) return true;
+    const turn = unpaired.get(fact.turnId) ?? unpaired.set(fact.turnId, { notice: [], item: [] }).get(fact.turnId)!;
+    const receipt = fact.compactionId?.endsWith(`:${fact.turnId}`) ? "notice" : "item";
+    const partner = turn[receipt === "notice" ? "item" : "notice"].shift();
+    if (!partner) return Boolean(turn[receipt].push(fact));
+    partner.preTokens ??= fact.preTokens;
+    partner.postTokens ??= fact.postTokens;
+    return false;
+  };
   return facts.filter(fact => fact.kind !== "tool" || !pairing.pairedExecution(fact.id))
-    .filter(fact => fact.kind !== "compaction" || !fact.compactionId ||
-      (!seenCompactions.has(fact.compactionId) && Boolean(seenCompactions.add(fact.compactionId))))
+    .filter(fact => fact.kind !== "compaction" || oneReceiptPerCompaction(fact))
     .sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.firstSeq - b.firstSeq)
     .map(({ at, kind, name, firstSeq, preTokens, postTokens }) => kind === "compaction"
       ? { at, kind, name: null, eventSeq: firstSeq, preTokens: preTokens ?? null, postTokens: postTokens ?? null }
@@ -115,6 +132,7 @@ export const runWorkPreview = sql<WorkMark[]>`
       'kind', 'compaction', 'name', null, 'id', 'compaction:' || c.seq::text, 'firstSeq', c.seq,
       'execution', null, 'completed', null, 'bridge', null, 'namespace', null,
       'compactionId', c.payload #>> '{prpEvent,payload,compactionId}',
+      'turnId', nullif(trim(c.payload #>> '{prpEvent,turnId}'), ''),
       'preTokens', case when jsonb_typeof(c.payload #> '{prpEvent,payload,preTokens}') = 'number' then c.payload #> '{prpEvent,payload,preTokens}' end,
       'postTokens', case when jsonb_typeof(c.payload #> '{prpEvent,payload,postTokens}') = 'number' then c.payload #> '{prpEvent,payload,postTokens}' end)
       order by c.seq), '[]'::jsonb)
