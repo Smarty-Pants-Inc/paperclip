@@ -73,17 +73,21 @@ const toolStarted: Script = { beforeInterrupt: turnId => [...accepted(turnId),
   afterInterrupt: turnId => { const [diagnostic, ...rest] = stopped()(turnId);
     return [[diagnostic![0], { ...diagnostic![1], pendingCallIds: ["call-1"] }], ...rest]; } };
 /** The provider already has the opening (its userMessage item started and completed) and the model is still thinking
- * when the Pause lands: no tool and no final before the interrupt; Pi then ends the turn with its stop item. */
-const receivedThenStopped: Script = { beforeInterrupt: turnId => [...accepted(turnId),
-  ...stopped()(turnId).filter(spec => spec[1].kind === "userMessage")],
-  afterInterrupt: turnId => stopped()(turnId).filter(spec => spec[1].kind !== "userMessage") };
+ * when the Pause lands: no tool and no final before the interrupt; Pi then ends the turn with its stop item. With
+ * `sourced`, the input item is the opening's own sourced input (`<turn>:input:<opening id>`). */
+const receivedThenStopped = (sourced: boolean): Script => ({ beforeInterrupt: turnId => [...accepted(turnId),
+  ...stopped()(turnId).filter(spec => spec[1].kind === "userMessage")
+    .map(([type, payload, itemId]): Spec => [type, payload, sourced ? `${turnId}:input:${provider.opening}` : itemId])],
+  afterInterrupt: turnId => stopped()(turnId).filter(spec => spec[1].kind !== "userMessage") });
 /** Any later turn (a restart or a follow-up): the model answers. */
 const answers: Script = { beforeInterrupt: turnId => [accepted(turnId)[0]!, ["turn.started", { status: "inProgress" }], ["turn.accepted", { turnId }],
   ["item.completed", { item: { id: "msg-1" }, kind: "agentMessage", text: "Answered.", channel: "final", providerPhase: "final_answer" },
     `${turnId}:msg-1`], ["turn.completed", { status: "completed", error: null }]], afterInterrupt: () => [] };
 
 /** The provider sessions of this file: the next opened session takes `next`, any other answers. */
-const provider = { next: null as Script | null, interrupts: [] as { runId: string; reason?: string }[], steered: [] as string[] };
+const provider = { next: null as Script | null, interrupts: [] as { runId: string; reason?: string }[], steered: [] as string[],
+  /** The opening of the case's chat, for a script whose input item is sourced. */
+  opening: "" };
 
 function scriptedBackend(db: ReturnType<typeof createDb>): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
   return execution => {
@@ -166,7 +170,7 @@ describe.skipIf(!support.supported)("an agent Pause whose interrupt stops a chat
     db = createDb(fixture.current.temporary.connectionString);
     heartbeat = heartbeatService(db, { nativeSessionBackendFactory: scriptedBackend(db) });
     driver = createLifecycleDriver(db, {} as never);
-    provider.next = null; provider.interrupts = []; provider.steered = [];
+    provider.next = null; provider.interrupts = []; provider.steered = []; provider.opening = "";
   });
   afterEach(async () => {
     await waitForCondition("this case's runs to settle", () => heartbeat.getTaskDrainStatus().quiescent, 30_000).catch(() => {});
@@ -194,7 +198,7 @@ describe.skipIf(!support.supported)("an agent Pause whose interrupt stops a chat
   /** The opening's run, executing through the scripted provider until its turn is live (accepted). */
   async function live(script: Script) {
     const c = await company();
-    provider.next = script;
+    provider.next = script; provider.opening = c.openingId;
     expect(await deliverConversationComments(db, c.chat, heartbeat.wakeup)).toBe("delivered");
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, c.companyId));
     const f = { ...c, runId: run!.id };
@@ -331,8 +335,9 @@ describe.skipIf(!support.supported)("an agent Pause whose interrupt stops a chat
   // was still thinking: no tool, no real final. The opening is carried too. The restart shows the model the
   // opening again; that is accepted behaviour, because the stopped turn produced no answer and ran no tool, and the
   // person still gets exactly one answer.
-  it("answers an opening the provider already received, paused while the model was still thinking, exactly once", async () => {
-    const f = await live(receivedThenStopped);
+  it.each([["an unsourced input item", false], ["the opening's own sourced input item", true]] as const)(
+    "answers an opening the provider already received (%s), paused while the model was still thinking, exactly once", async (shape, sourced) => {
+    const f = await live(receivedThenStopped(sourced));
     await pausedAfterAcceptance(f);
     const source = await stored(f, { source: true });
     // The opening input pair is stored before the interrupt and its acknowledgement; no tool, the stop item is the only final.
@@ -340,12 +345,14 @@ describe.skipIf(!support.supported)("an agent Pause whose interrupt stops a chat
       "turn.submitted", "turn.started", "turn.accepted", "provider.notice.recorded", "item.started:userMessage",
       "item.completed:userMessage", "harness.diagnostic", "item.completed:interrupt_acknowledgement", "item.completed:agentMessage",
       "turn.completed"]);
+    expect(source.events.filter(event => event.runner && event.kind === "userMessage").map(event => event.item)).toEqual(Array(2)
+      .fill(sourced ? expect.stringMatching(new RegExp(`:input:${f.openingId}$`)) : expect.stringMatching(/:input-1$/)));
     expect(source.toolStarts).toEqual([]);
     expect(source.finals.map(event => event.item)).toEqual([expect.stringMatching(/:stopped$/)]);
     expect(source.comments).toHaveLength(1);
     expect(await answersOf(f, f.openingId)).toEqual([]);
     await resume(f);
-    await report("resumed (provider had the opening):", f);
+    await report(`resumed (provider had the opening, ${shape}):`, f);
     const answers = await answersOf(f, f.openingId);
     expect(answers, "the opening must be answered exactly once after the Resume").toHaveLength(1);
     expect(answers[0]!.contextSnapshot).toMatchObject({ wakeReason: "agent_pause_resumed", interruptedRunId: f.runId,
