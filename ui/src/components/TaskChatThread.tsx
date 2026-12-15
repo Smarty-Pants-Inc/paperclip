@@ -202,6 +202,7 @@ import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { rereadRunHistory } from "@/lib/issue-chat-history-queries";
+import { hasStoppedCommentDraft } from "@/lib/composer-draft";
 import { retryTransientOnly } from "@/lib/query-client";
 import { skipToken, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
@@ -1827,7 +1828,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages]);
   // The one line that says so, for the person they went back to. It is drawn in the same paint as
   // this screen's box refill and the bubbles leaving (the page hides a message only once its box
-  // took it), never before; after a reload, for messages this screen never saw in its thread.
+  // took it), never before; after a reload, for messages this browser's box took (its durable record).
   // Returned messages this screen saw in its thread: if one leaves without this screen putting it in
   // its box (another screen took it), this screen's box does not have it, so no line here.
   const seenLiveReturns = useRef(new Set<string>());
@@ -1838,11 +1839,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const [runId, ids] of stopReturnedByRun) {
       const stop = linkedRunMetaById.get(runId)?.resultJson?.personStop as { userId?: unknown } | undefined;
       if (!currentUserId || stop?.userId !== currentUserId || !ids.every(id => restoredHere.has(id)
-        ? !live.has(id) || hiddenThreadCommentIds?.has(id) : !live.has(id) && !seenLiveReturns.current.has(id))) continue;
+        ? !live.has(id) || hiddenThreadCommentIds?.has(id)
+        : !live.has(id) && !seenLiveReturns.current.has(id) && draftKey != null && hasStoppedCommentDraft(draftKey, id))) continue;
       notices.set(runId, ids.length === 1 ? "Your message went back to the input box" : `Your ${ids.length} messages went back to the input box`);
     }
     return notices;
-  }, [stopReturnedByRun, comments, restoredHere, hiddenThreadCommentIds, linkedRunMetaById, currentUserId]);
+  }, [stopReturnedByRun, comments, restoredHere, hiddenThreadCommentIds, linkedRunMetaById, currentUserId, draftKey]);
   const providerRefusalByRun = useMemo(() => {
     const refusals = new Map<string, TranscriptEntry>();
     for (const transcripts of [predecessorTranscriptByRun, nativeTranscriptByRun]) {
