@@ -71,6 +71,8 @@ export type IngestReport = {
   dryRun: boolean;
   /** The CLI's sha256 of exactly the bytes it read from stdin (set after the whole input is read). */
   inputSha256?: string;
+  /** The same digest as secretPatterns.mirrorsSecretToolsSha256, at the top level for the reader's commit check. */
+  mirrorsSecretToolsSha256: string;
 };
 
 type Pending = { key: string; text: string; metadata: Record<string, string | number> };
@@ -95,7 +97,8 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
     lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, refusedSecret: 0, refusedMetadata: 0, refusedInvalid: 0,
     secretPatterns: { sha256: SECRET_PATTERNS_SHA256, mirrorsReaderSha256: READER_PATTERNS_SHA256,
       productSha256: PRODUCT_PATTERNS_SHA256, mirrorsProductSourcesSha256: MIRRORED_PRODUCT_SOURCES_SHA256,
-      mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 }, droppedClientLines: 0, emptyLines: 0, invalid: {},
+      mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 },
+    mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256, droppedClientLines: 0, emptyLines: 0, invalid: {},
     puts: 0, logicalBytes: 0, textBytes: 0, putsBelowMinimum: 0, batchBytes: { min: 0, mean: 0, max: 0 }, perIndex: {},
     embedSeconds: 0, vectorsPerSecond: 0, putSeconds: { total: 0, min: 0, mean: 0, max: 0 },
     wallSeconds: 0, wallVectorsPerSecond: 0, dryRun: options.dryRun === true,

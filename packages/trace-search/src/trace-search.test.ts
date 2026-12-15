@@ -179,7 +179,8 @@ describe("ingest guards", () => {
       line({ ...passage(10, "clean"), secret_tool: undefined }),
     ], { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => puts.push(put), onRefused: notice => notices.push(notice) });
     expect(puts.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#1`, `${RUN}#6`, `${RUN}#8`]);
-    expect(report).toMatchObject({ refusedSecret: 7, vectors: 3, secretPatterns: { mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 } });
+    expect(report).toMatchObject({ refusedSecret: 7, vectors: 3, mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256,
+      secretPatterns: { mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 } });
     expect(notices.map(notice => notice.reason)).toEqual([
       "secret_tool:secret_tool_name", "secret_tool:secret_tool_name",
       "secret_tool:secret_tool_call+onepassword_tool_in_text", "secret_tool:onepassword_cli", "secret_tool:secret_tool_call",
