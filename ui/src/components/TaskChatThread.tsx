@@ -3458,6 +3458,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           continue;
         }
         if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback && !sourcePresentationIsStopMarker) continue;
+        // A message stopped before its run started leaves no trace: its text went back to the box.
+        if (source.status === "cancelled" && isUserStop(source.id) && !meta?.startedAt && !sourceHasPresentationComment) {
+          settledRunIds.add(source.id);
+          continue;
+        }
         // A run the person stopped keeps its one 'Stopped' row, native or not (an early Stop is legacy).
         if (
           (sourceIsPaperclipRunner || (source.status === "cancelled" && isUserStop(source.id))) &&
