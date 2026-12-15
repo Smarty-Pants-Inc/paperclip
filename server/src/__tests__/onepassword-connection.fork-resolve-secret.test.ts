@@ -6,8 +6,9 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, companyMemberships, createDb, heartbeatRuns, issues, toolAccessAuditEvents, toolCallEvents,
-  toolInvocations } from "@paperclipai/db";
+  toolInvocations, activityLog, issueThreadInteractions, toolActionRequests, toolPolicies } from "@paperclipai/db";
 import { mcpGatewayProtocolRoutes, toolGatewayRoutes } from "../routes/tool-gateway.js";
+import { summarizeToolValue } from "../services/tool-content-guards.js";
 import { createRunOutputSecretStore, redactRegisteredSecretValues } from "../services/run-secret-redaction.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
@@ -15,12 +16,13 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 
 // The provider is stubbed at the 1Password SDK boundary: the SDK's client (createClient) and the worker thread it runs in. Everything of ours
 // between the gateway and the SDK is real: the gateway, the connector's client.ts (token check, arguments, result limits), worker.ts and sdk.ts.
-const stub = vi.hoisted(() => ({ secret: "disposable-secret", worker: null as null | { emitter: import("node:events").EventEmitter; data: unknown }, runs: 0 }));
+const stub = vi.hoisted(() => ({ secret: "disposable-secret", resolveCalls: 0, worker: null as null | { emitter: import("node:events").EventEmitter; data: unknown }, runs: 0 }));
 vi.mock("@1password/sdk", async importOriginal => {
   const actual = await importOriginal<typeof import("@1password/sdk")>();
   return { ...actual, createClient: async () => ({
     vaults: { list: async () => [{ id: "a".repeat(26), title: "Disposable test vault" }] },
-    secrets: { resolve: async () => stub.secret },
+    secrets: { resolve: async () => { stub.resolveCalls++; return stub.secret; } },
+    items: { create: async (params: Record<string, unknown>) => ({ ...params, id: "c".repeat(26), version: 1 }) },
   }) };
 });
 vi.mock("node:worker_threads", async importOriginal => {
@@ -87,6 +89,9 @@ const serviceAccountToken = `ops_${Buffer.from(JSON.stringify({ signInAddress: "
     await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, companyId)),
     await db.select().from(toolCallEvents).where(eq(toolCallEvents.companyId, companyId)),
     await db.select().from(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.companyId, companyId)),
+    await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)),
+    await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId)),
+    await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.companyId, companyId)),
   ]);
   const appFor = (f: Awaited<ReturnType<typeof fixture>>) => {
     const router = express();
@@ -127,9 +132,45 @@ const serviceAccountToken = `ops_${Buffer.from(JSON.stringify({ signInAddress: "
     const test = await f.gateway.executeTestCall({ companyId: f.company.id, connectionId: f.connected.connectionId, agentId: f.agent.id,
       userId: actor.actorId, toolName: "onepassword_resolve_secret", parameters: { reference } });
     expect(test).toMatchObject({ decision: "allowed" });
+    // The stored hash of a resolve is a shape digest, not the hash of the serialization: that text is predictable around a short value, so a
+    // hash of it would let the value be guessed offline. The plain hash appears nowhere, and the summaries say the digest is a shape's.
+    const plain = summarizeToolValue(direct.result);
+    const stored = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, f.company.id));
+    const resolves = stored.filter(row => row.toolName === resolveTool.name || row.resultSummary);
+    expect(resolves.some(row => row.resultHash === plain.sha256)).toBe(false);
+    expect((await storedCopies(f.company.id)).includes(plain.sha256)).toBe(false);
+    expect(stored.filter(row => (row.resultSummary as { redactedFields?: string[] } | null)?.redactedFields?.includes("withheld_shape_digest")).length).toBeGreaterThanOrEqual(3);
     // Stored copies of all four calls (and the connection's setup): the invocation records, call events and audit trail never hold the value.
     const invocations = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, f.company.id));
     expect(invocations.length).toBeGreaterThanOrEqual(4);
+    expect((await storedCopies(f.company.id)).includes(secret)).toBe(false);
+  }, 120_000);
+
+  // Ask first: a 1Password value read cannot wait for approval (the policy denies it), so the approved-execution path never runs
+  // resolve_secret; it does run an Ask-first write whose result hands a secret over (a concealed field), for any length.
+  it("denies an Ask-first resolve_secret before any provider call", async () => {
+    const f = await fixture();
+    await db.insert(toolPolicies).values({ companyId: f.company.id, name: "Review 1Password", policyType: "require_approval", selectors: { connectionId: f.connected.connectionId }, priority: 10 });
+    const resolveTool = f.tools.find(entry => entry.upstreamToolName === "onepassword_resolve_secret")!;
+    const before = stub.resolveCalls;
+    await expect(f.gateway.executeTool({ sessionToken: f.session.token, tool: resolveTool.name, parameters: { reference }, idempotencyKey: randomUUID() }))
+      .rejects.toMatchObject({ status: 403, reasonCode: "deny_ask_first_secret_read" });
+    expect(stub.resolveCalls).toBe(before);
+    expect(await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, f.company.id))).toHaveLength(0);
+  }, 120_000);
+
+  it.each([["disposable-secret", "a long value"], ["pin123", "a 6-character value"]])("stores no copy of %s handed over by an approved Ask-first write (%s)", async secret => {
+    const f = await fixture();
+    await db.insert(toolPolicies).values({ companyId: f.company.id, name: "Review 1Password", policyType: "require_approval", selectors: { connectionId: f.connected.connectionId }, priority: 10 });
+    const createTool = f.tools.find(entry => entry.upstreamToolName === "onepassword_create_item")!;
+    await expect(f.gateway.executeTool({ sessionToken: f.session.token, tool: createTool.name, idempotencyKey: randomUUID(),
+      parameters: { vaultId: "a".repeat(26), title: "Disposable", category: "SecureNote", fields: [{ id: "pin", title: "PIN", fieldType: "Concealed", value: secret }] } }))
+      .rejects.toMatchObject({ status: 409, reasonCode: "approval_required" });
+    const [pending] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, f.company.id));
+    await f.gateway.approveActionRequest({ companyId: f.company.id, actionRequestId: pending!.id, actor: { userId: actor.actorId } });
+    const [executed] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, pending!.id));
+    expect(executed!.status).toBe("executed");
+    expect((await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, f.company.id))).some(row => row.status === "succeeded")).toBe(true);
     expect((await storedCopies(f.company.id)).includes(secret)).toBe(false);
   }, 120_000);
 });

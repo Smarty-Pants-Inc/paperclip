@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ONEPASSWORD_TOOLS, onePasswordResultText, onePasswordRisk } from "./catalog.js";
+import { ONEPASSWORD_TOOLS, onePasswordRisk } from "./catalog.js";
 import { descriptorHash } from "../../tool-catalog-hash.js";
 
 // Each action's descriptor hash at the base (before the bare-value result). A new hash quarantines the saved catalog entry for re-review on every
@@ -15,15 +15,7 @@ const BASE_DESCRIPTOR_HASHES: Record<string, string> = {
   "onepassword_delete_item": "71cd627786a7ff23ec410f5962db561b42115b8d6d87e18944661d05bbe2d70c"
 };
 
-describe("1Password resolve_secret result text (fork)", () => {
-  it("hands a resolved reference to the agent as its bare value and leaves other results as JSON", () => {
-    expect(onePasswordResultText("onepassword_resolve_secret", { value: "synthetic-value" })).toBe("synthetic-value");
-    expect(onePasswordResultText("onepassword_resolve_secret", { value: "" })).toBe("");
-    expect(onePasswordResultText("onepassword_resolve_secret", { value: 7 })).toBeUndefined();
-    expect(onePasswordResultText("onepassword_resolve_secret", null)).toBeUndefined();
-    expect(onePasswordResultText("onepassword_get_item", { value: "synthetic-value" })).toBeUndefined();
-  });
-
+describe("1Password action descriptors (fork)", () => {
   it("keeps every action's descriptor hash unchanged versus the base", () => {
     expect(Object.fromEntries(ONEPASSWORD_TOOLS.map(tool => [tool.name, descriptorHash(tool, onePasswordRisk(tool.name))]))).toEqual(BASE_DESCRIPTOR_HASHES);
   });

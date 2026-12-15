@@ -580,7 +580,7 @@ function scrubbedErrorCopy(error: Error, message: string, stack: string | undefi
 
 const ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for the run's secret values]";
 /** The secret values a native provider's call handed over, for the call being executed: its stored result summary masks them even when the
- *  session has no run to register them for (an MCP gateway client). Filled by the native-provider branch, read where the summary is made. */
+ *  session has no run to register them for (an operator's test call). Filled by the native-provider branch, read where the summary is made. */
 const secretsHandedOver = new AsyncLocalStorage<string[]>();
 const REDACTED_RESULT_VALUE = "***REDACTED***";
 const RESULT_SUMMARY_WITHHELD = "[result summary withheld: it could not be checked for the run's secret values]";
@@ -10539,6 +10539,8 @@ export function createToolGatewayService(
     return {
       run: <T,>(call: () => Promise<T>) => secretsHandedOver.run(values, call),
       mask: (session: { companyId: string; runId?: string | null }) => resultSummaryMask(session, values),
+      /** The call handed a secret over: its stored result hash and size are a shape digest. */
+      handedAny: () => values.length > 0,
     };
   }
 
@@ -10641,7 +10643,7 @@ export function createToolGatewayService(
       }
       const result = connectedMcpExecution.result;
       resultValidation = await validateToolContent({
-        maskSummary: await handed.mask(args.session),
+        maskSummary: await handed.mask(args.session), withholdShapeDigest: handed.handedAny(),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -11534,7 +11536,7 @@ export function createToolGatewayService(
               );
             })();
       const resultValidation = await validateToolContent({
-        maskSummary: await handed.mask(session),
+        maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -14633,7 +14635,7 @@ export function createToolGatewayService(
         const resultValidation = await validateToolContent({
           // A value a native provider handed over (1Password) is registered for this run (when the session has one) before its result gets here,
           // and noted for this call either way: the stored summary masks it, whatever shape the result gives it (a bare text, not only a JSON member).
-          maskSummary: await handed.mask(session),
+          maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
           value: result,
           direction: "result",
           sensitiveMode: "redact",
