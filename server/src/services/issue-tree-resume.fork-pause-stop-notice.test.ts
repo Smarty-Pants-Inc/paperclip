@@ -26,7 +26,7 @@ import { resumeConversationForReset } from "./agent-conversations.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./heartbeat/run-admission.js";
 import { nativeFinalReplyKey } from "./heartbeat-run-summary.js";
-import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { buildPaperclipWakePayload } from "./heartbeat/run-preparation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import express from "express";
@@ -579,6 +579,57 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(await resumePass(f, { actorType: "system", actorId: "system" })).toEqual([]);
       await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 240_000));
       expect((await restartReceipts(f)).filter(r => r.status !== "skipped")).toHaveLength(1);
+    }, 60_000);
+
+    /** #1's turn stopped by a task Pause with the agent paused too, the task resumed first, then #2 sent by `author`
+     * while the agent is still paused. The agent's resume releases #2 first; the restart sweep comes after. */
+    async function drainSecondFirst(f: Turn, author: string) {
+      const holdId = await pauseTask(f);
+      await endStoppedTurn(f, { stop: "task_pause", holdId });
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+      await issueTreeControlService(db).releaseHold(f.companyId, f.issueId, holdId,
+        { actor: { actorType: "user", actorId: f.userId, userId: f.userId } });
+      await resumePass(f, { actorType: "user", actorId: f.userId }, holdId);
+      // #2 on the reopened task, by the comment route's wake; the paused agent's queue saves it.
+      const second = randomUUID();
+      await db.insert(issueComments).values({ id: second, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+        authorUserId: author, body: "#2: also reply TWO.", clientRequestId: randomUUID() });
+      await wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: f.issueId, commentId: second, mutation: "comment" }, requestedByActorType: "user",
+        requestedByActorId: author, contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: second,
+          wakeCommentId: second, source: "issue.comment", wakeReason: "issue_commented" } }).catch(() => null);
+      await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+      await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 120_000));
+      const live = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        eq(heartbeatRuns.status, "queued")));
+      return { second, live };
+    }
+
+    it("still answers #1, before #2, when #2 sent while the agent was paused drains first", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      const { second, live } = await drainSecondFirst(f, f.userId);
+      expect(live, "one live run").toHaveLength(1);
+      const context = live[0]!.contextSnapshot as Record<string, unknown>;
+      expect(queuedCommentIdsFromRunContext(context), "#1, then #2, each once").toEqual([f.first, second]);
+      expect(context.wakeCommentId, "the latest is #2").toBe(second);
+      expect(context.carriedQuestionCommentIds, "#1 is still named as owed").toEqual([f.first]);
+      // Keyed: another sweep adds nothing.
+      await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 240_000));
+      expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        eq(heartbeatRuns.status, "queued")))).toHaveLength(1);
+    }, 60_000);
+
+    it("does not batch #1 into another person's newer run that drained first", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      const other = `user-${randomUUID()}`;
+      await db.insert(authUsers).values({ id: other, name: "Another person", email: `${other}@example.test`,
+        createdAt: f.t0, updatedAt: f.t0 });
+      await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: other,
+        status: "active", membershipRole: "member" });
+      const { second, live } = await drainSecondFirst(f, other);
+      expect(live.map(run => queuedCommentIdsFromRunContext(run.contextSnapshot ?? {})), "only #2, in its own run")
+        .toEqual([[second]]);
     }, 60_000);
 
     it("restarts as the system for the person, without settling a message it does not name", async () => {

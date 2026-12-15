@@ -86,7 +86,7 @@ async function findPauseResumeReceipt(db: Db, companyId: string, agentId: string
 
 async function dispatch(db: Db, input: {
   companyId: string; issueId: string; agentId: string; runId: string; holdId: string;
-  claimedAt: string; rootIssueId: string | null; actor: ResumeActor; wakeup: Wakeup;
+  claimedAt: string; rootIssueId: string | null; actor: ResumeActor; wakeup: Wakeup; onlyIfCarrying?: boolean;
 }) {
   // The messages a task Pause's turn stop held (person-stop-before-turn.ts) go with this restart, once.
   const [interrupted] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
@@ -101,6 +101,7 @@ async function dispatch(db: Db, input: {
   const carried = await pauseResumeCarry(db, input.companyId, input.issueId, input.runId,
     [...received, ...heldIds.filter(id => !delivered.has(id))]);
   const owed = received.filter(id => carried.includes(id));
+  if (input.onlyIfCarrying && !carried.length) return false;
   const saved = await input.wakeup(input.agentId, {
     source: "assignment",
     triggerDetail: "system",
@@ -129,13 +130,14 @@ async function dispatch(db: Db, input: {
     if (isUniqueViolation(error, PAUSE_RESUME_WAKE_INDEX)) return "duplicate" as const;
     throw error;
   });
-  if (saved === "duplicate") return;
+  if (saved === "duplicate") return true;
   // Admission can skip the wake, for example when a new pause landed after the
   // eligibility check. A skipped request is no receipt, so the claim stays
   // pending and the sweep retries once the task is runnable again.
-  if (saved === "not_admitted" && !await findPauseResumeReceipt(db, input.companyId, input.agentId, input.runId)) return;
+  if (saved === "not_admitted" && !await findPauseResumeReceipt(db, input.companyId, input.agentId, input.runId)) return true;
   await setResumeState(db, { companyId: input.companyId, runId: input.runId, expectedClaimedAt: input.claimedAt,
     next: { holdId: input.holdId, state: "delivered", claimedAt: input.claimedAt, deliveredAt: new Date().toISOString() } });
+  return true;
 }
 
 /**
@@ -256,7 +258,7 @@ export async function deliverPendingPauseResumes(db: Db, wakeup: Wakeup, now = n
   for (;;) {
     const rows: PendingResumeRow[] = await db.select({
       id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
-      createdAt: heartbeatRuns.createdAt, resultJson: heartbeatRuns.resultJson,
+      createdAt: heartbeatRuns.createdAt, resultJson: heartbeatRuns.resultJson, principal: heartbeatRuns.responsibleUserId,
       issueId: sql<string | null>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
     }).from(heartbeatRuns)
       .where(and(pendingResumePredicate(staleBefore), after ? gt(heartbeatRuns.id, after) : undefined))
@@ -269,7 +271,7 @@ export async function deliverPendingPauseResumes(db: Db, wakeup: Wakeup, now = n
 }
 
 type PendingResumeRow = {
-  id: string; companyId: string; agentId: string; status: string; createdAt: Date;
+  id: string; companyId: string; agentId: string; status: string; createdAt: Date; principal: string | null;
   resultJson: Record<string, unknown> | null; issueId: string | null;
 };
 
@@ -288,13 +290,16 @@ async function deliverPendingPage(db: Db, wakeup: Wakeup, now: Date, rows: Pendi
       const [issue] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId }).from(issues)
         .where(and(eq(issues.companyId, run.companyId), eq(issues.id, run.issueId)));
-      const [newer] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      const newerRuns = await db.select({ principal: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, run.companyId),
         sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${run.issueId}`,
         // JavaScript dates drop microseconds, so exclude the run itself by id.
         sql`${heartbeatRuns.id} <> ${run.id}`,
-        sql`${heartbeatRuns.createdAt} >= ${run.createdAt.toISOString()}::timestamptz`)).limit(1);
-      if (!issue || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId || newer
+        sql`${heartbeatRuns.createdAt} >= ${run.createdAt.toISOString()}::timestamptz`));
+      const newer = newerRuns.length > 0;
+      // Another person's newer run owns the task: the restart is not batched with their work.
+      if (!issue || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId
+        || newerRuns.some(other => other.principal !== run.principal)
         || !ISSUE_TREE_RESUME_EXECUTABLE_STATUSES.includes(issue.status)) {
         await finish("abandoned", "task_changed");
         continue;
@@ -305,8 +310,13 @@ async function deliverPendingPage(db: Db, wakeup: Wakeup, now: Date, rows: Pendi
       const claimedAt = now.toISOString();
       if (!await setResumeState(db, { companyId: run.companyId, runId: run.id, expectedClaimedAt: claim.claimedAt,
         next: { holdId: claim.holdId, state: "pending", claimedAt } })) continue;
-      await dispatch(db, { companyId: run.companyId, issueId: run.issueId, agentId: run.agentId, runId: run.id,
-        holdId: claim.holdId, claimedAt, rootIssueId: null, actor: SYSTEM_ACTOR, wakeup });
+      // The same person's newer run took the task (a message sent while the restart waited drained first): restart
+      // only for a message no later run received; joining that run, it keeps saved order (wake-queue adapters).
+      if (!await dispatch(db, { companyId: run.companyId, issueId: run.issueId, agentId: run.agentId, runId: run.id,
+        holdId: claim.holdId, claimedAt, rootIssueId: null, actor: SYSTEM_ACTOR, wakeup, onlyIfCarrying: newer })) {
+        await setResumeState(db, { companyId: run.companyId, runId: run.id, expectedClaimedAt: claimedAt, next: { holdId: claim.holdId,
+          state: "abandoned", claimedAt, settledAt: now.toISOString(), reason: "task_changed" } });
+      }
     } catch (error) {
       await Promise.resolve(activity(db, run.companyId, SYSTEM_ACTOR, "issue.tree_resume_wake_failed", run.issueId,
         { error: error instanceof Error ? error.message : String(error), interruptedRunId: run.id })).catch(() => null);
@@ -322,7 +332,7 @@ async function deliverPendingPage(db: Db, wakeup: Wakeup, now: Date, rows: Pendi
 export async function resumeTurnStoppedRun(db: Db, runId: string, wakeup: Wakeup) {
   const [run] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
-    createdAt: heartbeatRuns.createdAt, resultJson: heartbeatRuns.resultJson,
+    createdAt: heartbeatRuns.createdAt, resultJson: heartbeatRuns.resultJson, principal: heartbeatRuns.responsibleUserId,
     issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
   }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   const holdId = (run?.resultJson?.treeHoldTurnStop as { holdId?: unknown } | undefined)?.holdId;

@@ -198,8 +198,7 @@ function directPersonMessage() {
  * history read. Ordinary tasks and chats alike; in a chat only the conversation's person, in its current session,
  * and nothing a later /new put aside, even before its new session starts.
  * Pass only the run the owed-resume read selected (findOwedPauseResume, issue-tree-control.ts) and its hold: that
- * read proves a pause interrupted that run and that the run is still the task's latest. Nothing here checks that a
- * later run already received the message. */
+ * read proves a pause interrupted that run. A message a later run of the task received is not listed. */
 export async function pauseInterruptedRunInputs(db: Pick<Db, "select">, companyId: string, issueId: string, runId: string,
   holdId: string) {
   const person = alias(issueComments, "person"), interrupted = alias(heartbeatRuns, "interrupted_run");
@@ -214,6 +213,11 @@ export async function pauseInterruptedRunInputs(db: Pick<Db, "select">, companyI
       sql`(interrupted_run.context_snapshot->>'conversationSessionGeneration' is null
         or interrupted_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)`,
       sql`${runReceived(sql`person.id::text`, sql`interrupted_run`)}`,
+      // A later run of the task that received the message has it; the restart does not send it again.
+      sql`not exists (select 1 from heartbeat_runs later_run where later_run.company_id = interrupted_run.company_id
+        and later_run.id <> interrupted_run.id and later_run.created_at >= interrupted_run.created_at
+        and coalesce(later_run.issue_id::text, later_run.context_snapshot->>'issueId') = person.issue_id::text
+        and ${runReceived(sql`person.id::text`, sql`later_run`)})`,
       sql`not ${answered(true, true)}`, sql`not ${stopReturned()}`,
       sql`not exists (select 1 from issue_comments reset where reset.company_id = person.company_id
         and reset.issue_id = person.issue_id and reset.author_user_id is not null and reset.author_agent_id is null

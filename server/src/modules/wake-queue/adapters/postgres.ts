@@ -75,6 +75,7 @@ import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
+  withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
 import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
@@ -1192,11 +1193,17 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         [current] = await lockRun();
       }
       if (!current || current.status !== input.activeExecutionRunStatus || current.wakeupRequestId !== candidate.wakeupRequestId) return null;
-      const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
+      let mergedContextSnapshot = input.mergedContextSnapshot;
+      let commentIds = queuedCommentIdsFromRunContext(mergedContextSnapshot);
+      // A Resume's restart can join a run that already holds a newer message: its owed questions keep saved order.
+      if (commentIds.length > 1 && queuedCommentIdsFromRunContext({ wakeCommentIds: mergedContextSnapshot.carriedQuestionCommentIds }).length) {
+        commentIds = await inSavedOrder(tx, input.companyId, String(mergedContextSnapshot.issueId), commentIds);
+        mergedContextSnapshot = withQueuedCommentIdsInRunContext(mergedContextSnapshot, commentIds);
+      }
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the
       // wake is saved behind the run instead.
-      const mergedConversationId = readWakeChatConversationId(input.mergedContextSnapshot);
+      const mergedConversationId = readWakeChatConversationId(mergedContextSnapshot);
       if (mergedConversationId && commentIds.length > 0 && (await otherConversationCommentIds(tx, {
         companyId: input.companyId, conversationId: mergedConversationId, commentIds })).length > 0) return null;
       const synchronizeBatch = current.status === "queued" && commentIds.length > 0
@@ -1204,7 +1211,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       if (current.status === "queued" && commentIds.length && current.wakeupRequestId &&
           (!primary || !["queued", "claimed"].includes(primary.status) || primary.runId !== current.id
             || (input.durableReceipt && (primary.requestedByActorType !== input.requestedByActorType || primary.requestedByActorId !== input.requestedByActorId))
-            || primary.payload?.issueId !== input.mergedContextSnapshot.issueId)) return null;
+            || primary.payload?.issueId !== mergedContextSnapshot.issueId)) return null;
       await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.activeExecutionRunId });
       if (synchronizeBatch && primary) await tx.update(agentWakeupRequests).set({
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,
@@ -1212,7 +1219,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, current.id), eq(agentWakeupRequests.status, primary.status)));
       const mergedRun = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
+        .set({ contextSnapshot: withRunRedactionHistory(mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
         .where(
           and(
             eq(heartbeatRuns.id, input.activeExecutionRunId),
