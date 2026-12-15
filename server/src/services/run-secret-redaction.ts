@@ -64,7 +64,9 @@ function registryEntries(contextSnapshot: unknown, key = REGISTRY_KEY): Registry
 // forms too (secretOutputForms: escaped, and lines of 8+ characters), each escaped up to twice more, longest first.
 const valueForms = new WeakMap<string[], string[]>();
 const escaped = (form: string) => JSON.stringify(form).slice(1, -1);
-function redactionForms(values: string[]) {
+/** Every form of the values that redaction masks: each value, secretOutputForms (trimmed, each line of 8+ characters,
+ * escaped), each escaped up to twice more; longest first. */
+export function redactionForms(values: string[]) {
   let forms = valueForms.get(values);
   if (!forms) valueForms.set(values, forms = [...new Set([...values, ...secretOutputForms(values)]
     .flatMap(form => [form, escaped(form), escaped(escaped(form))]))].sort((a, b) => b.length - a.length));
@@ -230,6 +232,14 @@ export function createRunSecretRedactionRegistry(db: Db) {
     return values.sort((left, right) => right.length - left.length);
   }
 
+  async function registeredRunValues(companyId: string, runId: string) {
+    const rows = await db.select({ contextSnapshot: registrySnapshot })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    const [toolValues, outputValues] = await Promise.all([valuesForRuns(rows), createRunOutputSecretStore(db).valuesForRun(companyId, runId)]);
+    return [...new Set([...toolValues, ...outputValues])].sort((left, right) => right.length - left.length);
+  }
+
   async function valuesForRun(companyId: string, runId: string, viewerUserId: string | null) {
     const rows = await db.select({ contextSnapshot: registrySnapshot, credentialConnectionName: credentialAccessConnectionNameSql(viewerUserId) })
       .from(heartbeatRuns)
@@ -351,13 +361,14 @@ export function createRunSecretRedactionRegistry(db: Db) {
     },
     /** Masks the run's registered values only. It reads nothing of the run but its registry (no result or connection
      * data), so it fits a write path that only needs the values (tool argument summaries). */
+    /** Masks the values registered for the run in both registries: tool values and output secrets (its environment
+     * secrets among them). */
     registeredValuesRedactorForRun: async (companyId: string, runId: string) => {
-      const rows = await db.select({ contextSnapshot: registrySnapshot })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-      const values = await valuesForRuns(rows);
+      const values = await registeredRunValues(companyId, runId);
       return <T>(value: T): T => redactRegisteredSecretValues(value, values);
     },
+    /** The values registered for the run in both registries, longest first. */
+    registeredRunValues: (companyId: string, runId: string) => registeredRunValues(companyId, runId),
     redactorForRun: async (companyId: string, runId: string, viewerUserId: string | null = null) => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
       return <T>(value: T): T => redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName);

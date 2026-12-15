@@ -98,7 +98,7 @@ import {
 } from "./mcp-tasks.js";
 import { logger } from "../middleware/logger.js";
 import { secretOutputForms } from "./agent-identity-redaction.js";
-import { createRunOutputSecretStore, createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, redactionForms, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { registerRunProtectedText } from "./run-protected-text.js";
 import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
 import { connectionSourceSlug, pluginAppSlug } from "@paperclipai/shared";
@@ -3276,6 +3276,7 @@ export function createToolGatewayService(
     // deadlines, task closure and current authorization still gate execution.
     const expiresAt = actionRequest.expiresAt;
 
+    const holdsRunValue = await argumentsHoldRunValue(input.session, canonicalArguments);
     let signedArguments: ReturnType<typeof signToolArguments>;
     try {
       signedArguments = signToolArguments({
@@ -3286,6 +3287,7 @@ export function createToolGatewayService(
         executionOnApprove: true,
         identityContextId: input.session.identityContextId ?? undefined,
         signingSecret: options.toolActionSigningSecret,
+        encrypt: holdsRunValue,
       });
     } catch (error) {
       await writeToolReviewChange(db, actionRequest.companyId, tx => tx
@@ -10531,16 +10533,32 @@ export function createToolGatewayService(
     return { message, error: scrubbedErrorCopy(error, message, stack) };
   }
 
-  /** The masking for an argument summary before it is stored (tool invocations, call events, audit and activity rows):
-   * the run's registered values, so a later call that passes one back as an argument stores it masked. It applies to
-   * the summary's text before it is cut; the arguments the tool receives, hashes and sizes are unchanged. When the
-   * run's values cannot be read, the summary is withheld. */
+  /**
+   * Whether canonical arguments hold a value the run registered (either registry: tool values and output secrets), at
+   * the escape depths a value appears at inside them. An agent can copy such a value into any argument, whatever its
+   * name or shape. A registry that cannot be read counts as holding one, so the arguments are encrypted.
+   */
+  async function argumentsHoldRunValue(session: { companyId: string; runId?: string | null }, canonicalArguments: string) {
+    if (!session.runId) return false;
+    try {
+      // The forms redaction masks: trimmed, each line of 8+ characters of a multi-line value, escaped up to three times.
+      const values = await createRunSecretRedactionRegistry(db).registeredRunValues(session.companyId, session.runId);
+      return redactionForms(values).some(form => form.trim().length >= 8 && canonicalArguments.includes(form));
+    } catch {
+      return true;
+    }
+  }
+
   /** The masks an argument summary gets (credential shapes, then the run's registered values), for card text. */
   async function approvalTextMask(session: { companyId: string; runId?: string | null }) {
     const runMask = await runValuesSummaryMask(session);
     return (text: string) => { const sanitized = redactSensitiveText(text); return runMask ? runMask(sanitized) : sanitized; };
   }
 
+  /** The masking for an argument summary before it is stored (tool invocations, call events, audit and activity rows):
+   * the run's registered values, in both registries (tool values and output secrets), so a later call that passes one
+   * back as an argument stores it masked. It applies to the summary's text before it is cut; the arguments the tool
+   * receives, hashes and sizes are unchanged. When the run's values cannot be read, the summary is withheld. */
   async function runValuesSummaryMask(session: { companyId: string; runId?: string | null }, withheld = ARGUMENTS_WITHHELD): Promise<((text: string) => string) | undefined> {
     if (!session.runId) return undefined;
     try {
@@ -13027,6 +13045,7 @@ export function createToolGatewayService(
             requireResolvedCredentials: true,
           },
         );
+        const holdsRunValue = await argumentsHoldRunValue(session, canonicalArguments);
         let signedArguments: ReturnType<typeof signToolArguments>;
         try {
           signedArguments = signToolArguments({
@@ -13036,6 +13055,7 @@ export function createToolGatewayService(
             approvalSnapshot: approvalSnapshot ?? undefined,
             executionOnApprove: true,
             signingSecret: options.toolActionSigningSecret,
+            encrypt: holdsRunValue,
           });
         } catch (error) {
           await writeToolReviewChange(db, pendingActionRequest.companyId, tx => tx

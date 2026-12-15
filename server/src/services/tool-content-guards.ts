@@ -274,6 +274,8 @@ export function signToolArguments(args: {
   executionOnApprove?: boolean;
   identityContextId?: string;
   signingSecret?: string;
+  /** Encrypt even when the arguments' shape looks ordinary: they hold a value the run registered. */
+  encrypt?: boolean;
 }) {
   const payloadValue: Record<string, unknown> = {
     invocationId: args.invocationId,
@@ -290,7 +292,7 @@ export function signToolArguments(args: {
   const payload = stableSerialize(payloadValue);
   const secret = signingSecret(args.signingSecret);
   const signature = createHmac("sha256", secret).update(payload).digest("base64url");
-  if (containsSensitiveToolArguments(args.canonicalArguments)) {
+  if (args.encrypt === true || containsSensitiveToolArguments(args.canonicalArguments)) {
     return encodeEncryptedToolArguments({ payload, signature }, secret);
   }
   return Buffer.from(JSON.stringify({ version: 1, alg: "HS256", payload, signature }), "utf8").toString("base64url");
