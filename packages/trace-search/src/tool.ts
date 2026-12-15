@@ -1,0 +1,127 @@
+import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
+import { assumeRoleCredentials } from "./credentials.js";
+import { createLocalEmbedder, type Embedder } from "./embedder.js";
+import type { VectorsClient } from "./ingest.js";
+import { searchTraces, type SearchHit, type SearchMode } from "./search.js";
+import { LIMITS, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
+
+export const SEARCH_TRACES = "search_traces";
+
+/** Agent-facing definition, in the native tool authority's {name, description, inputSchema} shape. */
+export const SEARCH_TRACES_DEFINITION = {
+  name: SEARCH_TRACES,
+  description: "Search this company's past agent session traces. mode 'bm25' matches exact words and identifiers "
+    + "(error strings, box ids, file names); 'vector' matches meaning (a paraphrase); 'hybrid' (default) does both. "
+    + "Each result is a passage with its run_id and a link to the run.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["query"],
+    properties: {
+      query: { type: "string", minLength: 1, maxLength: LIMITS.queryTextChars, description: "What to find." },
+      mode: { type: "string", enum: ["hybrid", "bm25", "vector"], description: "Default hybrid." },
+      limit: { type: "integer", minimum: 1, maximum: 25, description: "Results to return. Default 10." },
+      since: { type: "string", description: "ISO-8601 time; only passages at or after it." },
+      until: { type: "string", description: "ISO-8601 time; only passages at or before it." },
+      run_id: { type: "string", description: "Only passages from this run." },
+      agent_id: { type: "string", description: "Only passages from this agent." },
+      role: { type: "string", description: "Only passages with this role (for example user, assistant, tool)." },
+    },
+  },
+} as const;
+
+export type SearchTracesArgs = {
+  query: string; mode: SearchMode; limit: number;
+  since?: string; until?: string; run_id?: string; agent_id?: string; role?: string;
+};
+
+/** Validate the agent's arguments. Unknown keys are refused: the company is never an argument. */
+export function parseSearchTracesArgs(input: unknown): SearchTracesArgs {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("search_traces_arguments_invalid");
+  const args = input as Record<string, unknown>;
+  const allowed = new Set(Object.keys(SEARCH_TRACES_DEFINITION.inputSchema.properties));
+  for (const key of Object.keys(args)) if (!allowed.has(key)) throw new Error(`search_traces_argument_unknown: ${key}`);
+  const query = typeof args.query === "string" ? args.query.trim() : "";
+  if (!query || query.length > LIMITS.queryTextChars) throw new Error("search_traces_query_invalid");
+  const mode = args.mode === undefined ? "hybrid" : args.mode;
+  if (mode !== "hybrid" && mode !== "bm25" && mode !== "vector") throw new Error("search_traces_mode_invalid");
+  const limit = args.limit === undefined ? 10 : args.limit;
+  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 25) throw new Error("search_traces_limit_invalid");
+  const optional = (key: string) => {
+    const value = args[key];
+    if (value === undefined) return undefined;
+    if (typeof value !== "string" || !value.trim()) throw new Error(`search_traces_${key}_invalid`);
+    return value.trim();
+  };
+  return { query, mode, limit, since: optional("since"), until: optional("until"),
+    run_id: optional("run_id"), agent_id: optional("agent_id"), role: optional("role") };
+}
+
+export type SearchTracesResult = {
+  mode: SearchMode;
+  /** entry_id is the vector key (<run_id>#<seq>...), a citation; never an S3 key or source. */
+  results: Array<{ text: string; link: string | null; run_id: string | null; agent: string | null; role: string | null; ts: string | null; entry_id: string }>;
+  note?: string;
+};
+
+export type SearchTracesDeps = {
+  client: VectorsClient;
+  embedder?: Embedder;
+  bucket?: string;
+  /** Resolves the product run link for a hit (authorized by the server). No S3 key or source reaches the agent. */
+  resolveLink: (hit: Pick<SearchHit, "run_id" | "agent_id">) => Promise<string | null>;
+};
+
+/**
+ * Execute search_traces for a company the server bound to this run. The agent's
+ * arguments cannot name a company.
+ */
+export async function executeSearchTraces(binding: { companyId: string }, input: unknown, deps: SearchTracesDeps): Promise<SearchTracesResult> {
+  const args = parseSearchTracesArgs(input);
+  let hits: SearchHit[];
+  try {
+    hits = await searchTraces({
+      companyId: binding.companyId, query: args.query, mode: args.mode, topK: args.limit,
+      since: args.since, until: args.until, runId: args.run_id, agentId: args.agent_id, role: args.role,
+    }, deps);
+  } catch (error) {
+    if (error && typeof error === "object" && (error as { name?: string }).name === "NotFoundException") {
+      return { mode: args.mode, results: [], note: "This company's traces are not indexed yet." };
+    }
+    throw error;
+  }
+  const results = await Promise.all(hits.map(async hit => ({
+    text: hit.text,
+    link: hit.run_id ? await deps.resolveLink(hit) : null,
+    run_id: hit.run_id,
+    agent: hit.agent,
+    role: hit.role,
+    ts: hit.ts,
+    entry_id: hit.key,
+  })));
+  return { mode: args.mode, results };
+}
+
+let defaultDeps: Omit<SearchTracesDeps, "resolveLink"> | null = null;
+
+/**
+ * The server's search dependencies: the query role's credentials come from the
+ * default AWS chain (the host role); the embedder loads on the first vector or
+ * hybrid call, never for bm25.
+ */
+export function defaultSearchTracesDeps(): Omit<SearchTracesDeps, "resolveLink"> {
+  const region = process.env.PAPERCLIP_TRACE_SEARCH_REGION || TRACE_SEARCH_REGION;
+  // The query role is assumed from the host's own role (the role trusts it); without one, the default chain is used.
+  const roleArn = process.env.PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN;
+  return defaultDeps ??= {
+    client: new S3VectorsClient({ region,
+      ...(roleArn ? { credentials: assumeRoleCredentials(roleArn, "paperclip-trace-search", region) } : {}) }),
+    embedder: createLocalEmbedder({ threads: 1, cacheDir: process.env.PAPERCLIP_TRACE_SEARCH_MODEL_CACHE || undefined }),
+    bucket: traceSearchBucket(),
+  };
+}
+
+/** Whether this server is configured to offer search_traces. */
+export function traceSearchEnabled(): boolean {
+  return process.env.PAPERCLIP_TRACE_SEARCH_ENABLED === "true";
+}

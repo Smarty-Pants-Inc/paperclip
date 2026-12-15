@@ -1,0 +1,135 @@
+import { PutVectorsCommand } from "@aws-sdk/client-s3vectors";
+import type { Embedder } from "./embedder.js";
+import { parsePassageLine, passageKey, passageMetadata, type Passage } from "./passage.js";
+import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, LIMITS, MIN_BILLED_PUT_BYTES, traceIndexName, traceSearchBucket } from "./spec.js";
+
+/** The AWS boundary: an S3VectorsClient, or a recording double in tests. */
+export type VectorsClient = { send(command: object): Promise<unknown> };
+
+export type IngestOptions = {
+  client?: VectorsClient;
+  bucket?: string;
+  embedder: Embedder;
+  /** Record the requests without sending them. */
+  dryRun?: boolean;
+  /** Flush a batch once its logical size reaches this many bytes (at least the 128 KiB PUT minimum). */
+  batchBytes?: number;
+  onPut?: (put: PutRecord) => void;
+  /** Called for every passage that is refused (for example over the token limit). */
+  onRefused?: (refusal: { key: string; reason: string; tokens?: number }) => void;
+};
+
+export type PutRecord = { indexName: string; vectors: number; logicalBytes: number; keys: string[]; sent: boolean };
+
+export type IngestReport = {
+  lines: number;
+  passages: number;
+  vectors: number;
+  /** Passages over the model's 512-token limit. The reader must split them; they are never truncated here. */
+  overTokenLimit: number;
+  droppedClientLines: number;
+  emptyLines: number;
+  invalid: Record<string, number>;
+  puts: number;
+  logicalBytes: number;
+  textBytes: number;
+  putsBelowMinimum: number;
+  batchBytes: { min: number; mean: number; max: number };
+  perIndex: Record<string, number>;
+  embedSeconds: number;
+  vectorsPerSecond: number;
+  dryRun: boolean;
+};
+
+type Pending = { key: string; text: string; metadata: Record<string, string | number> };
+
+/** Logical bytes S3 Vectors bills: vector data, key and metadata. */
+function logicalBytes(item: Pending): number {
+  return EMBEDDING_DIMENSION * 4 + Buffer.byteLength(item.key) + Buffer.byteLength(JSON.stringify(item.metadata));
+}
+
+/**
+ * Index the reader's passage NDJSON into one S3 Vectors index per company. The
+ * reader packs and splits: each passage must fit
+ * the model's 512 tokens, special tokens included. This verifies that with the
+ * same tokenizer and refuses, counts and reports any passage that does not; it
+ * never truncates, packs or splits. Same keys overwrite, so a re-ingest is idempotent.
+ */
+export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable<string>, options: IngestOptions): Promise<IngestReport> {
+  const bucket = options.bucket ?? traceSearchBucket();
+  const target = Math.max(options.batchBytes ?? 1024 * 1024, MIN_BILLED_PUT_BYTES);
+  if (!options.dryRun && !options.client) throw new Error("trace_search_client_required");
+  const report: IngestReport = {
+    lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, droppedClientLines: 0, emptyLines: 0, invalid: {},
+    puts: 0, logicalBytes: 0, textBytes: 0, putsBelowMinimum: 0, batchBytes: { min: 0, mean: 0, max: 0 }, perIndex: {},
+    embedSeconds: 0, vectorsPerSecond: 0, dryRun: options.dryRun === true,
+  };
+  const buffers = new Map<string, { items: Pending[]; bytes: number }>();
+  const sizes: number[] = [];
+
+  const flush = async (indexName: string) => {
+    const buffer = buffers.get(indexName);
+    if (!buffer || buffer.items.length === 0) return;
+    buffers.delete(indexName);
+    const started = performance.now();
+    const embeddings = await options.embedder.embed(buffer.items.map(item => item.text));
+    report.embedSeconds += (performance.now() - started) / 1000;
+    const vectors = buffer.items.map((item, index) => ({
+      key: item.key,
+      data: { float32: Array.from(embeddings[index]!) },
+      metadata: item.metadata,
+    }));
+    if (!options.dryRun) {
+      await options.client!.send(new PutVectorsCommand({ vectorBucketName: bucket, indexName, vectors }));
+    }
+    report.puts += 1;
+    report.logicalBytes += buffer.bytes;
+    if (buffer.bytes < MIN_BILLED_PUT_BYTES) report.putsBelowMinimum += 1;
+    sizes.push(buffer.bytes);
+    options.onPut?.({ indexName, vectors: vectors.length, logicalBytes: buffer.bytes, keys: vectors.map(vector => vector.key), sent: !options.dryRun });
+  };
+
+  const addPassage = async (passage: Passage) => {
+    const indexName = traceIndexName(passage.company_id);
+    const key = passageKey(passage);
+    report.passages += 1;
+    const metadata = passageMetadata(passage);
+    const text = String(metadata.text);
+    const tokens = await options.embedder.countTokens(text);
+    if (tokens > EMBEDDING_MAX_TOKENS || text.length !== passage.text.length) {
+      report.overTokenLimit += 1;
+      options.onRefused?.({ key, reason: tokens > EMBEDDING_MAX_TOKENS ? "over_token_limit" : "over_field_size", tokens });
+      return;
+    }
+    const item = { key, text, metadata };
+    const buffer = buffers.get(indexName) ?? { items: [], bytes: 0 };
+    buffers.set(indexName, buffer);
+    buffer.items.push(item);
+    buffer.bytes += logicalBytes(item);
+    report.vectors += 1;
+    report.textBytes += Buffer.byteLength(text);
+    report.perIndex[indexName] = (report.perIndex[indexName] ?? 0) + 1;
+    if (buffer.items.length >= LIMITS.vectorsPerPut || buffer.bytes >= target) await flush(indexName);
+  };
+
+  for await (const line of lines) {
+    report.lines += 1;
+    const parsed = parsePassageLine(line);
+    if (parsed.kind === "client") report.droppedClientLines += 1;
+    else if (parsed.kind === "empty") report.emptyLines += 1;
+    else if (parsed.kind === "invalid") report.invalid[parsed.reason] = (report.invalid[parsed.reason] ?? 0) + 1;
+    else {
+      try { await addPassage(parsed.passage); }
+      catch (error) {
+        if (!(error instanceof Error) || !error.message.startsWith("trace_search_company_id_invalid")) throw error;
+        report.invalid.company_id = (report.invalid.company_id ?? 0) + 1;
+      }
+    }
+  }
+  for (const indexName of [...buffers.keys()]) await flush(indexName);
+  if (sizes.length) {
+    report.batchBytes = { min: Math.min(...sizes), mean: Math.round(sizes.reduce((a, b) => a + b, 0) / sizes.length), max: Math.max(...sizes) };
+  }
+  report.vectorsPerSecond = report.embedSeconds > 0 ? Math.round(report.vectors / report.embedSeconds * 10) / 10 : 0;
+  return report;
+}
