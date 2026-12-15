@@ -3456,7 +3456,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           source.status === "interrupted");
       if (sourceHasNativeStop && !isUserStop(source.id) && !failureNoticeIds.has(source.id)) {
         const hasRetrySuccessor = [...runChainIdsById].some(([id, chain]) => id !== source.id && chain.includes(source.id));
-        const keepFailure = parsedSource.length > 0 && (!historical || hasRetrySuccessor);
+        // Whether the run did work comes from the run (its work preview), not from which of its rows are
+        // loaded: a compact read after a reload leaves its tool rows out, and must draw the same ending.
+        const keepFailure = (parsedSource.length > 0 || (meta?.workPreview?.length ?? 0) > 0) && (!historical || hasRetrySuccessor);
         settledRunIds.add(source.id);
         const code =
           meta?.errorCode ??
@@ -3524,7 +3526,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const diskFullBesideInterruption = Boolean(props.interruption) && code === "sandbox_disk_full" && source.status === "failed";
         const duplicateHistoricalRefusal = historical && source.status === "failed" && !credentialAccess && !failure &&
           (code === "native_run_failed" || !meta?.errorCode) && providerRefusalByRun.has(source.id);
-        if (!duplicateHistoricalRefusal && source.status !== "cancelled" && (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
+        // An attempt whose ending the recovery or the retry that followed owns draws no generated ending of its own.
+        if (!duplicateHistoricalRefusal && source.status !== "cancelled" && !endingOwnedElsewhereIds.has(source.id) &&
+          (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
             (keepFailure && !(props.interruption.state === "failed" && props.interruption.observedRunId === source.id)) ||
             (props.interruption.responsibility === "user" &&
               ["native_provider_model_rejected", "native_provider_approval_required"].includes(code)))) entriesWithFailures.push({
@@ -4426,6 +4430,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     taskHandoffItems,
     nativeTaskCardsByRun,
     coveredAttemptIds,
+    endingOwnedElsewhereIds,
     failureNoticeIds,
     isUserStop,
     compactNativeRunIds,
