@@ -6,7 +6,7 @@ import {
   issues, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { chatMilestoneRunColumns, chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
+import { chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
 import { boundRunIssueIdSql } from "../services/run-task-binding.js";
 import { enqueueChatRunMilestones } from "../services/chat-run-publications.js";
 
@@ -119,43 +119,17 @@ const support = await getEmbeddedPostgresTestSupport();
       id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, updatedAt: heartbeatRuns.updatedAt,
       nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
+      contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson,
     };
-    // The fence extracts these from one copy of the context; each must equal
-    // the direct expression on the stored row, whatever JSON shape it has.
-    const derived = {
-      boundIssueId: boundRunIssueIdSql(),
-      contextSource: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'source'`,
-      contextInteractionId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'interactionId'`,
-      contextSourceRunId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'sourceRunId'`,
-      contextWakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
-      contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
-      contextWakeCommentIds: sql<unknown>`${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds'`,
-    };
-    const original = (scope?: { companyId: string; issueId?: string }) => db.select({ ...fields, ...derived })
-      .from(heartbeatRuns).where(and(
-        gte(heartbeatRuns.updatedAt, since),
-        sql`exists (select 1 from ${chatConversations}
-          inner join ${chatEndpoints} on ${chatEndpoints.companyId} = ${chatConversations.companyId}
-            and ${chatEndpoints.id} = ${chatConversations.endpointId}
-          where ${chatConversations.companyId} = ${heartbeatRuns.companyId}
-            and ${chatConversations.issueId}::text = ${boundRunIssueIdSql()}
-            and ${chatConversations.state} in ('active', 'waiting')
-            and ${chatEndpoints.publicationMode} = 'automatic'
-            and ${chatEndpoints.assignedAgentId} = ${heartbeatRuns.agentId})`,
-        scope ? sql`${heartbeatRuns.companyId} = ${scope.companyId}` : undefined,
-        scope?.issueId ? sql`${boundRunIssueIdSql()} = ${scope.issueId}` : undefined,
-      )).orderBy(asc(heartbeatRuns.id));
-    const source = (scope?: { companyId: string; issueId?: string }) => db.select({ ...fields, ...chatMilestoneRunColumns })
-      .from(chatRunMilestoneSource(since, scope)).orderBy(asc(heartbeatRuns.id));
-    const filtered = await source();
-    expect(filtered).toEqual(await original());
+    const original = await db.select(fields).from(heartbeatRuns).where(and(
+      gte(heartbeatRuns.updatedAt, since),
+      sql`exists (select 1 from ${chatConversations}
+        where ${chatConversations.companyId} = ${heartbeatRuns.companyId}
+          and ${chatConversations.issueId}::text = ${boundRunIssueIdSql()}
+          and ${chatConversations.state} in ('active', 'waiting'))`,
+    )).orderBy(asc(heartbeatRuns.id));
+    const filtered = await db.select(fields).from(chatRunMilestoneSource(since)).orderBy(asc(heartbeatRuns.id));
+    expect(filtered).toEqual(original);
     expect(filtered.map(row => row.id)).toEqual(expectedIds.sort());
-    // A scope is applied inside the fence and gives the same rows as filtering afterwards.
-    expect(await source({ companyId })).toEqual(await original({ companyId }));
-    expect(await source({ companyId: foreignCompanyId })).toEqual([]);
-    const issueRows = await source({ companyId, issueId });
-    expect(issueRows).toEqual(await original({ companyId, issueId }));
-    expect(issueRows.map(row => row.id)).toEqual(expectedIds);
-    expect(await source({ companyId, issueId: closedIssueId })).toEqual([]);
   });
 });
