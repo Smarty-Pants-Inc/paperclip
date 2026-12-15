@@ -470,10 +470,12 @@ function RunnerTurnContent({
   const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
-  // A failed run read in compact form has no activity rows: its work opens from the same disclosure.
-  const failedWorkDisclosure = terminal && failed && !personStopped && !carriesTaskCards &&
-    !timelineRows.some(row => row.kind === "activity_phase");
-  const compactWorkDisclosure = (completedDisclosure || failedWorkDisclosure) && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
+  // A failed run read in compact form has no loaded work (its progress prose may remain): its work
+  // opens from the same disclosure as an answered run's.
+  const failedWorkDisclosure = terminal && failed && !personStopped && !carriesTaskCards && Boolean(workHistory?.label) &&
+    !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0);
+  const workDisclosure = completedDisclosure || failedWorkDisclosure;
+  const compactWorkDisclosure = workDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
   const renderTimelineChild = (row: (typeof timelineRows)[number]) =>
@@ -498,7 +500,7 @@ function RunnerTurnContent({
       data-thread-anchor={row.id}
     >
       <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
-      {disclosureRow && completedDisclosure ? <TaskChatRunnerTimeline
+      {disclosureRow && workDisclosure ? <TaskChatRunnerTimeline
         turnId={`${turnId}:${row.id}`}
         rows={[row]}
         completed
