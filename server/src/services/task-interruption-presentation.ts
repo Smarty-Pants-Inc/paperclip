@@ -82,6 +82,8 @@ const NO_WORK_CONTINUATION_CAUSES = new Set(["native_predecessor_retirement_unpr
 export const STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON = "stopped_accepted_confirmation";
 export const STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE =
   "Your accepted confirmation was not applied because the run was stopped.";
+export const LIVE_STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE =
+  "Your accepted confirmation may not have been fully applied because the run was stopped. Review what happened, then press Retry to continue.";
 
 function awaitsExactRemoteResume(issue: Pick<typeof issues.$inferSelect, "status" | "executionRunId">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "processPid" | "processGroupId">,
@@ -366,11 +368,19 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // Retry took effect: the saved result is being applied again.
   if (run.status === "succeeded" && run.nativeFinalizationRetryPending)
     return { ...base, state: "working", recoveryStep: "finishing_recovery" };
+  const unrelatedParkedWait = Boolean(
+    wait &&
+    wait.sourceRunId !== run.id &&
+    !(wait.queuedComment && wait.requestedAt.getTime() > now - 10_000),
+  );
+  const hasOwnRetryWait = Boolean(retryWait && retryWait.sourceRunId === run.id);
+  const noBlockingWaitForAcceptedCard = !hasOwnRetryWait && (!wait || unrelatedParkedWait);
   const livePiStoppedAcceptedCard = Boolean(
     run.status === "succeeded" &&
     run.confirmedPersonStop === true &&
     run.strandedAcceptedConfirmation &&
-    run.agentId === issue.assigneeAgentId,
+    run.agentId === issue.assigneeAgentId &&
+    noBlockingWaitForAcceptedCard,
   );
   if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry && !livePiStoppedAcceptedCard)
     return issue.status === "blocked" && input.agentBlockerNeedsPerson
@@ -432,27 +442,38 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   const legacyUserStop = !wait && !action && isAcknowledgedLegacyUserStop(run);
   const nativeUserStop = !wait && run.runtimeMode === "native" && run.companyId === issue.companyId && run.nativeIssueId === issue.id
       && isAcknowledgedNativeStop({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
-  const nativeBeforeTurnUserStop = !wait && run.runtimeMode === "native" && run.status === "cancelled"
+  const legacyAcceptedCardStop = noBlockingWaitForAcceptedCard && !action && isAcknowledgedLegacyUserStop(run);
+  const nativeAcceptedCardStop = noBlockingWaitForAcceptedCard && run.runtimeMode === "native"
+      && run.companyId === issue.companyId && run.nativeIssueId === issue.id
+      && isAcknowledgedNativeStop({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
+  const nativeBeforeTurnUserStop = noBlockingWaitForAcceptedCard && run.runtimeMode === "native" && run.status === "cancelled"
       && run.companyId === issue.companyId && run.nativeIssueId === issue.id
       && run.resultJson?.cancelledByActorType === "user"
       && typeof run.resultJson?.cancelledByUserId === "string" && Boolean(run.resultJson.cancelledByUserId)
       && (run.nativeStopBeforeProviderTurn === true
         || (run.resultJson?.nativeCancellation as Record<string, unknown> | undefined)?.beforeProviderTurn === true)
       && hasAcknowledgedNativeRunStopRequest({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
-  const livePiUserStop = !wait && livePiStoppedAcceptedCard;
-  if (legacyUserStop || nativeUserStop || (canOfferStoppedAcceptedCard && (nativeBeforeTurnUserStop || livePiUserStop))) {
+  const livePiUserStop = livePiStoppedAcceptedCard;
+  if (
+    legacyUserStop ||
+    nativeUserStop ||
+    (canOfferStoppedAcceptedCard && (legacyAcceptedCardStop || nativeAcceptedCardStop || nativeBeforeTurnUserStop || livePiUserStop))
+  ) {
     if (canOfferStoppedAcceptedCard) {
       const recoveryActive = Boolean(
         action && (system?.state === "running" || (system?.nextAttemptAt && system.nextAttemptAt > now)),
       );
       if (input.cleanupSettling || recoveryActive) return { ...base, state: "working", canRetry: false };
+      const mayHaveActed = livePiUserStop || (nativeAcceptedCardStop && run.startedAt != null);
       return {
         ...base,
         state: "failed",
         canRetry: true,
         retryWait: {
           reason: STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON,
-          message: STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE,
+          message: mayHaveActed
+            ? LIVE_STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE
+            : STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE,
         },
       };
     }

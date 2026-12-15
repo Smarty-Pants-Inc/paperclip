@@ -127,11 +127,13 @@ export async function loadLatestInterruptionRuns(
 
   const selectedRunId = sql<string>`coalesce(${ownerRun.id}, ${legacyCandidate.id}, ${firstClassCandidate.id}, ${nativeCandidate.id})`;
 
-  const confirmedNativePersonStop = confirmedNativePersonStopSql(
-    heartbeatRuns.status,
-    heartbeatRuns.runtimeMode,
-    heartbeatRuns.resultJson,
-  );
+  const confirmedNativePersonStop = confirmedNativePersonStopSql({
+    companyId: heartbeatRuns.companyId,
+    runId: heartbeatRuns.id,
+    status: heartbeatRuns.status,
+    runtimeMode: heartbeatRuns.runtimeMode,
+    resultJson: heartbeatRuns.resultJson,
+  });
   const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked' or ${confirmedNativePersonStop})`;
   const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else null end) as rj(
     "cancellation" jsonb,

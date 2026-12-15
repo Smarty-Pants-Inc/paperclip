@@ -2,7 +2,9 @@ import { and, eq, inArray, isNull, sql, type SQL, type SQLWrapper } from "drizzl
 import {
   activityLog,
   agentWakeupRequests,
+  heartbeatRunEvents,
   heartbeatRuns,
+  issueComments,
   issuePlanDecompositions,
   issueThreadInteractions,
   toolActionDeliveries,
@@ -43,38 +45,79 @@ function readNonEmptyString(value: unknown): string | null {
 }
 
 /**
- * SQL predicate for a confirmed in-turn person Stop on a succeeded native run
- * (`personStopOutcome(resultJson) === "confirmed"` — object present with no
- * `pending` key). An empty `pending` array is kept only for returned input and
- * does NOT count as a Stop.
+ * SQL predicate for a confirmed in-turn person Stop that actually interrupted
+ * a succeeded native run's turn (requiring an acknowledged interrupt attempt
+ * or a persisted `turn.interrupted` event). Excludes finalization /
+ * accepted_result Stop marks written after a turn already completed, as well
+ * as empty-pending returned-input marks.
  */
-export function confirmedNativePersonStopSql(
-  status: SQLWrapper,
-  runtimeMode: SQLWrapper,
-  resultJson: SQLWrapper,
-): SQL<boolean> {
-  return sql<boolean>`coalesce(${status} = 'succeeded'
-    and ${runtimeMode} = 'native'
-    and jsonb_typeof(${resultJson}->'personStop') = 'object'
-    and not (${resultJson}->'personStop' ? 'pending'), false)`;
+export function confirmedNativePersonStopSql(input: {
+  companyId: SQLWrapper;
+  runId: SQLWrapper;
+  status: SQLWrapper;
+  runtimeMode: SQLWrapper;
+  resultJson: SQLWrapper;
+}): SQL<boolean> {
+  return sql<boolean>`coalesce(${input.status} = 'succeeded'
+    and ${input.runtimeMode} = 'native'
+    and jsonb_typeof(${input.resultJson}->'personStop') = 'object'
+    and not (${input.resultJson}->'personStop' ? 'pending')
+    and (
+      ${input.resultJson}#>>'{personStop,interrupt,state}' = 'acknowledged'
+      or (
+        jsonb_typeof(${input.resultJson}->'personStopAttempts') = 'array'
+        and ${input.resultJson}->'personStopAttempts' @> '[{"state":"acknowledged"}]'::jsonb
+      )
+      or exists (
+        select 1 from ${heartbeatRunEvents} stop_ev
+        where stop_ev.company_id = ${input.companyId}
+          and stop_ev.run_id = ${input.runId}
+          and stop_ev.event_type = 'turn.interrupted'
+      )
+    ), false)`;
 }
 
-export function isStoppedAcceptedConfirmationRun(
-  run: Pick<typeof heartbeatRuns.$inferSelect, "status" | "runtimeMode" | "resultJson">,
-): boolean {
-  return (
-    run.status === "cancelled" ||
-    (run.status === "succeeded" &&
-      run.runtimeMode === "native" &&
-      personStopOutcome(run.resultJson) === "confirmed")
-  );
+export async function isStoppedAcceptedConfirmationRun(
+  db: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "resultJson">,
+): Promise<boolean> {
+  if (run.status === "cancelled") return true;
+  if (run.status !== "succeeded" || run.runtimeMode !== "native" || personStopOutcome(run.resultJson) !== "confirmed") {
+    return false;
+  }
+  const result = readObject(run.resultJson);
+  const stop = readObject(result.personStop);
+  const interrupt = readObject(stop.interrupt);
+  if (interrupt.state === "acknowledged") return true;
+  if (
+    Array.isArray(result.personStopAttempts) &&
+    result.personStopAttempts.some((attempt) => readObject(attempt).state === "acknowledged")
+  ) {
+    return true;
+  }
+  const [interruptedEvent] = await db
+    .select({ id: heartbeatRunEvents.id })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, run.companyId),
+        eq(heartbeatRunEvents.runId, run.id),
+        eq(heartbeatRunEvents.eventType, "turn.interrupted"),
+      ),
+    )
+    .limit(1);
+  return Boolean(interruptedEvent);
 }
 
 /**
  * Exact-provenance SQL check: true iff an accepted confirmation card already
- * has a durable delivery, consumption, or effect receipt (never inferred from
- * timestamps, passive executionContinuation history on unrelated resumed
- * comment runs, or a succeeded native run ended by a confirmed person Stop).
+ * has a durable delivery, consumption, or committed side-effect receipt.
+ *
+ * Committed interaction-bound effects (agent comments excluding Pi's standalone
+ * Stop marker, semanticToolReceipts, interaction activity_log effects,
+ * completed plan decompositions, and delivered tool actions) are checked
+ * INDEPENDENTLY of terminal status / personStop so a live Stop after a write
+ * never triggers duplicate application.
  */
 export function acceptedConfirmationConsumedSql(input: {
   companyId: SQLWrapper;
@@ -89,11 +132,13 @@ export function acceptedConfirmationConsumedSql(input: {
       where applied_run.company_id = ${input.companyId}
         and applied_run.status = 'succeeded'
         and applied_run.id is distinct from ${input.sourceRunId}
-        and not ${confirmedNativePersonStopSql(
-          sql`applied_run.status`,
-          sql`applied_run.runtime_mode`,
-          sql`applied_run.result_json`,
-        )}
+        and not ${confirmedNativePersonStopSql({
+          companyId: sql`applied_run.company_id`,
+          runId: sql`applied_run.id`,
+          status: sql`applied_run.status`,
+          runtimeMode: sql`applied_run.runtime_mode`,
+          resultJson: sql`applied_run.result_json`,
+        })}
         and (
           applied_run.native_issue_id = ${input.issueIdUuid}
           or (applied_run.native_issue_id is null and applied_run.issue_id = ${input.issueIdUuid})
@@ -118,20 +163,52 @@ export function acceptedConfirmationConsumedSql(input: {
               and delivered_wake.status in ('coalesced', 'completed')
               and delivered_wake.payload->>'interactionId' = ${input.interactionId}::text
           )
+        )
+    )
+    or exists (
+      select 1 from ${heartbeatRuns} acted_run
+      where acted_run.company_id = ${input.companyId}
+        and acted_run.id is distinct from ${input.sourceRunId}
+        and acted_run.context_snapshot->>'interactionId' = ${input.interactionId}::text
+        and (
+          acted_run.native_issue_id = ${input.issueIdUuid}
+          or (acted_run.native_issue_id is null and acted_run.issue_id = ${input.issueIdUuid})
+          or (acted_run.native_issue_id is null and acted_run.issue_id is null
+            and acted_run.context_snapshot->>'issueId' = ${input.issueIdText})
+        )
+        and (
+          (
+            jsonb_typeof(acted_run.result_json->'semanticToolReceipts') = 'object'
+            and acted_run.result_json->'semanticToolReceipts' <> '{}'::jsonb
+          )
           or exists (
-            select 1 from ${activityLog} effect_log
-            where effect_log.company_id = applied_run.company_id
-              and effect_log.run_id = applied_run.id
-              and effect_log.details->>'interactionId' = ${input.interactionId}::text
-              and effect_log.action <> 'issue.thread_interaction_created'
+            select 1 from ${issueComments} acted_comment
+            where acted_comment.company_id = acted_run.company_id
+              and acted_comment.issue_id = ${input.issueIdUuid}
+              and acted_comment.created_by_run_id = acted_run.id
+              and acted_comment.author_agent_id is not null
+              and acted_comment.deleted_at is null
+              and not (
+                coalesce(acted_comment.client_request_id, '') like '%:stopped'
+                and acted_comment.body = 'Stopped.'
+              )
           )
         )
+    )
+    or exists (
+      select 1 from ${activityLog} effect_log
+      where effect_log.company_id = ${input.companyId}
+        and effect_log.run_id is not null
+        and effect_log.run_id is distinct from ${input.sourceRunId}
+        and effect_log.details->>'interactionId' = ${input.interactionId}::text
+        and effect_log.action <> 'issue.thread_interaction_created'
     )
     or exists (
       select 1 from ${issuePlanDecompositions} plan_decomp
       where plan_decomp.company_id = ${input.companyId}
         and plan_decomp.source_issue_id = ${input.issueIdUuid}
         and plan_decomp.accepted_interaction_id = ${input.interactionId}
+        and plan_decomp.status = 'completed'
     )
     or exists (
       select 1 from ${toolActionDeliveries} tool_delivery
@@ -145,8 +222,8 @@ export function acceptedConfirmationConsumedSql(input: {
 
 /**
  * Projection SQL for `loadLatestInterruptionRuns`: evaluated on cancelled runs
- * and on succeeded native runs ended by a confirmed live person Stop, carrying
- * an exact accepted confirmation `interactionId` in contextSnapshot.
+ * and on succeeded native runs ended by a confirmed live in-turn person Stop,
+ * carrying an exact accepted confirmation `interactionId` in contextSnapshot.
  */
 export function strandedAcceptedConfirmationSql(input: {
   requestedUuid: SQLWrapper;
@@ -155,7 +232,13 @@ export function strandedAcceptedConfirmationSql(input: {
 }): SQL<boolean> {
   return sql<boolean>`case when (
       ${heartbeatRuns.status} = 'cancelled'
-      or ${confirmedNativePersonStopSql(heartbeatRuns.status, heartbeatRuns.runtimeMode, heartbeatRuns.resultJson)}
+      or ${confirmedNativePersonStopSql({
+        companyId: heartbeatRuns.companyId,
+        runId: heartbeatRuns.id,
+        status: heartbeatRuns.status,
+        runtimeMode: heartbeatRuns.runtimeMode,
+        resultJson: heartbeatRuns.resultJson,
+      })}
     )
     and ${input.requestedUuid} is not null
     and ${input.issueStatus} not in ('done', 'cancelled')
@@ -236,11 +319,11 @@ export async function readStrandedAcceptedConfirmationForRun(
   input: {
     companyId: string;
     issueId: string;
-    run: Pick<typeof heartbeatRuns.$inferSelect, "status" | "runtimeMode" | "resultJson" | "contextSnapshot">;
+    run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "resultJson" | "contextSnapshot">;
     requiredResolvedByUserId?: string;
   },
 ) {
-  if (!isStoppedAcceptedConfirmationRun(input.run)) return null;
+  if (!(await isStoppedAcceptedConfirmationRun(db, input.run))) return null;
   const interactionId = readBoundAcceptedInteractionId(input.run.contextSnapshot);
   if (!interactionId) return null;
   return readStrandedAcceptedConfirmation(db, {

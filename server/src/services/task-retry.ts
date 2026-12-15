@@ -489,7 +489,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ? await readTaskRetryBoardMessageOrigin(db, { companyId: issue.companyId,
         issueId: issue.id, agentId: issue.assigneeAgentId, sourceRunId: latest.id, actorId: input.actorId }) : null;
     if (boardMessageOrigin) intent.boardMessageOrigin = boardMessageOrigin;
-    if (!active && !busy && !boardMessageOrigin && isStoppedAcceptedConfirmationRun(latest)) {
+    if (!active && !busy && !boardMessageOrigin && (await isStoppedAcceptedConfirmationRun(db, latest))) {
       const strandedCard = await readStrandedAcceptedConfirmationForRun(db, {
         companyId: issue.companyId,
         issueId: issue.id,
