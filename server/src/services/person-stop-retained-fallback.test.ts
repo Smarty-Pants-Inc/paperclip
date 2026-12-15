@@ -86,6 +86,18 @@ describe("a person's Stop under the retained-source fallback", () => {
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
   }, 60_000);
 
+  // The system writes startupCancellation too (a native startup timeout's cleanup,
+  // budget enforcement): that alone is not a person's Stop.
+  it("still continues a run whose only stop marker is a system startup cancellation", async () => {
+    const f = await unverifiableRetainedSource();
+    const source = await run(f.runId);
+    await db.update(heartbeatRuns).set({ resultJson: { ...source.resultJson,
+      startupCancellation: { requestedAt: new Date(source.finishedAt!.getTime() - 1_000).toISOString() } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    await recoverRetainedWorkspace(f.input);
+    expect((await action(f.actionId)).evidence.continuationDelivery).toBe("pending");
+  }, 60_000);
+
   it("still continues a run that no person stopped (the fallback's own purpose)", async () => {
     const f = await unverifiableRetainedSource();
     await recoverRetainedWorkspace(f.input);
