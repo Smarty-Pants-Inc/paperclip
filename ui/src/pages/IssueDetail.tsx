@@ -6559,7 +6559,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       });
       pushToast({
         // The instance can refuse sharing; the vote is then kept locally only.
-        title: (savedVote as { sharingRefused?: boolean } | undefined)?.sharingRefused
+        title: variables.allowSharing && savedVote && !savedVote.sharedWithLabs
           ? "Feedback saved. Sharing is off on this instance, so it stays local"
           : variables.sharingPreferenceAtSubmit === "prompt"
             ? variables.allowSharing

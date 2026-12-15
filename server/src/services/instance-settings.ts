@@ -21,6 +21,7 @@ import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
 import { setResolvedCloudTrialInferenceEnabled } from "./cloud-posthog-cohort.js";
 import type { Db } from "@paperclipai/db";
 import { companies, instanceSettings } from "@paperclipai/db";
@@ -693,6 +694,10 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         .where(eq(instanceSettings.id, current.id))
         .returning();
       await announceInstanceSettingsChange(runner);
+      // Feedback held while sharing was not allowed resumes once it is, without a new vote.
+      if (nextGeneral.feedbackDataSharingPreference === "allowed" && storedGeneral.feedbackDataSharingPreference !== "allowed") {
+        publishDatabaseWorkSettled(runner, DELIVERY_QUEUES.feedback);
+      }
       const settings = toInstanceSettings(updated ?? current);
       if (Object.hasOwn(patch, "executionMode")) {
         await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);
