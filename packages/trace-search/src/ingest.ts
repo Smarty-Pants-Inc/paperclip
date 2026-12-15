@@ -1,6 +1,8 @@
 import { PutVectorsCommand } from "@aws-sdk/client-s3vectors";
 import type { Embedder } from "./embedder.js";
-import { fitsTextField, metadataLogicalBytes, parsePassageLine, passageIdHash, storedRecord, type Passage } from "./passage.js";
+import { fitsTextField, lineHash, metadataLogicalBytes, parsePassageLine, passageIdHash, storedRecord, type Passage } from "./passage.js";
+import { MIRRORED_PRODUCT_SOURCES_SHA256, PRODUCT_PATTERNS_SHA256 } from "./product-patterns.js";
+import { READER_PATTERNS_SHA256, SECRET_PATTERNS_SHA256 } from "./secret-patterns.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, LIMITS, MIN_BILLED_PUT_BYTES, traceIndexName, traceSearchBucket } from "./spec.js";
 
 /** The AWS boundary: an S3VectorsClient, or a recording double in tests. */
@@ -24,6 +26,7 @@ export type IngestOptions = {
   onWarning?: (warning: Notice) => void;
 };
 
+/** idHash is a hash of the passage id, or of the whole line when the line is not a valid passage. */
 export type Notice = { idHash: string; reason: string; tokens?: number };
 export type StoredVector = { key: string; data: { float32: number[] }; metadata: Record<string, string | number> };
 /** One PutVectors request: in a dry run, exactly what would have been sent. */
@@ -41,6 +44,10 @@ export type IngestReport = {
   refusedSecret: number;
   /** Passages with a stored field outside its fixed shape: never written. */
   refusedMetadata: number;
+  /** Lines that are not a valid passage (bad JSON, id, run_id, company_id, seq or text): never written. */
+  refusedInvalid: number;
+  /** Parity receipt: each list's sha and the sha of what it mirrors (secret-patterns.ts, product-patterns.ts). */
+  secretPatterns: { sha256: string; mirrorsReaderSha256: string; productSha256: string; mirrorsProductSourcesSha256: string };
   droppedClientLines: number;
   emptyLines: number;
   invalid: Record<string, number>;
@@ -80,7 +87,9 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
   const target = Math.max(options.batchBytes ?? 1024 * 1024, MIN_BILLED_PUT_BYTES);
   if (!options.dryRun && !options.client) throw new Error("trace_search_client_required");
   const report: IngestReport = {
-    lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, refusedSecret: 0, refusedMetadata: 0, droppedClientLines: 0, emptyLines: 0, invalid: {},
+    lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, refusedSecret: 0, refusedMetadata: 0, refusedInvalid: 0,
+    secretPatterns: { sha256: SECRET_PATTERNS_SHA256, mirrorsReaderSha256: READER_PATTERNS_SHA256,
+      productSha256: PRODUCT_PATTERNS_SHA256, mirrorsProductSourcesSha256: MIRRORED_PRODUCT_SOURCES_SHA256 }, droppedClientLines: 0, emptyLines: 0, invalid: {},
     puts: 0, logicalBytes: 0, textBytes: 0, putsBelowMinimum: 0, batchBytes: { min: 0, mean: 0, max: 0 }, perIndex: {},
     embedSeconds: 0, vectorsPerSecond: 0, putSeconds: { total: 0, min: 0, mean: 0, max: 0 },
     wallSeconds: 0, wallVectorsPerSecond: 0, dryRun: options.dryRun === true,
@@ -150,17 +159,24 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
     if (buffer.items.length >= LIMITS.vectorsPerPut || buffer.bytes >= target) await flush(indexName);
   };
 
+  // A line that is not a valid passage is a refusal like any other: counted, named by a hash, and it fails the batch.
+  const refuseInvalid = (line: string, reason: string) => {
+    report.invalid[reason] = (report.invalid[reason] ?? 0) + 1;
+    report.refusedInvalid += 1;
+    options.onRefused?.({ idHash: lineHash(line), reason: `invalid:${reason}` });
+  };
+
   for await (const line of lines) {
     report.lines += 1;
     const parsed = parsePassageLine(line);
     if (parsed.kind === "client") report.droppedClientLines += 1;
     else if (parsed.kind === "empty") report.emptyLines += 1;
-    else if (parsed.kind === "invalid") report.invalid[parsed.reason] = (report.invalid[parsed.reason] ?? 0) + 1;
+    else if (parsed.kind === "invalid") refuseInvalid(line, parsed.reason);
     else {
       try { await addPassage(parsed.passage); }
       catch (error) {
         if (!(error instanceof Error) || !error.message.startsWith("trace_search_company_id_invalid")) throw error;
-        report.invalid.company_id = (report.invalid.company_id ?? 0) + 1;
+        refuseInvalid(line, "company_id");
       }
     }
   }

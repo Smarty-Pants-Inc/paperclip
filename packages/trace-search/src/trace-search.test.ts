@@ -1,12 +1,14 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
 import { ingestPassageLines, type Notice, type PutRecord } from "./ingest.js";
-import { passageIdHash, type Passage } from "./passage.js";
-import { secretPatternMatches, SECRET_PATTERN_NAMES } from "./secret-patterns.js";
-import { parseSearchTracesArgs, SEARCH_TRACES_DEFINITION } from "./tool.js";
+import { lineHash, passageIdHash, type Passage } from "./passage.js";
+import { PRODUCT_PATTERN_NAMES } from "./product-patterns.js";
+import { SECRET_PATTERN_NAMES } from "./secret-patterns.js";
+import { executeSearchTraces, parseSearchTracesArgs, SEARCH_TRACES_DEFINITION } from "./tool.js";
 
 const COMPANY = "0b7e2c1a-4d3f-4a8e-9c21-5f6a7b8c9d0e";
 const RUN = "6f1d2e3c-8a9b-4c5d-9e0f-1a2b3c4d5e6f";
+const OTHER_RUN = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
 const passage = (seq: number, text: string, extra: Record<string, unknown> = {}): Passage => ({
   id: `${RUN}#${seq}`, run_id: RUN, session_id: "5d0f8a52-7c1e-4b6a-9e2d-3f4a5b6c7d8e", company_id: COMPANY,
   agent_id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", agent_name: "A1", seq, entry_type: "message",
@@ -59,10 +61,34 @@ describe("ingest guards", () => {
       ["jwt", ["ey" + "J" + alnum(12), "ey" + "J" + alnum(12), alnum(12)].join(".")],
       ["bearer", "Authorization: BEARER " + alnum(24)],
       ["assignment", "api" + "_key = '" + alnum(20) + "'"],
+      // Credentials named by their key, header or flag, whatever the value looks like.
+      ["credential_header", "Coo" + "kie: sid=" + alnum(6)],
+      ["sensitive_value", "pass" + "word: " + alnum(7)],
+      ["sensitive_flag", "deploy --api" + "-key " + alnum(6)],
+      ["bearer_any", "Bea" + "rer " + alnum(5)],
+      ["url_userinfo", "https://user" + ":" + alnum(6) + "@example.com/x"],
+      // A short value behind double-escaped JSON quotes (any depth of backslashes before a quote).
+      ["sensitive_value", "{" + "\\".repeat(3) + '"pass' + "word" + "\\".repeat(3) + '": ' + "\\".repeat(3) + '"' + alnum(7) + "\\".repeat(3) + '"}'],
+      // Case as the reader: "assignment" misses an upper-case plural, the case-insensitive credential line takes it.
+      ["sensitive_value", "TOKENS: " + alnum(20)],
+      // The product's own redaction rules, where they reach further than the reader's.
+      ["product_cli_secret_option", "run --jwt " + alnum(8)],
+      ["product_env_secret_assignment", "JWT=" + alnum(8)],
+      ["product_authorization_bearer", "Authori" + "zation: Bearer " + alnum(12)],
+      ["product_openai_key", "s" + "k-" + alnum(14)],
+      ["product_underscore_secret_key", "sk" + "_live_" + alnum(18)],
+      ["product_github_token", "gh" + "p_" + alnum(18)],
+      ["product_slack_token", "xo" + "xb-" + alnum(10)],
+      ["product_aws_key_id", "AK" + "IA" + "ABCDEFGHIJKLMNOP"],
+      ["product_google_api_key", "AI" + "za" + alnum(22)],
+      ["product_gitlab_pat", "gl" + "pat-" + alnum(17)],
+      ["product_json_secret_field", '{"apiKey' + 'Production": "' + alnum(10) + '"}'],
+      ["product_escaped_json_secret_field", '{\\"apiKey' + 'Production\\": \\"' + alnum(10) + '\\"}'],
+      ["product_authorization_scheme", "authorization" + "Header: Basic " + alnum(12)],
+      ["product_standalone_bearer", "provider said Bea" + "rer " + alnum(12)],
+      ["product_jwt", Buffer.from(' {"alg":"HS256","typ":"JWT"}').toString("base64url") + "." + alnum(11) + "." + alnum(12)],
     ];
-    expect(inText.map(([name]) => name).sort()).toEqual([...SECRET_PATTERN_NAMES].sort());
-    // Case mirrors the reader exactly: only the keyword group is case-insensitive, so an upper-case plural s is not.
-    expect(secretPatternMatches("TOKENS: " + alnum(20))).toEqual([]);
+    expect(new Set(inText.map(([name]) => name))).toEqual(new Set([...SECRET_PATTERN_NAMES, ...PRODUCT_PATTERN_NAMES]));
     // One planted credential per stored field, with clean text; and in fields that are never stored.
     const inField: Array<[string, Record<string, unknown>]> = [
       ["session_id", { session_id: token(1) }], ["agent_id", { agent_id: token(2) }], ["role", { role: token(3) }],
@@ -70,14 +96,20 @@ describe("ingest guards", () => {
       ["ts_start", { ts_start: token(7) }], ["ts_end", { ts_end: token(8) }],
       ["source", { source: `s3://bucket/prefix/${RUN}/${token(9)}.json#1-2` }], ["source", { source: { uri: token(10) } }],
     ];
-    const invalidLines = [line(passage(40, "clean", { id: `${RUN}#40 ${token(11)}` })), line(passage(41, "clean", { run_id: token(12) }))];
+    // Lines that are not a valid passage are refusals too (a blank line is not).
+    const invalidLines = [line(passage(300, "clean", { id: `${RUN}#300 ${token(11)}` })), line(passage(301, "clean", { run_id: token(12) })),
+      line(passage(302, "   ")), ""];
     const unstored = [line(passage(50, "clean words", { agent_name: token(13), link: token(14), entries: [{ note: token(15) }] }))];
+    // The reader's redacted form of a LONG credential line is stored (nothing is left once "[redacted]" is removed);
+    // a short one is refused, as the reader drops it whole.
+    const longRedacted = `{"authorization": [redacted], "count": 2, "note": "${"x".repeat(400)}"}`;
+    const redacted = [line(passage(51, longRedacted)), line(passage(52, '{"authorization": [redacted], "count": 2}'))];
     const lines = [
       line(passage(1, "a clean passage")),
       line({ ...passage(2, `typing ${token(16)}`), client: { kind: "browser" } }),
-      ...inText.map(([, value], i) => line(passage(10 + i, `before\n${value}\nafter`))),
-      ...inField.map(([, extra], i) => line(passage(30 + i, "clean words", extra))),
-      ...invalidLines, ...unstored,
+      ...inText.map(([, value], i) => line(passage(100 + i, `before\n${value}\nafter`))),
+      ...inField.map(([, extra], i) => line(passage(200 + i, "clean words", extra))),
+      ...invalidLines, ...unstored, ...redacted,
     ];
     const puts: PutRecord[] = [];
     const notices: Notice[] = [];
@@ -86,20 +118,24 @@ describe("ingest guards", () => {
     const report = await ingestPassageLines(lines, { embedder, bucket: "example-trace-search", dryRun: true,
       onPut: put => puts.push(put), onRefused: notice => notices.push(notice), onWarning: notice => notices.push(notice) });
     const stored = puts.flatMap(put => put.vectors.map(({ key, metadata }) => ({ key, metadata })));
-    expect(stored.map(vector => vector.key)).toEqual([`${RUN}#1`, `${RUN}#50`]);
-    expect(report).toMatchObject({ vectors: 2, refusedSecret: inText.length + inField.length, refusedMetadata: 0,
-      droppedClientLines: 1, invalid: { id: 1, run_id: 1 } });
+    expect(stored.map(vector => vector.key)).toEqual([`${RUN}#1`, `${RUN}#50`, `${RUN}#51`]);
+    expect(report).toMatchObject({ vectors: 3, refusedSecret: inText.length + inField.length + 1, refusedMetadata: 0,
+      refusedInvalid: 3, droppedClientLines: 1, emptyLines: 1 });
+    expect(report.invalid).toEqual({ id: 1, run_id: 1, text_blank: 1 });
+    for (const [i, reason] of ["invalid:id", "invalid:run_id", "invalid:text_blank"].entries()) {
+      expect(notices).toContainEqual({ idHash: lineHash(invalidLines[i]!), reason });
+    }
     const everything = JSON.stringify({ stored, notices, report });
     for (let i = 1; i <= 16; i++) expect(everything).not.toContain(token(i));
     for (const [, value] of inText) expect(everything).not.toContain(value.split("\n").at(-1)!.slice(-12));
     // Refusals name the passage by a hash of its id and the reason by field and pattern names only.
     for (const [i, [name]] of inText.entries()) {
-      expect(notices).toContainEqual({ idHash: passageIdHash({ id: `${RUN}#${10 + i}` }), reason: expect.stringContaining(`text:`) });
-      expect(notices.find(notice => notice.idHash === passageIdHash({ id: `${RUN}#${10 + i}` }))!.reason).toContain(name);
+      expect(notices).toContainEqual({ idHash: passageIdHash({ id: `${RUN}#${100 + i}` }), reason: expect.stringContaining(`text:`) });
+      expect(notices.find(notice => notice.idHash === passageIdHash({ id: `${RUN}#${100 + i}` }))!.reason).toContain(name);
     }
     for (const [i, [field]] of inField.entries()) {
-      const notice = notices.find(item => item.idHash === passageIdHash({ id: `${RUN}#${30 + i}` }))!;
-      expect(notice.reason).toBe(`secret_pattern:${field}:github_token`);
+      const notice = notices.find(item => item.idHash === passageIdHash({ id: `${RUN}#${200 + i}` }))!;
+      expect(notice.reason).toContain(`secret_pattern:${field}:github_token`);
     }
     expect(JSON.stringify(notices)).not.toContain(RUN);
   });
@@ -121,5 +157,27 @@ describe("search tool", () => {
     expect(() => parseSearchTracesArgs({ query: "x", company_id: "other" })).toThrow(/argument_unknown/);
     expect(() => parseSearchTracesArgs({ query: "x", companyId: "other" })).toThrow(/argument_unknown/);
     expect(JSON.stringify(SEARCH_TRACES_DEFINITION).toLowerCase()).not.toContain("company_id");
+  });
+
+  it("fails closed: withholds a hit whose run link does not resolve, and never sends a query carrying a credential", async () => {
+    // The hits come from S3 Vectors, so this guard answers the one QueryVectors call at the SDK client.
+    const sent: string[] = [];
+    const client = { send: async (command: object) => {
+      sent.push(command.constructor.name);
+      return { vectors: [
+        { key: `${RUN}#1`, distance: 0.1, metadata: { run_id: RUN, text: "shown text", ts_start: 0 } },
+        { key: `${OTHER_RUN}#2`, distance: 0.2, metadata: { run_id: OTHER_RUN, text: "withheld text", ts_start: 0 } },
+      ] };
+    } };
+    const result = await executeSearchTraces({ companyId: COMPANY }, { query: "build", mode: "bm25" },
+      { client, bucket: "example-trace-search", resolveLink: async hit => hit.run_id === RUN ? `/TST/runs/${RUN}` : null });
+    expect(result.results.map(hit => hit.text)).toEqual(["shown text"]);
+    expect(JSON.stringify(result)).not.toContain("withheld text");
+    expect(result.note).toMatch(/1 result\(s\) withheld/);
+    const refused = await executeSearchTraces({ companyId: COMPANY }, { query: "pass" + "word: hunter22", mode: "bm25" },
+      { client, bucket: "example-trace-search", resolveLink: async () => "/x" });
+    expect(refused).toMatchObject({ results: [], note: expect.stringMatching(/credential/) });
+    expect(JSON.stringify(refused)).not.toContain("hunter22");
+    expect(sent).toEqual(["QueryVectorsCommand"]);
   });
 });

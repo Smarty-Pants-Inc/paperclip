@@ -1,7 +1,15 @@
 import { QueryVectorsCommand, type QueryVectorsCommandInput } from "@aws-sdk/client-s3vectors";
 import type { Embedder } from "./embedder.js";
 import type { VectorsClient } from "./ingest.js";
+import { createHash } from "node:crypto";
+import { productPatternMatches } from "./product-patterns.js";
+import { secretPatternMatches } from "./secret-patterns.js";
 import { LIMITS, TEXT_FIELD, traceIndexName, traceSearchBucket } from "./spec.js";
+
+/** What reports may say about a query: a hash of it, never its text. */
+export function queryHash(query: string): string {
+  return createHash("sha256").update(query).digest("hex").slice(0, 16);
+}
 
 export type SearchMode = "bm25" | "vector" | "hybrid";
 
@@ -103,6 +111,10 @@ export function toHit(vector: { key?: string; distance?: number; scores?: { fuse
 export async function searchTraces(request: SearchRequest, deps: SearchDeps): Promise<SearchHit[]> {
   const mode = request.mode ?? "hybrid";
   if (!request.query.trim()) throw new Error("trace_search_query_empty");
+  // A query that carries a credential, by the reader's or the product's rules, is never embedded or sent.
+  if (secretPatternMatches(request.query).length || productPatternMatches(request.query).length) {
+    throw new Error("trace_search_query_refused");
+  }
   let queryVector: Float32Array | null = null;
   if (mode !== "bm25") {
     if (!deps.embedder) throw new Error("trace_search_embedder_required");

@@ -5,8 +5,8 @@
  *   provision --company <uuid>... [--create-bucket] [--execute]   (dry run unless --execute)
  *   ingest [--execute] [--threads N] [--batch-bytes N] < passages.ndjson
  *     exit 3: disk guard (nothing read or written); exit 4: a passage was refused (over 512 tokens);
- *     exit 5: a passage had a credential or PEM pattern in a stored field, or a stored field outside
- *     its shape (never written). Logs name a refused passage only by a hash of its id.
+ *     exit 5: a passage had a credential pattern in a stored field, a stored field outside its shape,
+ *     or a line was not a valid passage (never written). Logs name a refusal only by a hash.
  *   search --company <uuid> --query "..." [--mode hybrid|bm25|vector] [--top-k N] [--json]
  *   measure [--session-prefix p]... < passages.ndjson   (tokens, over-limit, bytes per vector; no AWS)
  *   eval --company <uuid> --queries queries.json [--passages passages.ndjson] [--top-k 10]
@@ -22,7 +22,7 @@ import { createLocalEmbedder } from "./embedder.js";
 import { ingestPassageLines } from "./ingest.js";
 import { metadataLogicalBytes, parsePassageLine, passageKey, storedRecord } from "./passage.js";
 import { provisionTraceSearch } from "./provision.js";
-import { searchTraces, type SearchMode } from "./search.js";
+import { queryHash, searchTraces, type SearchMode } from "./search.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, NON_FILTERABLE_KEYS, TEXT_FIELD, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
 
 function flags(argv: string[]) {
@@ -76,7 +76,7 @@ async function main() {
     // Loud: a passage the reader did not fit is an error for the job runner, never a silent truncation.
     if (report.overTokenLimit > 0) process.exitCode = 4;
     // A passage with a credential in, or a malformed, stored field is never written, and fails the batch.
-    if (report.refusedSecret > 0 || report.refusedMetadata > 0) process.exitCode = 5;
+    if (report.refusedSecret > 0 || report.refusedMetadata > 0 || report.refusedInvalid > 0) process.exitCode = 5;
     return;
   }
   if (command === "search") {
@@ -87,7 +87,7 @@ async function main() {
     const started = performance.now();
     const hits = await searchTraces({ companyId: company, query, mode, topK: f.one("top-k") ? Number(f.one("top-k")) : 5 },
       { client: new S3VectorsClient({ region: region() }), embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket() });
-    print({ mode, query, ms: Math.round(performance.now() - started), hits });
+    print({ mode, query_sha256: queryHash(query), ms: Math.round(performance.now() - started), hits });
     return;
   }
   if (command === "eval") {
@@ -106,18 +106,25 @@ async function main() {
       const modes: Record<string, unknown> = {};
       for (const mode of ["bm25", "vector", "hybrid"] as const) {
         const started = performance.now();
-        const hits = await searchTraces({ companyId: company, query: query.query, mode, topK }, deps);
+        let hits;
+        try { hits = await searchTraces({ companyId: company, query: query.query, mode, topK }, deps); }
+        catch (error) {
+          // A query that carries a credential is never sent; the row says so, by hash only.
+          if (error instanceof Error && error.message === "trace_search_query_refused") { modes[mode] = { refused: true }; continue; }
+          throw error;
+        }
         const rank = hits.findIndex(hit => expected.includes(hit.key));
         modes[mode] = { rank: rank < 0 ? "miss" : rank + 1, top3: hits.slice(0, 3).map(hit => hit.key), ms: Math.round(performance.now() - started) };
       }
-      rows.push({ n: query.n, kind: query.kind, query: query.query, expect: expected, ...modes });
+      rows.push({ n: query.n, kind: query.kind, query_sha256: queryHash(query.query), expect: expected, ...modes });
     }
     let window: unknown = null;
     const passagesFile = f.one("passages");
     if (passagesFile) {
+      // Only this company's passages that the ingest would store may become a query.
       const passages = (await readFile(passagesFile, "utf8")).split("\n").flatMap(line => {
         const parsed = parsePassageLine(line);
-        return parsed.kind === "passage" ? [parsed.passage] : [];
+        return parsed.kind === "passage" && parsed.passage.company_id === company && storedRecord(parsed.passage).ok ? [parsed.passage] : [];
       });
       // Two adjacent entries of one run, more than a second apart; cut halfway between them.
       const pair = passages.flatMap((p, i) => {

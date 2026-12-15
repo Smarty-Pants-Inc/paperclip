@@ -60,7 +60,7 @@ export function parseSearchTracesArgs(input: unknown): SearchTracesArgs {
 export type SearchTracesResult = {
   mode: SearchMode;
   /** entry_id is the vector key (<run_id>#<seq>...), a citation; never an S3 key or source. */
-  results: Array<{ text: string; link: string | null; run_id: string | null; agent: string | null; role: string | null; ts: string | null; entry_id: string }>;
+  results: Array<{ text: string; link: string; run_id: string | null; agent: string | null; role: string | null; ts: string | null; entry_id: string }>;
   note?: string;
 };
 
@@ -68,7 +68,10 @@ export type SearchTracesDeps = {
   client: VectorsClient;
   embedder?: Embedder;
   bucket?: string;
-  /** Resolves the product run link for a hit (authorized by the server). No S3 key or source reaches the agent. */
+  /**
+   * Resolves the product run link for a hit (authorized by the server). A hit whose link
+   * resolves to null is withheld, text included. No S3 key or source reaches the agent.
+   */
   resolveLink: (hit: Pick<SearchHit, "run_id" | "agent_id">) => Promise<string | null>;
   /** Resolves the agent's display name (the index stores only agent_id). Without it, the agent id is shown. */
   resolveAgentName?: (agentId: string) => Promise<string | null>;
@@ -90,18 +93,25 @@ export async function executeSearchTraces(binding: { companyId: string }, input:
     if (error && typeof error === "object" && (error as { name?: string }).name === "NotFoundException") {
       return { mode: args.mode, results: [], note: "This company's traces are not indexed yet." };
     }
+    if (error instanceof Error && error.message === "trace_search_query_refused") {
+      return { mode: args.mode, results: [], note: "The query looks like it contains a credential, so it was not searched." };
+    }
     throw error;
   }
-  const results = await Promise.all(hits.map(async hit => ({
+  // Fail closed: a hit is shown only when the server resolves its run's link; otherwise its text is withheld.
+  const resolved = await Promise.all(hits.map(async hit => ({ hit, link: hit.run_id ? await deps.resolveLink(hit) : null })));
+  const shown = resolved.filter((item): item is { hit: SearchHit; link: string } => typeof item.link === "string" && item.link.length > 0);
+  const results = await Promise.all(shown.map(async ({ hit, link }) => ({
     text: hit.text,
-    link: hit.run_id ? await deps.resolveLink(hit) : null,
+    link,
     run_id: hit.run_id,
     agent: hit.agent_id && deps.resolveAgentName ? (await deps.resolveAgentName(hit.agent_id)) ?? hit.agent : hit.agent,
     role: hit.role,
     ts: hit.ts,
     entry_id: hit.key,
   })));
-  return { mode: args.mode, results };
+  const withheld = hits.length - shown.length;
+  return { mode: args.mode, results, ...(withheld ? { note: `${withheld} result(s) withheld: their run could not be resolved.` } : {}) };
 }
 
 let defaultDeps: Omit<SearchTracesDeps, "resolveLink"> | null = null;

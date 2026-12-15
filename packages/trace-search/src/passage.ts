@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { productPatternMatches } from "./product-patterns.js";
 import { secretPatternMatches } from "./secret-patterns.js";
 import { LIMITS } from "./spec.js";
 
@@ -62,7 +63,8 @@ export function parsePassageLine(line: string): PassageParse {
   if (typeof row.company_id !== "string" || !UUID.test(row.company_id)) return { kind: "invalid", reason: "company_id" };
   if (typeof row.seq !== "number" || !Number.isInteger(row.seq) || row.seq < 0) return { kind: "invalid", reason: "seq" };
   if (typeof row.text !== "string") return { kind: "invalid", reason: "text" };
-  if (!row.text.trim()) return { kind: "empty" };
+  // A passage with nothing to search is malformed reader output, refused like any other (a blank LINE is "empty").
+  if (!row.text.trim()) return { kind: "invalid", reason: "text_blank" };
   return { kind: "passage", passage: row as unknown as Passage };
 }
 
@@ -74,6 +76,11 @@ export function passageKey(passage: Pick<Passage, "id">): string {
 /** What logs may say about a passage: a hash of its id, never the id or any other value of it. */
 export function passageIdHash(passage: Pick<Passage, "id">): string {
   return createHash("sha256").update(String(passage.id)).digest("hex").slice(0, 16);
+}
+
+/** What logs may say about a line that is not a valid passage: a hash of the whole line. */
+export function lineHash(line: string): string {
+  return createHash("sha256").update(line).digest("hex").slice(0, 16);
 }
 
 /** The reader's roles and entry types (the searchable blocks it emits). */
@@ -120,8 +127,9 @@ export type StoredRecordResult =
  * session_id and agent_id (UUIDs), role and entry_type (the reader's values), tool (a
  * tool name), ts_start and ts_end (epoch ms from ISO times), source (a compact relative
  * path) and text. Every other field of the line is never stored. Every input to a
- * stored field is checked against the reader's credential and PEM patterns first: one
- * match anywhere refuses the passage, and so does a value outside its shape.
+ * stored field is checked first against the reader's credential and PEM patterns and
+ * against the product's own redaction rules (product-patterns.ts): one match anywhere
+ * refuses the passage, and so does a value outside its shape.
  */
 export function storedRecord(passage: Passage): StoredRecordResult {
   const inputs: Record<string, unknown> = {
@@ -131,7 +139,8 @@ export function storedRecord(passage: Passage): StoredRecordResult {
   };
   const secrets = Object.entries(inputs).flatMap(([field, value]) => {
     if (value === undefined || value === null) return [];
-    const names = secretPatternMatches(typeof value === "string" ? value : JSON.stringify(value));
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    const names = [...secretPatternMatches(text), ...productPatternMatches(text)];
     return names.length ? [`${field}:${names.join("+")}`] : [];
   });
   if (secrets.length) return { ok: false, secret: true, reason: `secret_pattern:${secrets.join(",")}` };
