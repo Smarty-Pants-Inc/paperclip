@@ -43,7 +43,7 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_C
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
-import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "./native-sandbox-disk-full.js";
+import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -2297,11 +2297,13 @@ export async function finalizeNativeRun(input: {
       // runner turn failure names that cause.
       const projectsFailedStatus = input.projectRunStatus && projectedStatus === "failed";
       // Ours: the run's Runner hit a full sandbox disk (its executor saw the Runner's ENOSPC and marked the run), and the
-      // turn then failed with no provider cause. Name the full disk, as a disk-full startup failure does.
+      // turn then failed with no provider cause. The message names the full disk; the code stays the ordinary one, so
+      // the task's usual automatic continuation still applies.
+      const turnExplanation = explainNativeTurnFailure(turnFailure) ?? NATIVE_RUN_FAILED_UNEXPLAINED;
       const sandboxDiskFull = !providerFailure && record(run.resultJson).sandboxDiskFull !== undefined
-        ? { errorCode: NATIVE_SANDBOX_DISK_FULL, error: NATIVE_SANDBOX_DISK_FULL_ACTION } : null;
+        ? { errorCode: turnExplanation.errorCode, error: NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } : null;
       const explained = projectsFailedStatus
-        ? explainFailedRun(sandboxDiskFull ?? explainNativeTurnFailure(turnFailure) ?? NATIVE_RUN_FAILED_UNEXPLAINED, { error: nextError, errorCode: nextErrorCode })
+        ? explainFailedRun(sandboxDiskFull ?? turnExplanation, { error: nextError, errorCode: nextErrorCode })
         : null;
       const projectedError = explained?.error ?? sql`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.error}
         else ${nextError} end`;
