@@ -1202,11 +1202,14 @@ export function AgentDetail() {
         <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">Loading configuration…</p>}>
           <AgentAdvancedTab key={agent.id} agent={agent} onDirtyChange={setConfigDirty} onSavingChange={setConfigSaving}
             onSaved={updated => {
-              const nextRef = agentPageRef(updated);
+              const record = { ...agent, ...updated };
+              const nextRef = agentPageRef(record);
               const currentKey = [...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null];
               void queryClient.cancelQueries({ queryKey: currentKey, exact: true });
-              queryClient.setQueryData(currentKey, { ...agent, ...updated });
-              queryClient.setQueryData([...queryKeys.agents.detail(nextRef), lookupCompanyId ?? null], { ...agent, ...updated });
+              // A terminated record never stays under a short name: a current agent may hold it now.
+              if (record.status === "terminated" && routeAgentRef !== record.id) queryClient.removeQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
+              else queryClient.setQueryData(currentKey, record);
+              queryClient.setQueryData([...queryKeys.agents.detail(nextRef), lookupCompanyId ?? null], record);
               if (nextRef !== routeAgentRef) navigate(`/agents/${nextRef}/advanced`, { replace: true });
             }} />
         </Suspense>
