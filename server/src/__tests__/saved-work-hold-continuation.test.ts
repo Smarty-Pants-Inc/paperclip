@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, authUsers, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
+  workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { continueHeldExecutions, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 
 // A native run stops (fails, or is cancelled because its work was superseded) while its files are being kept by a
 // system-owned hold. System recovery then saves the files: its state is `complete`. Nothing but the disposition and
@@ -70,6 +73,21 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     return { issueId, runId, errorCode: input.errorCode };
   }
 
+  /** System recovery copied the run's saved files back into the task workspace (its recorded end state). */
+  async function copiedBack(f: { issueId: string; runId: string }, holdId: string) {
+    const now = new Date();
+    const [copy] = await db.insert(workspaceOperations).values({ companyId, issueId: f.issueId, heartbeatRunId: f.runId,
+      phase: "workspace_recovery", status: "succeeded", finishedAt: now,
+      metadata: { recoveryActionId: holdId, storage: "remote_workspace", generation: 1 } }).returning();
+    await db.insert(workspaceOperations).values({ companyId, issueId: f.issueId, heartbeatRunId: f.runId,
+      phase: "workspace_finalize", status: "succeeded", finishedAt: now,
+      metadata: { owningService: "workspace_recovery", preservationOperationIds: [copy!.id] } });
+    const current = await read(holdId);
+    await db.update(issueRecoveryActions).set({ evidence: { ...current.evidence,
+      systemRecovery: { ...(current.evidence.systemRecovery as object), preservationOperationIds: [copy!.id] } } })
+      .where(eq(issueRecoveryActions.id, holdId));
+  }
+
   async function passes() {
     resetBacklogContinuationPacingForTests(db);
     await settleUnrecoverableExecutions(db);
@@ -96,6 +114,7 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
     // Only one hold of a task is active at a time: the files' no-replay hold was settled as blocked beside it.
     const workspace = await hold(f, { fingerprint: `native-workspace:${f.runId}`, returnOwner: false, save: "complete", settledBlocked: true });
+    await copiedBack(f, workspace.id);
     // The replacement review's assignment, saved behind the holds.
     await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
       reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
@@ -110,21 +129,53 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     const blocker = await getExecutionBlocker(db, companyId, f.issueId);
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
-    // The run's own failure block is lifted. Its settled no-replay files hold still holds the same agent's next run
-    // (the blocker read releases such a hold for a different owner only), and says so with the person's route.
+    // The run's own failure block is lifted, and its settled no-replay files hold (files copied back) no longer holds
+    // the same agent's replacement review.
     expect({ blocker: blocker && { nextAction: blocker.nextAction, canRetry: blocker.canRetry, canContinue: blocker.canContinue },
-      status: task!.status }, "the task is open again and the person is told how to continue").toEqual({ status: "todo",
-      blocker: { nextAction: "Saved work recovered. Send a message to continue.", canRetry: false, canContinue: false } });
+      status: task!.status }, "nothing holds the replacement review").toEqual({ status: "todo", blocker: null });
+    // The replacement review's saved assignment starts (run admission is closed, so its run stays queued).
+    closeProcessRunAdmission();
+    try {
+      const heartbeat = heartbeatService(db);
+      for (let i = 0; i < 2; i++) {
+        await heartbeat.resumeDeferredExecutionReceipts({});
+        await heartbeat.reconcileStrandedAssignedIssues({ companyId });
+      }
+    } finally { resetProcessRunAdmissionForTests(); }
+    const replacements = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`,
+      sql`${heartbeatRuns.id} <> ${f.runId}`));
+    expect(replacements.map(run => run.status), "the replacement review runs once").toEqual(["queued"]);
     // The superseded review is settled, not continued: its replacement is already queued (a continuation would review
     // the old head again).
     expect(holds.filter(h => h.outcome === "restored" || h.evidence.freshContinuation).map(h => h.fingerprint.split(":")[0]),
       "the superseded review is not continued").toEqual([]);
   }, 60_000);
 
+  it.each([
+    ["a stop that was not a superseded review", { errorCode: "user_cancelled", ownerType: "system", replacement: true }],
+    ["a files hold a person settled", { errorCode: "github_review_superseded", ownerType: "user", replacement: true }],
+    ["a superseded review whose replacement is gone", { errorCode: "github_review_superseded", ownerType: "system", replacement: false }],
+  ])("control: %s keeps holding the same agent's next run", async (_name, input) => {
+    const f = await stoppedRun({ status: "cancelled", errorCode: input.errorCode, wakeReason: "External chat message received" });
+    const workspace = await hold(f, { fingerprint: `native-workspace:${f.runId}`, returnOwner: false, save: "complete", settledBlocked: true });
+    await copiedBack(f, workspace.id);
+    if (input.replacement) await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment",
+      triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
+    await db.update(issueRecoveryActions).set({ ownerType: input.ownerType }).where(eq(issueRecoveryActions.id, workspace.id));
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+    expect(await getExecutionBlocker(db, companyId, f.issueId), "the files hold still holds the agent's next run")
+      .toMatchObject({ recoveryActionId: workspace.id });
+  }, 60_000);
+
   it("a superseded run's completed-save hold leaves a block somebody chose in place", async () => {
     const f = await stoppedRun({ status: "cancelled", errorCode: "github_review_superseded", wakeReason: "External chat message received" });
     // A newer status decision owns the block: the hold's receipt names an older status version.
     await db.update(issues).set({ statusVersion: 5 }).where(eq(issues.id, f.issueId));
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
+      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
     const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
     await passes();
     expect(await read(continuation.id)).toMatchObject({ status: "resolved", outcome: "cancelled" });
@@ -173,6 +224,27 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     const s = await snapshot(f.issueId);
     const openHold = s.holds.some(h => ["active", "escalated"].includes(h.status));
     expect(s.status !== "blocked" || openHold || Boolean(s.blocker?.canRetry || s.blocker?.canContinue)).toBe(true);
+  }, 60_000);
+
+  it("completed saves the pass leaves with their owner do not starve another task's hold", async () => {
+    for (let i = 0; i < 40; i += 1) {
+      const g = await stoppedRun({ status: "failed", errorCode: "adapter_failed", wakeReason: "issue_assigned" });
+      await hold(g, { fingerprint: `native-workspace:${g.runId}`, returnOwner: false, save: "complete" });
+    }
+    const f = await stoppedRun({ status: "failed", errorCode: "adapter_failed", wakeReason: "issue_assigned" });
+    const before = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "none", staleCheck: true });
+    for (let pass = 0; pass < 3; pass += 1) await settleUnrecoverableExecutions(db);
+    expect(decided(before, await read(before.id))).toBe(true);
+  }, 120_000);
+
+  it("a completed save the pass leaves with its owner schedules no further disposition passes", async () => {
+    await db.update(issueRecoveryActions).set({ status: "resolved", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.companyId, companyId));
+    const g = await stoppedRun({ status: "failed", errorCode: "adapter_failed", wakeReason: "issue_assigned" });
+    await hold(g, { fingerprint: `native-workspace:${g.runId}`, returnOwner: false, save: "complete" });
+    const { executionControlSchedule } = await import("../services/execution-control-work.js");
+    for (let pass = 0; pass < 2; pass += 1) { await settleUnrecoverableExecutions(db); await continueHeldExecutions(db); }
+    expect(await executionControlSchedule(db).disposition()).toBeNull();
   }, 60_000);
 
   it("control: a hold without a save record is checked again (today's path)", async () => {

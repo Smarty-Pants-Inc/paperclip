@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "./fresh-continuation-fallback.js";
@@ -64,8 +64,14 @@ suite("superseded GitHub review recovery", () => {
   const freshContinuations = async (issueId: string) => db.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.sourceIssueId, issueId), sql`${issueRecoveryActions.evidence}->'freshContinuation' is not null`));
 
+  /** The replacement review the Stop left queued for the current head: the assignment saved behind the hold. */
+  const queueReplacement = (issueId: string) => db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment",
+    triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+    payload: { issueId, _paperclipWakeContext: { issueId, wakeReason: "issue_assigned" } } });
+
   it("settles the hold of a superseded review run without a fresh continuation, a successor or a blocked task", async () => {
     const f = await cancelledReviewRun("github_review_superseded");
+    await queueReplacement(f.issueId);
     await settleUnrecoverableExecutions(db);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect(hold).toMatchObject({ status: "resolved", outcome: "cancelled" });
@@ -75,6 +81,14 @@ suite("superseded GitHub review recovery", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId))).toEqual([]);
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(task!.status).toBe("in_progress");
+  }, 60_000);
+
+  it("continues a superseded review from saved work when its replacement no longer exists", async () => {
+    const f = await cancelledReviewRun("github_review_superseded");
+    await settleUnrecoverableExecutions(db);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(await freshContinuations(f.issueId)).toHaveLength(1);
   }, 60_000);
 
   it("still continues an ordinary cancelled native run from saved work (control)", async () => {
