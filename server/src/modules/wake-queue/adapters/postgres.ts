@@ -722,7 +722,22 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         )
         .limit(1)
         .then((rows) => rows[0] ?? null);
-      return row !== null;
+      if (row) return true;
+
+      // The drain reserves unbound Retry receipts for dispatch. Until one
+      // binds, recovery must neither race it with a new run nor block the task.
+      // Immediate recovery applies only to the finishing agent as assignee.
+      const [retry] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.agentId, agentId ?? run.agentId),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+        eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+        isNull(agentWakeupRequests.runId),
+        canonicalTaskRetryReceipt(),
+      )).limit(1);
+      if (!retry) return false;
+      await notifyDeferredExecutionWork(tx, { companyId, requestId: retry.id });
+      return true;
     },
 
     async hasPendingWakeInteraction({ companyId, issueId }) {
