@@ -110,7 +110,8 @@ export function issueTreeControlRoutes(
     const currentTree = await treeControlSvc.listTreeIssues(root.companyId, hold.rootIssueId);
     return resumeInterruptedWork(db, {
       companyId: root.companyId,
-      issueIds: [...(options.skipMembers ? [] : (hold.members ?? []).map((member) => member.issueId)),
+      // Owed members skipped the explicit wake; they are restarted here even when moved out of the tree since.
+      issueIds: [...(options.skipMembers ? options.owedMembers ?? [] : (hold.members ?? []).map((member) => member.issueId)),
         ...currentTree.map((issue) => issue.id)],
       // Gates also refused work for this hold on tasks moved out of the tree since.
       suppressedByHoldId: hold.id,

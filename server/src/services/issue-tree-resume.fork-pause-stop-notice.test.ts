@@ -566,8 +566,8 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(wakes.flatMap(wake => (wake.contextSnapshot.carriedQuestionCommentIds as string[] | undefined) ?? [])).toEqual([]);
     }, 60_000);
 
-    it("carries a cancelled run's input on the board's own Pause and Resume, with Wake affected agents", async () => {
-      const f = await seedRunningTurn({ chat: false, beforeFirstTurn: true });
+    /** The board's own hold routes, as the task page calls them. */
+    function boardApp(f: Turn) {
       const app = express();
       app.use(express.json());
       app.use((req, _res, next) => {
@@ -577,6 +577,15 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       });
       app.use("/api", issueTreeControlRoutes(db));
       app.use(errorHandler);
+      return app;
+    }
+    const resumedWakes = async (f: Turn) => (await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.reason, "issue_tree_resumed"))))
+      .filter(wake => wake.status !== "skipped");
+
+    it("carries a cancelled run's input on the board's own Pause and Resume, with Wake affected agents", async () => {
+      const f = await seedRunningTurn({ chat: false, beforeFirstTurn: true });
+      const app = boardApp(f);
       // "More task actions", "Pause work": the board's leaf pause, which cancels the run (no turn has begun).
       const paused = await request(app).post(`/api/issues/${f.issueId}/tree-holds`)
         .send({ mode: "pause", expectedScope: "leaf", releasePolicy: { strategy: "manual", note: "leaf_pause" } });
@@ -589,10 +598,33 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       const released = await request(app).post(`/api/issues/${f.issueId}/tree-holds/${paused.body.hold.id}/release`)
         .send({ metadata: { wakeAgents: true } });
       expect(released.status, JSON.stringify(released.body)).toBeLessThan(300);
-      const wakes = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-        eq(agentWakeupRequests.reason, "issue_tree_resumed")))).filter(wake => wake.status !== "skipped");
+      const wakes = await resumedWakes(f);
       expect(wakes, "one keyed restart, no plain wake beside it").toHaveLength(1);
       expect(wakes[0]!.idempotencyKey).toBe(`tree-hold-resume:${f.runId}`);
+      expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload)).toEqual([f.first]);
+    }, 60_000);
+
+    it("restarts a paused task moved out of the paused tree before the board's Resume, with Wake affected agents", async () => {
+      const f = await seedRunningTurn({ chat: false, beforeFirstTurn: true });
+      const parentId = randomUUID();
+      await db.insert(issues).values({ id: parentId, companyId: f.companyId, title: "TEST parent", status: "in_progress",
+        responsibleUserId: f.userId });
+      await db.update(issues).set({ parentId }).where(eq(issues.id, f.issueId));
+      const app = boardApp(f);
+      // The board pauses the parent's whole tree, which cancels the task's run.
+      const paused = await request(app).post(`/api/issues/${parentId}/tree-holds`)
+        .send({ mode: "pause", releasePolicy: { strategy: "manual", note: "subtree_pause" } });
+      expect(paused.status, JSON.stringify(paused.body)).toBeLessThan(300);
+      const [cancelled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect(cancelled!.status).toBe("cancelled");
+      await settleCancelledLegacyPreparation(db, { run: cancelled!, providerDispatchStarted: false });
+      // The task is moved out of the paused tree, then the board resumes the tree with "Wake affected agents".
+      await db.update(issues).set({ parentId: null }).where(eq(issues.id, f.issueId));
+      const released = await request(app).post(`/api/issues/${parentId}/tree-holds/${paused.body.hold.id}/release`)
+        .send({ metadata: { wakeAgents: true } });
+      expect(released.status, JSON.stringify(released.body)).toBeLessThan(300);
+      const wakes = await resumedWakes(f);
+      expect(wakes.map(wake => wake.idempotencyKey), "the one keyed restart").toEqual([`tree-hold-resume:${f.runId}`]);
       expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload)).toEqual([f.first]);
     }, 60_000);
   });
