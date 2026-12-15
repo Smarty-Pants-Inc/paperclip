@@ -4,7 +4,7 @@ import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, WAKE_DISPATCH_SLOT, isAutomaticSteeringWake,
-  wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
+  waitedOnSettledHoldSql, wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
@@ -2711,11 +2711,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .innerJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId),
         eq(issueRecoveryActions.sourceIssueId, issues.id), inArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
-        or(sql`${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'`,
-          // The owner's failed-turn retry, saved behind its run's lock before the run's release opened the hold.
-          and(sql`${agentWakeupRequests.payload}->'executionWait' is null`,
-            sql`${agentWakeupRequests.requestedByActorId} like 'native-status-wake-dispatch:%'`,
-            sql`${issueRecoveryActions.createdAt} >= ${agentWakeupRequests.requestedAt}`))))
+        // Its wait names the hold, or it is the owner's failed-turn retry of that hold's own run, saved behind the
+        // run's lock before the run's release opened the hold.
+        waitedOnSettledHoldSql(sql`${issueRecoveryActions.id}`,
+          sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -2736,7 +2735,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .orderBy(asc(agentWakeupRequests.updatedAt), asc(agentWakeupRequests.id), desc(issueRecoveryActions.createdAt)).limit(50);
     const seen = new Set<string>(), released = new Set<string>();
     for (const { wake, issue, holdId, holdRunId } of rows) {
-      if (seen.has(wake.id)) continue;
+      // A wake may match more than one settled hold: an open task needs one that names its run.
+      if (seen.has(wake.id) || (issue.status !== "done" && issue.status !== "cancelled" && (!holdRunId || !isUuidLike(holdRunId)))) continue;
       seen.add(wake.id);
       const key = `${wake.companyId}:${issue.id}:${wake.agentId}`;
       try {
