@@ -2750,6 +2750,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .where(and(eq(agents.companyId, wake.companyId), eq(agents.id, wake.agentId))) : [];
         if (holdRunId && owner && isHeartbeatWakeOnDemandEnabled(owner)) {
           released.add(key);
+          // A person's earlier request that a resumer still takes goes first, through ordinary admission; the release waits.
+          if (await admitPassedOverPersonRequests(wake.companyId, issue.id, wake.agentId!, holdRunId)) continue;
           // Each pass visits the least recently tried saved wake first, as the stranded-queue drain does.
           await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id),
             eq(agentWakeupRequests.status, "deferred_issue_execution")));
@@ -2766,6 +2768,68 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         logger.warn({ err, requestId: wake.id }, "a saved wake could not be released after its hold settled");
       }
     }
+  }
+
+  /**
+   * The release passes over the owner's saved person requests that wait as "owner changed" (the hold of another agent's
+   * run refused them). One that a resumer still takes is a barrier, not passed over: a request saved by a Pause (the
+   * pause-lifted pass sends it), and, while another saved person request waits on a resolved hold of the task, the
+   * request the resolved-hold resumer selects (the owner's oldest saved person request with undelivered input). Before
+   * the release, those are sent through ordinary admission, in order, exactly as their resumer sends them; one older than
+   * a person's Stop of the hold's run is not. Returns whether one was admitted: it goes first, and the release waits
+   * behind it. A refusal leaves the request saved, and the release passes over it.
+   */
+  async function admitPassedOverPersonRequests(companyId: string, issueId: string, agentId: string, holdRunId: string) {
+    const people = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.requestedByActorType, "user"),
+      sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
+      .orderBy(...wakeDispatchOrder);
+    const passedOver = (wake: (typeof people)[number]) => parseObject(wake.payload?.executionWait).reason === "source_unavailable"
+      && !wake.idempotencyKey?.startsWith("chat-inbound:") && wake.reason !== "task_retry" && wake.payload?.queuedCommentInterrupt == null;
+    if (!people.some(passedOver)) return false;
+    const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, companyId, issueId, agentId,
+      people.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
+    const owed = (wake: (typeof people)[number]) => !queuedCommentIdsFromWakePayload(wake.payload).length
+      || queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id));
+    const [hint] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).innerJoin(issueRecoveryActions, and(
+      eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      sql`${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'`,
+      eq(issueRecoveryActions.status, "resolved"))).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.requestedByActorType, "user"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+      sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'`,
+      sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`)).limit(1);
+    const resumerPick = hint ? people.find(owed) : undefined;
+    const pauseOwned = (wake: (typeof people)[number]) => {
+      const wait = parseObject(wake.payload?.executionWait);
+      return wait.savedAtPauseStop === true && ["pause_lifted", "reconciler_backstop"].includes(String(wait.trigger));
+    };
+    const barriers = people.filter(wake => passedOver(wake) && owed(wake) && (pauseOwned(wake) || wake.id === resumerPick?.id));
+    if (!barriers.length) return false;
+    const [source] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.id}::text = ${holdRunId}`));
+    for (const wake of barriers) {
+      if (source && recordedUserStop(source) && wake.requestedAt <= userStopBoundaryAt(source)!) continue;
+      await enqueueWakeup(wake.agentId, {
+        source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
+        reason: wake.reason ?? undefined, payload: wake.payload ?? undefined,
+        contextSnapshot: parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
+        requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
+        idempotencyKey: wake.idempotencyKey ?? undefined, allowRunCoalescing: false,
+        queuedCommentRequestId: wake.id,
+      }, wake.id, wake.payload?.interactionOrigin).catch(err => {
+        if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
+      });
+      const [after] = await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+        .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+      if (!after || after.status !== "deferred_issue_execution" || after.runId) return true;
+    }
+    return false;
   }
 
   /** Under the task lock: the task is still done or cancelled and the wake agent's, the exact receipt still waits,
