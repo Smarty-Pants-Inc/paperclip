@@ -406,6 +406,15 @@ export async function admitExplicitNativeContinuation(input: {
   const stoppedSessions: Array<{ evidence: Record<string, unknown>; retire: () => boolean }> = [];
   const cancelledStartupIds = new Set<string>();
   for (const action of sourceChecks) {
+    // R53: a live hold resting on the workspace's Git state continues only through the
+    // fallback after a person's refused Retry, never through a strategy chosen here,
+    // whether or not the run has an accepted result.
+    const liveHold = action.id ? actions.find(row => row.id === action.id) : undefined;
+    const liveRest = liveHold && ["active", "escalated"].includes(liveHold.status)
+      && !liveHold.evidence[GIT_STATE_RESTORED_KEY] ? readSystemRecovery(liveHold.evidence) : null;
+    if (liveRest && gitStateSaveRest(liveRest))
+      return blocked("saved_work_user_action_required",
+        `${gitStateSaveRestCauseText(liveRest)} ${CONTINUE_FROM_SAVED_STATE_TEXT} Your message is saved.`);
     const runId = action.evidence.runId ?? action.evidence.sourceRunId;
     if (typeof runId !== "string") return blocked("source_missing", "The stopped run could not be identified. Your message is saved.");
     // Text comparison keeps malformed historical evidence a hold, not a UUID cast error.

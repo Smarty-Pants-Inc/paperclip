@@ -1,3 +1,4 @@
+import { GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { ENVIRONMENT_LEASE_POLICIES, WORKSPACE_SOURCE_VERIFICATION_REASONS, UNRECOVERED_FILES_NOTICE_PREFIX,
@@ -195,6 +196,8 @@ export function stopProofRearmsSpent(evidence: Record<string, unknown> | null | 
 /** User-facing text for a spent recovery budget. It names what happens next and
  * never asks a person to inspect a sandbox or environment. The code stays for support. */
 export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, evidence?: Record<string, unknown> | null): string {
+  // R53: a refused Git-state Retry already restored the saved files; only a message continues.
+  if (evidence?.gitStateRestored !== undefined) return GIT_STATE_RESTORED_TEXT;
   // Another Retry cannot release a copyback owner that stopped without reporting.
   if (state.failure?.code === "copyback_stop_unconfirmed")
     return "Recovery of saved work is waiting for the previous server's file copy to stop. "

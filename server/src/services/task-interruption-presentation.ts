@@ -314,6 +314,12 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
         state: presentation?.state === "retry_scheduled" ? "retry_scheduled" : "working", canRetry: false };
     }
   }
+  // R53: the restored wait (a message continues; Retry is refused) comes before any other wait.
+  if (input.action?.evidence?.[GIT_STATE_RESTORED_KEY] && !["done", "cancelled"].includes(issue.status))
+    return { ...(presentation ?? { intentId: null, nextRetryAt: null, userAction: null,
+      sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null }),
+      responsibility: "user", state: "waiting_for_user", canRetry: false,
+      retryRefusal: { code: "task_retry_saved_files_restored", message: GIT_STATE_RESTORED_TEXT } };
   if (input.question && !["done", "cancelled"].includes(issue.status) && !["running", "queued"].includes(input.run?.status ?? "")
       && presentation?.responsibility !== "user")
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
@@ -337,14 +343,6 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
   const hold: TaskRetryHold | null = input.treeHold ?? null;
   if (hold && presentation && presentation.state !== "resolved")
     presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
-  // R53: a refused Git-state Retry restored the last saved files; the task waits for
-  // the person's message only, and Retry is refused (task-retry) in the same words.
-  else if (input.action?.evidence?.[GIT_STATE_RESTORED_KEY]
-      && !["done", "cancelled"].includes(issue.status))
-    presentation = { ...(presentation ?? { intentId: null, nextRetryAt: null, userAction: null,
-      sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null }),
-      responsibility: "user", state: "waiting_for_user", canRetry: false,
-      retryRefusal: { code: "task_retry_saved_files_restored", message: GIT_STATE_RESTORED_TEXT } };
   return presentation;
 }
 
