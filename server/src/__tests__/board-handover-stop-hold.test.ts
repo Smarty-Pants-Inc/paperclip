@@ -27,6 +27,10 @@ import { createReleaseIssueExecution } from "../modules/wake-queue/application/u
 import { createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { readQueuedInteractionResponse, recordInteractionResponseRead } from "../services/queued-interaction-response.js";
+import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
+import { issueReferenceService } from "../services/issue-references.js";
+import { externalObjectService } from "../services/external-objects.js";
+import { buildExecutionContinuation } from "../services/execution-continuation.js";
 
 // A Board hand-over during the sender's live native run, in the order a real
 // deployment recorded:
@@ -1008,6 +1012,41 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     const carriers = (await receiverRuns(f)).filter(run => ["queued", "scheduled_retry", "running"].includes(run.status)
       && JSON.stringify(run.contextSnapshot ?? {}).includes(f.commentId));
     expect(carriers, "no run or retry carries the discarded note").toEqual([]);
+  }, 60_000);
+
+  it.each([["while its files are still being saved", false], ["after its files are saved", true]])(
+    "a parked hand-over note the person discards %s is never carried by a later run or retry", async (_when, savedFirst) => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    const [parked] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+    expect(parked, "the hand-over is parked").toBeDefined();
+    if (savedFirst) await saveFiles(f, hold);
+    // The person discards the parked note from the task's queue, through the board's discard use case.
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const references = issueReferenceService(db), externalObjects = externalObjectService(db, { enabled: async () => false });
+    await createQueuedCommentQueue(db, {
+      syncCommentReferences: (commentId, tx) => references.syncComment(commentId, tx),
+      deleteCommentReferenceSource: (commentId, tx) => references.deleteCommentSource(commentId, tx),
+      syncCommentExternalObjectsSafely: (commentId, tx) => externalObjects.syncCommentSafely(commentId, tx),
+    }).discardQueuedComment({
+      issue: { id: task!.id, companyId: task!.companyId, assigneeAgentId: task!.assigneeAgentId, executionRunId: task!.executionRunId ?? null },
+      actor: { actorType: "user", actorId: f.userId, agentId: null, runId: null, agentApiKeyId: null }, commentId: f.commentId,
+      queueId: parked!.id,
+      now: new Date(), logActivity: true,
+    });
+    expect((await db.select().from(issueComments).where(eq(issueComments.id, f.commentId))), "the note is gone").toEqual([]);
+    if (!savedFirst) await saveFiles(f, hold);
+    for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    const later = (await receiverRuns(f)).filter(run => run.id !== queued.id);
+    expect(later.filter(run => JSON.stringify(run.contextSnapshot ?? {}).includes(f.commentId)),
+      "no later run or retry carries the discarded note").toEqual([]);
+    // A run that continues the task builds its context without the discarded note, so it cannot fail for it and ask
+    // for a Retry.
+    for (const run of later.filter(run => ["queued", "scheduled_retry"].includes(run.status)))
+      await expect(buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.issueId, agentId: f.receiverId,
+        context: run.contextSnapshot ?? {}, summary: null, exposeLowTrustRaw: false }), "its context builds").resolves.toBeDefined();
   }, 60_000);
 
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
