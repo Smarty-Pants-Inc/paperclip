@@ -70,7 +70,7 @@ describe.skipIf(!support.supported)("a message a Pause handed back from a live t
     sql`${heartbeatRuns.id} <> ${f.runId}`)).orderBy(asc(heartbeatRuns.createdAt));
   /** Worker passes 30 s apart: every saved receipt of the task ages by 120 s (their order
    * kept), so run-control's waits pass and the pause-lifted pass are both due. */
-  const tick = async (f: Turn, _id: string) => {
+  const tick = async (f: Turn) => {
     await db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '120 seconds'` })
       .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
     await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
@@ -109,8 +109,8 @@ describe.skipIf(!support.supported)("a message a Pause handed back from a live t
     await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive", resolvedAt: new Date() })
       .where(eq(issueRecoveryActions.id, action.id));
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
-    await tick(f, refused.id);
-    await tick(f, refused.id);
+    await tick(f);
+    await tick(f);
     // What the person's chat shows for the message now.
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const board = await readBoardQueuedComments({ executor: db, issue: issue!, activeRun: null,
@@ -139,12 +139,12 @@ describe.skipIf(!support.supported)("a message a Pause handed back from a live t
       eq(activityLog.action, "issue.execution_waiting")))).map(row => (row.details as { reason?: string }).reason);
     const events: string[] = [];
     const stop = subscribeDatabaseWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, event => { events.push(event); });
-    await tick(f, refused.id);
-    await tick(f, refused.id);
+    await tick(f);
+    await tick(f);
     const settled = await waits(), signalled = events.length;
     // The subscription hears this writer: the refusals so far signalled the worker.
     expect(signalled).toBeGreaterThan(0);
-    for (let pass = 0; pass < 3; pass += 1) await tick(f, refused.id);
+    for (let pass = 0; pass < 3; pass += 1) await tick(f);
     stop();
     console.info("pause-returned signals", signalled, events.length);
     expect(events.length).toBe(signalled);
