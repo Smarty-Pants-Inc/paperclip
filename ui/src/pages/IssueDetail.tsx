@@ -4082,6 +4082,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     isSuccess: childIssuesSuccess,
     isPlaceholderData: childIssuesPlaceholder,
     fetchStatus: childIssuesFetchStatus,
+    dataUpdatedAt: childIssuesDataUpdatedAt,
     refetch: refetchChildIssues,
   } = useQuery({
     queryKey:
@@ -4098,8 +4099,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issue?.id ?? "pending",
     ),
   });
-  const pauseScopeConfirmed =
-    childIssuesSuccess && !childIssuesPlaceholder && childIssuesFetchStatus === "idle";
+  // Pause is offered once a read of this task's subtree has finished while it is
+  // open. A later background refresh of that read keeps the offer: hiding it for
+  // every refresh made Pause blink out of the menu and the stopped reply.
+  const childScopeOpenedRef = useRef<{ id: string | undefined; at: number }>({ id: undefined, at: 0 });
+  if (childScopeOpenedRef.current.id !== issue?.id) childScopeOpenedRef.current = { id: issue?.id, at: Date.now() };
+  const pauseScopeConfirmed = childIssuesSuccess && !childIssuesPlaceholder &&
+    (childIssuesFetchStatus === "idle" || childIssuesDataUpdatedAt >= childScopeOpenedRef.current.at);
   const rawChildIssues: Issue[] = rawChildIssuesData ?? EMPTY_ISSUES;
   const createdTasksQuery = useQuery({
     queryKey: queryKeys.issues.listCreatedFromIssue(
