@@ -22,6 +22,8 @@ import { isInterruptedNativePreparationCandidate } from "./cancelled-native-star
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueService } from "./issues.js";
+import { systemNoticePresentation } from "./recovery/notice-format.js";
+import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
@@ -32,7 +34,7 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
-import { readSystemRecovery } from "./system-recovery-state.js";
+import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
@@ -119,7 +121,7 @@ export type FreshContinuationIsolation = "remote_epoch" | "writer_ended" | "fres
 export type FreshContinuationTrigger = "recovery_refused" | "held_recovery" | "continuation_wake" | "assigned_work";
 
 export type FreshContinuationResult =
-  | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input"; isolation: FreshContinuationIsolation }
+  | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only"; isolation: FreshContinuationIsolation }
   | { kind: "already_continued"; recoveryActionId: string }
   | { kind: "successor_exists" }
   | { kind: "dependency_wait" }
@@ -315,6 +317,7 @@ export function freshContinuationNote(input: { runId: string; unverified: string
 
 const USER_TEXT = "The previous run was cut off. Paperclip continues the task in a fresh run from its last saved work.";
 
+
 /** Abandons the source run's remote workspace epoch when it still owns it. */
 async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSelect) {
   const parsed = remoteWorkspaceRunReferenceSchema.safeParse(object(run.runnerProfileJson).remoteWorkspace);
@@ -452,6 +455,29 @@ export async function ensureFreshContinuation(db: Db, input: Input): Promise<Fre
  * (task, coordinator, run, recovery actions, workspace); rows the caller
  * already locked are locked again harmlessly.
  */
+/** R53: an authorized person's Retry of this run whose own save was refused by the workspace's Git
+ * state: its recovery generation (intentId), or a generation whose last attempt was active after the
+ * Retry was asked for (a Retry pressed before the generation existed), failed that way with at least
+ * one attempt. Only then does a Git-state rest continue from the last saved files. */
+async function gitStateRetryReceipt(tx: Db, input: { companyId: string; issueId: string; runId: string;
+  holds: Array<typeof issueRecoveryActions.$inferSelect> }) {
+  const rests = input.holds.flatMap(hold => {
+    const state = readSystemRecovery(hold.evidence);
+    const activeAt = hold.evidence.systemRecoveryActiveAt;
+    return state && gitStateSaveRest(state) && state.sourceRunId === input.runId && state.attempts >= 1
+      ? [{ state, activeAt: typeof activeAt === "number" ? activeAt : null }] : [];
+  });
+  if (!rests.length) return false;
+  const retries = await tx.select({ id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt })
+    .from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.reason, "task_retry"),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.requestedByActorType, "user"),
+    isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+    sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${input.runId}`)).limit(5);
+  return retries.some(retry => rests.some(({ state, activeAt }) => state.intentId === retry.id
+    || (state.intentId === null && activeAt !== null && activeAt > retry.requestedAt.getTime())));
+}
+
 export async function continueFreshInTransaction(tx: Db, input: Input): Promise<FreshContinuationResult> {
   const now = input.now && Number.isFinite(input.now.getTime()) ? input.now : new Date();
   const { companyId } = input;
@@ -494,12 +520,21 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.startedAt), eq(heartbeatRuns.errorCode, "execution_reconciliation_required")))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   let personAsked = false;
+  // A person's authorized Retry whose own save of a Git-state rest was refused
+  // again (R53): the person asked, and the extra save already happened. It
+  // ends the bounded wait like an elapsed bound, at any age of the source.
+  const gitStateRetry = await gitStateRetryReceipt(tx, { companyId, issueId: issue.id, runId: run.id, holds });
+  // A Git-state rest is never fenced without that receipt: the person's Retry
+  // must have saved once more and been refused, whatever bound has elapsed.
+  // Every hold shape counts, including resolved no-replay obligations that copy the rest.
+  if (!gitStateRetry && holds.some(hold => gitStateSaveRest(readSystemRecovery(hold.evidence))))
+    return { kind: "person_owned", reason: "retry_needed" };
   if (refused) {
     if (!holds.length) return { kind: "successor_exists" };
     const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`, sourceRunId: sql`${run.id}` });
     const [decision] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
     personAsked = decision?.person === true;
-    if (!personAsked && decision?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
+    if (!personAsked && !gitStateRetry && decision?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
   }
 
   // Every wait is bounded in time: about 10 minutes from the first pending
@@ -528,13 +563,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const savedWorkAdvancing = progressing && savedWork.some(recovery => recovery!.state === "running");
   const boundedAfter = (waited: number) => savedWorkAdvancing ? waited >= FRESH_CONTINUATION_SAVED_WORK_BOUND_MS
     : waited >= FRESH_CONTINUATION_PROGRESS_BOUND_MS || (waited >= FRESH_CONTINUATION_PENDING_BOUND_MS && !progressing)
-      || (personAsked && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state)));
+      || ((personAsked || gitStateRetry) && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state)));
   const waitBounded = boundedAfter(waitedMs);
   const markerBounded = boundedAfter(pendingMarker ? waitedMs : 0);
   // Rechecks back off 1, 2, 3, 4 minutes, so the bound is reached on time.
   const step = Math.min(4, (typeof pendingMarker?.checks === "number" ? pendingMarker.checks : 0) + 1) * EXACT_RECOVERY_RECHECK_MS;
   let waitSkipped = false;
-  const pastBound = () => markerBounded || waitSkipped;
+  // A Git-state Retry receipt counts as an elapsed bound: every covered sibling hold is settled with the fence.
+  const pastBound = () => markerBounded || waitSkipped || gitStateRetry;
   const pending = (reason: string, retryAt: Date): FreshContinuationResult | null => waitBounded ? (waitSkipped = true, null)
     : !pendingMarker && sourceAgeMs > BACKLOG_CONTINUATION_MAX_AGE_MS ? { kind: "person_owned", reason: "retry_needed" }
     : { kind: "exact_recovery_pending", reason, progressAt, savedWorkSignature,
@@ -595,8 +631,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (firstWait) return firstWait;
   // Past the bound, a hold that workspace recovery still owns is settled too:
   // the continuation never uses that workspace (isolation below).
+  // A Git-state Retry receipt also settles the run's own export hold that rested on it.
   const owned = pastBound() ? holds.filter(hold => isOwnedReconciliationHold(hold, run)
-    || (isRestoreHold(hold) && blocksExecution(hold) && !isHumanGate(hold))) : ownedHolds;
+    || (isRestoreHold(hold) && blocksExecution(hold) && !isHumanGate(hold))
+    || (gitStateRetry && blocksExecution(hold) && gitStateSaveRest(readSystemRecovery(hold.evidence)) !== null)) : ownedHolds;
 
   const stopped = object(run.resultJson);
   const companyPause = input.trigger === "assigned_work" && input.assignedWorkClaim === true && run.runtimeMode === "native"
@@ -633,7 +671,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     || holds.some(hold => hold.ownerUserId || hold.evidence.ownerGoneAttestation || hold.evidence.explicitUserContinuation))
     return { kind: "person_owned", reason: "operator_decision_recorded" };
   const taskWait = await personOwnedTaskWait(tx, { companyId, issue, run });
-  if (taskWait) return { kind: "person_owned", reason: taskWait };
+  // A person's refused Git-state Retry still restores the last saved files while
+  // the agent's question or an approval waits: restoring starts no turn and
+  // leaves that wait for the person (R53).
+  const restoreBesideWait = gitStateRetry && (taskWait === "question_pending" || taskWait === "approval_pending");
+  if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
   let ownsBlock = false;
   if (issue.status === "blocked") {
     ownsBlock = failureOwnsBlock(holds, issue, run);
@@ -665,6 +707,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       personInput ||= wake.personOwn === true;
       continue;
     }
+    // A Git-state Retry restores the last saved files and starts no turn by itself:
+    // only a person's undelivered message is input for a new turn (R53).
+    if (gitStateRetry && !commentIds.length) continue;
     const undelivered = commentIds.length ? await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds) : [];
     if (!commentIds.length || undelivered.length) {
       savedInput ??= wake;
@@ -697,8 +742,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       return { kind: "backoff", retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) };
     }
   }
-  let delivery: "recorded" | "caller_owns" | "saved_input" = input.delivery === "caller_owns" ? "caller_owns"
-    : savedInput ? "saved_input" : "recorded";
+  let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
+    : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
@@ -763,7 +808,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // messages: the delivery that creates that run consumes them (execution-recovery-resolution.ts).
   // A person's continuation is delivered by the person-input pass, not after the system's spacing.
   if (personInput && delivery === "recorded") await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionPersonInput);
-  if (refused && delivery === "recorded") {
+  if ((refused && delivery === "recorded") || delivery === "restore_only") {
     await tx.update(agentWakeupRequests).set({ status: "coalesced", finishedAt: now, updatedAt: now,
       payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ coalescedIntoFreshContinuationOf: run.id })}::jsonb` })
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -796,14 +841,32 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const continuationDelivery = delivery === "recorded" ? "pending" : "not_requested";
   if (ownerHold) {
     primaryId = ownerHold.id;
+    // After a restore without a turn, one hold stays active as the person's wait:
+    // no Retry, sweep or backlog starts a turn until the person's message (R53).
+    const personWait = delivery === "restore_only"
+      ? owned.find(hold => gitStateSaveRest(readSystemRecovery(hold.evidence)) !== null) ?? ownerHold : null;
     for (const hold of owned) {
       const primary = hold.id === ownerHold.id;
+      if (hold.id === personWait?.id) {
+        const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, ...evidence } = hold.evidence;
+        await tx.update(issueRecoveryActions).set({ status: "active", outcome: null, resolvedAt: null, updatedAt: now,
+          ownerType: "board", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
+          returnOwnerAgentId: run.agentId, nextAction: GIT_STATE_RESTORED_TEXT, resolutionNote: null,
+          evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
+            ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
+            [GIT_STATE_RESTORED_KEY]: { sourceRunId: run.id, restoredAt: now.toISOString() },
+            ...(primary ? { freshContinuation, continuationDelivery }
+              : { continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: ownerHold.id }) },
+        }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
+        continue;
+      }
       // The earlier no-replay decision stays on the hold as history, and the
       // fallback is recorded beside it as its own attributed system decision.
       const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, ...evidence } = hold.evidence;
       await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: hold.resolvedAt ?? now,
         updatedAt: now, ownerType: "system", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
-        returnOwnerAgentId: primary ? run.agentId : hold.returnOwnerAgentId, nextAction: USER_TEXT,
+        returnOwnerAgentId: primary ? run.agentId : hold.returnOwnerAgentId,
+        nextAction: delivery === "restore_only" ? GIT_STATE_RESTORED_TEXT : USER_TEXT,
         resolutionNote: "continued_fresh_from_last_saved",
         evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
@@ -839,7 +902,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     await tx.update(issues).set({ executionWorkspaceId: null, workspaceBindingRevision: sql`${issues.workspaceBindingRevision} + 1`,
       updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
   }
-  if (issue.status === "blocked") {
+  if (delivery === "restore_only") {
+    // The task waits for the person's next message in the restored workspace; it stays
+    // Blocked so no sweep starts a turn that would repeat the refused run's actions.
+    await issueService(tx).addComment(issue.id, GIT_STATE_RESTORED_TEXT, {}, { authorType: "system",
+      presentation: systemNoticePresentation({ tone: "info", title: "Last saved files restored" }) });
+  } else if (issue.status === "blocked") {
     await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
       blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",

@@ -111,6 +111,10 @@ export async function prepareNativeRemoteRunner(input: RemotePreparation) {
   await input.prepareRemote(mode);
 }
 
+type HeldIngress = { outbound: ReturnType<typeof connectRunnerPrpIngress>; live: boolean; holders: number };
+/** The authenticated provider-ingress route of each held Runner, shared by the runs that hold it. */
+const heldIngress = new WeakMap<object, HeldIngress>();
+
 /** Built-in environment lifecycle. PRP commands and authentication are shared;
  * only environment preparation, process ownership, and connection routing vary.
  */
@@ -175,35 +179,12 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
         async () => {
           if (input.target.kind === "local") {
             const selectedAtMs = Date.now();
-            await timing.record({
-              name: "runner.transport.selected",
-              parentName: "runner.transport.connect",
-              startedAtMs: selectedAtMs,
-              endedAtMs: selectedAtMs,
-              attributes: {
-                mode: "local_loopback",
-                connectionOwner: "runnerd",
-              },
-            });
-            await input.onLog?.(
-              "stderr",
-              "[paperclip-runner] transport mode=local_loopback state=connecting\n",
-            );
-            const registration = await timing.measure(
-              "runner.prp.route.register",
-              () =>
-                registerRunnerPrpAuthority({
-                  ...input.binding,
-                  runId:
-                    attachmentIdentity?.runId ??
-                    input.binding.runId,
-                  authority,
-                }),
-            );
-            return {
-              ...registration,
-              startupFailureCode: "runner_local_connect_failed" as const,
-            };
+            await timing.record({ name: "runner.transport.selected", parentName: "runner.transport.connect", startedAtMs: selectedAtMs,
+              endedAtMs: selectedAtMs, attributes: { mode: "local_loopback", connectionOwner: "runnerd" } });
+            await input.onLog?.("stderr", "[paperclip-runner] transport mode=local_loopback state=connecting\n");
+            const registration = await timing.measure("runner.prp.route.register",
+              () => registerRunnerPrpAuthority({ ...input.binding, runId: attachmentIdentity?.runId ?? input.binding.runId, authority }));
+            return { ...registration, startupFailureCode: "runner_local_connect_failed" as const };
           }
 
           if (!input.prepareRemote) throw new Error("runner_remote_preparation_unavailable");
@@ -234,41 +215,17 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           }
 
           const selectedAtMs = Date.now();
-          await timing.record({
-            name: "runner.transport.selected",
-            parentName: "runner.transport.connect",
-            startedAtMs: selectedAtMs,
-            endedAtMs: selectedAtMs,
-            attributes: {
-              mode: transport.mode,
-              connectionOwner:
-                transport.mode === "provider_ingress"
-                  ? "paperclip"
-                  : "runnerd",
-            },
-          });
-
-          await input.onLog?.(
-            "stderr",
-            `[paperclip-runner] transport mode=${transport.mode} state=connecting\n`,
-          );
+          await timing.record({ name: "runner.transport.selected", parentName: "runner.transport.connect", startedAtMs: selectedAtMs,
+            endedAtMs: selectedAtMs, attributes: { mode: transport.mode, connectionOwner: transport.mode === "provider_ingress" ? "paperclip" : "runnerd" } });
+          await input.onLog?.("stderr", `[paperclip-runner] transport mode=${transport.mode} state=connecting\n`);
 
           if (transport.mode === "direct_outbound") {
             const caBundlePath = transport.caBundlePath && input.mapCaBundle
               ? await input.mapCaBundle(transport.caBundlePath)
               : transport.caBundlePath;
-            const inbound = await timing.measure(
-              "runner.prp.route.register",
-              () =>
-                registerRunnerPrpAuthority({
-                  ...input.binding,
-                  runId:
-                    attachmentIdentity?.runId ??
-                    input.binding.runId,
-                  authority,
-                }),
-              { parentName: "runner.transport.connect" },
-            );
+            const inbound = await timing.measure("runner.prp.route.register",
+              () => registerRunnerPrpAuthority({ ...input.binding, runId: attachmentIdentity?.runId ?? input.binding.runId, authority }),
+              { parentName: "runner.transport.connect" });
             return {
               connection: {
                 mode: "connect" as const,
@@ -294,16 +251,27 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             await transport.ingress.close();
             throw new Error("runner_process_start_barrier_unavailable");
           }
+          const connection = { mode: "listen" as const, listenAddress: transport.listenAddress, listenPort: transport.listenPort, listenPath: transport.listenPath };
+          // A held Runner's authenticated route carries its next run: no redial, no new authentication.
+          const retained = attachmentIdentity && heldIngress.get(authority);
+          if (retained && retained.live) {
+            retained.holders += 1;
+            let activated = false;
+            return { connection, retainConnection: true, startupFailureCode: "runner_ingress_unavailable" as const, checkpoint: input.checkpoint,
+              activate: () => { activated = true; retained.outbound.retarget(transport.ingress); }, // a later redial reaches the new path
+              ready: async () => { markReattachAuthenticated(input.binding.runId); },
+              get failure() { return retained.outbound.failure; },
+              quiesce: () => { retained.outbound.quiesce(); },
+              release: async () => {
+                if (!activated) { activated = true; await transport.ingress.close(); }
+                if (--retained.holders === 0) await retained.outbound.close();
+              } };
+          }
           let outbound: ReturnType<typeof connectRunnerPrpIngress> | null =
             null;
-          let activation: Promise<void> | null = null;
+          let activation: Promise<void> | null = null, released = false;
           return {
-            connection: {
-              mode: "listen" as const,
-              listenAddress: transport.listenAddress,
-              listenPort: transport.listenPort,
-              listenPath: transport.listenPath,
-            },
+            connection,
             activate: () => {
               activation = timing.measure(
                 "runner.transport.activation",
@@ -312,10 +280,14 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                     "runner.ingress.wait_for_process",
                     () => input.processStarted!,
                   );
-                  outbound = connectRunnerPrpIngress({
+                  if (released) throw new Error("runner_ingress_unavailable"); // released while waiting: never dial
+                  const held: HeldIngress = { outbound: null!, live: false, holders: 1 };
+                  heldIngress.set(authority, held);
+                  outbound = held.outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: transport.ingress,
                     onStateChange: (state, failureCode) => {
+                      held.live = state === "authenticated";
                       void input.onLog?.(
                         "stderr",
                         `[paperclip-runner] transport mode=provider_ingress state=${state}${failureCode ? ` failure=${failureCode}` : ""}\n`,
@@ -356,7 +328,9 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             startupFailureCode: "runner_ingress_unavailable" as const,
             checkpoint: input.checkpoint,
             quiesce: () => { outbound?.quiesce(); },
-            release: async () => {
+            release: async () => { released = true;
+              const held = heldIngress.get(authority);
+              if (outbound && held?.outbound === outbound && --held.holders > 0) return; // a later run holds this route
               if (outbound) await outbound.close();
               else await transport.ingress.close();
             },

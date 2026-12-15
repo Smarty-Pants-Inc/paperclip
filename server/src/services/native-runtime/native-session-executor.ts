@@ -14,7 +14,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statu
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
-import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
+import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
@@ -373,6 +373,7 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { documentService } from "../documents.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueService } from "../issues.js";
+import { nativeFinishRefusedReplyResult } from "./native-finish-refused.js";
 import {
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   type NativeAuthoritativeIssueStatus,
@@ -6646,7 +6647,9 @@ const GONE_REMOTE_RUNNER_DELIVERY_COMMANDS = new Set(["run.attach", "semantic_to
   "session.goal.get"]);
 
 function readSettledRunnerdProjection(root: string, identity: Record<string, string>,
-  options: { localRunner?: boolean; controlBytes?: string; remoteRunnerGone?: boolean; parkedGovernedWait?: boolean; confirmedGonePluginTask?: boolean } = {}): SettledRunnerdProjection {
+  options: { localRunner?: boolean; controlBytes?: string; remoteRunnerGone?: boolean; parkedGovernedWait?: boolean; confirmedGonePluginTask?: boolean;
+    /** A Pi conversation's Runner ends a turn with turn.completed and no run.terminal, as remote warm recovery accepts. */
+    completedPiConversation?: boolean } = {}): SettledRunnerdProjection {
   const refuse = (refused: string): SettledRunnerdProjection => ({ refused });
   try {
     if (!isSafeNativeStateDirectory(root)) return refuse("root_unsafe");
@@ -6690,7 +6693,7 @@ function readSettledRunnerdProjection(root: string, identity: Record<string, str
     if (Object.entries(identity).some(([key, value]) => record(control.identity)[key] !== value)) {
       return refuse("journal_identity_mismatch");
     }
-    if (!isSettledRemoteWarmControlState(settledControl, identity)) {
+    if (!isSettledRemoteWarmControlState(settledControl, identity, options.completedPiConversation === true)) {
       // Closed vocabulary only: known command types and statuses, never payloads.
       const unsettled = unsettledControllerCommands(settledCommands)
         .map(command => `${retirementReasonName("commandType", command.type)}.${retirementReasonName("commandStatus", command.status)}`);
@@ -6827,7 +6830,9 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   }
   const parkedGovernedWait = remoteRunnerGone && await priorRunParkedOnGovernedWait(input.db, {
     companyId: binding.companyId, issueId: binding.issueId, runId: identity.runId });
-  const projectionOptions = { localRunner, controlBytes: input.projectedControlBytes, remoteRunnerGone, parkedGovernedWait, confirmedGonePluginTask };
+  const completedPiConversation = input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true;
+  const projectionOptions = { localRunner, controlBytes: input.projectedControlBytes, remoteRunnerGone, parkedGovernedWait, confirmedGonePluginTask,
+    completedPiConversation };
   const projection = readSettledRunnerdProjection(input.root, identity, projectionOptions);
   if (projection.refused !== undefined) return refuse(projection.refused);
   const controlBytes = projection.bytes;
@@ -6895,7 +6900,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
     for (const name of readdirSync(quarantine)) {
       if (!name.startsWith(`${basename(input.root)}.`)) continue;
       if (quarantinedBootstrapOfOwnerHeldNoProviderWork(resolve(quarantine, name), identity, localRunner)) continue;
-      const copy = readSettledRunnerdProjection(resolve(quarantine, name), identity, { localRunner, remoteRunnerGone, parkedGovernedWait, confirmedGonePluginTask });
+      const copy = readSettledRunnerdProjection(resolve(quarantine, name), identity, { localRunner, remoteRunnerGone, parkedGovernedWait, confirmedGonePluginTask, completedPiConversation });
       if (copy.refused !== undefined) return refuse(`quarantine_${copy.refused}`);
     }
   }
@@ -12062,6 +12067,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   bindAttachmentSession?: (session: NativeSession | null) => void;
   prepareAttachmentPrompt?: () => Promise<string>;
+  /** Called once the first turn's dispatch admission has settled: true when it reserved a fresh first turn. Pages publish
+   * only then (an adopted turn never gets here), and report after it. */
+  afterFirstTurnAdmitted?: (reserved: boolean) => void;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
@@ -12281,16 +12289,21 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       });
       const wakeStages: Promise<NativeRunnerAttachmentStage>[] = [];
       let closed = false;
-      // Hindsight Pages: once per run start, before the first turn; its text joins that turn's input.
-      let pagesPrompt: Promise<string | null> | undefined;
-      const preparePagesPrompt = () => pagesPrompt ??= Promise.resolve().then(() => prepareHindsightPagesTurnInput({
+      // Hindsight Pages start beside the bootstrap on every start, recoveries included: the first input waits only for the owner
+      // guard (a wipe when the box held another entitlement). Publication runs in the background only once the Runner's fresh
+      // first turn is admitted (an adopted turn never is, so it publishes nothing); the receipt goes out after that admission.
+      let firstTurnAdmitted!: () => void, freshTurn!: (reserved: boolean) => void;
+      const afterFirstInput = new Promise<void>(resolve => { firstTurnAdmitted = resolve; });
+      const newTurn = new Promise<boolean>(resolve => { freshTurn = resolve; });
+      const afterFirstTurnAdmitted = (reserved: boolean) => { freshTurn(reserved); firstTurnAdmitted(); };
+      const pagesLine = Promise.resolve().then(() => prepareHindsightPagesTurnInput({
         db: input.db, gateway: () => getAssignedMcpGateway(input.db), providerKind: input.execution.provider.kind,
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
+        afterFirstInput, newTurn,
       })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
-      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await preparePagesPrompt()]
-        .filter(Boolean).join("\n\n");
+      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
       const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
@@ -12311,6 +12324,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       };
       cleanupStagedAttachments = async () => {
         closed = true;
+        afterFirstTurnAdmitted(false); // a run whose fresh first turn was never admitted publishes nothing, and still reports
         const cleanupResults = await Promise.allSettled([
           chatAttachmentReadScope.close(),
           ...wakeStages.map(wake => wake.then(stage => stage.cleanup(), () => undefined)),
@@ -12320,7 +12334,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
           throw new Error("paperclip_runner_attachment_staging_cleanup_failed");
         }
       };
-      preparedInput = { ...input, chatAttachmentReadScope };
+      preparedInput = { ...input, chatAttachmentReadScope, afterFirstTurnAdmitted };
       if (downloadRemoteAttachment) {
         return {
           ...preparedInput,
@@ -14701,7 +14715,8 @@ async function executePaperclipNativeSessionAttempt(
                     and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
                 )).returning({ id: heartbeatRuns.id });
                 return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
-              });
+              }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
+                error => { input.afterFirstTurnAdmitted?.(false); throw error; });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
@@ -14829,7 +14844,7 @@ async function executePaperclipNativeSessionAttempt(
                   .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
                 if (saved) completedConversationReply = record(record(saved.payload).prpEvent) as unknown as PrpEvent;
               }
-              return nativeConversationReplyResult({
+              const conversationReply = nativeConversationReplyResult({
                 conversation: conversation?.agentId === input.execution.binding.agentId
                   || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
                   || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined,
@@ -14837,6 +14852,18 @@ async function executePaperclipNativeSessionAttempt(
                 replyEvent: completedConversationReply,
                 completionContract: input.execution.completionContract.contract,
               });
+              if (conversationReply || isConversation) return conversationReply;
+              // A task turn that replied but had every completion report refused ends without an accepted
+              // finish, as a non-failure: no same-run disposition retry, no new-session recovery.
+              const refusedFinish = await nativeFinishRefusedReplyResult(input.db, input.execution.binding, terminalEvent,
+                input.execution.completionContract.contract);
+              // The reply stays the agent's own; the Board is told separately that the turn ended without an accepted finish.
+              if (refusedFinish) await appendHeartbeatRunEvent(input.db, { companyId: input.execution.binding.companyId,
+                agentId: input.execution.binding.agentId, runId: input.execution.binding.runId,
+                eventType: "lifecycle", stream: "system", level: "warn",
+                message: "The agent replied but ended without an accepted finish: every completion report it made was refused as a wait this task cannot hold. The task keeps its status and waits for the next input.",
+                payload: { reason: "native_finish_refused", turnId: terminalEvent.turnId ?? null } });
+              return refusedFinish;
             },
             existingSession: existingWarmSession,
             dynamicTools: runnerdBackend?.dynamicTools,
@@ -15542,8 +15569,16 @@ async function executePaperclipNativeSessionAttempt(
         throw error;
       }
       const now = new Date();
-      const startupClassifiedFailureCode = nativeSessionFailureSourceCode(error,
-        attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved()));
+      const sandboxDiskFullObserved = attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
+      // Ours: the Runner can die on a full disk after the run's result was accepted (its process exit names ENOSPC and
+      // its restored turn fails with no provider cause). Such a failure is finalized from the accepted result, not from
+      // this error, so mark the run for that finalizer to name the full disk (native-run-finalizer.ts).
+      if (sandboxDiskFullObserved) await input.db.update(heartbeatRuns).set({
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ sandboxDiskFull: { observedAt: now.toISOString() } })}::jsonb`,
+      }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+        eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'sandboxDiskFull')`))
+        .catch(() => undefined);
+      const startupClassifiedFailureCode = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
       // A timed-out session.open may still have opened a provider session
       // before its runner stopped. The same-run retry must not reuse it.
       const classifiedFailureCode = startupClassifiedFailureCode === "provider_session_open_timeout" &&
@@ -16558,6 +16593,9 @@ async function executePaperclipNativeSessionAttempt(
   const providerExplanation = acceptedOutcome ? null : providerFailureObservation.providerFailureForTerminal(native.turnId, native.terminal);
   // Keep the generic failure behavior, but record why the turn failed.
   const unclassifiedTurnFailure = providerFailureObservation.unclassifiedTurnFailure(native.turnId, terminal);
+  // Ours: this attempt's Runner hit a full sandbox disk, and no provider named the cause. Only the message of an
+  // unsuccessful turn names it; the code stays the ordinary one, so the usual continuation (a fresh computer) applies.
+  const sandboxDiskFull = !providerFailure && attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
@@ -16565,7 +16603,8 @@ async function executePaperclipNativeSessionAttempt(
     errorMessage:
       terminal.runTerminalState === "succeeded"
         ? null
-        : providerFailure?.errorMessage ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error
+        : providerFailure?.errorMessage ?? (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE : null)
+          ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error
           ?? `Native session ${terminal.runTerminalState}`,
     ...(providerFailure ? { errorCode: providerFailure.errorCode } : {}),
     resultJson: {

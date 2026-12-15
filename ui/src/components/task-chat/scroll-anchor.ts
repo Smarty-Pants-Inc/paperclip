@@ -52,70 +52,17 @@ function firstVisibleRow(scope: Element, viewportTop: number, viewportBottom: nu
   return null;
 }
 
-function rowAtLine(scope: Element, line: number) {
-  for (const row of scope.querySelectorAll<HTMLElement>("[data-thread-anchor]")) {
-    const rect = row.getBoundingClientRect();
-    if (rect.height > 0 && rect.top <= line && rect.bottom > line) return { row, rect };
-  }
-  return null;
-}
-
-/** Marks an element drawn over the thread (a docked composer, a sticky header). */
-export const THREAD_OVERLAY_ATTRIBUTE = "data-thread-overlay";
-
-/**
- * The part of the scroller the reader can see, without overlays drawn over
- * it (a docked composer, a pinned task header), and the reading line a third
- * of the way down that part. An overlay can cover at most half of the
- * scroller, so an oversized one still leaves a part to read.
- */
-export function threadReadingLine(scroller: Element) {
-  const rect = scroller.getBoundingClientRect();
-  const maxCover = rect.height / 2;
-  let top = rect.top;
-  let bottom = rect.bottom;
-  for (const overlay of scroller.ownerDocument.querySelectorAll(`[${THREAD_OVERLAY_ATTRIBUTE}]`)) {
-    const box = overlay.getBoundingClientRect();
-    if (box.height <= 0 || box.right <= rect.left || box.left >= rect.right || box.bottom <= rect.top || box.top >= rect.bottom) continue;
-    if (box.top <= rect.top) top = Math.max(top, Math.min(box.bottom, rect.top + maxCover));
-    else bottom = Math.min(bottom, Math.max(box.top, rect.bottom - maxCover));
-  }
-  return { top, bottom, line: top + Math.max(0, bottom - top) / 3 };
-}
-
-/** The visible part of the scroller and its reading line (see `threadReadingLine`). */
-export type ThreadReadingBand = ReturnType<typeof threadReadingLine>;
-
-/**
- * Hold the row under `reading.line`; with nothing under it, the first row
- * visible inside `reading` (or the viewport). Offsets are from `viewportTop`.
- */
-export function readThreadScrollAnchor(root: Element, viewportTop: number, viewportBottom: number, reading?: number | ThreadReadingBand): ThreadScrollAnchor | null {
-  const band = typeof reading === "number" ? { line: reading, top: viewportTop, bottom: viewportBottom } : reading;
-  const readingLine = band?.line;
-  const visibleTop = band?.top ?? viewportTop;
-  const visibleBottom = band?.bottom ?? viewportBottom;
-  // Hold the innermost row under the reading line, with the rows containing it
-  // as fallbacks, so anything inserted or grown above the line (a message, a
-  // header, a work row, an earlier answer) is compensated. A row's own content
-  // (a header, a closed disclosure) under the line keeps that row the anchor.
-  if (readingLine !== undefined) {
-    let anchor = null as ThreadScrollAnchor | null;
-    let scope: Element = root;
-    for (let crossing = rowAtLine(scope, readingLine); crossing; crossing = rowAtLine(scope, readingLine)) {
-      const id = crossing.row.dataset.threadAnchor!;
-      if (id !== anchor?.id) anchor = { id, top: crossing.rect.top - viewportTop, ...(anchor ? { outer: anchor } : {}) };
-      scope = crossing.row;
-    }
-    if (anchor) return anchor;
-  }
-  // Nothing under the line: hold the first visible row. Go into a child row
-  // only when it starts at or above the top of the visible part.
+export function readThreadScrollAnchor(root: Element, viewportTop: number, viewportBottom: number): ThreadScrollAnchor | null {
+  // A running reply is one row that grows inside. Hold the innermost row at
+  // the reading position, so growth above it inside the same reply is seen.
+  // Go into a child row only when it starts at or above the viewport top: when
+  // the row's own content (a header or a closed disclosure) is read first,
+  // that row stays the anchor and its own content does not move.
   let anchor = null as ThreadScrollAnchor | null;
   let scope: Element = root;
-  for (let visible = firstVisibleRow(scope, visibleTop, visibleBottom); visible;
-    visible = firstVisibleRow(scope, visibleTop, visibleBottom)) {
-    if (anchor && visible.rect.top > visibleTop) break;
+  for (let visible = firstVisibleRow(scope, viewportTop, viewportBottom); visible;
+    visible = firstVisibleRow(scope, viewportTop, viewportBottom)) {
+    if (anchor && visible.rect.top > viewportTop) break;
     const id = visible.row.dataset.threadAnchor!;
     if (id !== anchor?.id) {
       anchor = { id, top: visible.rect.top - viewportTop, ...(anchor ? { outer: anchor } : {}) };

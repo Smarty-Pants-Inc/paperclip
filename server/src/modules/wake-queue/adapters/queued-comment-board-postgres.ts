@@ -222,7 +222,7 @@ async function findQueuedCommentWake(
 }
 
 type AutomaticSteeringRun = Pick<IssueQueueRun, "id" | "agentId" | "status" | "runtimeMode" | "contextSnapshot" | "runnerProfileJson" | "resultJson"
-  | "runnerInstanceId" | "nativeSessionId">;
+  | "runnerInstanceId" | "nativeSessionId" | "createdAt">;
 type AutomaticSteeringIssue = Pick<IssueRow, "id" | "companyId" | "assigneeAgentId" | "executionRunId" | "status"> &
   Partial<Pick<IssueRow, "conversationAgentId">>;
 
@@ -328,6 +328,12 @@ async function automaticAnswerDisposition(executor: IssueQueueDb, issue: Automat
   return (branch && witness != null) || opening.at.getTime() < Date.parse(answer.resolvedAt) ? answer.resolvedByUserId : null;
 }
 
+/** A message saved while a pause was in force. */
+function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
+  const wait = parseObject(wake.payload?.executionWait);
+  return wait.savedAtPauseStop === true || wait.trigger === "pause_lifted";
+}
+
 export async function findAutomaticSteeringHead(
   executor: IssueQueueDb,
   issue: AutomaticSteeringIssue,
@@ -363,6 +369,18 @@ export async function findAutomaticSteeringHead(
     const byId = new Map(comments.map(comment => [comment.id, comment]));
     const ordered = ids.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
     if (ordered.some(comment => isConversationReset(comment.body))) return null;
+    // A message saved at a Pause, or in a chat any message already saved when this run was created, is not
+    // steered into it: after a Resume that run answers the message the Pause stopped, and one reply would
+    // count for both. The creation times hold where a later write or recovery drops the Pause's marks.
+    // The message runs on its own after this run (the release drain takes it), and while a person's wake
+    // will, nothing behind it is steered either. Unmarked parked input left out of this run's opening has
+    // no such route (the drain skips it), so it keeps its steer; parked input never holds the queue.
+    const parked = wake.payload?.preDispatchInputOnly === true;
+    if (pauseSaved(wake) || (!parked && issue.conversationAgentId && ordered.some(comment =>
+      isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? "") && comment.createdAt < activeRun.createdAt))) {
+      if (wake.requestedByActorType === "user" && !parked) return null;
+      continue;
+    }
     if (!isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) continue;
     if (ordered.some(comment => comment.chatDeliveryIntent?.state === "pending" &&
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
