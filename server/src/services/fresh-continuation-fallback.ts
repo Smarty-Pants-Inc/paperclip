@@ -155,6 +155,8 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
       eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
       sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+      // A message held behind a cut turn's owed message runs by its own wake, after that message is answered.
+      sql`not coalesce(${agentWakeupRequests.payload} ? 'cutRunOwedHeldFor', false)`,
     )).orderBy(...wakeDispatchOrder).for("update");
   const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx, input.companyId, input.issueId, input.agentId,
     saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
@@ -174,7 +176,7 @@ export async function bindSavedInputContinuation(tx: Db, input: { companyId: str
   const [wake] = await tx.select({ payload: agentWakeupRequests.payload, actorType: agentWakeupRequests.requestedByActorType,
     actorId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.wakeId)));
-  if (!wake || wake.actorType !== "user" || !wake.actorId) return;
+  if (!wake || wake.actorType !== "user" || !wake.actorId || object(wake.payload).cutRunOwedHeldFor !== undefined) return;
   const { personRetryOwedQuestionIds } = await import("./fresh-continuation-retry-fold.js");
   const owed = await personRetryOwedQuestionIds(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
     sourceRunId, userId: wake.actorId, unstopped: true }) ?? [];
@@ -652,7 +654,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // continuation would run after it.
   const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(5);
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+    sql`not coalesce(${agentWakeupRequests.payload} ? 'cutRunOwedHeldFor', false)`)).limit(5);
   // Saved input continues the task only while it still holds something the
   // agent has not received: a message the cut-off run already took into its
   // turn is settled as delivered when promoted, and then nothing would run.

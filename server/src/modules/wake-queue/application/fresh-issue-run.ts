@@ -148,9 +148,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
+    // Messages saved after one held behind a cut turn's owed message wait behind it too: no run takes them first.
+    const firstHeld = candidates.findIndex((wake) => parseObject(wake.payload).cutRunOwedHeldFor !== undefined);
+    const foldable = new Set((firstHeld < 0 ? candidates : candidates.slice(0, firstHeld)).map((wake) => wake.id));
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && foldable.has(wake.id) && isOrdinaryBoardComment(wake)));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
