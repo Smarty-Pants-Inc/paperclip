@@ -182,11 +182,15 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
     await saveFiles(f, hold);
     await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
       .where(eq(environmentLeases.id, f.leaseId));
+    await settleUnrecoverableExecutions(db);
+    // The worker's passes for the saved request, then the general passes.
+    for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: wakeId });
     await settleAndPass(f);
     expect((await receiverRuns(f)).length, "no run, as ordinary admission would refuse it").toBe(before);
     const [waiting] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
     expect(waiting, "the comment stays saved").toMatchObject({ status: "deferred_issue_execution", runId: null });
     await setWakeOnDemand(true);
+    for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: wakeId });
     await settleAndPass(f);
     const runs = (await receiverRuns(f)).slice(before);
     expect(runs, "it runs once").toHaveLength(1);
