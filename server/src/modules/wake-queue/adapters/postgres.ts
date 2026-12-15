@@ -286,6 +286,21 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         paused: !invokability.invokable && invokability.reason === "paused" };
     },
 
+    async heldBehindUnansweredOwedRun({ companyId, agentId, issueId, payload }) {
+      const heldFor = payload.cutRunOwedHeldFor as { sourceRunId?: unknown } | undefined;
+      if (!heldFor || typeof heldFor.sourceRunId !== "string") return false;
+      const [latestOwed] = await tx.select({ status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+        sql`${heartbeatRuns.contextSnapshot}#>>'{cutRunOwedOwnRun,sourceRunId}' = ${heldFor.sourceRunId}`,
+      )).orderBy(sql`${heartbeatRuns.createdAt} desc`).limit(1);
+      if (!latestOwed || latestOwed.status === "succeeded") return false;
+      const [laterSuccess] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "succeeded"),
+        sql`${heartbeatRuns.createdAt} > ${latestOwed.createdAt.toISOString()}::timestamptz`,
+        or(eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.issueId, issueId)))).limit(1);
+      return !laterSuccess;
+    },
+
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
       while (true) {
         const row = await tx

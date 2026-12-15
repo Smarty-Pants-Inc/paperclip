@@ -176,6 +176,11 @@ async function runReleaseDrain(
       continue;
     }
 
+    // A message held behind a cut turn's owed message, and everything saved behind it, waits until the owed
+    // message's own run (or its Retry) succeeded: the drain promotes none of them ahead of it.
+    if (await ports.transaction.heldBehindUnansweredOwedRun?.({ companyId: run.companyId, agentId: candidate.agentId,
+      issueId: issue.id, payload: candidate.payload })) break;
+
     // Settle only the exact response this successful live run already read.
     // Completion of the task is independent of delivery of its answer. Keep
     // unrelated input coalesced into the receipt, and explicit resume intent.

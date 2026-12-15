@@ -5760,7 +5760,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 requestedByActorType: receipt.requestedByActorType, requestedByActorId: receipt.requestedByActorId,
                 idempotencyKey: receipt.idempotencyKey,
                 payload: { ...withQueuedCommentIdsInWakePayload({ issueId: issue.id, ...payload,
-                  [DEFERRED_WAKE_CONTEXT_KEY]: { ...wakeContext, ...parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]) } }, ids), ...mark },
+                  [DEFERRED_WAKE_CONTEXT_KEY]: { ...wakeContext, ...parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...mark } }, ids), ...mark },
               });
             }
           } : undefined;

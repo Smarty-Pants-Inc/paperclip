@@ -446,7 +446,7 @@ export async function freshContinuationIsolatesRun(db: Db, input: { companyId: s
   if (!record) return false;
   // Only the recorded continuation carries the isolation marker that prepares
   // the new workspace, so while it is pending it must be the task's next run.
-  return { continuationPending: record.isolation === "fresh_isolated_workspace" && record.delivery === "pending" };
+  return { continuationPending: ["fresh_isolated_workspace", "remote_epoch"].includes(record.isolation) && record.delivery === "pending" };
 }
 
 export async function ensureFreshContinuation(db: Db, input: Input): Promise<FreshContinuationResult> {
