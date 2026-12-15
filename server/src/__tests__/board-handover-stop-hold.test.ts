@@ -4,13 +4,14 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
+  workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
 import { adoptSystemRecovery } from "../services/system-recovery.js";
-import { readSystemRecovery } from "../services/system-recovery-state.js";
+import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 
@@ -41,7 +42,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     await database?.cleanup();
   });
 
-  async function seedHandover(options: { chat?: boolean } = {}) {
+  async function seedHandover() {
     const companyId = randomUUID(), senderId = randomUUID(), receiverId = randomUUID(), issueId = randomUUID();
     const userId = `user-${randomUUID()}`, senderRunId = randomUUID(), leaseId = randomUUID(), commentId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Board", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -55,8 +56,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     const startedAt = new Date(Date.now() - 90_000), stoppedAt = new Date(Date.now() - 20_000);
     // The task after the hand-over: the receiver owns it; the hand-over note is the person's comment.
     await db.insert(issues).values({ id: issueId, companyId, title: "Build count.md in five verified append steps",
-      status: "todo", assigneeAgentId: receiverId, responsibleUserId: userId,
-      ...(options.chat ? { conversationAgentId: receiverId, conversationUserId: userId, conversationState: "active" } : {}) });
+      status: "todo", assigneeAgentId: receiverId, responsibleUserId: userId });
     await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: userId,
       body: "Board hand-over: receiver, take this task when the sender is done.", createdAt: stoppedAt });
     const [environment] = await db.insert(environments).values({ name: `env-${senderRunId}`, driver: "sandbox" }).returning();
@@ -114,15 +114,38 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     return adopted!;
   }
 
+  /** System recovery saved the Stopped run's files and completed (its recorded end state, field for field). */
+  async function saveFiles(f: Handover, hold: typeof issueRecoveryActions.$inferSelect) {
+    const now = new Date();
+    const [copyback] = await db.insert(workspaceOperations).values({ companyId: f.companyId, issueId: f.issueId,
+      heartbeatRunId: f.senderRunId, phase: "workspace_recovery", status: "succeeded", finishedAt: now,
+      metadata: { recoveryActionId: hold.id, leaseId: f.leaseId, storage: "remote_workspace", generation: 1 } }).returning();
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.senderRunId,
+      phase: "workspace_finalize", status: "succeeded", finishedAt: now,
+      metadata: { owningService: "workspace_recovery", preservationOperationIds: [copyback!.id] } });
+    const [current] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id));
+    const state = readSystemRecovery(current!.evidence)!;
+    await db.update(issueRecoveryActions).set({ evidence: { ...current!.evidence,
+      systemRecovery: { ...createSystemRecovery(f.senderRunId), ...state, phase: "reconcile_effects", state: "complete",
+        revision: state.revision + 1, preservationOperationIds: [copyback!.id] },
+      workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: f.senderRunId, status: "recovered",
+        stage: "saving_receipts", attempt: 1, attemptLimit: 6, retryable: true, requestIds: [] } } })
+      .where(eq(issueRecoveryActions.id, hold.id));
+  }
+
+  const retryNotices = async (f: Handover) => (await db.select().from(issueComments).where(and(
+    eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.issueId), sql`${issueComments.body} like '%press Retry%'`)))
+    .map(comment => comment.body);
   const receiverRuns = (f: Handover) => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
     eq(heartbeatRuns.agentId, f.receiverId))).orderBy(asc(heartbeatRuns.createdAt));
   const receiverWakes = (f: Handover) => db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, f.receiverId)));
 
-  it.each([["a task", false], ["a chat", true]])("on %s, the receiver's queued run waits behind the sender's file hold instead of being refused", async (_kind, chat) => {
-    const f = await seedHandover({ chat });
+  // A chat's assignee cannot be reassigned (services/issues.ts: "Conversation identity is fixed"), so only a task is reachable.
+  it("the receiver's queued run waits behind the sender's file hold instead of being refused, and runs once the files are saved", async () => {
+    const f = await seedHandover();
     const queued = await queueReceiverWake(f);
-    await openFileHold(f);
+    const hold = await openFileHold(f);
 
     await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ runId: queued.id, companyId: f.companyId,
       now: new Date(), expectedStatus: "queued" });
@@ -136,5 +159,39 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     expect(wakes.filter(wake => wake.status === "skipped"), "the hand-over's wake must not be dropped").toEqual([]);
     expect(wakes.filter(wake => wake.status === "deferred_issue_execution"),
       "the hand-over's wake waits behind the sender's file hold").toHaveLength(1);
+
+    // While the files are still being saved, a pass leaves it waiting: no run, and no "press Retry" notice.
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect((await receiverRuns(f)).filter(run => run.status !== "cancelled")).toEqual([]);
+    expect(await retryNotices(f)).toEqual([]);
+
+    // Once they are saved the hand-over runs, once, with its note.
+    await saveFiles(f, hold);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    const after = (await receiverRuns(f)).filter(run => run.id !== queued.id);
+    console.info("receiver after the files are saved", JSON.stringify({
+      runs: after.map(run => ({ status: run.status, errorCode: run.errorCode, wakeCommentIds: run.contextSnapshot?.wakeCommentIds })),
+      wakes: (await receiverWakes(f)).map(wake => ({ status: wake.status, runId: wake.runId })) }));
+    expect(after, "the hand-over gets exactly one run once the files are saved").toHaveLength(1);
+    expect(after[0]).toMatchObject({ status: "queued" });
+    expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId]).toContain(f.commentId);
+  }, 60_000);
+
+  it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ runId: queued.id, companyId: f.companyId,
+      now: new Date(), expectedStatus: "queued" });
+    const [current] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id));
+    const state = readSystemRecovery(current!.evidence)!;
+    await db.update(issueRecoveryActions).set({ evidence: { ...current!.evidence,
+      systemRecovery: { ...state, state: "exhausted", revision: state.revision + 1 } } }).where(eq(issueRecoveryActions.id, hold.id));
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    // Not silent: the person is told once that the request is kept and Retry continues it.
+    expect(await retryNotices(f)).toHaveLength(1);
+    expect((await receiverRuns(f)).filter(run => run.status !== "cancelled")).toEqual([]);
   }, 60_000);
 });

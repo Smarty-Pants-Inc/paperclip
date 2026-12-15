@@ -15,6 +15,8 @@ import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { readSystemRecovery } from "../../../services/system-recovery-state.js";
+import { hasAcknowledgedNativeRunStopRequest } from "../../../services/acknowledged-native-stop.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
@@ -163,6 +165,10 @@ async function readNativeReviewParticipantFacts(db: Db, input: {
     currentParticipant: { type: "agent", agentId: input.agentId, interactionId: review.interaction.id },
   } : null;
 }
+
+/** System recovery still saving a Stopped run's files: no person action is owed yet. */
+const SAVING_SYSTEM_RECOVERY_STATES: readonly string[] = ["scheduled", "running", "awaiting_evidence"];
+const SAVING_HOLD_WAIT_MESSAGE = "Waiting for the previous run's files to be saved. Your request is kept.";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
@@ -1217,6 +1223,50 @@ export function createPostgresRunDispatchAdapter(
     return deferred?.id ?? null;
   }
 
+  /**
+   * A hand-over (or any wake) admitted before an earlier run's Stop recorded that
+   * run's unsaved files. The gate then finds the files' hold while system recovery
+   * is still saving them: nothing is owed by a person and the hold clears on its
+   * own, so the wake waits behind it as a saved receipt instead of being dropped.
+   * A hold that ends blocked or exhausted keeps today's visible block when the
+   * saved receipt is next admitted.
+   */
+  async function deferWakeBehindSavingHold(tx: Db, run: HeartbeatRun, issueId: string, now: Date) {
+    if (!run.wakeupRequestId || !await isPreDispatchExecutionWaitVerified(tx, run)) return null;
+    const wait = parseObject(run.resultJson?.executionWait);
+    const recoveryActionId = readNonEmptyString(wait.recoveryActionId);
+    if (!recoveryActionId || !isUuidLike(recoveryActionId)) return null;
+    const [hold] = await tx.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.id, recoveryActionId),
+    )).for("update");
+    const saving = hold ? readSystemRecovery(hold.evidence) : null;
+    if (!hold || !saving || !SAVING_SYSTEM_RECOVERY_STATES.includes(saving.state)) return null;
+    const sourceRunId = readNonEmptyString(hold.evidence.runId);
+    if (!sourceRunId || !isUuidLike(sourceRunId) || sourceRunId === run.id) return null;
+    const [source] = await tx.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, sourceRunId),
+      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "cancelled"),
+    ));
+    // Only the files of a Stopped run (a person's Stop or a hand-over's) are saved this way.
+    if (!source || !hasAcknowledgedNativeRunStopRequest(source)) return null;
+    const runContext = parseObject(run.contextSnapshot);
+    const commentIds = queuedCommentIdsFromRunContext(runContext);
+    const [deferred] = await tx.update(agentWakeupRequests).set({
+      status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
+      payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify(withQueuedCommentIdsInWakePayload({
+        issueId, _paperclipWakeContext: runContext,
+        executionWait: { ...wait, reason: "execution_recovery", recoveryActionId, message: SAVING_HOLD_WAIT_MESSAGE },
+      }, commentIds))}::jsonb`,
+      updatedAt: now,
+    }).where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
+      inArray(agentWakeupRequests.status, ["queued", "claimed"])))
+      .returning({ id: agentWakeupRequests.id });
+    if (deferred) await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: deferred.id });
+    return deferred?.id ?? null;
+  }
+
   async function cancelStaleRunInTx(
     tx: Db,
     run: HeartbeatRun,
@@ -1270,7 +1320,7 @@ export function createPostgresRunDispatchAdapter(
       if (!row) return { outcome: "lost_race" };
 
       const deferredWakeRequestId = expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
-        ? await deferUnstartedUserComment(tx, row, issueId, now) : null;
+        ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await deferWakeBehindSavingHold(tx, row, issueId, now) : null;
       // A retry's system receipt still settles when its user's message was
       // saved on the originating user receipt.
       if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {
