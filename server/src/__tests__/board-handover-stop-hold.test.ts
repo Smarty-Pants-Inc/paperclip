@@ -696,9 +696,11 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     return createReleaseIssueExecution({ issueLock });
   }
 
-  it.each([["completes the task without reading it", "done"], ["reads it and replies while a later message waits", "consumed"]])(
-    "a parked answer about a delivered note, after the hand-over run %s, is neither lost nor in the way", async (_how, scenario) => {
-    const consumed = scenario === "consumed";
+  it.each([["completes the task without reading it", "done"],
+    ["completes the task without reading it, the note it is about also new to the receiver", "done-unseen"],
+    ["reads it and replies while a later message waits", "consumed"]])(
+    "a parked answer about a note, after the hand-over run %s, is neither lost nor in the way", async (_how, scenario) => {
+    const consumed = scenario === "consumed", unseen = scenario === "done-unseen";
     const f = await seedHandover();
     const { companyId, issueId, receiverId: agentId, userId } = f;
     // The receiver's earlier turn already received the note the sender's question is about.
@@ -707,9 +709,10 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       body: "Earlier note: what colour?", createdAt: before, updatedAt: before });
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
     const first = await queueReceiverWake(f);
+    // The receiver's earlier turn received the note the question is about, or (unseen) did not.
     await db.insert(heartbeatRuns).values({ companyId, issueId, nativeIssueId: issueId, agentId, status: "succeeded", runtimeMode: "native",
       createdAt: past, startedAt: past, finishedAt: new Date(past.getTime() + 1000),
-      contextSnapshot: { issueId, wakeCommentIds: [earlier], wakeCommentId: earlier } });
+      contextSnapshot: unseen ? { issueId } : { issueId, wakeCommentIds: [earlier], wakeCommentId: earlier } });
     const hold = await openFileHold(f);
     await refuseAtGate(f, first.id);
     // The person answers the sender's question while the files are saved, exactly as question-response delivery wakes.
@@ -780,6 +783,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       expect((await answer()).status, "the consumed answer is settled").toBe("cancelled");
     } else {
       expect(next[0]!.contextSnapshot?.interactionId, "the unread answer runs").toBe(question!.id);
+      if (unseen) expect(next[0]!.contextSnapshot?.wakeCommentIds, "with the note it is about").toContain(earlier);
       expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status, "the task is reopened to continue").toBe("in_progress");
     }
     expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
@@ -841,6 +845,44 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     expect(closed, "recorded as closed out").toMatchObject({ status: "cancelled", runId: null,
       error: "Deferred execution wake no longer applies to a terminal task" });
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status, "the task stays cancelled").toBe("cancelled");
+  }, 60_000);
+
+  it("a parked hand-over discarded while the resumer waits for the task lock does not reopen the done task", async () => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    const [parked] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+    expect(parked, "the hand-over is parked").toBeDefined();
+    await saveFiles(f, hold);
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.issueId));
+    // A person discards the parked note: the discard holds the task lock while the resumer reaches for it.
+    let release!: () => void, locked!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const holding = new Promise<void>(resolve => { locked = resolve; });
+    const discard = db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+      locked();
+      await gate;
+      await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(),
+        error: "Queued message discarded before dispatch" }).where(eq(agentWakeupRequests.id, parked!.id));
+    });
+    await holding;
+    const resumer = heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: parked!.id });
+    await expect.poll(async () => Number((await db.execute(sql`select count(*)::int as waiting from pg_locks
+      where not granted and locktype in ('transactionid', 'tuple')`))[0]?.waiting ?? 0), { timeout: 10_000, interval: 25 })
+      .toBeGreaterThan(0);
+    release();
+    await discard;
+    await resumer;
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status, "the task stays done").toBe("done");
+    expect((await receiverRuns(f)).filter(run => run.status === "queued"), "no run").toEqual([]);
+    // Nor does any later pass hand the discarded note on.
+    for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe("done");
+    const carriers = (await receiverRuns(f)).filter(run => ["queued", "scheduled_retry", "running"].includes(run.status)
+      && JSON.stringify(run.contextSnapshot ?? {}).includes(f.commentId));
+    expect(carriers, "no run or retry carries the discarded note").toEqual([]);
   }, 60_000);
 
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
