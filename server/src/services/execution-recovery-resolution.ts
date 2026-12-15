@@ -785,7 +785,9 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
           or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
             and ${issueRecoveryActions.evidence}->'freshContinuation' is null
             and (${supersededReviewReplacedSql(stoppedRunColumns, sql`${issueRecoveryActions.sourceIssueId}`)}
-              or (${issueRecoveryActions.returnOwnerAgentId} is not null and exists (select 1 from issues held_task
+              or (${issueRecoveryActions.returnOwnerAgentId} is not null
+                and not (${heartbeatRuns.status} = 'cancelled' and coalesce(${heartbeatRuns.errorCode}, '') = 'github_review_superseded')
+                and exists (select 1 from issues held_task
                 where held_task.company_id = ${issueRecoveryActions.companyId} and held_task.id = ${issueRecoveryActions.sourceIssueId}
                   and held_task.assignee_agent_id = ${issueRecoveryActions.returnOwnerAgentId}
                   and held_task.status not in ('done', 'cancelled')
@@ -996,9 +998,13 @@ export async function settleUnrecoverableExecutions(
         )
           return;
         const replacedReview = await supersededReviewReplaced(tx as unknown as Db, run, task.id);
+        // A GitHub review the system stopped as superseded is never continued automatically, whether or not its
+        // replacement still exists: a continuation would carry the old review's GitHub delivery to an old head.
+        // With its replacement present the hold is settled for it; with none left the hold keeps holding (a person's
+        // message continues the task).
         const current =
           !isSupersededConversationRun(task, run) &&
-          !replacedReview &&
+          !isSupersededGitHubReviewRun(run) &&
           action.returnOwnerAgentId !== null &&
           task.assigneeAgentId === action.returnOwnerAgentId &&
           !["done", "cancelled"].includes(task.status) &&
