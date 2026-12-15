@@ -197,6 +197,11 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
   });
 }
 
+/** A person's Stop of a run still waiting in line: the messages that woke it go back to them. */
+export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
+  await returnWakeComments(db, queued, stop);
+}
+
 /** A provider's clear_queue receipt cannot move the person's click cutoff. */
 export async function settleProviderReturnedStopInput(db: Db, run: Run, returnedIds: string[]) {
   const issueId = run.nativeIssueId ?? run.issueId ?? asRecord(run.contextSnapshot)?.issueId;

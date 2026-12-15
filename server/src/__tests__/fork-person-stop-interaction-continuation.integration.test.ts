@@ -10,6 +10,7 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { admitExplicitNativeContinuation } from "../services/explicit-native-continuation.js";
 import { settleCancelledLegacyPreparation } from "../services/legacy-execution-recovery.js";
 import { legacyControllerBootId } from "../services/legacy-controller-lease.js";
@@ -223,5 +224,65 @@ describe("a task's runs exclude another task's run that only wrote this task's a
       (await request(app).get(`/api/issues/${issueId}/runs`).expect(200)).body.map((row: { runId: string }) => row.runId);
     expect(await runIds(childId)).toEqual([childRun!.id, olderRun!.id]);
     expect(await runIds(parentId)).toEqual([parentRun!.id]);
+  });
+});
+
+// A person presses Stop while their message's run still waits in line. The Stop's request reads the run as waiting;
+// the run may start before the Stop writes which messages go back to the box. Either way the message must go back.
+// A run that something else ended in the meantime keeps its own settlement, and its message is not handed back.
+describe("a Stop of a run read as waiting in line", () => {
+  type Meanwhile = "still_waiting" | "started" | "cancelled_for_retry" | "budget_cancelled";
+  async function stoppedWhileQueued(meanwhile: Meanwhile) {
+    const companyId = id(), userId = id(), agentId = id(), issueId = id(), runId = id();
+    const sentAt = new Date(Date.now() - 2_000);
+    await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: sentAt, updatedAt: sentAt });
+    await db.insert(companies).values({ id: companyId, name: "Queue", issuePrefix: `Q${companyId.slice(0, 5).toUpperCase()}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Pi", role: "engineer", status: "idle", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Chat", assigneeAgentId: agentId });
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: userId, authorType: "user",
+      body: "reply with the single word KILO", createdAt: sentAt }).returning();
+    const context = { issueId, wakeCommentId: message!.id, wakeCommentIds: [message!.id] };
+    await db.insert(runs).values({ id: runId, companyId, agentId, issueId, status: "queued", invocationSource: "on_demand", contextSnapshot: context });
+    // What the Stop's request read before anything else touched the run.
+    const [read] = await db.select().from(runs).where(eq(runs.id, runId));
+    const budgetCancellation = { requestedAt: new Date().toISOString(), errorCode: "budget_paused",
+      budgetEnforcement: { companyId, scopeType: "company", scopeId: companyId } };
+    if (meanwhile === "started") {
+      // The run starts before the Stop records anything: no process and no turn yet.
+      await db.update(runs).set({ status: "running", startedAt: new Date() }).where(eq(runs.id, runId));
+    } else if (meanwhile === "cancelled_for_retry") {
+      // Contention cancels the run before dispatch and hands its message to a retry, which now owns it.
+      await db.update(runs).set({ status: "cancelled", finishedAt: new Date() }).where(eq(runs.id, runId));
+      await db.insert(runs).values({ companyId, agentId, issueId, status: "queued", invocationSource: "automation",
+        retryOfRunId: runId, contextSnapshot: context });
+    } else if (meanwhile === "budget_cancelled") {
+      await db.update(runs).set({ status: "cancelled", finishedAt: new Date(),
+        resultJson: { startupCancellation: budgetCancellation } }).where(eq(runs.id, runId));
+    }
+    await stopQueuedRun(db, read!, { pressedAt: new Date().toISOString(), userId });
+    const [after] = await db.select().from(runs).where(eq(runs.id, runId));
+    const result = (after!.resultJson ?? {}) as { personStop?: { returned?: string[] }; startupCancellation?: unknown };
+    return { messageId: message!.id, returned: result.personStop?.returned, startupCancellation: result.startupCancellation, budgetCancellation };
+  }
+
+  it("returns the message when the run is still waiting", async () => {
+    const { messageId, returned } = await stoppedWhileQueued("still_waiting");
+    expect(returned).toEqual([messageId]);
+  });
+
+  it("returns the message when the run started while the Stop was handled", async () => {
+    const { messageId, returned } = await stoppedWhileQueued("started");
+    expect(returned).toEqual([messageId]);
+  });
+
+  it("does not hand back a message that a retry of the cancelled run now owns", async () => {
+    const { returned } = await stoppedWhileQueued("cancelled_for_retry");
+    expect(returned).toBeUndefined();
+  });
+
+  it("keeps a budget pause's own cancellation record on a run it cancelled first", async () => {
+    const { returned, startupCancellation, budgetCancellation } = await stoppedWhileQueued("budget_cancelled");
+    expect(returned).toBeUndefined();
+    expect(startupCancellation).toEqual(budgetCancellation);
   });
 });
