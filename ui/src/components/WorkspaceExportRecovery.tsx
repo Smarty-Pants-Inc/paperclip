@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { IssueRecoveryAction, WorkspaceSourceInspection } from "@paperclipai/shared";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { isTransientError } from "../api/errors";
@@ -29,6 +29,16 @@ function ReportRecoveryControl({ owns, onChange }: { owns: boolean; onChange?: (
  * as history, so this panel must not read that failure as current: the task's restored notice owns the next step. */
 function restoredSavedFiles(action: IssueRecoveryAction | null | undefined) {
   return action?.evidence.gitStateRestored != null;
+}
+
+/** The page observes a task under its route ref (its identifier or its id), and this panel knows only the id:
+ * refresh every cached detail read of this task, whichever ref it is keyed by. */
+function refreshTaskDetail(client: QueryClient, issueId: string) {
+  void client.invalidateQueries({ predicate: query => {
+    const [scope, kind, ref] = query.queryKey as readonly unknown[];
+    return scope === "issues" && kind === "detail"
+      && (ref === issueId || (query.state.data as { id?: unknown } | undefined)?.id === issueId);
+  } });
 }
 
 const CONTROLLER_HOST_UNVERIFIED = "native_controller_host_unverified";
@@ -310,7 +320,7 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // then settles the panel and the notice in the same paint.
   const sourceSawRestore = restoredSavedFiles(current);
   useEffect(() => {
-    if (sourceSawRestore) void client.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) });
+    if (sourceSawRestore) refreshTaskDetail(client, issueId);
   }, [sourceSawRestore, client, issueId]);
   const request = useMutation({ retry: false, mutationFn: async (restartFailedAttempt: boolean) => { // query-error-ok: recovery requests require an explicit action and receipt reconciliation.
     if (busy.current) return;
