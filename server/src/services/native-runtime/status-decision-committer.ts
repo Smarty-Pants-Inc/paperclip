@@ -98,7 +98,8 @@ import {
 } from "../activity-log.js";
 import { emitAgentTaskCompleted, emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry, materializeNativeProviderCapacityRetry,
-  materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
+  materializeNativeRecoveryContinuation, materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
+import { NATIVE_RECOVERY_CONTINUATION_CODE } from "./native-recovery-continuation.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
@@ -924,6 +925,12 @@ async function materializeDecisionEffect(input: {
   }
   if (effect.kind === "schedule_retry") {
     failAt("continuation_materialization", input.failpoint);
+    if (effect.cause === NATIVE_RECOVERY_CONTINUATION_CODE) {
+      const retryId = await materializeNativeRecoveryContinuation({ tx: input.tx as unknown as Db, companyId: input.companyId,
+        issueId: input.issue.id, runId: input.runId, agentId: effect.agentId }, effect.summary);
+      return { effectKind: effect.kind, targetType: "heartbeat_run", targetId: retryId,
+        payload: { cause: effect.cause, summary: effect.summary } };
+    }
     if (effect.cause === NATIVE_PROVIDER_OVERLOADED_CODE || effect.cause === NATIVE_TOOL_RECEIPT_LIMIT_CODE
         || effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE || effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE) {
       const materialize = effect.cause === NATIVE_PROVIDER_OVERLOADED_CODE ? materializeNativeProviderCapacityRetry

@@ -22,6 +22,7 @@ import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
+import { deliverNativeRecovery, NATIVE_RECOVERY_MAX_CONTINUATIONS } from "./native-recovery-continuation.js";
 import { conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
@@ -2107,6 +2108,10 @@ export async function finalizeNativeRun(input: {
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
+    // A review run's recovery addresses its reviewer, whose continuation the worker lane cannot start; it keeps its note.
+    if (!reviewContext && !isConversation(authoritativeIssue)) proposedDecision = deliverNativeRecovery(proposedDecision,
+      stopRequested || nativeRunTurnStopRequested(savedStop) ? "stopped"
+        : executionFailureRetryCount(run) < NATIVE_RECOVERY_MAX_CONTINUATIONS ? "continue" : "spent");
     const decision = conversationNativeDecision({
       conversation: isConversation(authoritativeIssue), terminalState,
       workspaceFinalizeStatus: input.workspaceFinalizeStatus, hasGovernanceGate: !!governanceGate,
