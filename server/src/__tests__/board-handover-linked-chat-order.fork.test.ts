@@ -260,7 +260,7 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
     const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
     try {
       const follower = await chatMessage(f, chat, service, "Also add a heading to count.md.");
-      const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, follower.receipt.id));
+      const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, follower.receipt!.id));
       expect({ status: saved!.status, marked: Boolean(saved!.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY]) },
         "the linked follower waits behind the parked hand-over, without the hold's marker")
         .toEqual({ status: "deferred_issue_execution", marked: false });
@@ -268,7 +268,7 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
       // The person cancels the task before either request is delivered.
       await cancelTask(f);
       for (let i = 0; i < 3; i++) {
-        if (worker === "follower") await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: follower.receipt.id });
+        if (worker === "follower") await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: follower.receipt!.id });
         else await pass();
         await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
       }
@@ -277,7 +277,7 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
       const label = (id: string) => id === f.commentId ? "hand-over" : id === follower.commentId ? "follower" : "other";
       expect({ task: await taskStatus(f), runs: live.length, waiting: waiting.length },
         `the Cancel stands and withdraws both saved requests; observed ${JSON.stringify({
-          waiting: waiting.map(wake => [wake.id === parked.id ? "hand-over" : wake.id === follower.receipt.id ? "follower" : "other",
+          waiting: waiting.map(wake => [wake.id === parked.id ? "hand-over" : wake.id === follower.receipt!.id ? "follower" : "other",
             Boolean(wake.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY])]),
           runs: live.map(run => [run.status, carried(run).map(label)]) })}`)
         .toEqual({ task: "cancelled", runs: 0, waiting: 0 });
