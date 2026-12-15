@@ -1,10 +1,11 @@
-import { and, asc, eq, gt, isNull, ne, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueTreeHolds, issues, type Db } from "@paperclipai/db";
+import { createHash } from "node:crypto";
+import { and, asc, eq, gt, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issueTreeHoldMembers, issueTreeHolds, issues, type Db } from "@paperclipai/db";
 import { isUniqueViolation } from "../db-errors.js";
 import { logActivity } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
-import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES, issueTreeControlService } from "./issue-tree-control.js";
 
@@ -90,8 +91,11 @@ async function dispatch(db: Db, input: {
   // The messages a task Pause's turn stop held (person-stop-before-turn.ts) go with this restart, once.
   const [interrupted] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
-  const heldIds = Array.isArray(interrupted?.resultJson?.treeHoldReturned)
+  const runHeldIds = Array.isArray(interrupted?.resultJson?.treeHoldReturned)
     ? (interrupted.resultJson.treeHoldReturned as unknown[]).filter((id): id is string => typeof id === "string") : [];
+  // A person's messages a pause cancelled in a waiting wake go with the same restart.
+  const carries = await pendingHoldCarries(db, input.companyId, input.issueId);
+  const heldIds = [...new Set([...runHeldIds, ...carries.flatMap(carry => carry.commentIds)])];
   const delivered = heldIds.length ? await deliveredQueuedCommentIds(db, { companyId: input.companyId, issueId: input.issueId,
     agentId: input.agentId, commentIds: heldIds }) : new Set<string>();
   const carried = heldIds.filter(id => !delivered.has(id));
@@ -101,8 +105,9 @@ async function dispatch(db: Db, input: {
     reason: "issue_tree_resumed",
     payload: withQueuedCommentIdsInWakePayload({ issueId: input.issueId, rootIssueId: input.rootIssueId, holdId: input.holdId,
       interruptedRunId: input.runId }, carried, { preserveSource: true }),
-    requestedByActorType: input.actor.actorType,
-    requestedByActorId: input.actor.actorId,
+    // A restart that carries a person's messages is the system's, so no person-wake admission applies to it.
+    requestedByActorType: carried.length ? SYSTEM_ACTOR.actorType : input.actor.actorType,
+    requestedByActorId: carried.length ? SYSTEM_ACTOR.actorId : input.actor.actorId,
     // The saved wake request is the durable receipt the recovery sweep checks.
     idempotencyKey: pauseResumeWakeKey(input.runId),
     contextSnapshot: withQueuedCommentIdsInRunContext({
@@ -124,6 +129,7 @@ async function dispatch(db: Db, input: {
   // eligibility check. A skipped request is no receipt, so the claim stays
   // pending and the sweep retries once the task is runnable again.
   if (saved === "not_admitted" && !await findPauseResumeReceipt(db, input.companyId, input.agentId, input.runId)) return;
+  await settleHoldCarries(db, carries, "delivered");
   await setResumeState(db, { companyId: input.companyId, runId: input.runId, expectedClaimedAt: input.claimedAt,
     next: { holdId: input.holdId, state: "delivered", claimedAt: input.claimedAt, deliveredAt: new Date().toISOString() } });
 }
@@ -154,7 +160,11 @@ export async function resumePauseInterruptedWork(
     if (excluded.has(issueId)) continue;
     try {
       const target = await treeControl.findOwedPauseResume(input.companyId, issueId);
-      if (!target) continue;
+      if (!target) {
+        await deliverHoldCarry(db, { companyId: input.companyId, issueId, actor: input.actor, wakeup: input.wakeup,
+          rootIssueId: input.rootIssueId ?? null });
+        continue;
+      }
       if (target.unfinished) {
         // A turn-stopped run still finishing: claim it now. Its executor's end, or the
         // sweep once the run is terminal, sends the one restart (resumeTurnStoppedRun).
@@ -224,12 +234,189 @@ function pendingResumePredicate(staleBefore: Date) {
     sql`(${heartbeatRuns.resultJson}->'treeHoldResume'->>'claimedAt')::timestamptz <= ${staleBefore.toISOString()}::timestamptz`);
 }
 
-/** True while a claimed resume has no durable receipt yet. */
+/** True while a claimed resume, or a released pause's carried messages, has no durable receipt yet. */
 export async function hasPendingPauseResume(db: Db) {
   const [row] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .where(and(resumableRunStatus(), sql`${heartbeatRuns.resultJson}->'treeHoldResume'->>'state' = 'pending'`))
     .limit(1);
-  return Boolean(row);
+  if (row) return true;
+  const [carry] = await db.select({ id: issueTreeHoldMembers.id }).from(issueTreeHoldMembers)
+    .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId))
+    .where(and(pendingCarryPredicate(), eq(issueTreeHolds.status, "released"))).limit(1);
+  return Boolean(carry);
+}
+
+// ---------------------------------------------------------------------------
+// A person's messages a pause cancelled (issue-tree-control.ts recordPauseCarriedMessages)
+// ---------------------------------------------------------------------------
+
+const pendingCarryPredicate = () => and(eq(issueTreeHolds.mode, "pause"),
+  sql`${issueTreeHoldMembers.returnedCommentIds} is not null`,
+  sql`not (${issueTreeHoldMembers.returnedCommentIds} ? 'settled')`);
+
+type HoldCarry = { memberId: string; holdId: string; holdCreatedAt: Date; commentIds: string[] };
+
+/** Unsettled carries of the task's released pauses, oldest pause first. */
+async function pendingHoldCarries(db: Db, companyId: string, issueId: string): Promise<HoldCarry[]> {
+  const rows = await db.select({ memberId: issueTreeHoldMembers.id, holdId: issueTreeHolds.id,
+    holdCreatedAt: issueTreeHolds.createdAt, carry: issueTreeHoldMembers.returnedCommentIds })
+    .from(issueTreeHoldMembers).innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId))
+    .where(and(eq(issueTreeHoldMembers.companyId, companyId), eq(issueTreeHoldMembers.issueId, issueId),
+      eq(issueTreeHolds.status, "released"), pendingCarryPredicate()))
+    .orderBy(asc(issueTreeHolds.createdAt));
+  return rows.map(row => ({ memberId: row.memberId, holdId: row.holdId, holdCreatedAt: row.holdCreatedAt,
+    commentIds: Array.isArray(row.carry?.commentIds)
+      ? (row.carry.commentIds as unknown[]).filter((id): id is string => typeof id === "string") : [] }));
+}
+
+export async function hasPendingHoldCarry(db: Db, companyId: string, issueId: string) {
+  return (await pendingHoldCarries(db, companyId, issueId)).length > 0;
+}
+
+async function settleHoldCarries(db: Db, carries: HoldCarry[], state: "delivered" | "abandoned", reason?: string) {
+  if (!carries.length) return;
+  const settled = JSON.stringify({ settled: state, settledAt: new Date().toISOString(), ...(reason ? { reason } : {}) });
+  await db.update(issueTreeHoldMembers).set({ returnedCommentIds: sql`${issueTreeHoldMembers.returnedCommentIds} || ${settled}::jsonb` })
+    .where(and(inArray(issueTreeHoldMembers.id, carries.map(carry => carry.memberId)),
+      sql`not (${issueTreeHoldMembers.returnedCommentIds} ? 'settled')`));
+}
+
+/** One saved resume wake per carried set; the existing tree-hold-resume index makes it unique. */
+export function holdCarryWakeKey(holdId: string, issueId: string, commentIds: string[]) {
+  const digest = createHash("sha256").update([...commentIds].sort().join(",")).digest("hex").slice(0, 16);
+  return `tree-hold-resume:return:${holdId}:${issueId}:${digest}`;
+}
+
+/**
+ * Send, once, the person's messages a released pause cancelled on a task with no owed interrupted
+ * run (that run's restart carries them, see dispatch()). It is the system issue_tree_resumed wake for
+ * the current assignee, so no person-wake admission (such as a stale owner's continuation) applies.
+ * A message already delivered (a steer, the watchdog restore's run), deleted, or handed back by a
+ * person's Stop is dropped. The carry stays pending while a pause, a blocker or a live run of the task
+ * stands, and settles once delivered or once the task is done or cancelled.
+ */
+async function deliverHoldCarry(db: Db, input: {
+  companyId: string; issueId: string; actor: ResumeActor; wakeup: Wakeup; rootIssueId: string | null;
+  /** The sweep retries while a blocker stands; only the release records the skip. */
+  quiet?: boolean;
+}) {
+  const { companyId, issueId } = input;
+  const carries = await pendingHoldCarries(db, companyId, issueId);
+  if (!carries.length) return;
+  const [issue] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+    assigneeUserId: issues.assigneeUserId }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+  if (!issue || issue.status === "done" || issue.status === "cancelled") {
+    await settleHoldCarries(db, carries, "abandoned", "task_closed");
+    return;
+  }
+  const treeControl = issueTreeControlService(db);
+  if (!issue.assigneeAgentId || issue.assigneeUserId || !ISSUE_TREE_RESUME_EXECUTABLE_STATUSES.includes(issue.status)
+    || await treeControl.getActivePauseHoldGate(companyId, issueId)) return;
+  const since = carries[0]!.holdCreatedAt.toISOString();
+  // An interrupted run's restart, owed or still being claimed, carries these messages itself.
+  const [liveOrClaimed] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId),
+    sql`(${heartbeatRuns.issueId} = ${issueId} or ${heartbeatRuns.nativeIssueId} = ${issueId} or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId})`,
+    or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+      sql`${heartbeatRuns.resultJson}->'treeHoldResume'->>'state' = 'pending'`))).limit(1);
+  if (liveOrClaimed) return;
+  const ids = [...new Set(carries.flatMap(carry => carry.commentIds))];
+  const live = new Set((ids.length ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, ids),
+    isNull(issueComments.deletedAt))) : []).map(row => row.id));
+  // A person's Stop handed these back to the input box, or a saved resume wake already carries them.
+  const taken = new Set<string>();
+  for (const run of await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), gte(heartbeatRuns.createdAt, carries[0]!.holdCreatedAt),
+    sql`(${heartbeatRuns.issueId} = ${issueId} or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId})`,
+    sql`${heartbeatRuns.resultJson}->'personStop'->'returned' is not null`))) {
+    const returned = (run.resultJson?.personStop as { returned?: unknown } | undefined)?.returned;
+    if (Array.isArray(returned)) for (const id of returned) if (typeof id === "string") taken.add(id);
+  }
+  for (const wake of await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.idempotencyKey} like 'tree-hold-resume:%'`,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, ne(agentWakeupRequests.status, "skipped"),
+    sql`${agentWakeupRequests.createdAt} >= ${since}::timestamptz`))) {
+    for (const id of queuedCommentIdsFromWakePayload(wake.payload)) taken.add(id);
+  }
+  const open = ids.filter(id => live.has(id) && !taken.has(id));
+  const delivered = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: issue.assigneeAgentId, commentIds: open });
+  const carried = open.filter(id => !delivered.has(id));
+  if (!carried.length) {
+    await settleHoldCarries(db, carries, "delivered");
+    return;
+  }
+  const holdId = carries[carries.length - 1]!.holdId;
+  const blocker = await getExecutionBlocker(db, companyId, issueId);
+  if (blocker) {
+    if (!input.quiet) await activity(db, companyId, input.actor, "issue.tree_resume_wake_skipped", issueId, { holdId, cause: blocker.cause,
+      carriedCommentIds: carried });
+    return;
+  }
+  const idempotencyKey = holdCarryWakeKey(holdId, issueId, carried);
+  const saved = await input.wakeup(issue.assigneeAgentId, {
+    source: "assignment",
+    triggerDetail: "system",
+    reason: "issue_tree_resumed",
+    payload: withQueuedCommentIdsInWakePayload({ issueId, rootIssueId: input.rootIssueId, holdId }, carried, { preserveSource: true }),
+    // The system's wake, whoever released the pause: a person's-wake admission (such as the stale-owner
+    // check of a handed-over task, explicit-native-continuation.ts) never strands it.
+    requestedByActorType: SYSTEM_ACTOR.actorType,
+    requestedByActorId: SYSTEM_ACTOR.actorId,
+    idempotencyKey,
+    contextSnapshot: withQueuedCommentIdsInRunContext({ issueId, taskId: issueId, wakeReason: "issue_tree_resumed",
+      source: "issue.tree_resume", rootIssueId: input.rootIssueId, holdId }, carried),
+  }).then((run) => run ? "saved" as const : "not_admitted" as const, (error: unknown) => {
+    if (isUniqueViolation(error, PAUSE_RESUME_WAKE_INDEX)) return "duplicate" as const;
+    throw error;
+  });
+  if (saved !== "duplicate") {
+    const [receipt] = await db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status,
+      runId: agentWakeupRequests.runId, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+      ne(agentWakeupRequests.status, "skipped"))).limit(1);
+    // A skipped request is no receipt: the carry stays pending for the sweep.
+    if (!receipt) return;
+    // Admission saved it behind a wait (a blocker that appeared after the check above). Only a person's
+    // saved message is released from such a wait (queue.ts resumeDeferredExecutionReceipts), so this
+    // system wake would be stranded: withdraw it, keep the carry pending, and let the sweep send it.
+    if (receipt.status === "deferred_issue_execution" && !receipt.runId && receipt.payload?.executionWait) {
+      await db.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date(), updatedAt: new Date(),
+        error: "Withdrawn: the pause release sends these messages once the task can run" })
+        .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          isNull(agentWakeupRequests.runId)));
+      return;
+    }
+  }
+  await settleHoldCarries(db, carries, "delivered");
+}
+
+/** The sweep's pass over released pauses' carries (a blocker or a live run kept them pending). */
+async function deliverPendingHoldCarries(db: Db, wakeup: Wakeup) {
+  let after: string | null = null;
+  for (;;) {
+    const rows: Array<{ id: string; companyId: string; issueId: string }> = await db.select({ id: issueTreeHoldMembers.id,
+      companyId: issueTreeHoldMembers.companyId, issueId: issueTreeHoldMembers.issueId }).from(issueTreeHoldMembers)
+      .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId))
+      .where(and(pendingCarryPredicate(), eq(issueTreeHolds.status, "released"),
+        after ? gt(issueTreeHoldMembers.id, after) : undefined))
+      .orderBy(asc(issueTreeHoldMembers.id)).limit(SWEEP_PAGE_SIZE);
+    if (!rows.length) return;
+    after = rows[rows.length - 1]!.id;
+    const treeControl = issueTreeControlService(db);
+    for (const row of rows) {
+      try {
+        // An owed interrupted run is resumed by release or settlement, and its restart carries these.
+        if (await treeControl.findOwedPauseResume(row.companyId, row.issueId)) continue;
+        await deliverHoldCarry(db, { companyId: row.companyId, issueId: row.issueId, actor: SYSTEM_ACTOR, wakeup,
+          rootIssueId: null, quiet: true });
+      } catch (error) {
+        await Promise.resolve(activity(db, row.companyId, SYSTEM_ACTOR, "issue.tree_resume_wake_failed", row.issueId,
+          { error: error instanceof Error ? error.message : String(error) })).catch(() => null);
+      }
+    }
+    if (rows.length < SWEEP_PAGE_SIZE) return;
+  }
 }
 
 /**
@@ -251,11 +438,12 @@ export async function deliverPendingPauseResumes(db: Db, wakeup: Wakeup, now = n
     }).from(heartbeatRuns)
       .where(and(pendingResumePredicate(staleBefore), after ? gt(heartbeatRuns.id, after) : undefined))
       .orderBy(asc(heartbeatRuns.id)).limit(SWEEP_PAGE_SIZE);
-    if (!rows.length) return;
+    if (!rows.length) break;
     after = rows[rows.length - 1]!.id;
     await deliverPendingPage(db, wakeup, now, rows);
-    if (rows.length < SWEEP_PAGE_SIZE) return;
+    if (rows.length < SWEEP_PAGE_SIZE) break;
   }
+  await deliverPendingHoldCarries(db, wakeup);
 }
 
 type PendingResumeRow = {

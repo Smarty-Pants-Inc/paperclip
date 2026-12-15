@@ -1,4 +1,4 @@
-import { index, pgTable, text, timestamp, uniqueIndex, uuid, boolean, integer } from "drizzle-orm/pg-core";
+import { index, jsonb, pgTable, text, timestamp, uniqueIndex, uuid, boolean, integer } from "drizzle-orm/pg-core";
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
@@ -23,6 +23,9 @@ export const issueTreeHoldMembers = pgTable(
     activeRunStatus: text("active_run_status"),
     skipped: boolean("skipped").notNull().default(false),
     skipReason: text("skip_reason"),
+    // A person's messages whose waiting wake the pause cancelled: { commentIds, agentId, settled? }.
+    // The pause's release sends them once (server/src/services/issue-tree-resume.ts).
+    returnedCommentIds: jsonb("returned_comment_ids").$type<Record<string, unknown>>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({

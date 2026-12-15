@@ -7,7 +7,7 @@ import {
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { stopTaskPauseTurn } from "../services/pause-turn-before-cancel.js";
-import { resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
+import { hasPendingHoldCarry, resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
 import { conflict } from "../errors.js";
 import {
@@ -256,6 +256,8 @@ export function issueTreeControlRoutes(
         result.hold.mode === "pause"
           ? "Cancelled because an active subtree pause hold was created"
           : "Cancelled because a subtree cancel operation was applied",
+        // A person's messages in the cancelled wakes are owed to the pause's release.
+        { carryForPauseHoldId: result.hold.mode === "pause" ? result.hold.id : null },
       );
       for (const wakeup of cancelledWakeups) {
         await logActivity(db, {
@@ -545,7 +547,9 @@ export function issueTreeControlRoutes(
             // The snapshot may predate reopening a task or releasing another
             // pause. Current task state and remaining holds govern execution.
             if (await treeControlSvc.getActivePauseHoldGate(root.companyId, issue.id)) continue;
-            if ((await treeControlSvc.findOwedPauseResume(root.companyId, issue.id))?.turnStopped) {
+            // So is a task holding a person's messages this pause cancelled: the pass sends them with its wake.
+            if ((await treeControlSvc.findOwedPauseResume(root.companyId, issue.id))?.turnStopped
+              || await hasPendingHoldCarry(db, root.companyId, issue.id)) {
               turnStopMembers.push(issue.id);
               continue;
             }
