@@ -910,6 +910,46 @@ it("persists an undispatched source-to-target attachment before bootstrap and pr
   }
 });
 
+it("recovers a continuing run's instructions from its own attach when its context drifted from the session's first template", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-retained-own-attach-"));
+  const target = { ...identity, runId: "00000000-0000-4000-8000-000000000003", turnId: "next-turn", itemId: "next-item" };
+  const firstDigest = "a".repeat(64), driftedDigest = "d".repeat(64);
+  const first = { provider: { instructions: "First run instructions.\n", runtimeContext: { aggregateDigest: firstDigest } } };
+  const drifted = { provider: { instructions: "Continuing run instructions.\n", runtimeContext: { aggregateDigest: driftedDigest } } };
+  const core = new DurablePrpControlPlane({ stateDirectory: resolve(root, "first"), identity, expectedRunnerVersion, expectedRunnerDigest });
+  core.setCheckpointPersistence(async () => undefined);
+  let client: AuthenticatedClient | null = null;
+  const expectedFor = (runId: string, runtimeContextDigest: string) =>
+    ({ runId, normalizedSessionId: identity.normalizedSessionId, runtimeContextDigest });
+  try {
+    core.persistRunAttachTemplate(first);
+    const unstagedSchema = core.store.state.schema;
+    core.stageRunAttachment(target, drifted);
+    await core.flushCheckpoint();
+    await core.start(); client = await authenticate(core, core.issueBootstrapTicket());
+    expect(client).not.toBeNull();
+    core.queueCommand("run.attach", { ...drifted, paperclipNextAuthority: { identity: target,
+      connection: { mode: "connect", connectUrl: core.connectUrl } } }, "own-attach");
+    await core.flushCheckpoint();
+    // The run is live: the controller's identity is the run's and the staged attachment is retired (as after its first
+    // turn). The session's retained template is still the first run's; the run's own attach is in the journal.
+    const live = structuredClone(core.store.state);
+    delete live.stagedRunAttachment;
+    live.schema = unstagedSchema;
+    live.identity = target;
+    expect(live.runAttachTemplate).toEqual(first);
+    expect(inspectRetainedRunInstructions(live, expectedFor(target.runId, firstDigest))).toBe(first.provider.instructions);
+    // The continuing run recovers the instructions of its own attach.
+    expect(inspectRetainedRunInstructions(live, expectedFor(target.runId, driftedDigest))).toBe(drifted.provider.instructions);
+    // Another run, or a digest that is neither the first template's nor this run's attach, stays refused.
+    expect(inspectRetainedRunInstructions(live, expectedFor("foreign-run", driftedDigest))).toBeNull();
+    expect(inspectRetainedRunInstructions(live, expectedFor(target.runId, "e".repeat(64)))).toBeNull();
+  } finally {
+    client?.socket.destroy();
+    await core.stop(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
 function denseToolCatalog(toolCount: number, valuesPerTool: number): Record<string, unknown>[] {
   return Array.from({ length: toolCount }, (_, tool) => ({
     name: `connector_tool_${tool}`,
