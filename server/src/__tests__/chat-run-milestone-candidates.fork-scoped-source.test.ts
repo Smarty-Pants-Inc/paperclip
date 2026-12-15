@@ -10,7 +10,7 @@ import {
   toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { chatMilestoneRunColumns, chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
+import { chatMilestoneRunColumns, chatRunMilestoneSweepSource } from "../services/chat-run-milestone-candidates.js";
 import { boundRunIssueIdSql } from "../services/run-task-binding.js";
 import { loadChatRunLifecycleMilestoneScopes } from "../services/chat-run-publications.js";
 
@@ -126,7 +126,7 @@ const support = await getEmbeddedPostgresTestSupport();
     )).orderBy(asc(heartbeatRuns.id));
     const { contextCommentIds: _commentIds, ...derived } = chatMilestoneRunColumns;
     const source = (scope?: Scope) => db.select({ ...fields, ...derived })
-      .from(chatRunMilestoneSource(since, scope)).orderBy(asc(heartbeatRuns.id));
+      .from(chatRunMilestoneSweepSource(since, scope)).orderBy(asc(heartbeatRuns.id));
 
     const all = await source();
     expect(all).toEqual(await oracle());
@@ -162,7 +162,7 @@ const support = await getEmbeddedPostgresTestSupport();
     // Candidate link comment ids: each run's own, plus one no run names.
     const candidates = [x, y, z, randomUUID()];
     const source = db.select({ id: heartbeatRuns.id, ids: chatMilestoneRunColumns.contextCommentIds })
-      .from(chatRunMilestoneSource(new Date(0), { companyId: company.companyId }));
+      .from(chatRunMilestoneSweepSource(new Date(0), { companyId: company.companyId }));
     const sourceIds = new Map((await source).map(row => [row.id, row.ids]));
     const direct = await db.$client.unsafe(`select run.id, candidate.id as comment_id,
         coalesce(candidate.id::text = (run.context_snapshot ->> 'wakeCommentId')

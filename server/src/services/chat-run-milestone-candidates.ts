@@ -2,6 +2,45 @@ import { sql, Subquery } from "drizzle-orm";
 import { chatConversations, chatEndpoints, heartbeatRuns } from "@paperclipai/db";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 
+/**
+ * Match the cheap chat binding before evaluating publication lineage. Without
+ * this fence PostgreSQL can read/decompress a run's context many times for the
+ * origin predicates even when the run has no matching conversation at all.
+ * This is a prefilter only: the caller still owns every publication check.
+ */
+export function chatRunMilestoneSource(since: Date) {
+  const selectedFields = {
+    id: heartbeatRuns.id,
+    companyId: heartbeatRuns.companyId,
+    agentId: heartbeatRuns.agentId,
+    status: heartbeatRuns.status,
+    errorCode: heartbeatRuns.errorCode,
+    updatedAt: heartbeatRuns.updatedAt,
+    nativeIssueId: heartbeatRuns.nativeIssueId,
+    issueId: heartbeatRuns.issueId,
+    contextSnapshot: heartbeatRuns.contextSnapshot,
+    resultJson: heartbeatRuns.resultJson,
+  };
+  return new Subquery(sql`
+    with chat_milestone_runs as materialized (
+      select ${heartbeatRuns.id}, ${heartbeatRuns.companyId},
+        ${heartbeatRuns.agentId}, ${heartbeatRuns.status},
+        ${heartbeatRuns.errorCode}, ${heartbeatRuns.updatedAt},
+        ${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId},
+        ${heartbeatRuns.contextSnapshot}, ${heartbeatRuns.resultJson}
+      from ${heartbeatRuns}
+      where ${heartbeatRuns.updatedAt} >= ${since.toISOString()}
+        and exists (
+          select 1 from ${chatConversations}
+          where ${chatConversations.companyId} = ${heartbeatRuns.companyId}
+            and ${chatConversations.issueId}::text = ${boundRunIssueIdSql()}
+            and ${chatConversations.state} in ('active', 'waiting')
+        )
+    )
+    select * from chat_milestone_runs
+  `, selectedFields, "heartbeat_runs");
+}
+
 export type ChatRunMilestoneSourceScope = { companyId: string; issueId?: string };
 
 /** Run states that can have a lifecycle milestone. */
@@ -44,13 +83,10 @@ function contextCommentIdsSql() {
 }
 
 /**
- * Match the cheap chat binding before evaluating publication lineage. Without
- * this fence PostgreSQL can read/decompress a run's context many times for the
- * origin predicates even when the run has no matching conversation at all.
- * This is a prefilter only: the caller still owns every publication check. A
+ * The lifecycle milestone sweep's candidate set: the same fence as
+ * chatRunMilestoneSource, narrowed to what the sweep's own joins require. A
  * run qualifies when it has a milestone state and its task has an open
- * conversation on an automatic endpoint assigned to the run's agent, which
- * the caller's own joins also require.
+ * conversation on an automatic endpoint assigned to the run's agent.
  *
  * The caller's company and task scope is applied inside the fence, so a
  * scoped sweep reads only that scope's runs. The context values the caller
@@ -60,7 +96,7 @@ function contextCommentIdsSql() {
  * again for every joined conversation. Neither JSON document leaves the fence;
  * the caller reads `result_json` only for the joined rows that still need it.
  */
-export function chatRunMilestoneSource(since: Date, scope?: ChatRunMilestoneSourceScope) {
+export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMilestoneSourceScope) {
   const selectedFields = {
     id: heartbeatRuns.id,
     companyId: heartbeatRuns.companyId,
