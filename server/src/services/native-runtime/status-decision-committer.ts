@@ -1,3 +1,6 @@
+import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
+import { redactCurrentUserText } from "../../log-redaction.js";
+import { instanceSettingsService } from "../instance-settings.js";
 import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
@@ -46,6 +49,7 @@ import type { CreateIssueThreadInteraction } from "@paperclipai/shared";
 import {
   agentWakeupRequests,
   agents,
+  companies,
   approvals,
   completionContracts,
   heartbeatRunEvents,
@@ -627,6 +631,19 @@ async function validateGovernanceGate(
     .then((rows) => rows[0] ?? null);
   if (!approval) throw new Error("native_governance_gate_resolved");
   return approval.id;
+}
+
+/** The body addComment stores for an agent's comment: links on an invented host relativized and the current user's
+ * name censored as configured (issues.ts addComment). */
+async function storedAgentCommentBody(db: Db, companyId: string, body: string): Promise<string> {
+  const linked = mayContainInventedHostLink(body)
+    ? relativizeInventedHostLinks(body, {
+      companyPrefix: await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId))
+        .then(rows => rows[0]?.issuePrefix ?? null),
+      ownOrigin: instancePublicOrigin(),
+    })
+    : body;
+  return redactCurrentUserText(linked, { enabled: (await instanceSettingsService(db).getGeneral({ db })).censorUsernameInLogs });
 }
 
 /** An effect carries the result's words to a wake, a task or a person: masked as
@@ -2553,19 +2570,22 @@ export async function commitNativeStatusDecision(input: {
     if (!decisionRow) throw new Error("native_status_decision_not_persisted");
 
     if (planWait) {
+      // Posted to people: masked as the run's events are (the plan wait's own summary text today).
       await issueService(tx as unknown as Db).addComment(
-        input.issueId, planWait.result.summary,
+        input.issueId, redactNativeReplyText(planWait.result.summary),
         { agentId: planWait.source.agentId, runId: input.runId }, undefined, tx,
       );
     }
     if (boardResponseWait && reasonCode === "board_response_waiting") {
       // The answer is posted masked. The agent may already have posted the same answer itself, as written: that
-      // comment is the answer (addComment reuses only an identical body, and the masked body differs).
+      // comment is the answer (addComment reuses only an identical body, and the masked body differs). It is
+      // compared as addComment stored it, after the same link and name changes.
       const [postedAsWritten] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
         eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
         eq(issueComments.createdByRunId, input.runId), eq(issueComments.authorType, "agent"),
         eq(issueComments.authorAgentId, boardResponseWait.source.agentId),
-        eq(issueComments.body, boardResponseWait.sourceReplyText), isNull(issueComments.deletedAt),
+        eq(issueComments.body, await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardResponseWait.sourceReplyText)),
+        isNull(issueComments.deletedAt),
       )).limit(1);
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
