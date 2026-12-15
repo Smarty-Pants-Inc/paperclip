@@ -40,6 +40,18 @@ export function taskRetryHoldMessage(hold: TaskRetryHold): string {
     + `${reason ? ` (reason: ${reason})` : ""}. Release the hold to retry.`;
 }
 
+/** The wait reason of a Retry that dispatch parked behind a board hold. */
+export const TASK_RETRY_PARKED_REASON = "issue_tree_hold_active";
+
+/** One sentence for an accepted Retry that waits on a board hold: which hold, and that the
+ * Retry runs once the hold is released. A parent's hold is named only generically. */
+export function taskRetryParkedMessage(hold: TaskRetryHold): string {
+  if (!hold.ownTask) return "Your Retry is saved. It waits on a hold on a parent task and runs once that hold is released.";
+  const reason = clip(hold.reason);
+  return `Your Retry is saved. It waits on the hold${hold.placedBy ? ` placed by ${hold.placedBy}` : ""}`
+    + `${reason ? ` (reason: ${reason})` : ""} and runs once the hold is released.`;
+}
+
 /** The hold details this task's reader may see: a parent's hold keeps only its ids. */
 export function visibleTaskRetryHold(hold: TaskRetryHold): TaskRetryHold {
   return hold.ownTask ? hold : { ...hold, rootIdentifier: null, reason: null, placedBy: null };

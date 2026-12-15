@@ -6,7 +6,7 @@ import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavai
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
 import { and, desc, eq, gte, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { heldRetryStartsSavedWork, TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
+import { heldRetryStartsSavedWork, TASK_RETRY_HELD_CODE, TASK_RETRY_PARKED_REASON, taskRetryHoldMessage, taskRetryParkedMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
@@ -158,8 +158,10 @@ type ProjectionState = {
   project?: Pick<typeof projects.$inferSelect, "pausedAt" | "pauseReason">;
   company?: Pick<typeof companies.$inferSelect, "status" | "pauseReason">;
   paused: boolean;
-  /** The paused subtree's hold on this task, named for a Retry refusal. */
+  /** The paused subtree's hold on this task, named for a Retry refusal or a parked Retry. */
   treeHold?: TaskRetryHold;
+  /** The hold refuses this task's Retry (it would start saved-work recovery); otherwise a Retry is parked. */
+  treeHoldRefusesRetry?: boolean;
   approval: boolean;
   question?: boolean;
   /** A board-owned workspace-owner fence on this run that no automatic proof has released. */
@@ -362,8 +364,13 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
   }
   // A board hold refuses a saved-work Retry by code (task-retry): never offer it, and say why in the 409's words.
   const hold: TaskRetryHold | null = input.treeHold ?? null;
-  if (hold && presentation && presentation.state !== "resolved")
+  const heldRetryWait = input.retryWait ?? input.wait;
+  if (hold && input.treeHoldRefusesRetry && presentation && presentation.state !== "resolved")
     presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
+  // An accepted ordinary Retry waits on the hold: name the hold and say that release runs it.
+  else if (hold && presentation && input.run && heldRetryWait?.sourceRunId === input.run.id
+      && heldRetryWait.executionWaitReason === TASK_RETRY_PARKED_REASON && !["done", "cancelled"].includes(issue.status))
+    presentation = { ...presentation, canRetry: false, retryWait: { reason: TASK_RETRY_PARKED_REASON, message: taskRetryParkedMessage(hold) } };
   return presentation;
 }
 
@@ -1127,8 +1134,10 @@ export async function taskInterruptionPresentations(
       projectAccessProjectId: denied?.includes(issue.projectId ?? "") ? issue.projectId : null,
       workspaceSelectionAvailable: required?.available ?? false,
       ...pauseInputs(agentMap.get(issue.assigneeAgentId ?? ""), companyRows[0], pauses.has(issue.id), options?.liftPause === true),
-      // Only a Retry that would start saved-work recovery is refused under a hold (task-retry).
-      treeHold: heldRetryStartsSavedWork(facts.run, facts.action ? [facts.action.evidence] : []) ? treeHoldByIssue.get(issue.id) : undefined,
+      // Only a Retry that would start saved-work recovery is refused under a hold (task-retry);
+      // an ordinary Retry is parked behind it.
+      treeHold: treeHoldByIssue.get(issue.id),
+      treeHoldRefusesRetry: heldRetryStartsSavedWork(facts.run, facts.action ? [facts.action.evidence] : []),
       project: projectMap.get(issue.projectId ?? ""), approval: approvalsSet.has(issue.id), question: questions.has(issue.id),
       ownerStopRequired: ownerStopRequired.has(`${issue.id}:${facts.run?.id}`),
       unidentifiedLaunchConfirmable: confirmableLaunches.has(issue.id),

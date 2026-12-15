@@ -79,8 +79,14 @@ describeDatabase("Retry on a held task", () => {
         await settleClock(server);
         const [parked] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason from agent_wakeup_requests where id=${retry.requestId}`;
         expect(parked).toMatchObject({ status: "deferred_issue_execution", run_id: null, reason: "issue_tree_hold_active" });
-        const view = await server.api<{ interruption: { canRetry: boolean; retryRefusal?: { code: string; message: string } } | null }>("GET", `/issues/${task!.id}`);
+        const view = await server.api<{ interruption: { canRetry: boolean; retryRefusal?: { code: string; message: string };
+          retryWait?: { reason: string; message: string } } | null }>("GET", `/issues/${task!.id}`);
         expect(view.interruption?.retryRefusal).toBeUndefined();
+        // The page names the hold the Retry waits on and says that release runs it.
+        expect(view.interruption?.retryWait).toMatchObject({ reason: "issue_tree_hold_active" });
+        expect(view.interruption!.retryWait!.message).toContain(where === "task"
+          ? "(reason: Custody hold for the review) and runs once the hold is released"
+          : "waits on a hold on a parent task and runs once that hold is released");
         if (where === "parent") expect(JSON.stringify(view)).not.toContain("Custody hold for the review");
 
         await server.api("POST", `/issues/${holdRoot.id}/tree-holds/${taskHold.hold.id}/release`, { reason: "Review done", metadata: { wakeAgents: false } });

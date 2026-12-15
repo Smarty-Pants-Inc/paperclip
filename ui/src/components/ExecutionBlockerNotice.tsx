@@ -326,6 +326,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const heldRefusal = presentation?.retryRefusal?.message;
   if (heldRefusal) return statusCopy(heldRefusal, <p role="status" data-testid="task-retry-held"
     className={cn("text-sm text-muted-foreground whitespace-pre-line break-words", className)}>{heldRefusal}</p>);
+  // An accepted Retry waits on a board hold: name the hold and say that release runs it.
+  const parkedRetry = presentation?.retryWait?.reason === "issue_tree_hold_active" ? presentation.retryWait.message : null;
+  if (parkedRetry) return statusCopy(parkedRetry, <p role="status" data-testid="task-retry-parked"
+    className={cn("text-sm text-muted-foreground whitespace-pre-line break-words", className)}>{parkedRetry}</p>);
   if (savedMessageBlocked && !presentation?.runtimeSecretFailure && (!retryRefused || presentation?.state !== "failed")) presentation = { state: "failed", responsibility: "system", canRetry,
     intentId: null, nextRetryAt: null, userAction: null, sourceRunIds: [], observedRunId: null };
   // Only C31 owns this new explanation/remedy path, including during optimism.
