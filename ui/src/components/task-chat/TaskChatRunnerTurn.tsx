@@ -297,6 +297,7 @@ function RunnerTurnContent({
   pendingWaitLabel = null,
   waitSummary = null,
   continuedAfterSteering = false,
+  endingOwnedElsewhere = false,
   personStopped = false,
   footerNotice,
   footerRetry,
@@ -355,6 +356,8 @@ function RunnerTurnContent({
   waitSummary?: string | null;
   /** The visible tail resumes the same native run after an accepted steer. */
   continuedAfterSteering?: boolean;
+  /** A failed attempt whose ending the recovery or the retry that followed owns: no ending of its own. */
+  endingOwnedElsewhere?: boolean;
   personStopped?: boolean;
   footerNotice?: TaskChatAnswerNotice;
   footerRetry?: ReactNode;
@@ -453,7 +456,8 @@ function RunnerTurnContent({
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
-  const showFooter = Boolean((terminal || pendingWait) &&
+  const ownsEnding = !(endingOwnedElsewhere && failed && !personStopped);
+  const showFooter = ownsEnding && Boolean((terminal || pendingWait) &&
     (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice));
   // Only this segment's timed Stop footer replaces a saved marker. A wait
   // or another notice can occupy the footer without rendering that label.
@@ -532,7 +536,17 @@ function RunnerTurnContent({
       key={turnId} turnId={turnId} rows={[]} completed history={workHistory} renderChild={() => null}
       expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
   }
-  for (const row of timelineRows) {
+  // A failed run read in compact form keeps only its prose: all of it, in authored order, sits once
+  // under the one disclosure that can read the run's full history.
+  const failedProseUnderOneFold = failedWorkDisclosure && compactWorkDisclosure && Boolean(historyDisclosurePhaseId) &&
+    timelineRows.every(row => row.kind === "activity_phase");
+  if (failedProseUnderOneFold) {
+    const firstAt = taskChatAuthoredAt(timelineRows[0]!);
+    parts.push({ key: "inspect-work-history", authoredAtMs: firstAt, timeline: true, content: <TaskChatRunnerTimeline
+      key={turnId} turnId={turnId} rows={timelineRows} completed history={workHistory} renderChild={renderTimelineChild}
+      expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
+  }
+  for (const row of failedProseUnderOneFold ? [] : timelineRows) {
     if (row.kind !== "activity_phase") {
       parts.push({ key: row.id, authoredAtMs: taskChatAuthoredAt(row), placement: placeWorkAt(taskChatAuthoredAt(row), taskChatAuthoredEventSeq(row)), timeline: true, content: renderRow(row) });
       continue;

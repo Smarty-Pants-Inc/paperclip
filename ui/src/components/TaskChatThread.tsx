@@ -2080,16 +2080,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       setTerminalStatuses((current) => new Map(current).set(runId, status));
   });
   // Recovery owns status, never a predecessor's saved activity or reply.
-  const coveredAttemptIds = useMemo(() => {
+  // The attempts whose ending belongs to the recovery or to the retry that followed, whatever of
+  // their history is loaded (opening an attempt's work never adds a second ending to its request).
+  const endingOwnedElsewhereIds = useMemo(() => {
     const covered = new Set([...runChainIdsById.values()].flatMap(ids => ids.slice(0, -1)));
     if (props.interruption?.responsibility === "system" &&
       ["working", "retry_scheduled", "failed"].includes(props.interruption.state)) {
       for (const id of props.interruption.sourceRunIds) covered.add(id);
     }
     return new Set(runs.filter(run => covered.has(run.id) && !isUserStop(run.id) &&
-      !transcriptToTaskChatItems(transcriptByRun.get(run.id) ?? [], { runId: run.id, running: false }).length &&
       ["failed", "cancelled", "timed_out", "interrupted"].includes(terminalStatuses.get(run.id) ?? run.status)).map(run => run.id));
-  }, [runChainIdsById, props.interruption, runs, isUserStop, terminalStatuses, transcriptByRun]);
+  }, [runChainIdsById, props.interruption, runs, isUserStop, terminalStatuses]);
+  const coveredAttemptIds = useMemo(() => new Set([...endingOwnedElsewhereIds].filter(id =>
+    !transcriptToTaskChatItems(transcriptByRun.get(id) ?? [], { runId: id, running: false }).length)),
+  [endingOwnedElsewhereIds, transcriptByRun]);
   const stoppingReply = !!liveRun && !isTerminalRunStatus(linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status) &&
     (stoppingRunId === liveRun.id || (stopPending && stoppedRunIds.has(liveRun.id)) || Boolean(linkedRunMetaById.get(liveRun.id)?.resultJson?.personStop));
 
@@ -3668,7 +3672,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
               // A failed run has no answer to carry its work: the turn offers it on its own.
-              workOnly: coveredWork || undefined,
+              workOnly: coveredWork || endingOwnedElsewhereIds.has(source.id) || undefined,
               workHistory: (failed || coveredWork) && workHistory ? {
                 ...workHistory,
                 label: compactWorkLabel(meta?.workPreview, -Infinity, Infinity),
@@ -4106,6 +4110,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           finalRunClock: segmentIndex === activeSegmentIndex && !failed && !personStopped && !sourceWaitLabel
             ? runClocksById.get(source.id) : undefined,
           continuedAfterSteering,
+          endingOwnedElsewhere: endingOwnedElsewhereIds.has(source.id) || undefined,
           allowSummaryFallback: sourceAllowSummaryFallback,
           awaitingContinuation: sourceYielded,
           continuationLabel: sourceWaitLabel,
