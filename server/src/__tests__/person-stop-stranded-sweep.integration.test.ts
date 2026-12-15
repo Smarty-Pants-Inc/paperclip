@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: fork-only real-Postgres case kept out of the upstream recovery suites so upstream syncs merge cleanly; it needs the real heartbeat service and its own company, agent and run fixtures
 import { randomUUID as id } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";

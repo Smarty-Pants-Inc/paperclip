@@ -8,6 +8,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { ensureFreshContinuation, readFreshContinuationReadiness } from "./fresh-continuation-fallback.js";
 import { heartbeatService } from "./heartbeat.js";
+import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
 import { createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -118,6 +119,38 @@ suite("fresh-continuation fallback, a run a person stopped", () => {
       for (const run of started) expect((run.contextSnapshot as Record<string, unknown>).freshContinuationIsolation).toBe(carried);
       const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
       expect(holds.some(hold => JSON.stringify(hold.evidence).includes("gitStateRestored") || /Retry restored the last saved files/.test(hold.nextAction ?? ""))).toBe(false);
+    }, 60_000);
+
+    // The decision cannot name the run that will consume the saved message: another comment can adopt it, or a rebuilt wake can lose its context.
+    // The first run created for the task after the decision is the one that must prepare a new workspace, whatever created it.
+    it("binds the isolation to the run that consumes the saved message, even when another comment adopts it", async () => {
+      const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked" });
+      await db.update(heartbeatRuns).set({ resultJson: { ...stoppedResult,
+        workspaceProviderFailure: { kind: "provider", reason: "binding_mismatch", retryable: false } } }).where(eq(heartbeatRuns.id, f.runId));
+      const [first] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+        authorUserId: userId, body: "Actually, do it this way" } as typeof issueComments.$inferInsert).returning();
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+        reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+        payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented", wakeCommentIds: [first!.id] } },
+      } as typeof agentWakeupRequests.$inferInsert);
+      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
+        .toMatchObject({ kind: "continued", delivery: "saved_input" });
+      // A second, non-chat comment arrives before the saved message is promoted and starts the run that takes both.
+      const [second] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+        authorUserId: userId, body: "And one more thing" } as typeof issueComments.$inferInsert).returning();
+      const heartbeat = heartbeatService(db);
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: f.issueId, commentId: second!.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: second!.id, wakeCommentId: second!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      await heartbeat.resumeQueuedRuns();
+      const created = (await db.select().from(heartbeatRuns).where(and(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, sql`${heartbeatRuns.id} <> ${f.runId}`)))
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+      expect(created.length).toBeGreaterThan(0);
+      // Whatever its own context says, the run that consumes the decision prepares a new workspace; a later run does not.
+      expect(await readFreshWorkspaceReadiness(db, created[0]!)).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: f.runId });
+      const [later] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: f.issueId, nativeIssueId: f.issueId, status: "succeeded",
+        contextSnapshot: { issueId: f.issueId } }).returning();
+      expect(await readFreshWorkspaceReadiness(db, later!)).toBeNull();
     }, 60_000);
 
     it("restores the last saved files for the person's own Retry whose save was refused again, and starts no turn", async () => {

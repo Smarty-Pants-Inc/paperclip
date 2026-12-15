@@ -21,7 +21,7 @@ import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { nativeExecutionUsesTaskWorkspace } from "./heartbeat/external-provider.js";
 import { preparePluginWorkspace, type WorkspaceWorkers } from "./plugin-workspaces.js";
 import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { readFreshContinuationReadiness } from "./fresh-continuation-fallback.js";
+import { readFreshContinuationReadiness, readPendingFreshIsolation } from "./fresh-continuation-fallback.js";
 
 export type ContinuationReadiness =
   | { mode: "resume_preserved_workspace"; preservationReceiptId: string }
@@ -378,7 +378,7 @@ async function readCarriedRetryReadiness(db: Db, run: Pick<typeof heartbeatRuns.
 
 /** Preparation trusts the committed admission receipt, not a raw wake payload. */
 export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
-  "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId" | "contextSnapshot" | "runtimeMode" | "runnerProfileJson">): Promise<ContinuationReadiness | null> {
+  "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId" | "contextSnapshot" | "runtimeMode" | "runnerProfileJson" | "createdAt">): Promise<ContinuationReadiness | null> {
   const issueId = run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId;
   if (typeof issueId !== "string") return null;
   const admittedInput = run.runnerProfileJson?.nativeExecutionInput;
@@ -403,6 +403,9 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
   const freshContinuation = run.contextSnapshot?.freshContinuationIsolation
     ? await readFreshContinuationReadiness(db, run, issueId) : null;
   if (freshContinuation) return freshContinuation;
+  // A decision that delivered no continuation of its own binds to the first run created after it, whatever path created that run.
+  const pendingIsolation = await readPendingFreshIsolation(db, run, issueId);
+  if (pendingIsolation) return pendingIsolation;
   const [action] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
     sql`${issueRecoveryActions.evidence}#>>'{explicitUserContinuation,runId}' = ${run.id}`,

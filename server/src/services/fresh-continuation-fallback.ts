@@ -415,6 +415,29 @@ export async function readFreshContinuationReadiness(db: Db, run: Pick<typeof he
 }
 
 /**
+ * The isolation a continuation decided for the task's NEXT run, bound to the run that consumes it. A continuation that records no run of its own
+ * (a stopped run's saved message, a restored wait) cannot name its consumer in advance: another comment can adopt the saved message, a queued Send
+ * can rebuild its wake without the context. So the first run created for the task after the decision is the one that must not reuse the
+ * unverified directory, whichever path created it. Only a decision that delivered no continuation of its own is read here.
+ */
+export async function readPendingFreshIsolation(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "createdAt">, issueId: string) {
+  const recordedAt = sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`;
+  const [record] = await db.select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence, recordedAt }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,isolation}' = 'fresh_isolated_workspace'`,
+    sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'not_requested'`,
+    sql`${recordedAt} is not null`)).orderBy(desc(recordedAt)).limit(1);
+  const sourceRunId = object(record?.evidence.freshContinuation).sourceRunId;
+  if (!record?.recordedAt || typeof sourceRunId !== "string") return null;
+  const [first] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId),
+    sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
+    sql`${heartbeatRuns.createdAt} >= ${record.recordedAt}::timestamptz`)).orderBy(heartbeatRuns.createdAt, heartbeatRuns.id).limit(1);
+  if (first?.id !== run.id) return null;
+  return { mode: "fresh_isolated_workspace" as const, retryIntentId: record.id, sourceRunId, retainedSourceIds: [] as string[] };
+}
+
+/**
  * True when a wake continues a cut-off run in a new isolated workspace. The
  * fallback cleared the task's workspace binding on purpose, and the run
  * prepares a new workspace itself, so admission must not refuse the wake for

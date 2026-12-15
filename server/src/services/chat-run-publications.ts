@@ -267,11 +267,16 @@ export async function githubRunPublishedReviewCheck(
   return Boolean(row);
 }
 
+/** The wait before a run a person stopped while it waited for its owner is told to the outside: as the upgraded GitHub response's wait. */
+const STOPPED_WAIT_NOTICE_DELAY_MS = 30 * 60_000;
+
 type ChatRunMilestoneCandidate = {
   runId: string;
   runStatus: string;
   runErrorCode: string | null;
   runUpdatedAt: string;
+  /** When a run a person stopped while it waited for its owner may first be told to the outside (epoch ms); null for every other run. */
+  stoppedWaitReleaseAt: string | null;
   issueId: string;
   companyId: string;
   endpointId: string;
@@ -464,6 +469,8 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         // Keep PostgreSQL precision: a Date cursor can repeatedly select a
         // rejected page whose updated_at has submillisecond digits.
         runUpdatedAt: sql<string>`${heartbeatRuns.updatedAt}::text`,
+        stoppedWaitReleaseAt: sql<string | null>`case when ${heartbeatRuns.status} = 'cancelled' and coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'stoppedWhileWaitingForOwner'
+          then (floor(extract(epoch from ${heartbeatRuns.updatedAt}) * 1000) + ${STOPPED_WAIT_NOTICE_DELAY_MS})::text end`,
         issueId: chatConversations.issueId,
         companyId: chatConversations.companyId,
         endpointId: chatConversations.endpointId,
@@ -671,7 +678,7 @@ export async function loadChatRunLifecycleMilestoneScopes(
  */
 export async function enqueueChatRunLifecycleMilestones(
   db: Db,
-  input: ChatRunProjectionInput & { scope?: ChatRunMilestoneScope; signal?: AbortSignal } = {},
+  input: ChatRunProjectionInput & { scope?: ChatRunMilestoneScope; signal?: AbortSignal; onDeferred?: (releaseAtMs: number) => void } = {},
 ): Promise<number> {
   const { since, limit } = chatRunProjectionWindow(input);
   let inserted = 0;
@@ -694,6 +701,12 @@ export async function enqueueChatRunLifecycleMilestones(
       if (inserted >= limit) break;
       const milestone = milestoneForStatus(row.runStatus, row.runErrorCode);
       if (!milestone) continue;
+      // A run a person stopped while it waited for its owner has not told the outside anything yet: it keeps the half-hour wait the upgraded
+      // GitHub response keeps, on every connection that publishes automatically (legacy GitHub connections included).
+      if (milestone === "failed" && row.stoppedWaitReleaseAt !== null && Number(row.stoppedWaitReleaseAt) > Date.now()) {
+        input.onDeferred?.(Number(row.stoppedWaitReleaseAt));
+        continue;
+      }
       const bindingCacheKey = `${row.companyId}:${row.issueId}:${row.runId}`;
       let bindings = bindingsCache.get(bindingCacheKey);
       if (!bindings) {

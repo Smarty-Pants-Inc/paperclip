@@ -17,13 +17,17 @@ export function chatRunMilestoneWork(db: Db, publicBaseUrl?: string | null) {
     }));
   }
   async function check(entry: Entry, signal?: AbortSignal): Promise<Entry | null> {
+    let releaseAt: number | null = null;
     const inserted = await enqueueChatRunLifecycleMilestones(db, {
       scope: { companyId: entry.companyId, issueId: entry.issueId },
       publicBaseUrl, limit: batchSize, signal,
+      onDeferred: at => { releaseAt = releaseAt === null ? at : Math.min(releaseAt, at); },
     });
     // A short batch exhausted the selector, including currently suppressed
     // candidates. Their dependencies must signal a later eligibility change.
-    return inserted === batchSize ? { ...entry, dueAt: Date.now() } : null;
+    if (inserted === batchSize) return { ...entry, dueAt: Date.now() };
+    // A run held back for its wait is looked at again when the wait ends.
+    return releaseAt === null ? null : { ...entry, dueAt: releaseAt };
   }
   function register(coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) {
     return registerScopedDeadlineWork(coordinator, {
