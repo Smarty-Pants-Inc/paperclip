@@ -16,6 +16,8 @@ import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "../execution-control-d
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../heartbeat/run-lifecycle.js";
 import { projectCommittedRun } from "./native-run-projection.js";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
+import { createPostgresWatchdogAdapter } from "../../modules/active-run-watchdog/adapters/postgres.js";
+import type { RunProcessCleanupOutcome } from "../../modules/active-run-watchdog/application/types.js";
 
 // Deferred-work promotion runs as usual unless a test makes it fail: then a
 // held wake is reported under the run lock and its promotion after commit throws.
@@ -42,7 +44,7 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
   }, 60_000);
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
-  async function fixture(options: { finalization?: boolean; phase?: "observed" | "committed" } = {}) {
+  async function fixture(options: { finalization?: boolean; phase?: "observed" | "committed"; legacy?: boolean } = {}) {
     const companyId = randomUUID(), holderAgentId = randomUUID(), waiterAgentId = randomUUID();
     const projectId = randomUUID(), projectWorkspaceId = randomUUID();
     const holderIssueId = randomUUID(), waiterIssueId = randomUUID(), holderRunId = randomUUID(), waiterRunId = randomUUID();
@@ -58,10 +60,13 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
       { id: waiterIssueId, companyId, projectId, projectWorkspaceId, title: "Waiter task", status: "todo", assigneeAgentId: waiterAgentId },
     ]);
 
-    // The holder: a native run that is still running on the shared workspace.
-    await db.insert(heartbeatRuns).values({ id: holderRunId, companyId, agentId: holderAgentId, nativeIssueId: holderIssueId,
-      runtimeMode: "native", status: "running", startedAt: new Date(), contextSnapshot: { issueId: holderIssueId } });
+    // The holder: a native run (or, with `legacy`, a process run) that is still
+    // running on the shared workspace.
+    await db.insert(heartbeatRuns).values({ id: holderRunId, companyId, agentId: holderAgentId,
+      ...(options.legacy ? { runtimeMode: "legacy" } : { nativeIssueId: holderIssueId, runtimeMode: "native" }),
+      status: "running", startedAt: new Date(), contextSnapshot: { issueId: holderIssueId } });
     await db.update(issues).set({ executionRunId: holderRunId, checkoutRunId: holderRunId }).where(eq(issues.id, holderIssueId));
+    if (options.legacy) return waiter();
     await new PaperclipRunnerToolAuthority(db, { companyId, agentId: holderAgentId, issueId: holderIssueId, runId: holderRunId })
       .execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: "holder-monitor",
         monitor: { nextCheckAt: new Date(Date.now() + 3_600_000).toISOString(), notes: "Check later." } } });
@@ -83,16 +88,19 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
       schemaStatus: "accepted", resultJson: result });
     if (options.finalization !== false)
       await db.insert(nativeRunFinalizations).values({ companyId, issueId: holderIssueId, runId: holderRunId, phase: options.phase ?? "observed", resultId });
+    return waiter(resultId);
 
     // The waiter: a workspace-busy retry behind the holder whose retry time has come.
-    await db.insert(heartbeatRuns).values({ id: waiterRunId, companyId, agentId: waiterAgentId, status: "scheduled_retry",
-      scheduledRetryReason: WORKSPACE_BUSY_RETRY_REASON, scheduledRetryAt: new Date(Date.now() - 1_000),
-      contextSnapshot: { issueId: waiterIssueId, workspaceBusyWait: { key: `project:${projectWorkspaceId}`, holderRunId,
-        waitingSince: new Date(Date.now() - 60_000).toISOString(), issueExecutionWorkspaceId: null, issueProjectWorkspaceId: projectWorkspaceId } } });
+    async function waiter(resultId = "") {
+      await db.insert(heartbeatRuns).values({ id: waiterRunId, companyId, agentId: waiterAgentId, status: "scheduled_retry",
+        scheduledRetryReason: WORKSPACE_BUSY_RETRY_REASON, scheduledRetryAt: new Date(Date.now() - 1_000),
+        contextSnapshot: { issueId: waiterIssueId, workspaceBusyWait: { key: `project:${projectWorkspaceId}`, holderRunId,
+          waitingSince: new Date(Date.now() - 60_000).toISOString(), issueExecutionWorkspaceId: null, issueProjectWorkspaceId: projectWorkspaceId } } });
 
-    const readRun = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
-    const park = async () => db.transaction(async tx => parkWorkspaceBusyRetryInTx(tx as unknown as Db, await readRun(waiterRunId), new Date()));
-    return { holderRunId, holderIssueId, resultId, waiterRunId, readRun, park };
+      const readRun = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
+      const park = async () => db.transaction(async tx => parkWorkspaceBusyRetryInTx(tx as unknown as Db, await readRun(waiterRunId), new Date()));
+      return { companyId, holderRunId, holderIssueId, resultId, waiterRunId, readRun, park };
+    }
   }
 
   it("makes the parked waiter due when the native finalizer ends the holder", async () => {
@@ -146,7 +154,8 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
     // of its private cluster's superuser); the server configuration is unchanged.
     const url = new URL(temporary.connectionString);
     url.searchParams.set("deadlock_timeout", "20s");
-    const raceDb = createDb(url.toString());
+    // Its own pool, sized for the gate, both writers and their wakes.
+    const raceDb = createDb(url.toString(), { maxConnections: 8 });
     let releaseGate: () => void = () => {};
     let gate: Promise<void> | undefined;
     try {
@@ -163,7 +172,11 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
         gateHeld();
         await gateOpen;
       });
-      await gateLocked;
+      // A gate transaction that fails before it holds the row fails the test
+      // here, rather than leaving it waiting for a lock that never comes.
+      const gateEnded = gate.then(() => { throw new Error("the gate ended before it held the waiter row"); });
+      gateEnded.catch(() => {});
+      await Promise.race([gateLocked, gateEnded]);
       const lockWaiters = async () => Number((await db.execute(sql`select count(*)::int as n from pg_stat_activity
         where datname = current_database() and wait_event_type = 'Lock'`) as unknown as Array<{ n: number }>)[0]!.n);
       const waitUntil = async (ready: () => Promise<boolean>) => {
@@ -232,26 +245,91 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
     const f = await fixture();
     expect(await f.park()).toBe(true);
     const parkedAt = (await f.readRun(f.waiterRunId)).scheduledRetryAt!.getTime();
+    // A witness that the scheduled callback has run: its first act is to open
+    // the wake transaction on the root handle, synchronously.
+    let wakesStarted = 0;
+    const witnessDb = new Proxy(db, {
+      get: (target, key) => key === "transaction"
+        ? (...args: Parameters<Db["transaction"]>) => { wakesStarted++; return target.transaction(...args); }
+        : Reflect.get(target, key),
+    });
     // The holder ends in a savepoint that is released, then the outer
     // transaction scheduling the wake runs it only after the outermost commit.
     const endInSavepoint = (rollBack: boolean) => db.transaction(async (outer) => {
       await outer.transaction(async (savepoint) => {
         await savepoint.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
           .where(eq(heartbeatRuns.id, f.holderRunId));
-        wakeWorkspaceWaitersAfterCommit(db, f.holderRunId);
+        wakeWorkspaceWaitersAfterCommit(witnessDb, f.holderRunId);
       });
+      // The savepoint is released; the outer transaction is still open.
+      expect(wakesStarted).toBe(0);
       if (rollBack) throw new Error("rolled back");
     });
 
     await expect(endInSavepoint(true)).rejects.toThrow("rolled back");
+    expect(wakesStarted).toBe(0);
     await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(wakesStarted).toBe(0);
     expect((await f.readRun(f.holderRunId)).status).toBe("running");
     expect((await f.readRun(f.waiterRunId)).scheduledRetryAt!.getTime()).toBe(parkedAt);
 
     await endInSavepoint(false);
+    expect(wakesStarted).toBe(1);
     expect((await f.readRun(f.holderRunId)).status).toBe("cancelled");
     await vi.waitFor(async () => {
       expect((await f.readRun(f.waiterRunId)).scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
     }, { timeout: 5_000, interval: 50 });
+  }, 60_000);
+
+  // The watchdog folds a quiet process run whose task is done. The fold commits
+  // first; only then is the run's process asked to stop.
+  async function foldQuietProcessRun(cleanup: () => Promise<RunProcessCleanupOutcome>) {
+    const f = await fixture({ legacy: true });
+    expect(await f.park()).toBe(true);
+    const parkedAt = (await f.readRun(f.waiterRunId)).scheduledRetryAt!.getTime();
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.holderIssueId));
+    const run = await f.readRun(f.holderRunId);
+    const fold = createPostgresWatchdogAdapter(db).foldSourceResolvedRun(f.companyId, {
+      run: { id: run.id, companyId: run.companyId, agentId: run.agentId, status: run.status, lastOutputAt: run.lastOutputAt,
+        lastOutputSeq: run.lastOutputSeq, lastOutputStream: run.lastOutputStream, processStartedAt: run.processStartedAt,
+        startedAt: run.startedAt, createdAt: run.createdAt, sourceIssueId: f.holderIssueId, resultJson: run.resultJson,
+        wakeupRequestId: null, processPid: null, processGroupId: null, controllerBootId: null },
+      sourceIssue: { id: f.holderIssueId, identifier: null, status: "done", originKind: null, isRecoveryOriginKind: false },
+      evidence: { kind: "activity", id: randomUUID(), createdAt: new Date(), action: "issue.updated" },
+      existingEvaluation: null, silenceStartedAt: null, silenceAgeMs: null, now: new Date(),
+      admission: { controllerBootId: randomUUID(), expectedOwnerBootId: null, quietMs: 0, adapterType: "process", cleanup },
+    });
+    return { f, parkedAt, fold };
+  }
+
+  it("has the watchdog ask the holder's process to stop before it wakes the waiter", async () => {
+    let cleanupInvoked!: () => void;
+    const invoked = new Promise<void>((resolve) => { cleanupInvoked = resolve; });
+    let finishCleanup!: (outcome: RunProcessCleanupOutcome) => void;
+    const { f, parkedAt, fold } = await foldQuietProcessRun(() => {
+      cleanupInvoked();
+      return new Promise((resolve) => { finishCleanup = resolve; });
+    });
+    const foldEnded = fold.then(() => { throw new Error("the fold ended without asking for cleanup"); });
+    foldEnded.catch(() => {});
+    await Promise.race([invoked, foldEnded]);
+
+    // The fold has committed and the cleanup is pending: the waiter stays parked.
+    expect((await f.readRun(f.holderRunId)).status).toBe("succeeded");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect((await f.readRun(f.waiterRunId)).scheduledRetryAt!.getTime()).toBe(parkedAt);
+
+    finishCleanup({ attempted: false, outcome: "no_process_metadata", adapterType: "process" });
+    expect(await fold).toEqual({ kind: "folded", evaluationIssueId: null });
+    expect((await f.readRun(f.waiterRunId)).scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(await f.park()).toBe(false);
+  }, 60_000);
+
+  it("still has the watchdog wake the waiter when the holder's process cleanup fails", async () => {
+    const { f, fold } = await foldQuietProcessRun(() => Promise.reject(new Error("cleanup failed")));
+    await expect(fold).rejects.toThrow("cleanup failed");
+    expect((await f.readRun(f.holderRunId)).status).toBe("succeeded");
+    expect((await f.readRun(f.waiterRunId)).scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(await f.park()).toBe(false);
   }, 60_000);
 });
