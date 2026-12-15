@@ -3,7 +3,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
 import { legacyShutdownBeforeDispatchCondition } from "./legacy-shutdown-before-dispatch.js";
-import { and, desc, eq, gt, inArray, not, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, not, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
 import { z } from "zod";
 import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
@@ -24,6 +24,7 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } f
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
 import { NATIVE_HUMAN_SELF_HANDOFF_KEY } from "./native-runtime/native-human-self-handoff.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
+import { supersededLostFilesHoldIds } from "./superseded-lost-files-hold.js";
 
 const blockerContextKeys = ["issueId", "taskId", "source", "connectionIntentResolution",
   "interactionKind", "interactionStatus", "mutation", "interactionId"] as const;
@@ -718,13 +719,30 @@ export async function listExecutionBlockersForIssues(
       targetIds.length === 1
         ? eq(issueRecoveryActions.sourceIssueId, targetIds[0]!)
         : inArray(issueRecoveryActions.sourceIssueId, targetIds),
-      restoreHoldCandidateSql(), executionBlockerPredicate(), stillHeld, restoreHoldPredicate(),
+      restoreHoldCandidateSql(), executionBlockerPredicate(), stillHeld, restoreHoldPredicate(), notSupersededHold(),
     );
     return targetIds.length === 1
       ? db.select().from(issueRecoveryActions).where(where)
         .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1)
       : db.selectDistinctOn([issueRecoveryActions.sourceIssueId]).from(issueRecoveryActions).where(where)
         .orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id));
+  };
+  // A lost-files hold that a newer run's fresh continuation has moved past no
+  // longer blocks (superseded-lost-files-hold.ts). It is left out before each
+  // issue's hold is chosen, so the issue's next hold, if any, takes its place.
+  const supersededHoldIds = new Set<string>();
+  const notSupersededHold = () => supersededHoldIds.size ? notInArray(issueRecoveryActions.id, [...supersededHoldIds]) : undefined;
+  const loadLiveRestoreHolds = async (targetIds: readonly string[]) => {
+    const live: BlockerAction[] = [];
+    let rows = await loadRestoreHolds(targetIds);
+    while (rows.length) {
+      const superseded = await supersededLostFilesHoldIds(db, companyId, rows);
+      for (const row of rows) if (!superseded.has(row.id)) live.push(row);
+      if (!superseded.size) break;
+      for (const id of superseded) supersededHoldIds.add(id);
+      rows = await loadRestoreHolds([...new Set(rows.filter((row) => superseded.has(row.id)).map((row) => row.sourceIssueId))]);
+    }
+    return live;
   };
   const loadIssues = (ids: readonly string[]) => {
     const missing = ids.filter((id) => { const l = options?.lockedIssues?.get(id); return !(l && l.id === id && l.companyId === companyId); });
@@ -754,7 +772,7 @@ export async function listExecutionBlockersForIssues(
   let wakeupRows: Awaited<ReturnType<typeof loadWakeups>>;
 
   if (options?.restoreHoldsOnly) {
-    const restoreHoldRows = await loadRestoreHolds(uniqueIds);
+    const restoreHoldRows = await loadLiveRestoreHolds(uniqueIds);
     if (!restoreHoldRows.length) return result;
     restoreHoldByIssue = new Map(restoreHoldRows.map((row) => [row.sourceIssueId, row]));
     const heldIssueIds = restoreHoldRows.map((row) => row.sourceIssueId);
@@ -782,7 +800,7 @@ export async function listExecutionBlockersForIssues(
     ]);
     for (const row of issueRows) conversationByIssue.set(row.id, row);
     const restoreHoldRows = candidateRecoveryIssueIds.size > 0
-      ? await loadRestoreHolds([...candidateRecoveryIssueIds])
+      ? await loadLiveRestoreHolds([...candidateRecoveryIssueIds])
       : [];
     restoreHoldByIssue = new Map(restoreHoldRows.map((row) => [row.sourceIssueId, row]));
 
@@ -829,18 +847,18 @@ export async function listExecutionBlockersForIssues(
       unboundedFallbackIds.length === 1
         ? db.select().from(issueRecoveryActions).where(and(
           eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, unboundedFallbackIds[0]!),
-          executionBlockerPredicate(), stillHeld, ownResumeGuard,
+          executionBlockerPredicate(), stillHeld, notSupersededHold(), ownResumeGuard,
         )).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1)
         : unboundedFallbackIds.length > 1
           ? db.selectDistinctOn([issueRecoveryActions.sourceIssueId]).from(issueRecoveryActions).where(and(
             eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, unboundedFallbackIds),
-            executionBlockerPredicate(), stillHeld, ownResumeGuard,
+            executionBlockerPredicate(), stillHeld, notSupersededHold(), ownResumeGuard,
           )).orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id))
           : [],
       boundedFallbackEntries.length === 1
         ? db.select().from(issueRecoveryActions).where(and(
           eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, boundedFallbackEntries[0]!.issueId),
-          executionBlockerPredicate(), stillHeld,
+          executionBlockerPredicate(), stillHeld, notSupersededHold(),
           or(gt(issueRecoveryActions.createdAt, boundedFallbackEntries[0]!.boundaryCreatedAt), nativeExecutionRecoveryActionPredicate()), ownResumeGuard,
         )).orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1).then((rows) => rows.map((action) => ({ action })))
         : boundedFallbackEntries.length > 1 ? (() => {
@@ -848,7 +866,7 @@ export async function listExecutionBlockersForIssues(
           return db.selectDistinctOn([issueRecoveryActions.sourceIssueId], { action: issueRecoveryActions })
             .from(issueRecoveryActions).innerJoin(boundaryTable, eq(issueRecoveryActions.sourceIssueId, sql`"boundary_issues"."issue_id"`))
             .where(and(
-              eq(issueRecoveryActions.companyId, companyId), executionBlockerPredicate(), stillHeld,
+              eq(issueRecoveryActions.companyId, companyId), executionBlockerPredicate(), stillHeld, notSupersededHold(),
               or(gt(issueRecoveryActions.createdAt, sql`"boundary_issues"."boundary_at"::timestamptz`), nativeExecutionRecoveryActionPredicate()), ownResumeGuard,
             )).orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id));
         })() : [],
