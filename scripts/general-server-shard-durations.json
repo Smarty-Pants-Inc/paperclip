@@ -924,6 +924,7 @@
     "server/src/__tests__/task-interruption-query.test.ts": 18811,
     "server/src/__tests__/task-list-projection-query.test.ts": 12070,
     "server/src/__tests__/task-retry-banner-execution-owner.test.ts": 8605,
+    "server/src/__tests__/task-retry-fenced-scheduled-run.test.ts": 39480,
     "server/src/__tests__/task-search-quality.test.ts": 8726,
     "server/src/__tests__/task-search-query.test.ts": 2077,
     "server/src/__tests__/task-toast-eligibility.test.ts": 2970,
