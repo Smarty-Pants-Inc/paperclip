@@ -98,7 +98,7 @@ import {
 } from "./mcp-tasks.js";
 import { logger } from "../middleware/logger.js";
 import { secretOutputForms } from "./agent-identity-redaction.js";
-import { createRunOutputSecretStore, createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, redactionForms, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { registerRunProtectedText } from "./run-protected-text.js";
 import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
 import { connectionSourceSlug, pluginAppSlug } from "@paperclipai/shared";
@@ -10508,12 +10508,9 @@ export function createToolGatewayService(
   async function argumentsHoldRunValue(session: { companyId: string; runId?: string | null }, canonicalArguments: string) {
     if (!session.runId) return false;
     try {
-      const [toolValues, outputValues] = await Promise.all([
-        createRunSecretRedactionRegistry(db).redactionValuesForRun(session.companyId, session.runId),
-        createRunOutputSecretStore(db).valuesForRun(session.companyId, session.runId),
-      ]);
-      return [...toolValues, ...outputValues].some(value => value.trim().length >= 8 && [value, JSON.stringify(value).slice(1, -1),
-        JSON.stringify(JSON.stringify(value).slice(1, -1)).slice(1, -1)].some(form => canonicalArguments.includes(form)));
+      // The forms redaction masks: trimmed, each line of 8+ characters of a multi-line value, escaped up to three times.
+      const values = await createRunSecretRedactionRegistry(db).registeredRunValues(session.companyId, session.runId);
+      return redactionForms(values).some(form => form.trim().length >= 8 && canonicalArguments.includes(form));
     } catch {
       return true;
     }
