@@ -106,7 +106,15 @@ export async function settleEndedGitHubReview(db: Db, id: string): Promise<numbe
         from ${review} where id = ${id}::uuid and ${unresolvedReview()}
       ), decision as (
         select candidate.*, run.status as run_status, run.error_code as run_error,
-          not quiet or (run.id is not null and run.status not in ${terminalRun}) as held
+          not quiet or (run.id is not null and run.status not in ${terminalRun})
+          -- After a legacy shutdown or lost process the ownership watch can close the wake
+          -- before restart recovery transfers the task's execution claim or releases it.
+          or exists (select 1 from issues task join heartbeat_runs previous
+              on previous.company_id = task.company_id and previous.id = task.execution_run_id
+            where task.company_id = candidate.company_id and task.id = candidate.issue_id
+              and task.status in ('todo', 'in_progress', 'in_review') and task.assignee_agent_id = previous.agent_id
+              and previous.runtime_mode = 'legacy' and ((previous.status = 'interrupted' and previous.error_code = 'server_shutdown_interrupted')
+                or (previous.status = 'failed' and previous.error_code = 'process_lost'))) as held
         from candidate left join heartbeat_runs run on run.company_id = candidate.company_id and run.id = candidate.owner_id
         where ended_at is not null
       ), settled as (
