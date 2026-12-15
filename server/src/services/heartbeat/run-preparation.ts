@@ -791,6 +791,9 @@ export interface WakeupOptions {
   queuedCommentRequestId?: string;
   /** Internal delivery of the authenticated task-level Retry receipt. */
   taskRetryRequestId?: string;
+  /** Set only by the approvals route: the board decided an approval this agent requested. The
+   * decision wakes the requester even when its Agent Chat is waiting, as the hire docs promise. */
+  approvalDecisionWake?: boolean;
   /** Exact failed run selected by an authenticated board Retry request. */
   failedRunId?: string | null;
   durableChatRequest?: DurableChatWakeupRequest;

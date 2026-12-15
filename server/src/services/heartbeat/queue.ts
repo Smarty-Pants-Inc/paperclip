@@ -3167,7 +3167,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       && readNonEmptyString(enrichedContextSnapshot.source) === "issue.document_annotation_reaction",
     );
     const hasIndependentConversationWakeCause = () => Boolean(
-      wakeCommentId || opts.taskRetryRequestId ||
+      wakeCommentId || opts.taskRetryRequestId || opts.approvalDecisionWake === true ||
       (reason === "onboarding_chat_greeting" && opts.manualUserWake === true
         && opts.requestedByActorType === "user" && source === "on_demand") ||
       hasInteractionContinuationWakeContext(enrichedContextSnapshot) ||
