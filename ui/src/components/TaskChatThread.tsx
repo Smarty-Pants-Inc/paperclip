@@ -857,8 +857,7 @@ const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation
   stopReturnNotice?: string | null;
   onRuntimeRequestDecision: ComponentProps<typeof TaskChatRunnerTurn>["onRuntimeRequestDecision"];
 }) {
-  const hasContent = taskChatRunHasContent(paperclipRunnerTimelineItems(presentation.items)) || Boolean(presentation.finalResponse?.text.trim()) ||
-    Boolean(presentation.workHistory?.label);
+  const hasContent = taskChatRunHasContent(paperclipRunnerTimelineItems(presentation.items)) || Boolean(presentation.finalResponse?.text.trim());
   return <TaskChatShimmerScope runId={presentation.runId} items={presentation.items}>
     {presentation.items.length > 0 || !presentation.preparationLabel
       ? <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={agentName} agentIcon={agentIcon} agent={agent}
@@ -2134,20 +2133,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       setTerminalStatuses((current) => new Map(current).set(runId, status));
   });
   // Recovery owns status, never a predecessor's saved activity or reply.
-  // The attempts whose ending belongs to the recovery or to the retry that followed, whatever of
-  // their history is loaded (opening an attempt's work never adds a second ending to its request).
-  const endingOwnedElsewhereIds = useMemo(() => {
+  const coveredAttemptIds = useMemo(() => {
     const covered = new Set([...runChainIdsById.values()].flatMap(ids => ids.slice(0, -1)));
     if (props.interruption?.responsibility === "system" &&
       ["working", "retry_scheduled", "failed"].includes(props.interruption.state)) {
       for (const id of props.interruption.sourceRunIds) covered.add(id);
     }
     return new Set(runs.filter(run => covered.has(run.id) && !isUserStop(run.id) &&
+      !transcriptToTaskChatItems(transcriptByRun.get(run.id) ?? [], { runId: run.id, running: false }).length &&
       ["failed", "cancelled", "timed_out", "interrupted"].includes(terminalStatuses.get(run.id) ?? run.status)).map(run => run.id));
-  }, [runChainIdsById, props.interruption, runs, isUserStop, terminalStatuses]);
-  const coveredAttemptIds = useMemo(() => new Set([...endingOwnedElsewhereIds].filter(id =>
-    !transcriptToTaskChatItems(transcriptByRun.get(id) ?? [], { runId: id, running: false }).length)),
-  [endingOwnedElsewhereIds, transcriptByRun]);
+  }, [runChainIdsById, props.interruption, runs, isUserStop, terminalStatuses, transcriptByRun]);
   const stoppingReply = !!liveRun && !isTerminalRunStatus(linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status) &&
     (stoppingRunId === liveRun.id || (stopPending && stoppedRunIds.has(liveRun.id)) || Boolean(linkedRunMetaById.get(liveRun.id)?.resultJson?.personStop));
 
@@ -3248,13 +3243,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const turnMergeMetaById = new Map<string, SettledTurnMergeMeta>();
     let previousExecutionWaitKey: string | null = null;
     for (const source of runs) {
-      // Recovery (or the retry that followed) owns a covered attempt's status. If the attempt did work
-      // that the compact read left out, its work stays openable on its own, without an ending.
-      const coveredWork = coveredAttemptIds.has(source.id) && isNativePaperclipRunnerRun(source) &&
-        compactNativeRunIds.has(source.id) && (linkedRunMetaById.get(source.id)?.workPreview?.length ?? 0) > 0;
       if (coveredAttemptIds.has(source.id)) {
         settledRunIds.add(source.id);
-        if (!coveredWork) continue;
+        continue;
       }
       // Keep the same segment owner while activeRun disappears ahead of the
       // terminal summary; otherwise a second settling tail bypasses dedupe.
@@ -3456,9 +3447,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           source.status === "interrupted");
       if (sourceHasNativeStop && !isUserStop(source.id) && !failureNoticeIds.has(source.id)) {
         const hasRetrySuccessor = [...runChainIdsById].some(([id, chain]) => id !== source.id && chain.includes(source.id));
-        // Whether the run did work comes from the run (its work preview), not from which of its rows are
-        // loaded: a compact read after a reload leaves its tool rows out, and must draw the same ending.
-        const keepFailure = (parsedSource.length > 0 || (meta?.workPreview?.length ?? 0) > 0) && (!historical || hasRetrySuccessor);
+        const keepFailure = parsedSource.length > 0 && (!historical || hasRetrySuccessor);
         settledRunIds.add(source.id);
         const code =
           meta?.errorCode ??
@@ -3526,9 +3515,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const diskFullBesideInterruption = Boolean(props.interruption) && code === "sandbox_disk_full" && source.status === "failed";
         const duplicateHistoricalRefusal = historical && source.status === "failed" && !credentialAccess && !failure &&
           (code === "native_run_failed" || !meta?.errorCode) && providerRefusalByRun.has(source.id);
-        // An attempt whose ending the recovery or the retry that followed owns draws no generated ending of its own.
-        if (!duplicateHistoricalRefusal && source.status !== "cancelled" && !endingOwnedElsewhereIds.has(source.id) &&
-          (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
+        if (!duplicateHistoricalRefusal && source.status !== "cancelled" && (!historical || keepFailure) && (!props.interruption || credentialAccess || diskFullBesideInterruption ||
             (keepFailure && !(props.interruption.state === "failed" && props.interruption.observedRunId === source.id)) ||
             (props.interruption.responsibility === "user" &&
               ["native_provider_model_rejected", "native_provider_approval_required"].includes(code)))) entriesWithFailures.push({
@@ -3633,11 +3620,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A compact open can show the saved answer before it reads this run's activity.
       const hasFinalTranscript = entries.some(entry => entry.kind === "assistant" &&
         entry.channel === "final" && !entry.delta && Boolean(entry.text.trim()));
-      // A finished run that did work keeps that work openable after a reload, even when it failed
-      // or has no answer: the compact read leaves its tool activity out.
-      const finishedWithWork = isTerminalRunStatus(source.status) && (meta?.workPreview?.length ?? 0) > 0;
       const inspectableHistory = sourceIsPaperclipRunner && !sourceYielded &&
-        (source.status === "succeeded" || hasFinalTranscript || finishedWithWork) &&
+        (source.status === "succeeded" || hasFinalTranscript) &&
         (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
       const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
         (logErrorsByRun?.has(source.id) || hydratedLogRunIds?.has(source.id));
@@ -3656,7 +3640,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A cold Stop can retain setup logs until reload without ever producing a display item.
       const stoppedBeforeOutput = source.runtimeMode === "legacy" && source.status === "cancelled" &&
         emptyStoppedRunIds.has(source.id) && parsedSource.length === 0;
-      if ((entries.length === 0 || stoppedBeforeOutput || coveredWork) && !deferredAnswer &&
+      if ((entries.length === 0 || stoppedBeforeOutput) && !deferredAnswer &&
         !(sourceIsPaperclipRunner && (openSegments || steeringAnchorsByRun.has(source.id) || handoffs.length))) {
         if (sourceIsPaperclipRunner && sourceYielded) {
           settledRunIds.add(source.id);
@@ -3742,14 +3726,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               waitingLabel: sourceWaitLabel,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
-              // A failed run has no answer to carry its work: the turn offers it on its own.
-              workOnly: coveredWork || endingOwnedElsewhereIds.has(source.id) || undefined,
-              workHistory: (failed || coveredWork) && workHistory ? {
-                ...workHistory,
-                label: compactWorkLabel(meta?.workPreview, -Infinity, Infinity),
-                compact: compactReasoningByRun.get(source.id) &&
-                  { ...compactReasoningByRun.get(source.id)!, startMs: -Infinity, endMs: Infinity },
-              } : undefined,
               // A saved native reply without a proven end keeps its time and Copy, without "Worked for".
               finalResponse: sourceYielded ? sourceYieldedResponse : sourceHasPresentationComment
                 ? sourcePresentationItem && savedReplyCanSeal && replyEndMs === undefined
@@ -4162,9 +4138,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const preview = compactReasoningByRun.get(source.id);
         const startMs = segmentIndex === 0 ? -Infinity : segment.startMs;
         const endMs = projectedSegments[segmentIndex + 1]?.segment.startMs ?? Infinity;
-        // A failed run's last segment offers its work even without an answer to carry it.
-        const failedWorkSegment = failed && !personStopped && segmentIndex === projectedSegments.length - 1;
-        const segmentWorkHistory = (savedReplySegment || finalResponse || failedWorkSegment) && workHistory ? {
+        const segmentWorkHistory = (savedReplySegment || finalResponse) && workHistory ? {
           ...workHistory,
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
@@ -4208,7 +4182,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           finalRunClock: !failed && !personStopped && !sourceWaitLabel
             ? runClocksById.get(source.id) : undefined,
           continuedAfterSteering,
-          endingOwnedElsewhere: endingOwnedElsewhereIds.has(source.id) || undefined,
           allowSummaryFallback: sourceAllowSummaryFallback,
           awaitingContinuation: sourceYielded,
           continuationLabel: sourceWaitLabel,
@@ -4430,7 +4403,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     taskHandoffItems,
     nativeTaskCardsByRun,
     coveredAttemptIds,
-    endingOwnedElsewhereIds,
     failureNoticeIds,
     isUserStop,
     compactNativeRunIds,
