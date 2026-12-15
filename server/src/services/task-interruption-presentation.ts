@@ -21,7 +21,7 @@ import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
-import { taskAttemptCondition } from "./task-retry-eligibility.js";
+import { scheduledTaskRetryBinding, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
@@ -1080,6 +1080,20 @@ export async function taskInterruptionPresentations(
   const { issueTreeControlService } = await import("./issue-tree-control.js");
   const holdGates = [...(await issueTreeControlService(db).listActivePauseHoldGates(companyId, ids)).entries()]
     .map(([issueId, gate]) => ({ issueId, ...gate }));
+  // A scheduled join is already coalesced, not a second deferred receipt.
+  // Read just these held runs by ID, preserving the active-wake index above.
+  const heldSchedules = holdGates.flatMap(({ issueId }) => {
+    const run = runMap.get(issueId);
+    return run?.status === "scheduled_retry" ? [run.id] : [];
+  });
+  const joinedWaits = heldSchedules.length ? await db.select({
+    id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt, sourceRunId: heartbeatRuns.id,
+    executionWaitReason: sql<string>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
+  }).from(heartbeatRuns).innerJoin(agentWakeupRequests, scheduledTaskRetryBinding())
+    .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, heldSchedules),
+      eq(heartbeatRuns.status, "scheduled_retry"),
+      sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${TASK_RETRY_PARKED_REASON}`)) : [];
+  const joinedByRun = new Map(joinedWaits.map(wait => [wait.sourceRunId, wait]));
   const holdPlacers = await treeHoldPlacers(db, companyId, [...new Set(holdGates.map(row => row.holdId))]);
   const holdRootIds = [...new Set(holdGates.map(row => row.rootIssueId))];
   const holdRoots = holdRootIds.length ? new Map((await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
@@ -1120,7 +1134,7 @@ export async function taskInterruptionPresentations(
     const required = requirements.get(issue.id);
     const denied = required?.projectIds.filter(projectId => currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
     const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
-      retryWait: retryWaitMap.get(issue.id) };
+      retryWait: retryWaitMap.get(issue.id) ?? joinedByRun.get(runMap.get(issue.id)?.id ?? "") };
     const presentation = projectTaskInterruption(issue, { ...facts,
       owedInput: owedInputs.get(issue.id), modelRetryOwed: modelRetryOwed.has(issue.id), failureRun: owedInputs.has(issue.id) ? failureRunMap.get(issue.id) ?? null : undefined,
       claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),

@@ -1,7 +1,7 @@
-import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, authUsers, issues, issueTreeHolds, type Db } from "@paperclipai/db";
+import { and, eq, exists, gte, inArray, isNull, notExists, or, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, authUsers, heartbeatRuns, issues, issueTreeHolds, type Db } from "@paperclipai/db";
 import { readSystemRecovery } from "./system-recovery-state.js";
-import { boundTaskRetryReceipt, canonicalTaskRetryReceipt } from "./task-retry-eligibility.js";
+import { boundTaskRetryReceipt, canonicalTaskRetryReceipt, scheduledTaskRetryBinding } from "./task-retry-eligibility.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 
 /** Why Retry is refused on a held task. The API's 409 and the page carry the same words. */
@@ -44,9 +44,31 @@ export function taskRetryHoldMessage(hold: TaskRetryHold): string {
 /** The wait reason of a Retry that dispatch parked behind a board hold. */
 export const TASK_RETRY_PARKED_REASON = "issue_tree_hold_active";
 
+/** Dispatch holds the issue, scheduled run and active pause. Keep the click
+ * bound to that run; making it a second deferred wake would race the scheduler. */
+export async function parkJoinedTaskRetry(db: Db, companyId: string, runId: string, holdId: string) {
+  const wake = agentWakeupRequests;
+  const wait = { reason: TASK_RETRY_PARKED_REASON, holdId };
+  const [parked] = await db.update(wake).set({
+    payload: sql`jsonb_set(${wake.payload}, '{executionWait}', ${JSON.stringify(wait)}::jsonb)`, updatedAt: new Date(),
+  }).where(and(eq(wake.companyId, companyId), eq(wake.runId, runId),
+    exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(scheduledTaskRetryBinding()))))
+    .returning({ id: wake.id });
+  return Boolean(parked);
+}
+
+/** Use the same exclusion for the due batch and its next deadline. Release
+ * signals the scheduler, which checks all gates again, including outer holds. */
+export function scheduledTaskRetryNotParked(db: Pick<Db, "select">) {
+  const wake = agentWakeupRequests;
+  return notExists(db.select({ id: wake.id }).from(wake).innerJoin(issueTreeHolds, and(
+    eq(issueTreeHolds.companyId, wake.companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"),
+    sql`${issueTreeHolds.id}::text = ${wake.payload}#>>'{executionWait,holdId}'`,
+  )).where(and(scheduledTaskRetryBinding(), sql`${wake.payload}#>>'{executionWait,reason}' = ${TASK_RETRY_PARKED_REASON}`)));
+}
+
 /** Called under the issue admission lock. The plain Resume wake must neither
- * overtake an accepted Retry nor start a second run if Retry won the lock.
- * A binding from before this release belongs to an earlier turn. */
+ * overtake an accepted Retry nor start a second run if Retry won the lock. */
 export async function taskRetryOwnsPauseRelease(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; holdId: string;
 }) {
@@ -57,7 +79,13 @@ export async function taskRetryOwnsPauseRelease(db: Pick<Db, "select">, input: {
     .where(and(eq(wake.companyId, input.companyId), eq(wake.agentId, input.agentId),
       sql`${wake.payload}->>'issueId' = ${input.issueId}`,
       or(and(eq(wake.status, "deferred_issue_execution"), isNull(wake.runId), canonicalTaskRetryReceipt()),
-        and(gte(wake.finishedAt, issueTreeHolds.releasedAt), boundTaskRetryReceipt(db))),
+        and(gte(wake.finishedAt, issueTreeHolds.releasedAt), boundTaskRetryReceipt(db)),
+        // A scheduled join completed the click before release. Its run, not
+        // the click time, tells us whether that claim owns this Resume.
+        exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(scheduledTaskRetryBinding(),
+          or(inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]),
+            gte(heartbeatRuns.startedAt, issueTreeHolds.releasedAt),
+            sql`${wake.payload}#>>'{executionWait,holdId}' = ${issueTreeHolds.id}::text`))))),
     )).limit(1);
   return Boolean(owner);
 }
