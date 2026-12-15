@@ -232,7 +232,7 @@ import {
   shouldCancelRunsForNonInvokableAgent,
   type AgentOrgRow,
 } from "../agent-invokability.js";
-import { supportsUnscopedHeartbeat, supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
+import { isHeartbeatWakeOnDemandEnabled, supportsUnscopedHeartbeat, supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike } from "@paperclipai/shared";
 import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
 
@@ -2743,7 +2743,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // The settled hold's run releases the task's queue once, through the release drain's own rules: order,
         // adoption, Stop boundaries, blockers (including recovery that has not really settled yet), a later run
         // owning the next turn, and on a done or cancelled task the drain's own reopen-or-close rule.
-        if (holdRunId && isUuidLike(holdRunId) && !released.has(key) && !personQueues.has(key)) {
+        // It starts a run only where ordinary admission would: while the owner's on-demand wakes are off (turned off
+        // after the wake was saved), nothing starts, and the wake stays saved until they are on again.
+        const [owner] = holdRunId && isUuidLike(holdRunId) && wake.agentId && !released.has(key) && !personQueues.has(key)
+          ? await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents)
+            .where(and(eq(agents.companyId, wake.companyId), eq(agents.id, wake.agentId))) : [];
+        if (owner && isHeartbeatWakeOnDemandEnabled(owner)) {
           released.add(key);
           // Each pass visits the least recently tried saved wake first, as the stranded-queue drain does.
           await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id),
