@@ -651,6 +651,11 @@ async function cancelUnboundRun(db: Db, heartbeat: ReturnType<typeof heartbeatSe
   if (!heartbeat) return;
   const run = await heartbeat.getRun(runId).catch(() => null);
   if (!run || !["queued", "running"].includes(run.status)) return;
+  // The task's binding names the run that checked it out, which may be working another task (a parent's run
+  // that checked out its child). Only a run working this task stops with it.
+  const context = run.contextSnapshot as Record<string, unknown> | null;
+  const runTaskId = run.nativeIssueId ?? run.issueId ?? (typeof context?.issueId === "string" ? context.issueId : null);
+  if (runTaskId !== issueId) return;
   const fields = activityActorFields(actor);
   if (actor.principalType === "agent" && actor.agentId) {
     await db.update(heartbeatRuns).set({
