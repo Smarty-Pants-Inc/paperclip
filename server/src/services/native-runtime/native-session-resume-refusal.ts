@@ -35,14 +35,16 @@ export async function readNativeSessionResumeRefusal(db: Db | Parameters<Paramet
  * by that same user, not a retry, a successor, a task Retry or another actor's request.
  */
 export async function isPersonExplicitStartFresh(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string, runId: string,
-  context: Record<string, unknown>): Promise<boolean> {
+  context: Record<string, unknown>): Promise<Date | null> {
   const intent = context.explicitStartFresh as { actorId?: unknown } | null | undefined;
   const actorId = intent && typeof intent === "object" && typeof intent.actorId === "string" ? intent.actorId : null;
-  if (!actorId || context.forceFreshSession !== true || context.taskRetryRequestId || context.retryOfRunId || context.previousRunId) return false;
+  if (!actorId || context.forceFreshSession !== true || context.taskRetryRequestId || context.retryOfRunId || context.previousRunId) return null;
   const [row] = await db.select({ retryOfRunId: heartbeatRuns.retryOfRunId, actorType: agentWakeupRequests.requestedByActorType,
-    actorId: agentWakeupRequests.requestedByActorId, source: agentWakeupRequests.source, reason: agentWakeupRequests.reason })
+    actorId: agentWakeupRequests.requestedByActorId, source: agentWakeupRequests.source, reason: agentWakeupRequests.reason,
+    requestedAt: agentWakeupRequests.createdAt })
     .from(heartbeatRuns).innerJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId))
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
-  return Boolean(row && row.retryOfRunId === null && row.actorType === "user" && row.actorId === actorId
-    && row.source === "on_demand" && row.reason !== "task_retry");
+  // Returns when the person asked: it lifts the fence only if that was after the refusal it would lift (see the caller).
+  return row && row.retryOfRunId === null && row.actorType === "user" && row.actorId === actorId
+    && row.source === "on_demand" && row.reason !== "task_retry" ? row.requestedAt : null;
 }

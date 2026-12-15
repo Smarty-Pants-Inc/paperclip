@@ -252,7 +252,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // A person's own explicit start-fresh is the way out of a refused conversation, so it is never held. It is the intent the
   // wakeup route recorded for this very run's request, not a forceFreshSession flag (a board Retry, a successor and
   // refreshTools set that flag too); read before refreshTools below can set it.
-  const personForcedFresh = await isPersonExplicitStartFresh(db, agent.companyId, run.id, context);
+  const personFreshAt = await isPersonExplicitStartFresh(db, agent.companyId, run.id, context);
   if (context.refreshTools === true && agent.adapterType !== "paperclip_runner") {
     const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
@@ -264,7 +264,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // A real change of the session's config fingerprint, credential or workspace is not a wake and still resets. A person's own
   // explicit start-fresh, /new and a reset session are not held.
   const refusedSessionId = taskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
-  const refusedResume = !personForcedFresh && isNativeSessionId(refusedSessionId) && await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId) !== null;
+  const refusal = isNativeSessionId(refusedSessionId) ? await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId) : null;
+  // The person's request lifts only the refusal that already stood when they asked (a request older than the refusal is held).
+  const refusedResume = refusal !== null && !(personFreshAt && refusal.finishedAt && personFreshAt > refusal.finishedAt);
   const wakeSessionResetReason = refusedResume ? null : describeSessionResetReason(context);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
     && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
