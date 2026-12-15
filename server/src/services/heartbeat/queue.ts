@@ -3225,6 +3225,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
+    // The unanswered message(s) a restart Retry names for its failed run; validated again at admission.
+    let restartRetryCommentIds: string[] = [];
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
       const [receipt] = await db.select().from(agentWakeupRequests).where(and(
@@ -3242,6 +3244,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
       personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
+      if (retry.initiatedBy === "restart_recovery") restartRetryCommentIds = retry.wakeCommentIds ?? [];
       enrichedContextSnapshot.forceFreshSession = true;
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
@@ -5747,7 +5750,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               { replace: true, publications: issueActivityPublications });
             return { kind: "deferred" as const };
           }
-          const retryQuestionCommentIds = owedBySource ?? [];
+          // A restart Retry's own message, still unanswered, is owed like a carried question: it survives the
+          // legacy delivery filter and any coalesced later message, and is answered in saved order.
+          const restartOwed = restartRetryCommentIds.length
+            ? await (await import("../conversation-owed-input.js")).unansweredHandedInputs(tx as unknown as Db, issue.companyId, issue.id, restartRetryCommentIds)
+            : [];
+          const retryQuestionCommentIds = [...new Set([...(owedBySource ?? []), ...restartOwed])];
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,

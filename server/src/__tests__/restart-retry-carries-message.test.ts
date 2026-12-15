@@ -1,4 +1,4 @@
-// Fork-only (#26983): the automatic Retry Paperclip requests for a person's message whose run lost its
+// Fork-only: the automatic Retry Paperclip requests for a person's message whose run lost its
 // runner before acting on it carries that message as the Retry's own wake, so the fresh session answers it.
 // Real server, real Postgres, real Retry admission and dispatch, and a real local process agent; nothing mocked.
 import { randomUUID } from "node:crypto";
@@ -61,7 +61,7 @@ describeDatabase("the automatic Retry after a lost runner", () => {
         runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } } }).returning();
       const [task] = await fixture.insert(issues).values({ companyId: company.id, title: "Cold follow-up", status: "in_progress",
         assigneeAgentId: agent!.id, responsibleUserId: "local-board" }).returning();
-      // The person's message, and the run it woke: that run lost its runner on the box before any turn (#26983, R40b).
+      // The person's message, and the run it woke: that run lost its runner on the box before any turn.
       const [comment] = await fixture.insert(issueComments).values({ companyId: company.id, issueId: task!.id, authorType: "user",
         authorUserId: "local-board", body: "Write file B, hash A and B, and reply with a new token" }).returning();
       const sourceRunId = randomUUID();

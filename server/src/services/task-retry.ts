@@ -70,7 +70,7 @@ const taskRetryIntentSchema = z.object({
   queuedChatRequestId: z.string().uuid().optional(),
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
-  /** The person's message(s) the failed run woke for and never acted on: the Retry's run answers them (#26983). */
+  /** The person's message(s) the failed run woke for and never acted on: the Retry's run answers them. */
   wakeCommentIds: z.array(z.string().uuid()).min(1).max(20).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({

@@ -251,7 +251,7 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
     return { requested: false, reason: "task_changed" };
   if (unknownTurn && runnerExit) await recordUnknownTurnOutcome(db, run, unknownTurn, runnerExit);
   // The run's own message, never acted on, is the Retry's wake: the fresh session answers it rather than
-  // finding it only in the history it is handed (#26983). Only the person's own, still-present comments.
+  // finding it only in the history it is handed. Only the person's own, still-present comments.
   const wakeCommentIds = await unansweredWakeCommentIds(db, run, issueId, userActorId ?? actorId, Boolean(lastTurn));
   try {
     const receipt = await requestTaskRetry({ db, companyId: run.companyId, issueId, actorId,
