@@ -11269,8 +11269,9 @@ export function issueRoutes(
         }
 
         if (outcome === "restored" && isNativeWorkspaceExportRepairCause(activeRecoveryAction.cause)) {
-          // The task's Retry renews the save (task-retry.ts); no separate export-retry control exists.
-          throw conflict("The agent's files are not saved yet, so this hold cannot be resolved here. Use Retry on the task to try the save again.", { code: "workspace_export_retry_required" });
+          // The task's page owns the next step: its file recovery panel, or the task's Retry where the page shows it
+          // (task-retry.ts renews the save). No separate export-retry control exists.
+          throw conflict("This action cannot resolve a workspace save. Open the task and follow its file recovery instructions. If Retry is available, use it to try the save again.", { code: "workspace_export_retry_required" });
         }
 
         // Retrying an exhausted disposition repair is an explicit retry of the
