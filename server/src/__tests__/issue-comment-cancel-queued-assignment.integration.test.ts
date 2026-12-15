@@ -174,19 +174,22 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     expect(wake.status).toBe("queued");
   });
 
-  // A requeued assignment whose wake is still claimed and lists no message yet: the message waits and stays discardable.
-  it("keeps the first message out of a requeued assignment run whose wake is still claimed, and lets it be cancelled", async () => {
+  // A requeued assignment whose wake is still claimed and lists no message yet. The run can show the task thread to the
+  // agent once it starts, so the first message joins the run as on the base, and Discard honestly refuses it.
+  it("folds the first message into a requeued assignment run whose wake is still claimed, and refuses its discard", async () => {
     const f = await seed(h.db, { wakeStatus: "claimed" });
     const saved = await request(f.app).post(`/api/issues/${f.taskId}/comments`)
       .send({ body: "TEST first note", clientRequestId: randomUUID() });
     expect(saved.status).toBe(201);
     const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${saved.body.id}?mode=cancel`);
-    expect(cancel.status).toBe(200);
+    expect(cancel.status).toBe(409);
     const { run, wake } = await read(f);
-    expect(run).toMatchObject({ status: "queued", contextSnapshot: expect.objectContaining(assignment) });
-    expect(JSON.stringify(run.contextSnapshot)).not.toContain(saved.body.id);
+    expect(run).toMatchObject({ status: "queued" });
+    expect(JSON.stringify(run.contextSnapshot)).toContain(saved.body.id);
     expect(wake.status).toBe("claimed");
-    expect(await h.db.select().from(issueComments).where(eq(issueComments.id, saved.body.id))).toEqual([]);
+    expect(await h.db.select().from(issueComments).where(eq(issueComments.id, saved.body.id))).toHaveLength(1);
+    expect(await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.status, "deferred_issue_execution")))
+      .toEqual([]);
   });
 
   // A requeued run whose wake is still claimed: its wake's list is what the run takes when it is claimed again.
