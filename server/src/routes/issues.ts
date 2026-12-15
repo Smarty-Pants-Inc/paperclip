@@ -31,7 +31,7 @@ import { activityService } from "../services/activity.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
-import { hasDeferredReviewStageRestore, REVIEW_STAGE_RESTORE_KEY_PREFIX } from "../services/heartbeat/review-stage-restore-admission.js";
+import { hasAdmittedReviewStageRestore, REVIEW_STAGE_RESTORE_KEY_PREFIX, reviewStageRestoreIsCurrent } from "../services/heartbeat/review-stage-restore-admission.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
@@ -11682,33 +11682,44 @@ export function issueRoutes(
           wakeRole: approval ? "approver" : "reviewer",
           allowedActions: ["approve", "request_changes"],
         });
+        // The stage attempt and refusal this Send answers travel with its wake.
+        const stageAttemptId = state.currentStageAttemptId ?? null;
+        const binding = { refusedRunId, stageAttemptId };
+        const wakePayload = { issueId: restored.id, mutation: "recovery_action_resolution", recoveryActionId: actionId, ...binding,
+          executionStage };
         // Admission, under the task's lock, replays a live wake for this action
         // and checks that the action, stage, reviewer and refusal are current.
         // Never merged into a turn the reviewer is already running.
+        const askedAt = new Date();
         const run = await enqueueRecoveryActionWakeup(reviewerId, {
           source: "assignment",
           triggerDetail: "system",
           reason,
-          payload: { issueId: restored.id, mutation: "recovery_action_resolution", recoveryActionId: actionId, refusedRunId,
-            executionStage },
+          payload: wakePayload,
           requestedByActorType: actor.actorType,
           requestedByActorId: actor.actorId,
           issueStateGuard: { statuses: ["in_review"], assigneeAgentId: reviewerId },
           idempotencyKey,
           allowRunCoalescing: false,
           contextSnapshot: { issueId: restored.id, taskId: restored.id, wakeReason: reason, source: "issue.execution_stage",
-            recoveryActionId: actionId, executionStage },
+            recoveryActionId: actionId, ...binding, executionStage },
         }).catch((err) => {
           logger.warn({ err, issueId: restored.id, agentId: reviewerId }, "failed to wake the reviewer after a review stage was restored");
           return null;
         });
-        const queued = Boolean(run) || await hasDeferredReviewStageRestore(db, restored.companyId, idempotencyKey);
-        // The reviewer may already have refused this wake and blocked the stage
-        // again on this same action; it then stays open for the next Send.
+        const queued = Boolean(run) || await hasAdmittedReviewStageRestore(db, {
+          companyId: restored.companyId, idempotencyKey, since: askedAt, payload: wakePayload });
+        // Resolved only while the action is still open for the stage attempt,
+        // reviewer and refusal this Send answered. If the reviewer already
+        // refused again (the stage blocked, or sent back by another Send), the
+        // action stays open for the Send that answers that refusal.
         const settled = queued ? await db.transaction(async (tx) => {
           const [current] = await tx.select().from(issueRows)
             .where(and(eq(issueRows.companyId, existing.companyId), eq(issueRows.id, existing.id))).for("update");
-          if (!current || current.status !== "in_review") return { issue: current ?? restored, resolved: null };
+          const [open] = await tx.select().from(issueRecoveryActions)
+            .where(and(eq(issueRecoveryActions.companyId, existing.companyId), eq(issueRecoveryActions.id, actionId))).for("update");
+          if (!current || !open || !reviewStageRestoreIsCurrent({ action: open, status: current.status, executionState: current.executionState,
+            agentId: reviewerId, binding: { ...binding, stageId: state.currentStageId } })) return { issue: current ?? restored, resolved: null };
           const resolved = await recoveryActionsSvc.resolveActiveForIssue({ companyId: existing.companyId, sourceIssueId: existing.id,
             actionId, status: actionStatus, outcome, resolutionNote: resolutionNote ?? null }, tx);
           return { issue: current, resolved };
