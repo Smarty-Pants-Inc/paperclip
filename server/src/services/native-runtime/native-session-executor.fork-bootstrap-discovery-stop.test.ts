@@ -6,8 +6,8 @@ import { heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@papercl
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 
 // Fork-only: a native session bootstrap waits for a tool-discovery slot instead of
-// failing with 503 tool_discovery_busy. Stop must still take it out of that queue on
-// every bootstrap path, not only when a warm-recovery execution context exists.
+// failing with 503 tool_discovery_busy. Stop must still take a fresh start out of that
+// queue, not only when a warm-recovery execution context exists.
 const captured = vi.hoisted(() => ({ backend: 0 }));
 
 vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => ({
@@ -42,7 +42,6 @@ vi.mock("../../runtime-api.js", async importOriginal => ({
 
 import * as controllerRecovery from "./native-controller-recovery.js";
 import { registerAssignedMcpGateway } from "./assigned-mcp-tools.js";
-import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
 import { cancelNativeSession, executePaperclipNativeSession } from "./native-session-executor.js";
 import { ToolDiscoveryBusyError, toolDiscoveryScheduler, type ToolDiscoveryAdmission } from "../tool-discovery-scheduler.js";
 import type { ToolGatewayService } from "../tool-gateway.js";
@@ -213,70 +212,4 @@ describe("Stop of a native bootstrap waiting for a tool-discovery slot (no execu
       await running;
     }
   }, 45_000);
-});
-
-// Hindsight Pages lists the same gateway beside the bootstrap, recoveries included. A busy refusal there looked like an
-// unreadable listing (scope "unknown"), which can suppress Pages and retire a box's generation. It now uses the same wait.
-describe("Hindsight Pages bootstrap listing (fork wait admission)", () => {
-  const pagesInput = (discovery: { admission?: ToolDiscoveryAdmission; signal?: AbortSignal }, listed: () => void,
-    started: () => void = () => undefined) => {
-    const log = { info: vi.fn(), warn: vi.fn() };
-    const loadProgram = vi.fn(() => "test_program_unavailable");
-    const gateway = schedulingGateway(() => listed(), started) as never;
-    return { log, loadProgram, run: () => prepareHindsightPagesTurnInput({
-      db: {} as Db, gateway: () => gateway, providerKind: "pi_rpc",
-      target: { kind: "remote", transport: "sandbox", providerKey: "pages-provider", environmentId: "environment", leaseId: "lease",
-        sandboxLeaseAcquisition: { providerLeaseId: "box" }, runner: {} as never },
-      binding: { companyId: "company-pages", agentId: "agent-pages", runId: "run-pages" },
-      assignedMcp: { url: "http://127.0.0.1:3217/mcp/gateways/pages-gateway", token: "private-pages-token" },
-      log, providers: new Set(["pages-provider"]), loadProgram, discovery,
-    }) };
-  };
-  const skipped = (log: { info: ReturnType<typeof vi.fn> }) =>
-    log.info.mock.calls.map(([fields]) => (fields as { hindsightPages?: { skipped?: string } }).hindsightPages?.skipped).filter(Boolean);
-
-  it("waits past a full queue instead of being refused, then reads the real tool list", async () => {
-    const saturated = nearlySaturateDiscovery(34); // both slots and the whole default queue
-    let listed = false, listingStarted = 0;
-    const pages = pagesInput({ admission: { wait: true }, signal: new AbortController().signal }, () => { listed = true; },
-      () => { listingStarted += 1; });
-    try {
-      await vi.waitFor(() => expect(saturated.started()).toBe(2));
-      expect(await queueIsFull()).toBe(true);
-      const result = pages.run();
-      await vi.waitFor(() => expect(listed).toBe(true));
-      expect(listingStarted).toBe(0);
-      saturated.release();
-      await expect(result).resolves.toBeNull();
-      // The listing ran after the holders (a refused one never runs) and was not treated as unreadable.
-      expect(listingStarted).toBe(1);
-      expect(skipped(pages.log)).toEqual(["no_page_tool_pair"]);
-      expect(pages.log.warn).not.toHaveBeenCalled();
-    } finally {
-      saturated.release();
-      await Promise.allSettled(saturated.blockers);
-    }
-  });
-
-  it("leaves the queue on the startup signal and neither guards nor publishes", async () => {
-    const saturated = nearlySaturateDiscovery();
-    const startup = new AbortController();
-    let listed = false;
-    const pages = pagesInput({ admission: { wait: true }, signal: startup.signal }, () => { listed = true; });
-    try {
-      await vi.waitFor(() => expect(saturated.started()).toBe(2));
-      const result = pages.run();
-      await vi.waitFor(() => expect(listed).toBe(true));
-      expect(await queueIsFull()).toBe(true);
-      startup.abort(new Error("native_cancellation_pending_recovery"));
-      await expect(result).resolves.toBeNull();
-      expect(saturated.started()).toBe(2);
-      expect(await queueIsFull()).toBe(false); // left the queue without taking a slot
-      expect(skipped(pages.log)).toEqual(["startup_cancelled"]);
-      expect(pages.loadProgram).not.toHaveBeenCalled(); // no guard, no publication
-    } finally {
-      saturated.release();
-      await Promise.allSettled(saturated.blockers);
-    }
-  });
 });

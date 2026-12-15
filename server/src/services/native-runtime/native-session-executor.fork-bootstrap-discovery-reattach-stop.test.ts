@@ -8,13 +8,12 @@ import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 // Fork-only: a native session bootstrap waits for a tool-discovery slot. Stop takes a fresh start's waiting listing
 // out of the queue, but a restart reattachment keeps the pre-wait Stop semantics: its Runner may already have worked,
 // so Stop waits for the reattachment to publish and, past its deadline, leaves its durable intent pending for the
-// late handle. Lease loss, Stop after publication (Hindsight Pages) and a replacement bootstrap's own deadline still
-// release a waiting listing.
+// late handle. A replacement bootstrap's own deadline still releases its waiting listing; an execution context is
+// forwarded except for an actual reattachment.
 type FakeSession = { cancel: ReturnType<typeof vi.fn>; snapshot: () => Promise<unknown> };
 const captured = vi.hoisted(() => ({
   backend: 0,
   execute: undefined as undefined | ((options: { onSession?: (session: FakeSession) => Promise<void> | void }) => Promise<unknown>),
-  pages: undefined as undefined | ((input: { discovery?: { admission?: unknown; signal?: AbortSignal } }) => Promise<string | null>),
 }));
 
 vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
@@ -65,24 +64,11 @@ vi.mock("../activity-log.js", async importOriginal => ({
 vi.mock("../issue-recovery-actions.js", () => ({
   issueRecoveryActionService: () => ({ upsertSourceScoped: async () => ({}) }),
 }));
-// Pages needs a remote sandbox to list for real; the executor's wiring (what admission and signal it passes) is under
-// test here, so the controller is replaced by a listing the test controls when a case sets one.
-vi.mock("./hindsight-pages-controller.js", async importOriginal => {
-  const original = await importOriginal<typeof import("./hindsight-pages-controller.js")>();
-  return {
-    ...original,
-    prepareHindsightPagesTurnInput: (input: Parameters<typeof original.prepareHindsightPagesTurnInput>[0]) => captured.pages
-      ? captured.pages(input)
-      : original.prepareHindsightPagesTurnInput(input),
-  };
-});
-
 import * as controllerRecovery from "./native-controller-recovery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { registerAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import {
   cancelNativeSession,
-  detachNativeSessionsForRestart,
   executePaperclipNativeSession,
   nativeBootstrapDiscoverySignal,
 } from "./native-session-executor.js";
@@ -214,7 +200,6 @@ afterAll(() => {
 beforeEach(() => {
   captured.backend = 0;
   captured.execute = undefined;
-  captured.pages = undefined;
   vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
 });
 
@@ -302,78 +287,6 @@ describe("durable Stop of a restart reattachment waiting for a tool-discovery sl
       await running;
     }
   }, 60_000);
-
-  it("leaves the queue without taking a slot when a restart preparation's owner is lost", async () => {
-    const { current, saturated, listing, running } = await queuedReattachment("reattach-owner-lost");
-    try {
-      // The remote restart preparation's lease-loss callback (heartbeat recovery), not the executor's own handler.
-      const detached = await detachNativeSessionsForRestart([current.binding.runId], "restarted-controller", { ownerLost: true });
-      expect(detached.pendingRunIds).toEqual([]);
-      // Both slots are still held, yet the place is open again: the listing left the queue.
-      expect(saturated.started()).toBe(2);
-      expect(await queueIsFull()).toBe(false);
-      expect(await running).toHaveProperty("error");
-      expect(captured.backend).toBe(0);
-      saturated.release();
-      await Promise.all(saturated.blockers);
-      expect(listing.started).toBe(0);
-    } finally {
-      saturated.release();
-      await Promise.allSettled(saturated.blockers);
-      await running;
-    }
-  }, 45_000);
-});
-
-describe("Hindsight Pages listing still queued after the session publishes", () => {
-  it("leaves the queue on Stop after publication", async () => {
-    const current = execution("pages-after-publication");
-    const persistence = runDb(current);
-    const saturated = nearlySaturateDiscovery();
-    let pagesSignal: AbortSignal | undefined, pagesStarted = 0;
-    let pagesListing: Promise<unknown> | undefined;
-    // The listing is queued in the background: the run publishes its session while it waits.
-    captured.pages = async input => {
-      pagesSignal = input.discovery?.signal;
-      pagesListing = toolDiscoveryScheduler.run(async () => { pagesStarted += 1; }, input.discovery?.signal,
-        input.discovery?.admission as ToolDiscoveryAdmission | undefined).catch(error => error);
-      return null;
-    };
-    const { session, ended } = sessionDouble(current);
-    let published!: () => void;
-    const publication = new Promise<void>(resolve => { published = resolve; });
-    captured.execute = async options => {
-      await options.onSession?.(session);
-      published();
-      await ended;
-      throw new Error("stopped");
-    };
-    let running: Promise<unknown> | undefined;
-    try {
-      await vi.waitFor(() => expect(saturated.started()).toBe(2));
-      running = executePaperclipNativeSession({ db: persistence.db, execution: current, runnerInstanceId: "runner-pages-stop",
-        useRunnerd: true } as Parameters<typeof executePaperclipNativeSession>[0]).catch(error => error);
-      await Promise.race([publication, running.then(error => { throw new Error(`run ended before publication: ${String(error)}`); })]);
-      expect(pagesSignal).toBeInstanceOf(AbortSignal);
-      expect(pagesSignal!.aborted).toBe(false);
-      expect(await queueIsFull()).toBe(true); // the Pages listing holds the last place
-
-      await cancelNativeSession(current.binding.runId, "person stop");
-      expect(session.cancel).toHaveBeenCalledOnce();
-      expect(pagesSignal!.aborted).toBe(true);
-      expect(await pagesListing).toMatchObject({ name: "NativeCancellationPendingRecoveryError" });
-      // Both slots still held; the place is open again.
-      expect(saturated.started()).toBe(2);
-      expect(await queueIsFull()).toBe(false);
-      saturated.release();
-      await Promise.all(saturated.blockers);
-      expect(pagesStarted).toBe(0);
-    } finally {
-      saturated.release();
-      await Promise.allSettled(saturated.blockers);
-      await running;
-    }
-  }, 45_000);
 });
 
 describe("bootstrap discovery signal of a replacement built after startup", () => {
@@ -387,12 +300,17 @@ describe("bootstrap discovery signal of a replacement built after startup", () =
     expect(signal!.aborted).toBe(true);
   });
 
-  it("composes the replacement's signal with a live execution context", () => {
-    const replacement = new AbortController(), context = new AbortController();
-    const signal = nativeBootstrapDiscoverySignal("run-replacement-context", { signal: context.signal } as never, replacement.signal);
-    expect(signal!.aborted).toBe(false);
-    context.abort(new Error("native_session_lease_lost"));
-    expect(signal!.aborted).toBe(true);
-    expect(signal!.reason).toMatchObject({ message: "native_session_lease_lost" });
+  it("forwards a live execution context unless the start is an actual reattachment", () => {
+    const own = new AbortController(), context = new AbortController();
+    // Not a reattachment (a fresh start or a verified-unlaunched portable replay): the context's deadline reaches the wait.
+    const forwarded = nativeBootstrapDiscoverySignal("run-context-forwarded", { signal: context.signal } as never, own.signal);
+    // A reattachment (including a remote reattachment's replacement): only its own signal.
+    const withheld = nativeBootstrapDiscoverySignal("run-context-withheld", { signal: context.signal } as never, own.signal, true);
+    expect(withheld).toBe(own.signal);
+    expect(forwarded!.aborted).toBe(false);
+    context.abort(new Error("native_execution_context_deadline"));
+    expect(forwarded!.aborted).toBe(true);
+    expect(forwarded!.reason).toMatchObject({ message: "native_execution_context_deadline" });
+    expect(withheld!.aborted).toBe(false);
   });
 });

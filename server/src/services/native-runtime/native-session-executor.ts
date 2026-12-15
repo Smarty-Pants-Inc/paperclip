@@ -558,11 +558,10 @@ type NativeSessionStartup = {
   leaseOwner?: string;
   executionLeaseRenewal?: NativeExecutionLeaseRenewal;
   providerPackSourceAbort: AbortController;
-  /** Fork: cancels this startup's bootstrap-time tool-discovery waits. Lease loss and startup end abort it; Stop aborts
-   * it only when no provider work may precede startup (a restart reattachment keeps Stop waiting for publication). */
+  /** Fork: cancels this startup's bootstrap-time assigned-tool discovery wait. Startup end aborts it; Stop aborts it
+   * only when no provider work may precede startup (a restart reattachment keeps Stop waiting for publication).
+   * Lease loss does not abort it: a lost owner's listing stays on the pre-existing slow-startup path. */
   bootstrapDiscoveryAbort: AbortController;
-  /** Fork: forwards the published session's admission abort (Stop after publication) to the Pages listing. */
-  publishedAdmissionAbort: AbortController;
   /** A fresh claim whose preparation failed before any provider turn. */
   unstartedClaim?: { leaseOwner: string; attempt: number };
   /** A provider session handle was published; a turn may have followed it. */
@@ -644,9 +643,6 @@ export async function detachNativeSessionsForRestart(
     nativeRunsDetachingForRestart.set(runId, Symbol("native controller detach"));
     try { nativeRunRecoveryFlushers.get(runId)?.(); } catch { /* Diagnostics cannot change detach. */ }
     let active = activeNativeSessions.get(runId);
-    // Fork: a lost owner (the executor's loss handler or a remote restart preparation's) takes a waiting bootstrap
-    // listing out of the discovery queue, as loseRemoteRun does, so it neither holds a place nor later takes a slot.
-    if (options.ownerLost) nativeSessionStartups.get(runId)?.bootstrapDiscoveryAbort.abort(new Error("native_session_lease_lost"));
     if (!active) {
       // Only a startup registered before this fence may complete read-only
       // admission. It must publish its exact session for detachment; writes and
@@ -9569,16 +9565,18 @@ function harnessBackupRoot(root: string): string {
 }
 
 /** Fork: cancellation for a bootstrap waiting for a tool-discovery slot. A bootstrap inside its run's startup
- * observes the startup's discovery abort: lease loss and startup end always fire it; Stop fires it only for a
- * fresh start. A restart reattachment (provider work may precede startup) keeps the pre-wait Stop semantics:
- * Stop waits for publication (or leaves its intent pending), so neither Stop nor the execution context, which
- * Stop also aborts, is forwarded there. A replacement backend built after startup passes its own signal.
+ * observes the startup's discovery abort: startup end always fires it; Stop fires it only for a fresh start.
+ * The execution context, when one exists, is forwarded too (its deadline, Stop and lease loss), except for an
+ * actual reattachment of a Runner that may already have worked (`reattachment`): there Stop keeps the pre-wait
+ * semantics (it waits for publication, or leaves its intent pending). Lease loss is not forwarded separately.
+ * A replacement backend built after startup passes its own signal (its replacement deadline).
  * A completed startup's signal is not reused. Exported for the fork's tests. */
-export function nativeBootstrapDiscoverySignal(runId: string, executionContext?: NativeExecutionContext, ownSignal?: AbortSignal) {
+export function nativeBootstrapDiscoverySignal(runId: string, executionContext?: NativeExecutionContext, ownSignal?: AbortSignal,
+  reattachment = false) {
   const startup = nativeSessionStartups.get(runId);
   const completed = (signal?: AbortSignal) => signal?.aborted === true && signal.reason instanceof Error
     && signal.reason.message === "native_execution_startup_completed";
-  const contextSignal = startup?.providerWorkMayPrecede === true ? undefined : executionContext?.signal;
+  const contextSignal = reattachment ? undefined : executionContext?.signal;
   const signals = [startup?.bootstrapDiscoveryAbort.signal, contextSignal, ownSignal]
     .filter((signal): signal is AbortSignal => signal !== undefined && !completed(signal));
   return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
@@ -12193,7 +12191,6 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   const startup: NativeSessionStartup = {
     providerPackSourceAbort: new AbortController(),
     bootstrapDiscoveryAbort: new AbortController(),
-    publishedAdmissionAbort: new AbortController(),
     priorRestartDetach: nativeRunsDetachingForRestart.get(runId),
     providerWorkMayPrecede: Boolean(input.restartRecovery),
     settled: new Promise<void>(resolve => { settle = resolve; }),
@@ -12331,9 +12328,6 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
         afterFirstInput, newTurn,
-        // Bootstrap-time listing: waits for a discovery slot like the assigned-tool bootstrap, and leaves the queue on Stop.
-        // After publication, Stop aborts the session's admission instead; that reaches this listing too.
-        discovery: { admission: { wait: true }, signal: nativeBootstrapDiscoverySignal(runId, undefined, startup.publishedAdmissionAbort.signal) },
       })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
       const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
       const prepareWakeAttachmentPrompt = async () => {
@@ -13098,7 +13092,6 @@ async function executePaperclipNativeSessionAttempt(
   let remoteRunLoss: ReturnType<typeof detachNativeSessionsForRestart> | undefined;
   const loseRemoteRun = (startup: NativeSessionStartup) => remoteRunLoss ??= (() => {
     startup.providerPackSourceAbort.abort(new Error("native_session_lease_lost"));
-    startup.bootstrapDiscoveryAbort.abort(new Error("native_session_lease_lost"));
     startup.executionContext?.abort(new Error("native_session_lease_lost"));
     return detachNativeSessionsForRestart([input.execution.binding.runId], leaseOwner, { ownerLost: true });
   })();
@@ -13398,7 +13391,6 @@ async function executePaperclipNativeSessionAttempt(
             onLost: () => {
               if (input.runnerExecutionTarget?.kind === "remote") return loseRemoteRun(startup);
               startup.providerPackSourceAbort.abort(new Error("native_session_lease_lost"));
-              startup.bootstrapDiscoveryAbort.abort(new Error("native_session_lease_lost"));
               startup.executionContext?.abort(new Error("native_session_lease_lost"));
               return cancelNativeSession(input.execution.binding.runId, "native session execution lease lost");
             },
@@ -15171,13 +15163,7 @@ async function executePaperclipNativeSessionAttempt(
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 const stopBeforeProviderTurn = startup?.stopRequested === true && startup.sessionPublished !== true
                   && startup.providerWorkMayPrecede !== true;
-                if (startup) {
-                  startup.sessionPublished = true;
-                  // Fork: Stop after publication aborts this admission; forward it to a still-queued Pages listing.
-                  const published = startup.publishedAdmissionAbort, admission = active.admissionAbort!.signal;
-                  if (admission.aborted) published.abort(admission.reason);
-                  else admission.addEventListener("abort", () => published.abort(admission.reason), { once: true });
-                }
+                if (startup) startup.sessionPublished = true;
                 startup?.resolve(active);
                 if (startup?.stopRequested) {
                   // Publication wakes the Stop caller; wait for its durable ACK
@@ -19523,7 +19509,13 @@ async function createRunnerdBackendWithinSessionClaim(
     && input.execution.schema !== "paperclip.native-execution-input.v6"
     && input.execution.schema !== "paperclip.native-execution-input.v8"
     && ["codex", "opencode", "pi_rpc"].includes(input.execution.provider.kind);
-  const discoverySignal = nativeBootstrapDiscoverySignal(input.execution.binding.runId, input.executionContext, bootstrapSignal);
+  // Fork: only an actual reattachment of an existing Runner withholds the execution context's signal. That includes the
+  // replacement backend of a remote reattachment (the only caller passing `bootstrapSignal`), which is relabelled
+  // bootstrap_incomplete. Every other start, including a verified-unlaunched portable bootstrap_incomplete replay,
+  // forwards the context whenever it exists.
+  const discoverySignal = nativeBootstrapDiscoverySignal(input.execution.binding.runId, input.executionContext, bootstrapSignal,
+    input.restartRecovery?.kind === "reattach_existing_runner" || input.restartRecovery?.kind === "reattach_remote_runner"
+      || bootstrapSignal !== undefined);
   const [preparedAssignedMcp, preparedPluginTaskOwner] = await Promise.allSettled([
     Promise.resolve().then(() => !nativeReview && !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
       ? timeController("assigned_mcp", () => createAssignedMcpTools({
@@ -19535,7 +19527,7 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
         // Bootstraps, including reattaches after a controller restart, wait for
         // a discovery slot; the 503 busy cap is for external listing requests.
-        // Stop and lease loss remove a waiting bootstrap from the queue on every path.
+        // A fresh start's Stop removes a waiting bootstrap from the queue; a reattachment's Stop does not.
         discoveryAdmission: { wait: true },
         ...(discoverySignal ? { signal: discoverySignal } : {}),
       }))
