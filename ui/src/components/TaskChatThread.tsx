@@ -3024,6 +3024,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const nextRunInputMsByRun = new Map<string, number>();
     {
       const ordered = [...runs].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
+      const savedMsByRun = new Map<string, number[]>();
+      for (const comment of projectedComments) {
+        const runId = comment.authorType === "agent" && !comment.deletedAt ? replyRunId(comment) : null;
+        if (runId) savedMsByRun.set(runId, [...(savedMsByRun.get(runId) ?? []), toMs(comment.createdAt)]);
+      }
       for (const [index, run] of ordered.entries()) {
         const next = ordered[index + 1];
         // Where that message is drawn: a queued follow-up sits at its consuming run's start, like its own entry.
@@ -3032,7 +3037,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           .map(comment => toMs(conversationMode && comment!.followUpRequested && comment!.consumedByRunId &&
             !comment!.steeredIntoRunId && comment!.conversationAnchorAt ? comment!.conversationAnchorAt : comment!.createdAt))
           .filter(Number.isFinite);
-        if (sent.length) nextRunInputMsByRun.set(run.id, Math.min(...sent) - 1);
+        const cap = Math.min(...sent) - 1;
+        // A note this run saved after that message (any save but its last) means its final came later too.
+        const noteSavedAfter = [...savedMsByRun.get(run.id) ?? []].sort((a, b) => a - b).slice(0, -1).some(at => at >= cap);
+        if (sent.length && !noteSavedAfter) nextRunInputMsByRun.set(run.id, cap);
       }
     }
     const beforeNextRunInput = (runId: string, ms: number) => Math.min(ms, nextRunInputMsByRun.get(runId) ?? Infinity);
