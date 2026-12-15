@@ -512,12 +512,19 @@ before the run is finalized. That clear settles the run once as
 is released, no wake is created and no timer is re-armed. The committer
 rechecks the manual clear, the run's ownership, governance and pause holds
 under the task lock. Live response selection and committed response repair
-publish the accepted final as for the other settled monitor waits. A clear
-made before the result row is saved is still refused.
+publish the accepted final as for the other settled monitor waits.
 
-Missing receipts, changed ownership, cancellation intents, other cleared or
-quota monitors, and unfinished workspace finalization retain their recovery
-paths.
+A manual clear before result storage cannot settle a wait by itself. Once the
+run has released execution and checkout, a later user request or the run's
+queued, never-started recovery continuation can supersede the wait. For a
+board-scheduled check, the accepted monitor result and a manual clear during
+the run can prove the wait without an agent scheduling receipt. The committer
+rechecks the source and successor under lock. It leaves the successor intact
+and does not re-arm the timer.
+
+Missing agent scheduling receipts, changed ownership, cancellation intents,
+other cleared or quota monitors, and unfinished workspace finalization retain
+their recovery paths.
 Due and exhausted monitors still belong to the scheduler. This does not change
 their deadlines or attempts, clear unrelated recovery holds, or relax the
 Cloud sleep and wake contract.
