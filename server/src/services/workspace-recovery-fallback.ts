@@ -432,8 +432,10 @@ export async function settleExhaustedRetainedHold(input: Source & { db: Db; envi
   }
   let reason: string;
   try {
+    // Like the retained repair (workspace-recovery.ts), a remote save's dead owner is proved gone by its boot lease.
     const owned = await withNativeWorkspaceFinalizationOwnership({ db, companyId: input.companyId, runId: input.runId,
-      retainedRepairActionId: input.actionId }, ownership => continueFromLastSavedWorkspace({ ...input, ownership }));
+      retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: true },
+    ownership => continueFromLastSavedWorkspace({ ...input, ownership }));
     if (owned.acquired && owned.value.kind !== "ineligible") return true;
     reason = !owned.acquired ? "ownership_busy" : owned.value.kind === "ineligible" ? owned.value.reason : "fallback_failed";
   } catch (error) {
