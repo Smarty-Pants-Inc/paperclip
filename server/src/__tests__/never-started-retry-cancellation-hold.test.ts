@@ -237,6 +237,16 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(after.reasons).not.toContain("execution_settling");
   });
 
+  it.each(["failed", "provider_cancellation"] as const)(
+    "keeps the usual verdict for a %s legacy ending its controller is still unwinding", async ending => {
+      const f = await seedStartupStop("unwinding");
+      await db.update(heartbeatRuns).set(ending === "failed"
+        ? { status: "failed", errorCode: "adapter_failed", resultJson: { stopReason: "adapter_failed" } }
+        : { resultJson: { stopReason: "cancelled", cancellation: { source: "provider", expected: false,
+          initiator: { type: "provider" }, reason: "Provider stopped" } } }).where(eq(heartbeatRuns.id, f.runId));
+      expect((await admitMessage(f)).reasons).not.toContain("execution_settling");
+    });
+
   it("still says it can't confirm the stop once no controller owns the stopped run", async () => {
     const f = await seedStartupStop("gone");
     expect((await admitMessage(f)).reasons).toEqual(["previous_execution_unverified"]);
