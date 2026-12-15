@@ -4,9 +4,10 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueRecoveryActions, issues,
+  heartbeatRuns, issueComments, issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { writeDeferredExecutionWait } from "../services/deferred-execution-wait.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
 
@@ -36,7 +37,11 @@ describe.skipIf(!support.supported)("handover while the sender's files are being
       kind: "active_run_watchdog", status: "resolved", outcome: "blocked", ownerType: "system",
       cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${interruptedRunId}`,
       evidence: { runId: interruptedRunId, systemRecovery: recovery }, nextAction: "Save previous files." }).returning();
-    const payload = { issueId, interruptedRunId, executionWait: { reason: "execution_recovery", recoveryActionId: hold!.id } };
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "board",
+      body: "Continue the file edits.", createdAt: requestedAt }).returning();
+    const assignment = { issueId, interruptedRunId, executionWait: { reason: "execution_recovery", recoveryActionId: hold!.id } };
+    const payload = { ...assignment, commentId: comment!.id,
+      _paperclipWakeContext: { wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] } };
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId: receiver, source: "assignment",
       reason: "issue_assigned", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "board",
       requestedAt, payload }).returning();
@@ -51,10 +56,17 @@ describe.skipIf(!support.supported)("handover while the sender's files are being
       .where(eq(issueRecoveryActions.id, hold!.id));
     await transition("complete");
     expect(await read()).toMatchObject({ state: "working", canRetry: false, recoveryStep: "finishing_recovery" });
-    await db.update(agentWakeupRequests).set({ payload: { ...payload, interruptedRunId: randomUUID() } })
+    const setPayload = (value: Record<string, unknown>) => db.update(agentWakeupRequests).set({ payload: value })
       .where(eq(agentWakeupRequests.id, wake!.id));
+    await setPayload(assignment);
+    const noNote = await read();
+    await setPayload(payload);
+    await writeDeferredExecutionWait(db, { companyId, requestId: wake!.id }, { reason: "heartbeat.wakeOnDemand.disabled" });
+    const refused = await read();
+    expect([noNote, refused]).toMatchObject([{ state: "failed", canRetry: true }, { state: "failed", canRetry: true }]);
+    await setPayload({ ...payload, interruptedRunId: randomUUID() });
     expect(await read()).toMatchObject({ state: "failed", canRetry: true });
-    await db.update(agentWakeupRequests).set({ payload }).where(eq(agentWakeupRequests.id, wake!.id));
+    await setPayload(payload);
     await transition("complete", new Date(Date.now() - 180_000));
     expect(await read()).toMatchObject({ state: "failed", canRetry: true });
     await transition("exhausted");

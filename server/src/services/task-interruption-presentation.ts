@@ -882,6 +882,9 @@ export async function taskInterruptionPresentations(
         sql`${chatActions.status} in ('issued', 'processing', 'failed', 'cancelled')`))
       .leftJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId),
         eq(agentWakeupRequests.reason, "issue_assigned"), isNull(agentWakeupRequests.runId),
+        sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`,
+        sql`jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'`,
+        sql`${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeCommentIds,-1}'`)} is not null`,
         eq(issueRecoveryActions.id, canonicalExecutionUuid(sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}'`)),
         sql`${issueRecoveryActions.sourceIssueId}::text = ${wakeIssue}`,
         sql`${issueRecoveryActions.evidence}->>'runId' = ${agentWakeupRequests.payload}->>'interruptedRunId'`))
