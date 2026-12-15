@@ -44,7 +44,7 @@ export function isProvenTurnSettlement(event: { eventType: string; payload: unkn
 const PROVIDER_TURN_ACTIVITY_EVENTS = [...TURN_STARTED_EVENTS, ...TURN_SETTLED_EVENTS,
   "tool.execution.started", "tool.execution.completed"];
 
-async function provenRunnerExit(db: Db, run: { companyId: string; id: string }) {
+async function provenRunnerExit(db: Pick<Db, "select">, run: { companyId: string; id: string }) {
   const [refusal] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
     eq(heartbeatRunEvents.eventType, "native.remote_runner_recovery_failed"),
@@ -152,15 +152,15 @@ async function wakeMessageStillOwed(db: Db, companyId: string, issueId: string, 
 async function liveUserWakeComments(db: Pick<Db, "select">, companyId: string, issueId: string, userId: string,
   context: Record<string, unknown>, payload: Record<string, unknown> | null) {
   const commentId = typeof context.wakeCommentId === "string" ? context.wakeCommentId : payload?.commentId;
-  if (typeof commentId !== "string" || !commentId) return [];
-  const ids = [...new Set([...queuedCommentIdsFromRunContext(context), commentId])];
+  const ids = [...new Set([...queuedCommentIdsFromRunContext(context),
+    ...(typeof commentId === "string" && commentId ? [commentId] : [])])];
   const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
     inArray(sql<string>`${issueComments.id}::text`, ids), eq(issueComments.authorType, "user"),
     eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId),
   ));
   const present = new Set(comments.map(row => row.id));
-  return present.has(commentId) ? ids.filter(id => present.has(id)) : [];
+  return { primaryLive: typeof commentId === "string" && present.has(commentId), ids: ids.filter(id => present.has(id)) };
 }
 
 /** A comment can win the issue lock before the restart Retry is requested or
@@ -171,9 +171,21 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
 }) {
   const { companyId, issueId, agentId, userId } = input;
   const latest = (await loadLatestAttemptRunIdsForIssues(db, companyId, [issueId])).get(issueId);
-  if (!latest) return [];
+  if (!latest) return null;
   const [source] = await db.select({ error: heartbeatRuns.error, context: heartbeatRuns.contextSnapshot,
-    reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload }).from(heartbeatRuns)
+    reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload,
+    inherited: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId'`,
+    work: sql<boolean>`coalesce(heartbeat_runs.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb, false)
+      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,activeTurnId}' is not null
+      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,semanticResult}' is not null
+      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,terminal}' is not null
+      or coalesce(heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,terminalTurns}', '[]') <> '[]'
+      or coalesce(heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,pendingRuntimeRequests}', '[]') <> '[]'
+      or exists (select 1 from native_run_results r where r.company_id = heartbeat_runs.company_id and r.run_id = heartbeat_runs.id)
+      or exists (select 1 from heartbeat_run_events e where e.company_id = heartbeat_runs.company_id and e.run_id = heartbeat_runs.id
+        and (e.event_type like 'turn.%' or e.event_type like 'tool.%' or e.event_type like 'item.%'
+          or e.event_type in ('provider.event', 'provider.rpc_result')))`,
+  }).from(heartbeatRuns)
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
       eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), eq(agentWakeupRequests.runId, latest),
       eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, userId)))
@@ -184,12 +196,25 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
       sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)`,
       sql`(${issues.conversationAgentId} is null or (${issues.conversationAgentId} = ${agentId} and ${issues.conversationUserId} = ${userId}
         and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text))`));
-  if (!source || !isReattachmentLoss(source.error)) return [];
+  if (!source || !isReattachmentLoss(source.error)) return null;
   const context = source.context ?? {};
   const reason = typeof context.wakeReason === "string" ? context.wakeReason : source.reason;
-  if (!isUserCommentContinuationReason(reason) || reason === "issue_assigned") return [];
-  if (await hasProviderActivity(db, companyId, latest)) return [];
-  return liveUserWakeComments(db, companyId, issueId, userId, context, source.payload);
+  if (!isUserCommentContinuationReason(reason) || reason === "issue_assigned") return null;
+  const { ids } = await liveUserWakeComments(db, companyId, issueId, userId, context, source.payload);
+  if (!ids.length) return null;
+
+  // A command can reach the provider before its first event is persisted.
+  // Only the controller journal can prove this attempt never issued a turn.
+  const run = { companyId, id: latest };
+  if (!source.work) {
+    const exit = await provenRunnerExit(db, run);
+    if (exit?.providerTurnIssued === false) return { ids, heldRunId: null };
+    if (source.inherited && source.inherited !== latest) {
+      const { journalShowsNoTurn } = await import("../native-runtime/refused-turn-follower.js");
+      if (await journalShowsNoTurn(db, run, issueId, source.inherited, false)) return { ids, heldRunId: null };
+    }
+  }
+  return { ids, heldRunId: latest };
 }
 
 type Outcome ={ requested: true; requestId: string } | { requested: false; reason: string };
@@ -262,8 +287,8 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
     if (receipt.key?.startsWith(`task-retry:${RESTART_RETRY_KEY_PREFIX}`) && !await lostControllerToRestart(db, run))
       return { requested: false, reason: "automatic_retry_used" };
   } else if (isUserCommentContinuationReason(reason)) {
-    const ids = await liveUserWakeComments(db, run.companyId, issueId, userActorId, context, wake!.payload);
-    if (!ids.length && reason !== "issue_assigned")
+    const { primaryLive, ids } = await liveUserWakeComments(db, run.companyId, issueId, userActorId, context, wake!.payload);
+    if (!primaryLive && reason !== "issue_assigned")
       return { requested: false, reason: "message_unavailable" };
     // History alone is not a request. Carry the failed wake's own messages only
     // before the first provider turn; never replay a started or uncertain turn.

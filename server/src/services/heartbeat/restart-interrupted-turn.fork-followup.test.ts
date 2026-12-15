@@ -1,14 +1,19 @@
 // test-budget:allow-standalone-db: exercise the real chat outbox, restart Retry and competing wake admissions in one isolated queue.
 import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns,
+  activityLog, agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns,
   issueComments, issues, nativeRunFinalizations, startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { deliverConversationComments, prepareConversationTurn } from "../agent-conversations.js";
 import { heartbeatService } from "../heartbeat.js";
+import { withRemoteRunnerTurnProof } from "../native-runtime/native-session-executor.js";
+import { readRemoteRunnerRecoveryError, RemoteRunnerRecoveryError } from "../native-runtime/remote-runner-recovery-diagnostics.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { requestInterruptedNativeTurnRetry } from "./restart-interrupted-turn.js";
 import { buildPaperclipWakePayload } from "./run-preparation.js";
@@ -21,8 +26,29 @@ beforeAll(async () => {
 }, 30_000);
 afterAll(async () => { await db?.$client.end(); await postgres?.cleanup(); });
 
-const shouldCarry = ["superseded", "no retry", "late retry", "retry wins"];
-it.each([...shouldCarry, "answered", "turn started", "tool started", "new session", "later attempt", "different generation",
+async function recoveryFromJournal(pendingTurn: boolean) {
+  const root = await mkdtemp(path.join(tmpdir(), "followup-journal-"));
+  try {
+    await mkdir(path.join(root, "control-plane"));
+    await writeFile(path.join(root, "control-plane", "control-plane-state.json"), JSON.stringify({
+      schema: "paperclip.runner.durable.control-plane-state.v2", connectionCount: 1, ackedSourceSeq: 1,
+      committedEvents: [{ sourceSeq: 1, eventType: "session.started" }],
+      commands: [{ type: "run.prepare", status: "completed" }, { type: "session.open", status: "completed" },
+        ...(pendingTurn ? [{ type: "turn.start", status: "pending" }] : [])],
+    }));
+    const error = new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "process_not_running",
+      runnerSettled: true, runnerLifecycle: "ready" });
+    const recovery = readRemoteRunnerRecoveryError(withRemoteRunnerTurnProof(error, root));
+    expect(recovery?.providerTurnIssued).toBe(pendingTurn ? undefined : false);
+    return recovery;
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+const shouldCarry = ["superseded", "no retry", "late retry", "retry wins", "deleted primary", "task deleted primary"];
+const shouldHold = ["pending turn.start", "missing journal", "turn started", "tool started", "tool progressed"];
+it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attempt", "different generation",
   "stopped", "unrelated failure", "deleted", "different person"])(
   "delivers each still-owed message once after losing a runner: %s", async scenario => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), actor = "local-board";
@@ -32,20 +58,27 @@ it.each([...shouldCarry, "answered", "turn started", "tool started", "new sessio
     await db.insert(companies).values({ id: companyId, name: "Example", issuePrefix: `T${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ companyId, id: agentId, name: "Worker", adapterType: "paperclip_runner", status: "running",
       adapterConfig: { provider: "pi_rpc" }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
-    const chat = { id: issueId, companyId, conversationAgentId: agentId };
-    await db.insert(issues).values({ ...chat, title: "Chat", assigneeAgentId: agentId, responsibleUserId: actor,
-      status: "in_progress", conversationState: "waiting", conversationUserId: actor, conversationSessionGeneration: scenario === "different generation" ? 1 : 0 });
+    const task = scenario === "task deleted primary";
+    const chat = { id: issueId, companyId, conversationAgentId: task ? null : agentId };
+    await db.insert(issues).values({ ...chat, title: "Example", assigneeAgentId: agentId, responsibleUserId: actor,
+      status: "in_progress", conversationState: task ? null : "waiting", conversationUserId: task ? null : actor,
+      conversationSessionGeneration: scenario === "different generation" ? 1 : 0 });
     const person = { companyId, issueId, authorType: "user", authorUserId: actor } as const;
     await db.insert(issueComments).values({ ...person, id: first, body: "First question", createdAt: earlier, updatedAt: earlier,
       deletedAt: scenario === "deleted" ? new Date() : null });
+    const primary = scenario.endsWith("deleted primary") ? randomUUID() : first;
+    if (primary !== first) await db.insert(issueComments).values({ ...person, id: primary, body: "Other question" });
     const request = { ...scope, source: "on_demand", triggerDetail: "manual", requestedByActorType: "user", requestedByActorId: actor };
     await db.insert(agentWakeupRequests).values({ ...request, id: wakeId, status: "failed", runId: source,
-      requestedByActorId: scenario === "different person" ? "other-user" : actor, reason: "issue_commented", idempotencyKey: `conversation-comment:${first}`, payload: { issueId, commentId: first } });
-    const remoteRunnerRecovery = { stage: "process_verification", reason: "process_not_running", runnerSettled: true, runnerLifecycle: "ready" };
+      requestedByActorId: scenario === "different person" ? "other-user" : actor, reason: "issue_commented",
+      idempotencyKey: task ? null : `conversation-comment:${primary}`, payload: { issueId, commentId: primary } });
+    const remoteRunnerRecovery = scenario === "missing journal" || scenario === "retry wins"
+      ? { stage: "process_verification", reason: "process_not_running", runnerSettled: true, runnerLifecycle: "ready" }
+      : await recoveryFromJournal(scenario === "pending turn.start");
     await db.insert(heartbeatRuns).values({ ...scope, id: source, issueId, nativeIssueId: issueId, wakeupRequestId: wakeId,
       runtimeMode: "native", status: "failed", errorCode: "native_session_interrupted", error: scenario === "unrelated failure" ? "adapter_failed" : "runner_remote_process_identity_unavailable",
-      contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentIds: scenario === "no retry" ? [first, notice] : [first],
-        wakeCommentId: first, conversationSessionGeneration: 0 },
+      contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentIds: primary !== first ? [first, primary]
+        : scenario === "no retry" ? [first, notice] : [first], wakeCommentId: primary, conversationSessionGeneration: 0 },
       resultJson: { remoteRunnerRecovery, ...(scenario === "stopped" ? { personStop: { returned: [first] } } : {}) }, createdAt: earlier, startedAt: earlier, finishedAt: new Date() });
     await db.insert(heartbeatRunEvents).values({ ...scope, runId: source, eventType: "native.remote_runner_recovery_failed", seq: 2,
       payload: { remoteRunnerRecovery } });
@@ -56,8 +89,9 @@ it.each([...shouldCarry, "answered", "turn started", "tool started", "new sessio
       metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } });
     // Occupy the only execution slot on other work so the actual winner stays queued for inspection.
     await db.insert(heartbeatRuns).values({ ...scope, status: "running", startedAt: earlier });
-    if (scenario === "turn started" || scenario === "tool started") await db.insert(heartbeatRunEvents).values({ ...scope, runId: source,
-      eventType: scenario === "turn started" ? "turn.started" : "tool.execution.started", seq: 1 });
+    const events = new Map([["turn started", "turn.started"], ["tool started", "tool.execution.started"], ["tool progressed", "tool.execution.progressed"]]);
+    const eventType = events.get(scenario);
+    if (eventType) await db.insert(heartbeatRunEvents).values({ ...scope, runId: source, eventType, seq: 1 });
     if (scenario === "later attempt") await db.insert(heartbeatRuns).values({ ...scope, issueId, nativeIssueId: issueId,
       runtimeMode: "native", status: "succeeded", finishedAt: new Date() });
     if (scenario === "answered") await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
@@ -65,11 +99,23 @@ it.each([...shouldCarry, "answered", "turn started", "tool started", "new sessio
     await db.insert(issueComments).values([{ companyId, issueId, id: notice, authorType: "system", body: "New session", conversationSessionGeneration: 0 },
       { ...person, id: followup, body: scenario === "new session" ? "/new" : "Second question", clientRequestId: randomUUID() }]);
     const service = heartbeatService(db);
-    const retry = scenario === "superseded" || scenario === "retry wins" ? await requestInterruptedNativeTurnRetry(db, source) : null;
+    const retry = primary !== first || scenario === "superseded" || scenario === "retry wins"
+      ? await requestInterruptedNativeTurnRetry(db, source) : null;
+    if (primary !== first) {
+      if (!retry?.requested) throw new Error("missing restart receipt");
+      const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, retry.requestId));
+      expect(receipt.payload?.taskRetry).toMatchObject({ wakeCommentIds: [first, primary] });
+      await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, primary));
+      expect(await requestInterruptedNativeTurnRetry(db, source)).toEqual({ requested: false, reason: "message_unavailable" });
+    }
     if (scenario === "retry wins") {
       await db.insert(agentWakeupRequests).values({ ...request, reason: "issue_execution_deferred", status: "deferred_issue_execution",
         idempotencyKey: `conversation-comment:${followup}`, payload: { issueId, commentId: followup, executionWait: { reason: "execution_recovery" },
           _paperclipWakeContext: { issueId, wakeReason: "issue_commented", commentId: followup, wakeCommentId: followup, wakeCommentIds: [followup] } } });
+    } else if (task) {
+      await service.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: actor, payload: { issueId, commentId: followup, mutation: "comment" },
+        contextSnapshot: { issueId, wakeCommentId: followup, source: "issue.comment" } });
     } else {
       await deliverConversationComments(db, chat, service.wakeup);
     }
@@ -77,8 +123,8 @@ it.each([...shouldCarry, "answered", "turn started", "tool started", "new sessio
       if (!retry.requested) throw new Error(retry.reason);
       await service.resumeTaskRetry(companyId, retry.requestId);
       const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, retry.requestId));
-      expect(receipt.status).toBe(scenario === "superseded" ? "skipped" : "coalesced");
-      if (scenario === "superseded") expect(receipt.error).toBe("task_retry_superseded");
+      expect(receipt.status).toBe(scenario === "retry wins" ? "coalesced" : "skipped");
+      if (scenario !== "retry wins") expect(receipt.error).toBe("task_retry_superseded");
     } else if (scenario === "late retry") {
       expect(await requestInterruptedNativeTurnRetry(db, source)).toEqual({ requested: false, reason: "retry_stale" });
     }
@@ -93,4 +139,17 @@ it.each([...shouldCarry, "answered", "turn started", "tool started", "new sessio
     const { context } = await prepareConversationTurn(db, winner);
     const payload = await buildPaperclipWakePayload({ db, ...scope, runId: winner.id, contextSnapshot: context });
     expect(payload?.comments.map(comment => comment.id)).toEqual(expected);
+    const warnings = (await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)))
+      .filter(row => row.presentation?.tone === "warning");
+    expect(warnings).toHaveLength(shouldHold.includes(scenario) ? 1 : 0);
+    if (shouldHold.includes(scenario)) {
+      expect(warnings[0]).toMatchObject({ authorType: "system", authorUserId: null, authorAgentId: null,
+        metadata: { recoveryResponsibility: "user", sections: [{ rows: [{ type: "run_link", runId: source }] }] } });
+      expect(warnings[0].metadata?.sourceRunId).toBeUndefined();
+      expect(warnings[0].body).toContain(`#comment-${first}`);
+      const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+        eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.comment_added")));
+      expect(audit).toMatchObject([{ runId: null, details: { commentId: warnings[0].id, sourceRunId: source,
+        heldCommentIds: [first], successorRunId: winner.id } }]);
+    }
   });

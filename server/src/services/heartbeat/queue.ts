@@ -55,7 +55,7 @@ import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTas
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
-import { systemNoticePresentation } from "../recovery/notice-format.js";
+import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -5755,6 +5755,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // new comment wins admission, carry only the still-owed input.
           const retryQuestionCommentIds = owedBySource ?? [];
           let liveRestartIds: string[] = [];
+          let heldRunId: string | null = null;
           if (restartCommentIds.length && taskRetryActorId) {
             const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
               eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
@@ -5766,20 +5767,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               !opts.queuedCommentInterruptId && !recovery.conversationResetCommentId &&
               opts.requestedByActorType === "user" && opts.requestedByActorId) {
             const { interruptedCommentsForFollowup } = await import("./restart-interrupted-turn.js");
-            liveRestartIds = await interruptedCommentsForFollowup(tx, {
+            const interrupted = await interruptedCommentsForFollowup(tx, {
               companyId: issue.companyId, issueId: issue.id, agentId, userId: opts.requestedByActorId,
             });
+            liveRestartIds = interrupted?.ids ?? [];
+            heldRunId = interrupted?.heldRunId ?? null;
           }
           if (liveRestartIds.length) {
             if (isConversation(issue)) {
               const { unansweredHandedInputs } = await import("../conversation-owed-input.js");
-              const owed = await unansweredHandedInputs(tx, issue.companyId, issue.id, liveRestartIds);
-              for (const id of owed) if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
+              liveRestartIds = await unansweredHandedInputs(tx, issue.companyId, issue.id, liveRestartIds);
             } else {
               const delivered = await deliveredQueuedCommentIds(tx, {
                 companyId: issue.companyId, issueId: issue.id, agentId, commentIds: liveRestartIds,
               });
-              retryQuestionCommentIds.push(...liveRestartIds.filter(id => !delivered.has(id)));
+              liveRestartIds = liveRestartIds.filter(id => !delivered.has(id));
+            }
+            if (!heldRunId) {
+              for (const id of liveRestartIds) if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
             }
           }
           const newRun = await freshRecovery.admitFresh({
@@ -5833,6 +5838,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          // The new run is now the latest attempt under this issue lock. Leave
+          // one visible record for the person, not a wake or a task-wide hold.
+          if (heldRunId && liveRestartIds.length) {
+            const links = liveRestartIds.map((id, index) => `[Message ${index + 1}](#comment-${id})`).join(", ");
+            const [notice] = await insertIssueComment(tx, {
+              companyId: issue.companyId, issueId: issue.id, authorType: "system",
+              body: `Paperclip could not confirm whether the failed run acted on ${links}. ` +
+                "Your new message was sent separately. Check the failed run before resending the earlier request.",
+              presentation: { kind: "system_notice", tone: "warning", title: "Check before resending", detailsDefaultOpen: true },
+              // A run status disappears when another run starts. This is a
+              // message for the person, with a link to the run, not its status.
+              metadata: { version: 1, recoveryResponsibility: "user",
+                sections: [{ title: "Review", rows: [runLinkRow("Failed run", { id: heldRunId, agentId, status: "failed" })] }] },
+            });
+            await logActivity(tx as unknown as Db, {
+              companyId: issue.companyId, actorType: "system", actorId: "system", action: "issue.comment_added",
+              entityType: "issue", entityId: issue.id,
+              details: { commentId: notice.id, source: "interrupted_input_held", sourceRunId: heldRunId,
+                heldCommentIds: liveRestartIds, successorRunId: newRun.id },
+            }, issueActivityPublications);
+          }
           if (modelCorrection) {
             // Like Send, the admitted turn saves the choice to this chat, not to the agent.
             // The click also remains on the run's own receipt so a later edit can't change this turn.
