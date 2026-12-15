@@ -422,6 +422,10 @@ export function AgentDetail() {
   const lifecycle = useAgentLifecycleStatus(agent);
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;
   const canonicalAgentRef = agent ? agentPageRef(agent) : routeAgentRef;
+  // The URL's agent part changes only on a confirmed lookup: a cached record can predate a
+  // termination, and a terminated agent's short name resolves to no agent.
+  const agentRefConfirmed = agentQuery.isSuccess && !agentQuery.isFetching
+    && (agentQuery.isFetchedAfterMount || !agentQuery.isStale);
   const handleLegacyTabChange = useCallback((next: string) => {
     if (!prepareAgentNavigation()) return;
     navigate(`/agents/${canonicalAgentRef || routeAgentRef}/${next}`);
@@ -595,18 +599,19 @@ export function AgentDetail() {
   useEffect(() => {
     if (!agent) return;
     if (activeView === "advanced" && (configSaving || configDirty)) return;
+    const targetRef = agentRefConfirmed ? canonicalAgentRef : routeAgentRef;
     if (urlRunId) {
-      if (routeAgentRef !== canonicalAgentRef) {
-        navigate(`/agents/${canonicalAgentRef}/runs/${urlRunId}`, { replace: true });
+      if (routeAgentRef !== targetRef) {
+        navigate(`/agents/${targetRef}/runs/${urlRunId}`, { replace: true });
       }
       return;
     }
     const canonicalTab = activeView === "run-detail" ? "overview" : activeView;
-    if (routeAgentRef !== canonicalAgentRef || urlTab !== agentDetailSegment(canonicalTab)) {
-      navigate(`${agentDetailHref(canonicalAgentRef, canonicalTab)}${location.search}`, { replace: true });
+    if (routeAgentRef !== targetRef || urlTab !== agentDetailSegment(canonicalTab)) {
+      navigate(`${agentDetailHref(targetRef, canonicalTab)}${location.search}`, { replace: true });
       return;
     }
-  }, [agent, routeAgentRef, canonicalAgentRef, urlRunId, urlTab, activeView, configSaving, configDirty, navigate, location.search]);
+  }, [agent, routeAgentRef, canonicalAgentRef, agentRefConfirmed, urlRunId, urlTab, activeView, configSaving, configDirty, navigate, location.search]);
 
   useEffect(() => {
     if (!agent?.companyId || agent.companyId === selectedCompanyId) return;
