@@ -1522,11 +1522,13 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             }
             if (readOnly) return;
             const textarea = event.currentTarget;
+            // The textarea's own text: it can be newer than `value` (setValue before a render).
+            const text = textarea.value;
             const next = applyTextareaListKeyDown(
               {
-                value,
-                selectionStart: textarea.selectionStart ?? value.length,
-                selectionEnd: textarea.selectionEnd ?? value.length,
+                value: text,
+                selectionStart: textarea.selectionStart ?? text.length,
+                selectionEnd: textarea.selectionEnd ?? text.length,
               },
               {
                 key: event.key,
