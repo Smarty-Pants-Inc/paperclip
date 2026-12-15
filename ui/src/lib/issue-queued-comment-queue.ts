@@ -190,13 +190,15 @@ export function mergePendingIssueQueuedComments(params: {
   authoritativeQueue: IssueQueuedCommentQueue | null | undefined;
   pendingComments: PendingIssueQueuedComment[];
   fallbackProtocol: IssueQueuedCommentProtocol;
+  /** The server's queue, which these later wakes follow, holds a message for its own run. */
+  behindHeld?: boolean;
 }): DisplayIssueQueuedCommentQueue | null {
   const authoritativeEntries = params.authoritativeQueue?.entries ?? [];
   const authoritativeIds = new Set(
     authoritativeEntries.map((entry) => entry.comment.id),
   );
   // A message sent behind one the server holds for its own run waits behind it, as the server then marks it.
-  const behindHeld = authoritativeEntries.some((entry) => entry.automaticHold);
+  const behindHeld = params.behindHeld === true || authoritativeEntries.some((entry) => entry.automaticHold);
   const pendingEntries = params.pendingComments
     .filter(({ comment }) => !authoritativeIds.has(comment.id))
     .map(({ comment }, position) => ({
@@ -240,7 +242,7 @@ export function mergePendingIssueQueuedComments(params: {
     // In particular, /new owns a reset boundary, not the messages behind it.
     entries: authoritativeOwnsQueue ? authoritativeEntries : entries,
     pendingQueue: authoritativeOwnsQueue && pendingEntries.length ? mergePendingIssueQueuedComments({
-      ...params, authoritativeQueue: null,
+      ...params, authoritativeQueue: null, behindHeld,
       pendingComments: params.pendingComments.filter(({ comment }) => !authoritativeIds.has(comment.id)),
     }) : null,
     executionWait: params.authoritativeQueue?.executionWait ?? null,
