@@ -23,22 +23,23 @@ test("a parent task's other window shows a subtask's new status within 2 s while
   }));
 
   const watcher = await (await browser.newContext()).newPage();
-  // The page's subtask list (the source of its subtask cards) loads with the child in it.
-  const loaded = watcher.waitForResponse(async (response) => response.url().includes(`descendantOf=${parent.id}`) && response.ok()
+  const descendants = (response: Response) => response.url().includes(`descendantOf=${parent.id}`) && response.ok();
+  // The page's subtask list (the source of its subtask cards) loads with the child in it, and the live socket is open.
+  const loaded = watcher.waitForResponse(async (response) => descendants(response)
     && (await response.json().catch(() => []) as Array<{ id: string }>).some((row) => row.id === child.id), { timeout: 30_000 });
+  const socket = watcher.waitForEvent("websocket", { timeout: 30_000 });
   await watcher.goto(`/${company.issuePrefix}/issues/${parent.identifier}`);
-  await loaded;
-  // Let boot-time reads and the first live refreshes pass.
-  await watcher.waitForTimeout(12_000);
+  await Promise.all([loaded, socket.then((ws) => ws.waitForEvent("framereceived", { timeout: 30_000 }))]);
 
-  // Other company activity (as during a live run) flushes the ambient lane once...
+  // Other company activity (as during a live run) makes the watcher's company-wide refresh lane flush once:
+  // its spaced refresh re-reads the subtask list too.
+  const busy = watcher.waitForResponse(descendants, { timeout: 30_000 });
   await json(await request.patch(`/api/issues/${other.id}`, { data: { title: `Unrelated busy task ${Date.now()}` } }));
-  await watcher.waitForTimeout(1_500);
+  await busy;
 
   // ...then the subtask changes. The watcher's subtask list must carry the new status promptly.
-  const changed = (response: Response) => response.url().includes(`descendantOf=${parent.id}`) && response.ok();
   const seen = watcher.waitForResponse(async (response) => {
-    if (!changed(response)) return false;
+    if (!descendants(response)) return false;
     const rows = await response.json().catch(() => []) as Array<{ id: string; status: string }>;
     return rows.some((row) => row.id === child.id && row.status === "todo");
   }, { timeout: 20_000 });

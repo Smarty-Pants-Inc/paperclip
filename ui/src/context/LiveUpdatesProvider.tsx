@@ -1740,22 +1740,32 @@ function invalidateIssueDetailsEmbeddingRelation(queryClient: QueryClient, refs:
   });
 }
 
+/** Task changes a subtask card draws (status, assignee, title, decision label); comments and tool activity are not. */
+function changesSubtaskCard(action: string | undefined): boolean {
+  return action === "issue.created" || action === "issue.updated" || action === "issue.deleted"
+    || action === "issue.status_decision_recorded" || !!action?.startsWith("board.task.");
+}
+
 /**
  * An open task draws its subtask cards from its descendant list. When one of
- * those subtasks changes, refresh the lists that hold it (or are rooted at it)
- * on the fast lane, not with the company-wide lists' spaced refresh, so a
- * second window does not keep drawing the subtask's old status.
+ * those subtasks changes (or a subtask is added under it), refresh the mounted
+ * lists that hold it on the fast lane, not with the company-wide lists' spaced
+ * refresh, so a second window does not keep drawing the subtask's old status.
  */
-function invalidateDescendantListsHolding(queryClient: QueryClient, companyId: string, refs: Iterable<string>) {
-  const changed = new Set([...refs].filter(Boolean));
-  if (changed.size === 0) return;
+function invalidateDescendantListsHolding(
+  queryClient: QueryClient,
+  companyId: string,
+  subtaskRef: string,
+  parentRefs: readonly string[] = [],
+) {
+  const parents = new Set(parentRefs);
   // Exact keys (no predicate), so a burst of events for one subtask coalesces into one refresh per list.
-  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["issues", companyId, "descendants"] })) {
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["issues", companyId, "descendants"], type: "active" })) {
     const root = query.queryKey[3];
     const rows = query.state.data;
-    const holds = (typeof root === "string" && changed.has(root)) || (Array.isArray(rows) && rows.some((row) => {
+    const holds = (typeof root === "string" && parents.has(root)) || (Array.isArray(rows) && rows.some((row) => {
       const record = readRecord(row);
-      return !!record && (changed.has(readString(record.id) ?? "") || changed.has(readString(record.identifier) ?? ""));
+      return !!record && (readString(record.id) === subtaskRef || readString(record.identifier) === subtaskRef);
     }));
     if (holds) queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
   }
@@ -1928,7 +1938,7 @@ function invalidateActivityQueries(
       queryKey: queryKeys.issues.list(companyId),
       predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId), queryKeys.issues.mentionPoolIndex(companyId)),
     });
-    if (entityId) invalidateDescendantListsHolding(queryClient, companyId, [entityId, ...(subtaskParents ?? [])]);
+    if (entityId && changesSubtaskCard(action)) invalidateDescendantListsHolding(queryClient, companyId, entityId, subtaskParents);
     if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
     }
