@@ -7,6 +7,7 @@ import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQu
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "./issue-tree-control.js";
+import { logger } from "../middleware/logger.js";
 
 type Wakeup = (agentId: string, opts: {
   source: "assignment";
@@ -79,6 +80,7 @@ export async function resumeAgentPauseTurnStops(db: Db, input: { companyId: stri
     if (!claimed) continue;
     if (carried.length) carried = await stillOwedOpening(db, scope, carried);
     const key = agentPauseResumeWakeKey(run.id);
+    let failure: unknown;
     try {
       await wakeup(input.agentId, {
         source: "assignment",
@@ -94,13 +96,19 @@ export async function resumeAgentPauseTurnStops(db: Db, input: { companyId: stri
         contextSnapshot: withQueuedCommentIdsInRunContext({ issueId: run.issueId, taskId: run.issueId,
           wakeReason: "agent_pause_resumed", source: "agent.pause_resume", interruptedRunId: run.id }, carried),
       });
-    } catch {
+    } catch (error) {
       // Handled below: no saved wake means the claim is released for a later Resume or run end.
+      failure = error;
     }
     const [receipt] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
       eq(agentWakeupRequests.idempotencyKey, key), ne(agentWakeupRequests.status, "skipped"))).limit(1);
     if (receipt) continue;
+    // Admission can skip the restart without a row (a bare wake of a waiting chat, a stale carried opening).
+    logger.warn({ runId: run.id, issueId: run.issueId, agentId: input.agentId, carriedCommentIds: carried,
+      outcome: failure === undefined ? "skipped" : "failed",
+      reason: failure === undefined ? "restart wake not admitted" : failure instanceof Error ? failure.message : String(failure) },
+      "agent pause resume: the restart was not saved; its claim is released");
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'agentPauseResume'` })
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId),
         sql`${heartbeatRuns.resultJson}->'agentPauseResume'->>'claimedAt' = ${claimedAt}`));
@@ -119,6 +127,10 @@ const runnerEvent = (runId: string) => sql`${heartbeatRunEvents.protocolSchemaVe
  * item), and whose only final reply and presented comment are that turn's stop item (<turn>:stopped). Any
  * other turn, final reply, presented comment or tool run is work on the input: nothing is carried. The ids
  * are the run's own opening ids, re-read as the chat owner's current, undeleted messages of this session.
+ *
+ * Not another turn: the Runner's own startup diagnostics (harness.diagnostic, code provider_startup_ownership)
+ * recorded before the run's first turn.started. No provider turn exists yet, so they carry a provisional turn id
+ * (the executor's run identity `turn-<runId>`, or the transport's `turn_lab_<hex>`), not a turn's work.
  */
 async function pauseAckOnlyOpening(db: Db, run: { companyId: string; agentId: string; issueId: string; runId: string;
   resultJson: unknown; contextSnapshot: unknown; responsibleUserId: string | null }): Promise<string[]> {
@@ -130,14 +142,19 @@ async function pauseAckOnlyOpening(db: Db, run: { companyId: string; agentId: st
   const events = await db.select({ type: heartbeatRunEvents.eventType, sourceEventId: heartbeatRunEvents.sourceEventId,
     at: heartbeatRunEvents.createdAt, turn: sql<string | null>`${prp}->>'turnId'`, item: sql<string | null>`${prp}->>'itemId'`,
     kind: sql<string | null>`${prp}#>>'{payload,kind}'`, channel: sql<string | null>`${prp}#>>'{payload,channel}'`,
-    status: sql<string | null>`${prp}#>>'{payload,status}'`, runner: sql<boolean>`coalesce(${runnerEvent(run.runId)}, false)` })
-    .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.runId)));
+    status: sql<string | null>`${prp}#>>'{payload,status}'`, code: sql<string | null>`${prp}#>>'{payload,code}'`,
+    runner: sql<boolean>`coalesce(${runnerEvent(run.runId)}, false)` })
+    .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.runId)))
+    .orderBy(asc(heartbeatRunEvents.seq));
+  const firstTurn = events.findIndex(event => event.runner && event.type === "turn.started");
+  const startup = new Set(firstTurn < 0 ? [] : events.slice(0, firstTurn).filter(event => event.runner
+    && event.type === "harness.diagnostic" && event.code === "provider_startup_ownership"));
   const marker = events.find(event => event.runner && event.type === "item.completed" && event.sourceEventId === shown.sourceEventId);
   const turn = marker?.turn;
   const isFinal = (event: (typeof events)[number]) => event.type === "item.completed" && event.channel === "final"
     && (event.kind === "agentMessage" || event.kind === "assistant_message");
   if (!marker || !turn || marker.item !== `${turn}:stopped` || !isFinal(marker)
-    || events.some(event => event.turn && event.turn !== turn) || events.some(event => event !== marker && isFinal(event))
+    || events.some(event => event.turn && event.turn !== turn && !startup.has(event)) || events.some(event => event !== marker && isFinal(event))
     || events.some(event => event.type.startsWith("tool.execution."))
     || !events.some(event => event.runner && event.turn === turn && event.type === "item.completed"
       && event.kind === "interrupt_acknowledgement" && event.status === "acknowledged" && event.at >= new Date(pressedAt))) return [];
