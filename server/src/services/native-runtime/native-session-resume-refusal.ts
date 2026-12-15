@@ -23,6 +23,8 @@ export type NativeSessionResumeRefusal = { runId: string; normalizedSessionId: s
   driverKind: string | null; ownerAgentId: string; identityConflict: boolean };
 
 const checkpointProviderSessionId = sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}'`;
+// A refused run's owner: the provider session its own refusal named as bound (the requirement it was stopped by), else its checkpoint's.
+const refusalOwnerSessionId = sql<string | null>`coalesce(${heartbeatRuns.resultJson}#>>'{checkpointResumeRefusal,boundProviderSessionId}', ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}')`;
 // Microsecond, database-side ordering keys: a JS Date is millisecond and would put a same-millisecond success on either side of a refusal.
 const finishedKey = sql<string>`to_char(${heartbeatRuns.finishedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US')`;
 const createdKey = sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US')`;
@@ -39,7 +41,7 @@ export async function readNativeSessionResumeRefusal(db: Db | Parameters<Paramet
   const columns = { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, agentId: heartbeatRuns.agentId, driverKind: heartbeatRuns.driverKind,
     providerSessionId: checkpointProviderSessionId, finished: finishedKey, created: createdKey };
   const scope = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), isNotNull(heartbeatRuns.finishedAt));
-  const refusals = await db.select(columns).from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "failed"),
+  const refusals = await db.select({ ...columns, providerSessionId: refusalOwnerSessionId }).from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "failed"),
     eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED))).orderBy(sql`${heartbeatRuns.finishedAt} asc`).limit(HISTORY_CAP + 1);
   const first = refusals[0]?.finishedAt;
   if (!first) return null;
