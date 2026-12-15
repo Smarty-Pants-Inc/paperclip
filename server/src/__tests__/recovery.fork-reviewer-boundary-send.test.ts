@@ -356,7 +356,7 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   }, 60_000);
 
-  it("blocks again on the same stage when the ask a comment joined is refused, so the card and Send stay offered", async () => {
+  it("blocks again at once on the same stage when the ask a comment joined is refused, so the card and Send stay offered", async () => {
     const f = await blockedForBoundary();
     const live = await liveReviewerTurn(f);
     try {
@@ -368,13 +368,11 @@ const support = await getEmbeddedPostgresTestSupport();
       const commentId = await comment(f, f.board, "One more thing to check.");
       expect((await queuedComment(f, commentId)).queueId).toBe(ask!.id);
 
-      // The ask, with the comment, runs after the turn and is refused at setup.
+      // The ask, with the comment, runs after the turn and is refused at setup. Its
+      // release blocks the stage again on that refusal, as for the Send's own wake:
+      // the comment joining it changed its latest wake reason, not what it asks.
       await live.end();
       const { run: refusedRun } = await promotedAsk(f);
-      await vi.waitFor(async () => expect(isMissingLowTrustBoundaryFailure((await promotedAsk(f)).run)).toBe(true), { timeout: 20_000 });
-      // Once its executor has settled the refusal, the stranded check blocks the stage again on it: it carries the stage.
-      await heartbeat.drainActiveRunExecutions();
-      expect((await sweep(f)).escalated).toBe(1);
       const again = await waitForBoundaryBlock({ issueId: f.issueId, reviewerId: f.reviewer.id, stageId: f.stageId, after: f.refusal.id });
       const [refused] = await sendWakes(f);
       expect(again.refusal.id).toBe(refusedRun.id);

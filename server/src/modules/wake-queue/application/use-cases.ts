@@ -1,6 +1,6 @@
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
-import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
+import { enrichPromotedWakeContext, readWakeReasons, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
 import {
   decideQueuedCommentAction,
@@ -61,8 +61,9 @@ function isExecutionReviewParticipantRecoveryRun(run: Pick<RunSnapshot, "context
 }
 
 function isExecutionReviewParticipantRecoveryEligibleRun(run: Pick<RunSnapshot, "contextSnapshot">): boolean {
-  const wakeReason = readNonEmptyString(run.contextSnapshot.wakeReason);
-  return (wakeReason !== null && EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS.has(wakeReason))
+  // A person's comment that joined a stage wake becomes its latest reason; the
+  // stage's own reason stays among the merged ones.
+  return readWakeReasons(run.contextSnapshot).some((reason) => EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS.has(reason))
     || isExecutionReviewParticipantRecoveryRun(run);
 }
 

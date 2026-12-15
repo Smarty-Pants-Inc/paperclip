@@ -91,7 +91,8 @@ export function wakeMustNotJoinActiveRun(
 
 const WAKE_REASONS_KEY = "wakeReasons";
 
-function readWakeReasons(context: unknown): string[] {
+/** Every reason a wake carries: its latest, and those of the wakes merged into it. */
+export function readWakeReasons(context: unknown): string[] {
   const parsed = parseObject(context);
   const listed = Array.isArray(parsed[WAKE_REASONS_KEY]) ? parsed[WAKE_REASONS_KEY] as unknown[] : [];
   return [...listed, parsed.wakeReason].flatMap((value) => readNonEmptyString(value) ?? []);
