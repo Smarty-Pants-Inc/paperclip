@@ -250,17 +250,19 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           }
           // A closed or merged pull request gets no more check text. The
           // check settles its own unassessed review here, without publishing.
-          if (current.state === "closed") {
-            const settledState = review ? (terminal ? state : "incomplete") : state;
+          // Until its own review's run has ended, the check keeps following that
+          // run without publishing: the run can still claim the review.
+          const closed = current.state === "closed";
+          if (closed && (review ? terminal : status === "completed")) {
             await lease.commit(async (tx) => {
-              if (review) await settleOwnReview(tx, action, review, settledState, run?.id);
+              if (review) await settleOwnReview(tx, action, review, state, run?.id);
               await tx.update(chatActions).set({ status: "processed",
-                result: { code: "pull_request_closed", state: settledState }, updatedAt: new Date() })
+                result: { code: "pull_request_closed", state }, updatedAt: new Date() })
                 .where(eq(chatActions.id, id));
             });
             return;
           }
-          if (fresh.result?.state !== state) {
+          if (!closed && fresh.result?.state !== state) {
             const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
               `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
             );

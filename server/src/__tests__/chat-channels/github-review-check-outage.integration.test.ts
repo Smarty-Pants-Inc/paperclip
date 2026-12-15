@@ -413,6 +413,28 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     }
   });
 
+  it("keeps following a review whose pull request merged before its run claimed it, and settles it without a check", async () => {
+    const f = await admittedReview();
+    Object.assign(f.pull, { state: "closed", merged: true });
+    const writes = f.checks.length;
+    await f.pass();
+    expect(await f.action()).toMatchObject({ status: "received", result: { state: "queued" } });
+    expect((await f.read()).state).toBe("queued");
+    // After the merge the review run starts and claims the review through the real review tool.
+    const run = await f.startRun("running");
+    await githubChatReviewService(db, f.providerFetch).execute({ companyId: f.companyId, agentId: f.assignedAgentId,
+      issueId: f.review.issueId, runId: run.id }, "begin_review", { reviewedCommit: f.review.headSha });
+    expect(await f.read()).toMatchObject({ state: "running", runId: run.id });
+    await f.pass();
+    expect(await f.action()).toMatchObject({ status: "received", result: { state: "running" } });
+    // The run fails without an assessment: the check settles the review locally.
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, run.id));
+    await f.pass();
+    expect(await f.read()).toMatchObject({ state: "error", runId: run.id, assessment: null });
+    expect(await f.action()).toMatchObject({ status: "processed", result: { code: "pull_request_closed", state: "error" } });
+    expect(f.checks).toHaveLength(writes);
+  });
+
   it.each([
     ["merged", { state: "closed", merged: true }],
     ["closed", { state: "closed", merged: false }],
