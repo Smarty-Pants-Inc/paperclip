@@ -1207,9 +1207,8 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
           (!primary || !["queued", "claimed"].includes(primary.status) || primary.runId !== current.id
             || (input.durableReceipt && (primary.requestedByActorType !== input.requestedByActorType || primary.requestedByActorId !== input.requestedByActorId))
             || primary.payload?.issueId !== input.mergedContextSnapshot.issueId
-            // A claimed assignment wake that lists messages cannot list this one: it waits behind the run instead.
-            || (primary.status !== "queued" && queuedCommentIdsFromWakePayload(primary.payload).length > 0
-              && ownWorkRunContextFromWakePayload(primary.payload) !== null))) return null;
+            // A claimed assignment wake cannot list this message: it waits behind the run instead, where it can be discarded.
+            || (primary.status !== "queued" && ownWorkRunContextFromWakePayload(primary.payload) !== null))) return null;
       await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.activeExecutionRunId });
       if (synchronizeBatch && primary) await tx.update(agentWakeupRequests).set({
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,

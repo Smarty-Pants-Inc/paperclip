@@ -115,6 +115,21 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     expect(wake.status).toBe("queued");
   });
 
+  // A requeued assignment whose wake is still claimed and lists no message yet: the message waits and stays discardable.
+  it("keeps the first message out of a requeued assignment run whose wake is still claimed, and lets it be cancelled", async () => {
+    const f = await seed(h.db, { wakeStatus: "claimed" });
+    const saved = await request(f.app).post(`/api/issues/${f.taskId}/comments`)
+      .send({ body: "TEST first note", clientRequestId: randomUUID() });
+    expect(saved.status).toBe(201);
+    const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${saved.body.id}?mode=cancel`);
+    expect(cancel.status).toBe(200);
+    const { run, wake } = await read(f);
+    expect(run).toMatchObject({ status: "queued", contextSnapshot: expect.objectContaining(assignment) });
+    expect(JSON.stringify(run.contextSnapshot)).not.toContain(saved.body.id);
+    expect(wake.status).toBe("claimed");
+    expect(await h.db.select().from(issueComments).where(eq(issueComments.id, saved.body.id))).toEqual([]);
+  });
+
   // A requeued run whose wake is still claimed: its wake's list is what the run takes when it is claimed again.
   it("keeps a message out of a requeued run whose claimed wake cannot list it", async () => {
     const listed = { wakeCommentId: "NOTE", commentId: "NOTE", wakeCommentIds: ["NOTE"] };
