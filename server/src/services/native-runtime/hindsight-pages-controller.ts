@@ -431,6 +431,19 @@ type GatewayLike = {
   executeTool(input: { gatewayPublicId: string; sessionToken: string; tool: string; parameters: unknown }): Promise<{ status: string; result?: unknown }>;
 };
 
+/** Each Pages call into the gateway answers within this, or fails as gateway_timeout. The gateway bounds the upstream
+ * call itself (10 s by default), but not its waits before it, such as a database connection under load. So a box's
+ * guard or publication chain always settles, and the runs queued behind it are freed. */
+export const HINDSIGHT_PAGES_GATEWAY_CALL_MS = 30_000;
+function withGatewayDeadline<T>(call: Promise<T>, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`gateway_timeout:${what.slice(0, 60)}`)), HINDSIGHT_PAGES_GATEWAY_CALL_MS);
+    timer.unref?.();
+  });
+  return Promise.race([call, late]).finally(() => clearTimeout(timer));
+}
+
 const TREE_TOOLS = ["get_knowledge_base_tree", "get_page_tree"] as const;
 const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 
@@ -438,7 +451,7 @@ const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string }) {
   // Match by connection + upstream name: a gateway name "<namespace>:<slug>" turns "_" into "-" and may carry a suffix.
   const byConnection = new Map<string, { tree?: string; page?: string }>(), pageLike: string[] = [];
-  for (const tool of await gateway.listToolsForNamedGateway(binding)) {
+  for (const tool of await withGatewayDeadline(gateway.listToolsForNamedGateway(binding), "tools_list")) {
     const upstream = tool.upstreamToolName ?? tool.name.slice(tool.name.lastIndexOf(":") + 1).replace(/-/g, "_"); // exact when known
     if (/page|base_tree/i.test(upstream)) pageLike.push(tool.name);
     const kind = (TREE_TOOLS as readonly string[]).includes(upstream) ? "tree" : (PAGE_TOOLS as readonly string[]).includes(upstream) ? "page" : null;
@@ -472,7 +485,8 @@ type TreeNode = { id?: string; kind?: string; name?: string; mental_model_id?: s
 export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string },
   toolSets: Array<{ tree: string; page: string }>, now: () => number = Date.now): Promise<PagesSource> {
   const call = async (tool: string, parameters: Record<string, unknown>) => {
-    const result = await gateway.executeTool({ gatewayPublicId: binding.gatewayPublicId, sessionToken: binding.bearerToken, tool, parameters });
+    const result = await withGatewayDeadline(gateway.executeTool({ gatewayPublicId: binding.gatewayPublicId, sessionToken: binding.bearerToken,
+      tool, parameters }), tool);
     if (result.status !== "completed" && result.status !== "replayed") throw new Error(`tool_incomplete:${tool}`);
     const outcome = result.result as ToolResult; if (outcome?.isError || outcome?.data?.isError || outcome?.error) throw new Error(`tool_error:${tool}`);
     return toolPayload(result.result);
