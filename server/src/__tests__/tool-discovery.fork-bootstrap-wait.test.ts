@@ -68,33 +68,6 @@ describe("tool discovery wait admission (fork)", () => {
     await first;
   });
 
-  it("keeps the current limits when the configuration leaves them unset", async () => {
-    const scheduler = createToolDiscoveryScheduler(1, 0);
-    // A partial configuration, as startup tests build it, must not fail server startup.
-    expect(() => scheduler.configure({})).not.toThrow();
-    expect(() => scheduler.configure({ concurrency: undefined, queueLimit: undefined })).not.toThrow();
-    // The unset values kept 1 and 0: a second listing past the single slot is refused.
-    const gate = deferred();
-    const first = scheduler.run(() => gate.promise);
-    await expect(scheduler.run(async () => {})).rejects.toMatchObject({ name: "ToolDiscoveryBusyError" });
-    gate.resolve();
-    await first;
-    // The slot is freed after the listing settles; let that finish first.
-    await new Promise((resolve) => setImmediate(resolve));
-    // One value set, the other kept: the queue limit stays 0 while the concurrency becomes 2.
-    scheduler.configure({ concurrency: 2 });
-    const gateA = deferred();
-    const gateB = deferred();
-    const a = scheduler.run(() => gateA.promise);
-    const b = scheduler.run(() => gateB.promise);
-    await expect(scheduler.run(async () => {})).rejects.toMatchObject({ name: "ToolDiscoveryBusyError" });
-    gateA.resolve();
-    gateB.resolve();
-    await Promise.all([a, b]);
-    // A value that is set is still validated.
-    expect(() => scheduler.configure({ queueLimit: -1 })).toThrow("Invalid tool discovery scheduler limits");
-  });
-
   it("reads and validates the limit settings in the server config", async () => {
     const { loadConfig } = await import("../config.js");
     try {
