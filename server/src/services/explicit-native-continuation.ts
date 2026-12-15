@@ -31,7 +31,7 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, remoteLeas
 import { z } from "zod";
 import { and, desc, eq, gt, inArray, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
 import {
-  agents, agentWakeupRequests, approvals, issueApprovals, issueThreadInteractions,
+  agents, agentWakeupRequests, approvals, chatMessageLinks, issueApprovals, issueThreadInteractions,
   environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions,
   issues, nativeRunFinalizations, nativeRunResults, type Db,
 } from "@paperclipai/db";
@@ -45,6 +45,8 @@ import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip
 import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { CHAT_CONVERSATION_ID_KEY, DEFERRED_WAKE_CONTEXT_KEY, readWakeChatConversationId } from "../lib/queued-comment-context.js";
+import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
+import { HttpError } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization } from "./preserved-result-finalization.js";
@@ -112,10 +114,32 @@ async function isSavedGitHubReviewReplacement(
   const cancellation = readRunCancellation(run.resultJson);
   if (!cancellation?.expected || cancellation.source !== "control_plane" ||
       cancellation.initiator.type !== "system") return false;
-  if (run.contextSnapshot?.source !== "chat:github" ||
-      readWakeChatConversationId(run.contextSnapshot) !== savedGitHubConversationId) return false;
+  if ((run.contextSnapshot?.source !== "chat:github" ||
+      readWakeChatConversationId(run.contextSnapshot) !== savedGitHubConversationId) &&
+      !(await runGitHubSourceInConversation(db, run, savedGitHubConversationId))) return false;
   const undelivered = await undeliveredLegacyUserCommentIds(db, run.companyId, issueId, run.agentId, [commentId]);
   return undelivered.length > 0;
+}
+
+// A run started another way (a person moving the task back to todo) can carry
+// the GitHub review's identity without a chat:github wake. The review service
+// acts for it through that identity, so verify the same source: the run's
+// GitHub message must belong to the saved receipt's conversation.
+async function runGitHubSourceInConversation(db: Db, run: Run, conversationId: string): Promise<boolean> {
+  const [source] = await db.select({
+    id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    responsibleUserId: heartbeatRuns.responsibleUserId, activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
+    nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, contextSnapshot: heartbeatRuns.contextSnapshot,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+  if (!source) return false;
+  // A changed or unverifiable provenance is no match; a database error is retried.
+  const messageId = await chatRunSourceMessageId(db, source, { allowLegacyWakeComment: true, provider: "github" })
+    .catch(error => { if (error instanceof HttpError) return null; throw error; });
+  if (!messageId) return false;
+  const [link] = await db.select({ id: chatMessageLinks.id }).from(chatMessageLinks).where(and(
+    eq(chatMessageLinks.companyId, run.companyId), eq(chatMessageLinks.commentId, messageId),
+    eq(chatMessageLinks.conversationId, conversationId))).limit(1);
+  return Boolean(link);
 }
 
 function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; actorId: SQL; taskRetrySourceRunId: SQL }) {
