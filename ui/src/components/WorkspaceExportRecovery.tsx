@@ -427,7 +427,9 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // While recovery runs here, name when its retry window ends; once passed, say it is taking longer (no past time).
   const windowEnds = window?.overdue ? undefined : recoveryWindowEnds(window?.waitUntil, windowPassed);
   const windowOverdue = Boolean(window?.overdue || (!windowEnds && Number.isFinite(Date.parse(window?.waitUntil ?? ""))));
-  const recoveryWindowText = !((restoring || waiting) && !saved && !failedReceipt && !userActionSaveRest) ? ""
+  // Only while the matched action itself is queued or recovering: a request this panel just sent (acknowledged, its
+  // read not back yet) starts a new attempt, which has no window of its own until it fails.
+  const recoveryWindowText = !(restoring && !saved && !failedReceipt && !userActionSaveRest) ? ""
     : windowEnds ? ` Its retry window ends at ${windowEnds}.` : windowOverdue ? ` ${RECOVERY_TAKING_LONGER}` : "";
   // With no task detail to follow, this panel's own read of the restore settles it (the run page).
   if (settleOnOwnRead && sourceSawRestore) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
