@@ -522,7 +522,7 @@
     "server/src/__tests__/heartbeat-zombie-guard.test.ts": 8592,
     "server/src/__tests__/held-task-retry-comments.test.ts": 106119,
     "server/src/__tests__/held-task-retry-drain.test.ts": 108458,
-    "server/src/__tests__/held-task-retry-identity.test.ts": 255463,
+    "server/src/__tests__/held-task-retry-identity.test.ts": 309125,
     "server/src/__tests__/held-task-retry-pause.test.ts": 256171,
     "server/src/__tests__/held-task-retry-recovery.test.ts": 107169,
     "server/src/__tests__/held-task-retry-refusal.test.ts": 219912,
