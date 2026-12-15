@@ -426,8 +426,12 @@ export function maskProviderSecrets(value: unknown): unknown {
   }
   if (!value || typeof value !== "object" || value instanceof Date) return value;
   const record = value as Record<string, unknown>, entries = Object.entries(record);
-  if (Array.isArray(record.fields) && record.fields.some(field => typeof (field as { fieldType?: unknown })?.fieldType === "string"))
-    return { onePasswordItem: "content withheld", keys: Object.keys(record).sort(), fieldCount: record.fields.length };
+  if (Array.isArray(record.fields) && record.fields.some(field => typeof (field as { fieldType?: unknown })?.fieldType === "string")) {
+    // The item's identity stays reviewable (which vault, which item, its title and category); no field value, notes or tags.
+    const identity = Object.fromEntries(["vaultId", "itemId", "id", "title", "category"].flatMap(key =>
+      typeof record[key] === "string" ? [[key, (record[key] as string).slice(0, 200)]] : []));
+    return { onePasswordItem: "content withheld", ...identity, keys: Object.keys(record).sort(), fieldCount: record.fields.length };
+  }
   const secret = !Array.isArray(value) && typeof record.value === "string"
     && (PROVIDER_SECRET_FIELD_TYPES.has(String(record.fieldType)) || entries.length === 1);
   const masked = entries.map(([key, item]) => [key, secret && key === "value" ? REDACTED_EVENT_VALUE : maskProviderSecrets(item)] as const);

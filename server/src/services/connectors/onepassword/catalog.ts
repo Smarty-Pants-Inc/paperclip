@@ -54,6 +54,36 @@ const SECRET_FIELD_TYPES = new Set(["Concealed", "Totp", "CreditCardNumber", "Ss
 
 /** The secret values a call hands over: the secret-typed fields of any item (get, create, update; a result or the
  * arguments), or a resolved reference. */
+/**
+ * What an approval card for this action names: its operation and its target (vault id, item id, the title it sets),
+ * never a field value, notes or tags. Two cards for different items always read differently. Null for a read or for
+ * arguments that do not parse.
+ */
+export function onePasswordApprovalTarget(tool: string, parameters: unknown): string | null {
+  const operation = operations.find(entry => entry.name === tool);
+  const parsed = operation?.schema.safeParse(parameters);
+  if (!operation || !parsed?.success) return null;
+  const args = parsed.data as { vaultId?: string; itemId?: string; title?: string; category?: string; fields?: unknown[]; notes?: string; tags?: string[] };
+  const item = `1Password item ${args.itemId} in vault ${args.vaultId}`;
+  const title = (value: string) => JSON.stringify(value.length > 120 ? `${value.slice(0, 117)}...` : value);
+  switch (tool) {
+    case "onepassword_create_item":
+      return `Creates a ${args.category} item ${title(args.title ?? "")} in 1Password vault ${args.vaultId}${args.fields ? ` with ${args.fields.length} fields` : ""}`;
+    case "onepassword_update_item": {
+      const changes = [
+        ...(args.fields ? [`replaces all of its fields with ${args.fields.length} fields`] : []),
+        ...(args.title !== undefined ? [`renames it to ${title(args.title)}`] : []),
+        ...(args.notes !== undefined ? ["replaces its notes"] : []),
+        ...(args.tags !== undefined ? [`replaces its tags with ${args.tags.length} tags`] : []),
+      ];
+      return `Updates ${item}: ${changes.join(", ")}`;
+    }
+    case "onepassword_archive_item": return `Archives ${item}`;
+    case "onepassword_delete_item": return `Deletes ${item}`;
+    default: return null;
+  }
+}
+
 export function onePasswordSecretValues(tool: string, result: unknown): string[] {
   const record = result && typeof result === "object" ? result as Record<string, unknown> : {};
   if (tool === "onepassword_resolve_secret") return typeof record.value === "string" ? [record.value] : [];

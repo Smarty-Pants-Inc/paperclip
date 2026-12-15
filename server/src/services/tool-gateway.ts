@@ -32,7 +32,7 @@ import type { PromptInjectionDetectorMetadata } from "@paperclipai/shared";
 import { connectionManagementService, type ConnectionManagementContext } from "./connection-management.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { measureToolDiscovery, measureRunPhase, recordConnectionCatalogCounts } from "./execution-preparation-timing.js";
-import { nativeProviderCatalogFor } from "./native-provider-catalogs.js";
+import { nativeProviderApprovalTarget, nativeProviderCatalogFor } from "./native-provider-catalogs.js";
 import {
   callGoogleWorkspaceRest, googleWorkspaceCatalogToolTitle, googleWorkspaceMcpErrorDetails, googleWorkspaceMcpPreflightRefusal, googleWorkspaceRestAuditEndpoint,
 } from "./google-workspace-rest-dispatch.js";
@@ -1347,12 +1347,15 @@ function humanizeArgumentValue(value: unknown): string | null {
 function buildHumanizedActionPreview(input: {
   tool: ToolGatewayDescriptor;
   argumentsSummary: ReturnType<typeof summarizeToolValue>;
+  /** The provider's own statement of the operation and its target (no values), when the summary is withheld. */
+  target?: string | null;
 }): string {
   const actionName = input.tool.displayName?.trim() || input.tool.name;
-  const trustLine =
+  const riskLine =
     input.tool.risk === "destructive"
       ? `${actionName}. This can permanently change or remove data.`
       : actionName;
+  const trustLine = input.target ? `${riskLine} · ${input.target}` : riskLine;
 
   let parsed: unknown;
   try {
@@ -3310,6 +3313,7 @@ export function createToolGatewayService(
       buildHumanizedActionPreview({
         tool: input.tool,
         argumentsSummary: input.argumentsSummary,
+        target: nativeProviderApprovalTarget(input.tool.upstreamToolName, input.parameters),
       });
 
     let formalApprovalId: string | null = null;
@@ -12990,6 +12994,7 @@ export function createToolGatewayService(
         const previewMarkdown = buildHumanizedActionPreview({
           tool,
           argumentsSummary: argumentValidation.summary,
+          target: nativeProviderApprovalTarget(tool.upstreamToolName, requestedParameters),
         });
         await writeToolReviewChange(db, pendingActionRequest.companyId, tx => tx
           .update(toolActionRequests)
