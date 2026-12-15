@@ -100,8 +100,9 @@ describe("a Pi history restore refusal stops the run", () => {
     expect(nativeSessionFailureSourceCode(unmet)).toBe(NATIVE_CHECKPOINT_RESUME_REFUSED);
     // The run's evidence keeps the positively bound provider session, so a later refusal cannot lose it.
     expect(nativeCheckpointResumeRefusalEvidence(unmet)).toMatchObject({ reason: "pi_history_resume_refused", boundProviderSessionId: "p-a" });
+    // Checked, with no trusted owner: an explicit null, never left for a reader to fill from an incidental checkpoint.
     expect(nativeCheckpointResumeRefusalEvidence(new NativeResumeRequirementUnmetError({ ...requirement, providerSessionId: null }, "x")))
-      .not.toHaveProperty("boundProviderSessionId");
+      .toMatchObject({ boundProviderSessionId: null });
     const carried = new NativeResumeRequirementUnmetError(requirement, "replacement refused");
     Object.defineProperty(carried, "recoveryProviderFailure", { value: piStartup("pi_history_restore_refused", RESTORE_MESSAGE) });
     expect(findNativeCheckpointResumeRefusal(carried)?.reason).toBe("pi_history_restore_refused");

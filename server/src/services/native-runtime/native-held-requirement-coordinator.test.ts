@@ -53,13 +53,11 @@ describe.skipIf(!support.supported)("an early resume-requirement hold settles th
   });
 
   // Runtime selection inserts the first attempt's coordinator as observed (attempt 0) before execution starts.
-  it("settles a first attempt's unclaimed observed coordinator and keeps the bound owner on the run row", async () => {
+  it("settles a first attempt's unclaimed observed coordinator the same way", async () => {
     const runId = await runWithCoordinator({ phase: "observed" });
     await settleHeldResumeRequirement(db, runId, unmet());
     const [row] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     expect(row).toMatchObject({ phase: "terminal_failure", failureCode: "native_checkpoint_resume_refused", nextAttemptAt: null });
-    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    expect(run.resultJson).toMatchObject({ checkpointResumeRefusal: { reason: "pi_history_resume_refused", boundProviderSessionId: "p-a" } });
   });
 
   // Scheduled recovery leases the coordinator to this process for exactly this execution before it runs.

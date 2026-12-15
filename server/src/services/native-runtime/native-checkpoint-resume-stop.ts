@@ -139,8 +139,10 @@ export function nativeCheckpointRefusalInRecovery(result: {
 /** What the run keeps of a refused resume (`resultJson.checkpointResumeRefusal`), so later errors cannot
  * displace it: the reason, the Pi providerCode that named it and the driver's safe cause token, if any. */
 export type NativeCheckpointResumeRefusalEvidence = { reason: NativeCheckpointResumeRefusalReason; providerCode?: string; cause?: string;
-  /** The positively established provider session the conversation is bound to (from the runtime's resume requirement). */
-  boundProviderSessionId?: string };
+  /** The provider session the conversation is bound to, from the runtime's resume requirement. null: the requirement was
+   * checked and has NO trusted owner (unknown or conflicting); a reader must never fill it from an incidental checkpoint.
+   * Absent: no requirement was involved. */
+  boundProviderSessionId?: string | null };
 
 function requirementIn(error: unknown, depth = 0): { providerSessionId?: unknown } | null {
   if (!error || typeof error !== "object" || depth > 5) return null;
@@ -169,9 +171,11 @@ export function nativeCheckpointResumeRefusalEvidence(error: unknown): NativeChe
   const failure = piRefusalFailure(error);
   const words = `${failure?.message ?? ""} ${refusal.message}`;
   const cause = /\(cause: ([a-z0-9_]{1,80})\)/.exec(words)?.[1];
-  const bound = requirementIn(error)?.providerSessionId;
+  const requirement = requirementIn(error);
+  const bound = requirement ? (typeof requirement.providerSessionId === "string" && requirement.providerSessionId
+    ? requirement.providerSessionId : null) : undefined;
   return { reason: refusal.reason, ...(failure?.providerCode ? { providerCode: failure.providerCode } : {}), ...(cause ? { cause } : {}),
-    ...(typeof bound === "string" && bound ? { boundProviderSessionId: bound } : {}) };
+    ...(bound !== undefined ? { boundProviderSessionId: bound } : {}) };
 }
 
 /** The refusal's own Pi startup failure, for the run row's providerFailure (this refusal's receipt). */

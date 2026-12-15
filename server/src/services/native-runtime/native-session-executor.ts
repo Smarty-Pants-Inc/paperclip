@@ -10064,11 +10064,7 @@ function loadWarmNativeCheckpoint(
 export async function settleHeldResumeRequirement(db: Db, runId: string, error: Error,
   ownResume?: { runnerInstanceId: string; controllerBootId: string }): Promise<Error> {
   const now = new Date();
-  const evidence = nativeCheckpointResumeRefusalEvidence(error);
-  // The run row keeps the authoritative refusal (with the bound provider session) for the refusal reader, which reads
-  // it before any checkpoint, so a conflicting inherited checkpoint is never read as a second owner.
-  if (evidence) await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
-    || ${JSON.stringify({ checkpointResumeRefusal: evidence })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+  // The run row's receipt (checkpointResumeRefusal with the bound owner) is written by run completion's failure write.
   await db.update(nativeRunFinalizations).set({
     phase: "terminal_failure", recoveryState: "blocked", failureCode: NATIVE_CHECKPOINT_RESUME_REFUSED, nextAttemptAt: null,
     controlDeadlineAt: null, failureDetail: { message: error.message, originalFailureCode: NATIVE_CHECKPOINT_RESUME_REFUSED,
