@@ -588,6 +588,9 @@ export async function settleCancelledLegacyPreparation(
   });
 }
 
+/** Outlasts a managed clone plus its checkout (10 minutes each), which no Stop aborts. */
+const LONGEST_UNINTERRUPTIBLE_PREPARATION = sql`interval '30 minutes'`;
+
 /**
  * Every legacy dispatch first renews its controller lease with stage
  * `dispatching`, and the dispatch gate writes `budgetDispatch.handedOffAt`
@@ -598,8 +601,11 @@ export async function settleCancelledLegacyPreparation(
  * to unwind: either this boot's executor of the claim has not started, or the
  * claim's lease has expired and its owner cannot still be preparing: it is this
  * boot (the caller checked nothing runs it here), the shared prover proved it
- * gone, or its controller instance is stopped, fenced or past its lease. A live
- * or unknown foreign owner fails closed. Conversation-adapter runs are left at
+ * gone, or its controller instance is stopped or fenced, or is past its lease
+ * with the run started over 30 minutes ago. An idle controller's lease lapses by
+ * design while it is still alive, and its clone and checkout (10 minutes each,
+ * not abortable) can still publish the workspace; 30 minutes outlasts them. A
+ * live or unknown foreign owner fails closed. Conversation-adapter runs are left at
  * `preparing`: the stop check accepts that shape for them, not `settled`.
  */
 function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_expired", ownerProvenGone = false) {
@@ -629,7 +635,8 @@ function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_ex
         ownerProvenGone ? undefined : or(eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
           sql`exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${heartbeatRuns.controllerBootId}::text
             and (${controllerInstances.stoppedAt} is not null or ${controllerInstances.fencedAt} is not null
-              or ${instanceUntil} <= clock_timestamp()))`))
+              or (${instanceUntil} <= clock_timestamp()
+                and ${heartbeatRuns.startedAt} <= clock_timestamp() - ${LONGEST_UNINTERRUPTIBLE_PREPARATION})))`))
       : eq(heartbeatRuns.controllerBootId, owner.bootId),
   )!;
 }

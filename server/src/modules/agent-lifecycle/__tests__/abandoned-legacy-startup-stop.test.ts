@@ -123,6 +123,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     // A live controller can still be preparing (say, a long checkout) after the claim's lease lapsed.
     ["an owner controller still live", () => ({ owner: "instance live" })],
     ["an owner nothing can prove gone", () => ({ owner: "unknown" })],
+    // An idle controller's instance lease lapses by design while its clone or checkout
+    // (10 min each, no abort) can still publish: a lapsed lease alone needs a 30-min-old run.
+    ["an owner's instance lease lapsed while it may still be preparing", () => ({
+      run: { startedAt: new Date(Date.now() - 5 * 60_000), finishedAt: new Date(Date.now() - 5 * 60_000 + 400) } })],
     ["a recorded process", () => ({ run: { processPid: process.pid } })],
     ["a recorded process group", () => ({ run: { processGroupId: process.pid } })],
     ["a recorded process start", () => ({ run: { processStartedAt: new Date() } })],

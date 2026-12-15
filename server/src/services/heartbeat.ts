@@ -4999,10 +4999,12 @@ export function heartbeatService(
       // A run cancelled after its claim whose executor never unwound it (that
       // executor returned early, or its boot is gone) is settled here once its
       // claim's lease has expired and its owner is this boot or proven gone;
-      // nothing else would ever record its proof.
+      // nothing else would ever record its proof. A failed write leaves the run
+      // for the next pass, and the stop check below still holds it.
       if (run.status === "cancelled" && run.runtimeMode === "legacy" && run.executionStage === "preparing"
           && !activeRunExecutions.has(run.id)) {
-        await settleUnstartedCancelledRun(run, "lease_expired");
+        await settleUnstartedCancelledRun(run, "lease_expired").catch(error => logger.warn({ err: error, runId: run.id },
+          "Could not record the stop proof of a cancelled run whose executor never unwound it"));
       }
     }
     return blocker ?? agentExecutionStopBlocker(db, agentIds, options);
