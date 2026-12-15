@@ -33,6 +33,10 @@ describe("a Pi history restore refusal stops the run", () => {
     // Terminal at once: no same-run retry (no archive_before_replacement), no retry timer.
     expect(nativeSessionFailureDisposition(1, new Date(), code)).toMatchObject({ phase: "terminal_failure",
       failureCode: NATIVE_CHECKPOINT_RESUME_REFUSED, nextAttemptAt: null });
+    // A refusal on a later attempt (after ordinary interruptions) is never converted to retry exhaustion:
+    // the run row's final errorCode stays the typed refusal, which the resume-only fence reads.
+    expect(nativeSessionFailureDisposition(3, new Date(), code)).toMatchObject({ phase: "terminal_failure",
+      failureCode: NATIVE_CHECKPOINT_RESUME_REFUSED });
   });
 
   // The executor's recoverSession wrapper throws this before the runtime archives the saved
