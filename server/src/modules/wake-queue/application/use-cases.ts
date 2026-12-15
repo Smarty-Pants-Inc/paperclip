@@ -361,9 +361,14 @@ async function runReleaseDrain(
     }
 
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
+    const taskRetry = workingCandidate.reason === "task_retry" && workingCandidate.requestedByActorType === "user"
+      ? parseObject(workingCandidate.payload.taskRetry) : null;
     const wakeOutcome = decideWakeOutcome({
       agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },
       pauseHold: { activePauseHold: pauseHold.activePauseHold, treeHoldInteractionWake: pauseHold.treeHoldInteractionWake },
+      taskRetry: taskRetry?.generationId === workingCandidate.id && taskRetry.actorId === workingCandidate.requestedByActorId
+        ? { waitingOnPauseHold: parseObject(workingCandidate.payload.executionWait).reason === "issue_tree_hold_active" }
+        : undefined,
     });
 
     if (wakeOutcome.kind === "fail_not_invokable") {
@@ -371,7 +376,7 @@ async function runReleaseDrain(
       continue;
     }
 
-    if (wakeOutcome.kind === "defer_agent_pause") {
+    if (wakeOutcome.kind === "defer_agent_pause" || wakeOutcome.kind === "defer_task_retry") {
       preservedWakeIds.push(workingCandidate.id);
       continue;
     }
