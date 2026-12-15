@@ -466,6 +466,22 @@ export function maskProviderSecrets(value: unknown): unknown {
   return Array.isArray(value) ? masked.map(([, item]) => item) : Object.fromEntries(masked);
 }
 
+/** The value's shape: every string, number and boolean leaf by its type, keys sorted. A digest of this says what came back and nothing of it. */
+function shapeOfValue(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.map(shapeOfValue);
+  if (typeof value === "object") return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)).map(([key, nested]) => [key, shapeOfValue(nested)]));
+  return typeof value;
+}
+
+/** For a result that handed a secret over: the hash and size describe the result's SHAPE, not its serialization, so a short secret cannot be
+ *  recovered by hashing guesses of the predictable text around it. The summary says so (`withheld_shape_digest`). */
+function withholdShapeDigest<T extends { sha256: string; sizeBytes: number; redactedFields: string[] }>(summary: T, value: unknown): T {
+  const shape = stableSerialize(shapeOfValue(value));
+  return { ...summary, sha256: createHash("sha256").update(shape).digest("hex"), sizeBytes: Buffer.byteLength(shape, "utf8"),
+    redactedFields: [...new Set([...summary.redactedFields, WITHHELD_SHAPE_DIGEST])] };
+}
+
 /** `display` masks more in the stored text, before it is cut (a run's registered values); hashes and sizes keep the value's, except
  * for a withheld 1Password item, whose hash and size describe its withheld shape. */
 export function summarizeToolValue(value: unknown, display?: (text: string) => string) {
@@ -527,6 +543,8 @@ export async function validateToolContent(input: {
   preserveNotionUploadGrant?: boolean;
   /** Masks more in the returned summary's text before it is cut (a run's registered values); findings are unchanged. */
   maskSummary?: (text: string) => string;
+  /** The result handed a secret over: its stored hash and size are a shape digest (`withheld_shape_digest`), not the serialization's. */
+  withholdShapeDigest?: boolean;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
@@ -625,7 +643,8 @@ export async function validateToolContent(input: {
   return {
     value: liveValue,
     auditValue,
-    summary: input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary,
+    summary: ((summary) => input.withholdShapeDigest ? withholdShapeDigest(summary, auditValue) : summary)(
+      input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary),
     findings,
     detectorMetadata,
   };
