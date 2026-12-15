@@ -10,6 +10,7 @@ import { AGENT_FILES_CONTRACT } from "../../services/agent-file-store.js";
 import { agentInstructionWorkingCopyService } from "../../services/agent-instruction-working-copies.js";
 import { prepareWithAgentDirectoryDeferral } from "../../services/heartbeat/agent-directory-busy.js";
 import { chatChannelService } from "../../services/chat-channels.js";
+import { recoverGitHubSteeredWake } from "../../services/chat-channels/github/inbound-steering.js";
 import { registerGitHubReviewProjectionWork } from "../../services/chat-channels/github/review-projection-work.js";
 import { settleEndedGitHubReview } from "../../services/chat-channels/github/review-run-settlement.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
@@ -30,7 +31,7 @@ import { describeEmbeddedPostgres } from "./providers.js";
 type ProviderTransport = ReturnType<NonNullable<NativeBackendFactoryOptions["codexTransportFactory"]>>;
 const { FakeCodexTransport } = await import(new URL(
   "../../../../packages/paperclip-runner/src/drivers/codex/codex-app-server-driver.test-support.ts", import.meta.url,
-).href) as { FakeCodexTransport: new () => ProviderTransport };
+).href) as { FakeCodexTransport: new () => ProviderTransport & { push(method: string, params: Record<string, unknown>): void } };
 
 describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry handoff", () => {
   const h = createChatChannelHarness();
@@ -58,13 +59,14 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     }
   }
 
-  async function start(firstStatus: 429 | 404 | "claimed" | "directory" | "runner_revision_mismatch", failAfterClaim = false) {
+  async function start(firstStatus: 429 | 404 | "claimed" | "directory" | "steer" | "runner_revision_mismatch", failAfterClaim = false,
+    healthyCheck = false) {
     const db = h.db;
     const f = await rev.reviewBotFixture();
     // Only use the harness for endpoint configuration. The webhook goes to the real heartbeat.
     await f.service.shutdown();
     vi.stubGlobal("fetch", f.providerFetch);
-    const native = firstStatus === "runner_revision_mismatch";
+    const native = firstStatus === "runner_revision_mismatch" || firstStatus === "steer";
     const pull = { number: 418, title: "Review", body: "", state: "open", merged: false, draft: false,
       base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "b".repeat(40) },
       user: { id: 42, login: "octocat", type: "User" }, labels: [] };
@@ -83,16 +85,37 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
           data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")) });
       }
     }
+    class SteerTransport extends FakeCodexTransport {
+      override async request(method: string, params: Record<string, unknown>) {
+        if (method === "turn/start") attempts++;
+        const result = await super.request(method, params);
+        if (method === "thread/start") result.cwd = params.cwd;
+        return result;
+      }
+    }
+    const steering = new SteerTransport();
     if (native) {
       const settings = instanceSettingsService(db);
       const { enableNativeRunner } = await settings.getExperimental();
       await settings.updateExperimental({ enableNativeRunner: true });
       onTestFinished(async () => { await settings.updateExperimental({ enableNativeRunner }); });
     }
+    // The synchronous backend factory gets the execution, not its randomly assigned Runner id.
+    // Observe the real selection write so the driver emits events with the assigned source identity.
+    let runnerInstanceId: string | undefined;
+    if (firstStatus === "steer") {
+      const debug = db.$client.options.debug;
+      db.$client.options.debug = (_connection, query, params) => {
+        const runner = /"runner_instance_id" = \$(\d+)/.exec(query);
+        if (runner && query.startsWith('update "heartbeat_runs"')) runnerInstanceId = String(params[Number(runner[1]) - 1]);
+      };
+      onTestFinished(() => { db.$client.options.debug = debug; });
+    }
     const heartbeat = heartbeatService(db, native ? {
       nativeSessionBackendFactory: execution => createNativeSessionBackend(execution, {
+        runnerInstanceId,
         environment: { PAPERCLIP_WORKSPACE_CWD: execution.workspace.cwd ?? undefined },
-        codexTransportFactory: () => new RefusingTransport(),
+        codexTransportFactory: () => firstStatus === "steer" ? steering : new RefusingTransport(),
       }),
     } : {});
     const service = chatChannelService(db, { heartbeat, fetch: f.providerFetch, publicBaseUrl: "https://paperclip.example" });
@@ -150,6 +173,7 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
     onTestFinished(async () => {
       release();
+      if (firstStatus === "steer") await heartbeat.cancelActiveForAgent(f.assignedAgentId);
       await heartbeat.drainActiveRunExecutions();
       await coordinator.stop();
       await service.shutdown();
@@ -163,10 +187,12 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     await db.update(agents).set({ ...(native ? { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } } : { adapterType }),
       runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
       .where(eq(agents.id, f.assignedAgentId));
-    const request = gh.signedGitHubWebhookRequest({ event: "pull_request", delivery, webhookSecret: f.webhookSecret,
-      payload: { action: "opened", installation: { id: 2468 }, sender: { id: 42, login: "octocat" }, pull_request: pull,
-        repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } });
-    expect((await service.handleWebhook(f.endpoint.publicId, "github", request)).status).toBe(202);
+    const send = (delivery: string, manual = false) => service.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
+      event: manual ? "pull_request_review" : "pull_request", delivery, webhookSecret: f.webhookSecret,
+      payload: { ...(manual ? { action: "submitted", review: { id: 101, body: `@${f.endpoint.botUsername} review again` } } : { action: "opened" }),
+        installation: { id: 2468 }, sender: { id: 42, login: "octocat" }, pull_request: pull,
+        repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } }));
+    expect((await send(delivery)).status).toBe(202);
     const runs = () => h.readHeartbeatRunsByCompanyId(f.companyId);
     await expect.poll(() => attempts, { timeout: 15_000 }).toBe(1);
     await expect.poll(async () => (await db.select().from(chatEndpointLeases)
@@ -180,11 +206,21 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
       .filter(c => c.authorType === "system" && c.body.includes("after 8 attempts"));
     const [check] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
       eq(chatActions.providerActionId, `github-check:${delivery}`)));
-    const worker = githubReviewCheckService(db, async () => Response.json({ message: "Refused" }, { status: 401 }));
-    for (let i = 0; i < 8; i++) await worker.dispatch(check.id);
-    expect((await h.readChatActionsById(check.id))[0]).toMatchObject({ status: "failed",
-      result: { attempts: 8, retryable: false, code: "check_publication_failed" } });
-    expect(await read()).toMatchObject({ runId: null, state: "queued" });
+    const worker = githubReviewCheckService(db, healthyCheck ? f.providerFetch
+      : async () => Response.json({ message: "Refused" }, { status: 401 }));
+    const dispatch = async () => {
+      await worker.dispatch(check.id);
+      return (await h.readChatActionsById(check.id))[0];
+    };
+    if (healthyCheck) {
+      expect(await dispatch()).toMatchObject({ status: "received", result: { state: "running" } });
+      expect(await read()).toMatchObject({ runId: run.id, state: "running", checkId: "419" });
+    } else {
+      for (let i = 0; i < 8; i++) await worker.dispatch(check.id);
+      expect((await h.readChatActionsById(check.id))[0]).toMatchObject({ status: "failed",
+        result: { attempts: 8, retryable: false, code: "check_publication_failed" } });
+      expect(await read()).toMatchObject({ runId: null, state: "queued" });
+    }
     const promote = async (id: string) => {
       expect(await heartbeat.retryScheduledRetryNow({ issueId: review.issueId })).toMatchObject({ outcome: "promoted" });
       await heartbeat.resumeQueuedRuns();
@@ -193,8 +229,182 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
       return heartbeat.getRun(id);
     };
     const project = () => registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
-    return { db, release, runs, run, receipt, review, read, notices, heartbeat, service, coordinator, promote, project };
+    const failTurn = async () => {
+      steering.push("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "failed", items: [],
+        error: { message: "failed", codexErrorInfo: "other" } } });
+      await heartbeat.drainActiveRunExecutions();
+    };
+    return { db, release, runs, run, receipt, review, read, notices, heartbeat, service, coordinator, promote, project,
+      dispatch, send, failTurn, reviews, worker };
   }
+
+  it("an acknowledged manual steer reviews its own input, not the automatic row on the same run", async () => {
+    const { run, review, send, failTurn, reviews, heartbeat } = await start("steer");
+    const session = { companyId: run.companyId, agentId: run.agentId, issueId: review.issueId, runId: run.id };
+    const reviewedCommit = review.headSha;
+    expect(await reviews.execute(session, "begin_review", { reviewedCommit })).toMatchObject({ reviewId: review.id });
+    expect((await send(randomUUID(), true)).status).toBe(202);
+    await expect.poll(async () => (await heartbeat.getRun(run.id))?.activeIdentityContextId, { timeout: 10_000 }).not.toBe(run.activeIdentityContextId);
+    const manual = await reviews.execute(session, "begin_review", { reviewedCommit });
+    expect(manual).not.toMatchObject({ reviewId: review.id });
+    await reviews.execute(session, "submit_review", { reviewedCommit, score: 3, complete: true,
+      summary: "Reviewed math.ts", rationale: "Reviewed the change", findings: [],
+      coverage: { reviewedPaths: ["math.ts"], omittedPaths: [], limitations: [] } });
+    const rows = await h.readChatGitHubReviewsByEndpointId(review.endpointId);
+    expect(rows.find(r => r.id === review.id)).toMatchObject({ runId: run.id, assessment: null });
+    expect(rows.find(r => r.id !== review.id)).toMatchObject({ deliveryId: `run:${run.id}:${review.headSha}`,
+      event: { event: "mention" }, assessment: { complete: true } });
+    await failTurn();
+  }, 60_000);
+
+  it("recognizes a recovered steer after its run failed, until its check ends", async () => {
+    const { db, run, review, failTurn, send, worker } = await start("steer");
+    const id = randomUUID();
+    const rows = () => h.readChatGitHubReviewsByEndpointId(review.endpointId);
+    // Lose just the consume commit, not the Runner's persisted steering acknowledgement.
+    await db.execute(sql`alter table agent_wakeup_requests add constraint lost_steer
+      check (status <> 'coalesced' or not (payload ? 'githubSteering')) not valid`);
+    try {
+      expect((await send(id)).status).toBe(202);
+      await expect.poll(async () => (await rows()).length, { timeout: 10_000 }).toBe(2);
+      await expect.poll(async () => (await db.select().from(chatEndpointLeases).where(eq(chatEndpointLeases.endpointId, review.endpointId))).length).toBe(0);
+      await failTurn();
+    } finally {
+      await db.execute(sql`alter table agent_wakeup_requests drop constraint lost_steer`);
+    }
+    const read = async () => (await rows()).find(row => row.event.deliveryId === id)!;
+    const [wake] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, (await read()).deliveryId), eq(chatActions.kind, "inbound_wakeup")));
+    expect((await h.readAgentWakeupRequestsById(wake.id))[0]).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      payload: { githubSteering: { runId: run.id } } });
+    expect(await recoverGitHubSteeredWake(db, wake)).toBe(true);
+    expect(await read()).toMatchObject({ state: "error", runId: run.id, checkId: null, conclusion: null });
+    const [check] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, review.endpointId),
+      eq(chatActions.providerActionId, `github-check:${id}`)));
+    expect(check.status).toBe("received");
+    for (let i = 0; i < 8; i++) await worker.dispatch(check.id);
+    expect((await h.readChatActionsById(check.id))[0]).toMatchObject({ status: "failed", result: { retryable: false } });
+  }, 60_000);
+
+  it.each(["before scheduling", "scheduled", "no poll", "later retry"])("a healthy check leaves retry eligible: %s", async order => {
+    const automatic = order !== "later retry";
+    const { db, release, runs, run, receipt, review, read, heartbeat, promote, dispatch } = await start(automatic ? 429 : 404, false, true);
+    if (order === "before scheduling") {
+      // Hold the scheduler after the terminal run commit but before the retry is visible.
+      await db.transaction(async tx => {
+        await tx.execute(sql`select id from issues where id = ${review.issueId} for key share`);
+        release();
+        await expect.poll(async () => (await heartbeat.getRun(run.id))?.status).toBe("failed");
+        expect(await receipt()).toMatchObject({ status: "claimed" });
+        expect.soft(await dispatch()).toMatchObject({ status: "received", result: { state: expect.stringMatching(/^(queued|running)$/) } });
+        expect(await runs()).toHaveLength(1);
+      });
+    } else release();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await heartbeat.getRun(run.id)).toMatchObject({ status: "failed", errorCode: automatic ? "github_429" : "setup_failed" });
+    if (!automatic) {
+      // A later Retry can follow a successfully posted attempt failure, not a local settlement notice.
+      expect(await dispatch()).toMatchObject({ status: "processed", result: { state: "error" } });
+      expect(await read()).toMatchObject({ state: "error", checkId: "419", assessment: null });
+      expect(await heartbeat.scheduleBoundedRetry(run.id)).toMatchObject({ outcome: "scheduled" });
+    }
+    const retry = (await runs()).find(r => r.retryOfRunId === run.id)!;
+    expect(retry).toMatchObject({ status: "scheduled_retry" });
+    if (order === "scheduled") {
+      expect.soft(await dispatch()).toMatchObject({ status: "received", result: { state: expect.stringMatching(/^(queued|running)$/) } });
+      expect.soft((await read()).state).toMatch(/^(queued|running)$/);
+    }
+    const after = await promote(retry.id);
+    expect.soft({ status: after?.status, failure: after?.resultJson?.githubFailure }).toEqual({ status: "succeeded" });
+    const rows = await h.readChatGitHubReviewsByEndpointId(review.endpointId);
+    expect.soft(rows.filter(row => row.assessment)).toMatchObject([{ runId: retry.id, event: { deliveryId: review.event.deliveryId },
+      assessment: { complete: true } }]);
+    await dispatch();
+    for (const row of rows) await settleEndedGitHubReview(db, row.id);
+    expect((await h.readIssueCommentsByIssueId(review.issueId)).filter(c => c.authorType === "system" && c.body.includes("new review"))).toEqual([]);
+  }, 60_000);
+
+  it("a posted attempt cannot hide a later settled retry of that delivery", async () => {
+    const { db, release, run, review, heartbeat, promote, dispatch } = await start(404, true, true);
+    release();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await dispatch()).toMatchObject({ status: "processed", result: { state: "error" } });
+    const retry = async (id: string) => {
+      const scheduled = await heartbeat.scheduleBoundedRetry(id);
+      if (scheduled.outcome !== "scheduled") throw new Error("No retry admitted");
+      const result = await promote(scheduled.run.id);
+      const rows = await h.readChatGitHubReviewsByEndpointId(review.endpointId);
+      for (const row of rows) await settleEndedGitHubReview(db, row.id);
+      expect((await h.readIssueCommentsByIssueId(review.issueId)).filter(c => c.authorType === "system" && c.body.includes("new review"))).toHaveLength(1);
+      return result;
+    };
+    const second = await retry(run.id);
+    expect(second).toMatchObject({ status: "failed", resultJson: { githubFailure: "github_404" } });
+    expect(await retry(second!.id)).toMatchObject({ status: "failed", resultJson: { githubFailure: "github_review_already_settled" } });
+  }, 60_000);
+
+  it("a ready event with no review cannot reopen a settled draft or duplicate its warning", async () => {
+    const db = h.db;
+    const f = await rev.reviewBotFixture();
+    await f.service.shutdown();
+    const saved = await f.management.configuration(f.endpoint.id, "owner-user");
+    await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: saved.revision, configuration: {
+      ...saved.configuration, defaults: { ...saved.configuration.defaults, reviewDrafts: true, events: ["opened"], ratingThreshold: 3 },
+    } }, "owner-user");
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: false } } }).where(eq(agents.id, f.assignedAgentId));
+    vi.stubGlobal("fetch", f.providerFetch);
+    const heartbeat = heartbeatService(db);
+    const service = chatChannelService(db, { heartbeat, fetch: f.providerFetch, publicBaseUrl: "https://paperclip.example" });
+    onTestFinished(async () => {
+      await heartbeat.drainActiveRunExecutions();
+      await service.shutdown();
+      vi.unstubAllGlobals();
+      await db.delete(chatGitHubReviews).where(eq(chatGitHubReviews.companyId, f.companyId));
+    });
+    const pull = { number: 418, title: "Review", body: "", state: "open", merged: false, draft: true,
+      base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "b".repeat(40) },
+      user: { id: 42, login: "octocat", type: "User" }, labels: [] };
+    f.setSupplementalProviderFetch(async input => {
+      const url = String(input);
+      if (url === "https://api.github.com/user" || url.startsWith("https://api.github.com/users/")) return Response.json({ id: 51, login: f.endpoint.botUsername });
+      if (url.endsWith("/pulls/418")) return Response.json(pull);
+      if (url.includes("/check-runs?")) return Response.json({ check_runs: [] });
+      if (url.includes("/check-runs")) return Response.json({ id: 420, html_url: "https://github.com/checks/420" });
+      return undefined;
+    });
+    const send = async (action: "opened" | "ready_for_review") => {
+      const delivery = randomUUID();
+      const result = await service.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
+        event: "pull_request", delivery, webhookSecret: f.webhookSecret, payload: { action, installation: { id: 2468 },
+          sender: { id: 42, login: "octocat" }, pull_request: pull,
+          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } }));
+      expect(result.status).toBe(action === "opened" ? 202 : 200);
+      await expect.poll(async () => (await h.readChatGitHubReviewsByEndpointId(f.endpoint.id)).length, { timeout: 10_000 }).toBe(1);
+      await expect.poll(async () => (await db.select().from(chatEndpointLeases).where(eq(chatEndpointLeases.endpointId, f.endpoint.id))).length).toBe(0);
+      return (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.providerActionId, `github-check:${delivery}`))))[0]!;
+    };
+    const draft = await send("opened");
+    const read = async () => (await h.readChatGitHubReviewsByEndpointId(f.endpoint.id))[0]!;
+    const review = await read();
+    const [wake] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, review.deliveryId), eq(chatActions.kind, "inbound_wakeup")));
+    expect((await h.readAgentWakeupRequestsById(wake.id))[0]).toMatchObject({ status: "skipped", runId: null });
+    const refused = githubReviewCheckService(db, async () => Response.json({ message: "Refused" }, { status: 401 }));
+    for (let i = 0; i < 8; i++) await refused.dispatch(draft.id);
+    const notices = async () => (await h.readIssueCommentsByIssueId(review.issueId)).filter(c => c.authorType === "system" && c.body.includes("after 8 attempts"));
+    await settleEndedGitHubReview(db, review.id);
+    expect(await read()).toMatchObject({ state: "error", checkId: null });
+    expect(await notices()).toHaveLength(1);
+    pull.draft = false;
+    const ready = await send("ready_for_review");
+    expect(ready.payload.admitted).toBe(false);
+    await settleEndedGitHubReview(db, review.id);
+    expect(await notices()).toHaveLength(1);
+    await githubReviewCheckService(db, f.providerFetch).dispatch(ready.id);
+    expect.soft((await h.readChatActionsById(ready.id))[0]).toMatchObject({ status: "processed", result: { state: "manual_required" } });
+    expect.soft(await read()).toMatchObject({ state: "error", checkId: null });
+    await settleEndedGitHubReview(db, review.id);
+    expect(await notices()).toHaveLength(1);
+  }, 60_000);
 
   const transient = { input: 429, status: "failed", errorCode: "github_429", retryReason: "transient_failure" } as const;
   const revision = { input: "runner_revision_mismatch", status: "failed", errorCode: "runner_revision_mismatch", retryReason: "runner_revision_wait" } as const;
