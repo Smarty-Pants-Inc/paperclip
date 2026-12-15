@@ -70,6 +70,17 @@ const recorded = (placeholder: Placeholder): Script => ({ placeholder, beforeInt
 /** The provider already received the opening (its input item before the interrupt) and the model is still thinking. */
 const received = (placeholder: Placeholder): Script => ({ placeholder, beforeInterrupt: turnId => [...accepted(turnId), ...openingInput(turnId)],
   afterInterrupt: turnId => [...interrupted(turnId), ...stopItem(turnId)] });
+/** Pi's reasoning item, as recorded: started before the interrupt, completed after it. */
+const reasoning = (eventType: "item.started" | "item.completed", turnId: string): Spec => [eventType, { item: { id: `${turnId}:m1:b0`,
+  type: "reasoning", status: eventType === "item.started" ? "running" : "completed", channel: "detail" }, kind: "reasoning", channel: "summary" },
+  `${turnId}:m1:b0`];
+/**
+ * The recorded order when the Pause lands while the model is thinking (recorded Pi runs): the opening's input items and
+ * Pi's reasoning item before the interrupt; its acknowledgement, the reasoning item's completion and the stop item after.
+ */
+const thinking = (placeholder: Placeholder): Script => ({ placeholder,
+  beforeInterrupt: turnId => [...accepted(turnId), ...openingInput(turnId), reasoning("item.started", turnId)],
+  afterInterrupt: turnId => [...interrupted(turnId), reasoning("item.completed", turnId), ...stopItem(turnId)] });
 /**
  * A tool call item the Runner records in the turn, with no tool.execution.* record of it. Each kind as the Runner emits
  * it: the Codex driver's own dynamic tool call (codex-session-server-requests.ts, item.started before the handler
@@ -92,6 +103,24 @@ const toolCalled = (events: Spec[]): Script => ({ placeholder: "identity",
 /** The tool call item kinds the Runner and its transports emit on item.started and item.completed. */
 const runnerToolItemKinds = ["dynamicToolCall", "commandExecution", "fileChange", "mcpToolCall", "builtinToolCall",
   "collabAgentToolCall", "webSearch", "imageView", "imageGeneration", "tool"] as const;
+/**
+ * Records no stopped-before-answer Pi turn has: the Runner passes any provider item through as its own kind, so a
+ * delegation item, the OpenCode proxy's tool items projected as item kinds (tool_call, tool_result), a kind no driver
+ * emits today and the model's progress text are each recorded as such. A sub-agent's own items reach the run only as a
+ * harness.diagnostic of its notification classified `descendant` (codex-session-notifications.ts).
+ */
+const unrecordedItems = [
+  ["subAgentActivity item.started", [toolItem("item.started", "subAgentActivity")]],
+  ["tool_call item.started", [toolItem("item.started", "tool_call")]],
+  ["tool_result item.completed", [toolItem("item.completed", "tool_result")]],
+  ["an unknown kind, someFutureToolKind item.started", [toolItem("item.started", "someFutureToolKind")]],
+  ["a sub-agent's commandExecution, recorded only as a descendant notification diagnostic", [["harness.diagnostic", {
+    code: "provider_notification_identity", method: "item/started", classification: "descendant",
+    expectedThreadId: "provider-thread", receivedThreadId: "sub-agent-thread", expectedTurnId: "provider-turn",
+    receivedTurnId: "sub-agent-turn" }]]],
+  ["agentMessage item.completed on the progress channel", [["item.completed", { item: { id: "progress-1", type: "agentMessage",
+    phase: "commentary" }, kind: "agentMessage", text: "Looking at it.", channel: "progress" }, "progress-1"]]],
+] as const satisfies readonly (readonly [string, readonly Spec[]])[];
 /** Any later turn (the restart): the model answers. */
 const answers: Script = { placeholder: "identity", beforeInterrupt: turnId => [...accepted(turnId),
   ["item.completed", { item: { id: "msg-1" }, kind: "agentMessage", text: "Answered.", channel: "final", providerPhase: "final_answer" },
@@ -326,6 +355,7 @@ describe.skipIf(!support.supported)("a Board Pause and Resume of a chat agent wh
     ["the provider already had the opening, `turn-<runId>` placeholder", received("identity")],
     ["the recorded order, `turn_lab_*` placeholder", recorded("transport")],
     ["the provider already had the opening, `turn_lab_*` placeholder", received("transport")],
+    ["the model was thinking (its reasoning item), `turn-<runId>` placeholder", thinking("identity")],
   ] as const)("answers the opening exactly once after a Board Pause and Resume through the routes (%s)", async (_shape, script) => {
     const f = await chat(script);
     await pause(f);
@@ -391,23 +421,30 @@ describe.skipIf(!support.supported)("a Board Pause and Resume of a chat agent wh
     ...runnerToolItemKinds.map(kind => [`${kind} item.started`, [toolItem("item.started", kind)]] as const),
     ["dynamicToolCall item.completed only", [toolItem("item.completed", "dynamicToolCall")]] as const,
   ])("does not carry the opening when the stopped turn recorded a tool call item without a tool.execution record (%s)",
-    async (_shape, tool) => {
-      const f = await chat(toolCalled([...tool]));
-      await pause(f);
-      const { source, turn } = await stoppedRunShape(f, "identity");
-      const [eventType, payload, itemId] = tool[0]!;
-      expect(source.filter(event => event.item === itemId).map(event => [event.type, event.kind, event.turn]))
-        .toEqual([[eventType, payload.kind, turn]]);
-      expect(source.filter(event => event.type.startsWith("tool.execution."))).toEqual([]);
-      await resume(f);
-      await report(`resumed through the routes (${_shape}):`, f);
-      expect((await runRow(f)).resultJson?.agentPauseResume as Record<string, unknown> | undefined)
-        .not.toMatchObject({ carriedCommentIds: expect.anything() });
-      for (const wake of await restartWakes(f)) {
-        expect(wake.payload as Record<string, unknown> | null).not.toMatchObject({ commentId: expect.anything() });
-        expect(queuedCommentIdsFromWakePayload(wake.payload)).not.toContain(f.openingId);
-      }
-      expect(await answersOf(f)).toEqual([]);
-      expect((await rest(f)).comments).toEqual([]);
-    }, 180_000);
+    (shape, tool) => notCarried(shape, tool), 180_000);
+
+  // Closed by default: an item of any kind a stopped-before-answer Pi turn does not record, or a sub-agent's record, is
+  // work on the input (a delegation, a tool kind no list names yet, the model's progress text). Nothing is carried.
+  it.each(unrecordedItems)("does not carry the opening when the stopped turn recorded an item or sub-agent record no stopped Pi turn has (%s)",
+    (shape, items) => notCarried(shape, items), 180_000);
+
+  async function notCarried(shape: string, tool: readonly Spec[]) {
+    const f = await chat(toolCalled([...tool]));
+    await pause(f);
+    const { source, turn } = await stoppedRunShape(f, "identity");
+    const [eventType, payload, itemId] = tool[0]!;
+    expect(source.filter(event => itemId ? event.item === itemId : event.type === eventType && event.code === payload.code)
+      .map(event => [event.type, event.kind, event.turn])).toEqual([[eventType, payload.kind, turn]]);
+    expect(source.filter(event => event.type.startsWith("tool.execution."))).toEqual([]);
+    await resume(f);
+    await report(`resumed through the routes (${shape}):`, f);
+    expect((await runRow(f)).resultJson?.agentPauseResume as Record<string, unknown> | undefined)
+      .not.toMatchObject({ carriedCommentIds: expect.anything() });
+    for (const wake of await restartWakes(f)) {
+      expect(wake.payload as Record<string, unknown> | null).not.toMatchObject({ commentId: expect.anything() });
+      expect(queuedCommentIdsFromWakePayload(wake.payload)).not.toContain(f.openingId);
+    }
+    expect(await answersOf(f)).toEqual([]);
+    expect((await rest(f)).comments).toEqual([]);
+  }
 });
