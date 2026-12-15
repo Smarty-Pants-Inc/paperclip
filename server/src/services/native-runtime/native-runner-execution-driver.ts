@@ -315,6 +315,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                     () => input.processStarted!,
                   );
                   if (released) throw new Error("runner_ingress_unavailable"); // released while waiting: never dial
+                  let registrationAuthenticated = false;
                   outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: transport.ingress,
@@ -323,7 +324,11 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                         "stderr",
                         `[paperclip-runner] transport mode=provider_ingress state=${state}${failureCode ? ` failure=${failureCode}` : ""}\n`,
                       );
-                      if (state === "authenticated" || state === "reconnecting" || state === "failed") input.onTransportState?.(state, failureCode);
+                      // A loss belongs to THIS connection only after it authenticated: a replacement registration's
+                      // startup retries never borrow an earlier connection's state.
+                      if (state === "authenticated") registrationAuthenticated = true;
+                      if (state === "authenticated" || ((state === "reconnecting" || state === "failed") && registrationAuthenticated))
+                        input.onTransportState?.(state, failureCode);
                     },
                   });
                 },

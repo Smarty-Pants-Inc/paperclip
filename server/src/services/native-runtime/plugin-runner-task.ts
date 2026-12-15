@@ -520,8 +520,11 @@ export function createPluginRunnerTaskOwner(input: {
             authority,
             endpoint: ingress,
             onStateChange: (state, failureCode) => {
+              // A loss belongs to THIS connection only after it authenticated (no borrowed state on a new registration).
               if (canRecord()) {
-                const reported = state === "connecting" ? (authenticatedOnce ? "reconnecting" : null) : state === "closed" ? null : state;
+                const reported = state === "authenticated" ? state
+                  : authenticatedOnce && (state === "reconnecting" || state === "connecting") ? "reconnecting"
+                  : authenticatedOnce && state === "failed" ? state : null;
                 if (reported) input.onTransportState?.(reported, failureCode);
               }
               if (state === "authenticated") {
