@@ -220,7 +220,10 @@ function arrivedAfterSql(companyId: string | SQLWrapper, startedAt: SQLWrapper) 
   return sql`(${issueComments.createdAt} > ${startedAt}
     or exists (select 1 from ${activityLog} edited where edited.company_id = ${companyId}
       and edited.entity_id = ${issueComments.issueId}::text and edited.action = 'issue.queued_comment_edited'
-      and edited.details->>'commentId' = ${issueComments.id}::text and edited.created_at > ${startedAt}))`;
+      and edited.details->>'commentId' = ${issueComments.id}::text and edited.created_at > ${startedAt}
+      -- The current revision itself is newer than the start: only a text change writes it (a save that keeps
+      -- the text leaves the revision as it was).
+      and ${issueComments.updatedAt} > ${startedAt}))`;
 }
 
 /** The run's accepted result cited the comment as evidence. Only a person's comment that arrived while the
@@ -309,12 +312,16 @@ export async function commentsArrivedDuringRun(db: Pick<Db, "select">, input: {
   if (!startedAt) return [];
   // Created after the turn started, or its text edited after then (arrivedAfterSql): a metadata change is not new input.
   const others = input.comments.filter(comment => comment.authorAgentId !== input.agentId);
-  const edited = new Set(others.length === 0 ? [] : (await db.select({ details: activityLog.details }).from(activityLog).where(and(
+  // An edit counts only when the revision this read returned is itself newer than the start, so a later edit
+  // committed after the read never makes an earlier text look new, and a save that kept the text counts for nothing.
+  const recent = others.filter(comment => comment.updatedAt.getTime() > startedAt.getTime());
+  const edited = new Set(recent.length === 0 ? [] : (await db.select({ details: activityLog.details }).from(activityLog).where(and(
     eq(activityLog.companyId, input.companyId), eq(activityLog.action, "issue.queued_comment_edited"),
     sql`${activityLog.createdAt} > ${startedAt.toISOString()}::timestamptz`,
-    inArray(sql`${activityLog.details}->>'commentId'`, others.map(comment => comment.id)))))
+    inArray(sql`${activityLog.details}->>'commentId'`, recent.map(comment => comment.id)))))
     .map(row => String((row.details as Record<string, unknown> | null)?.commentId)));
-  return others.filter(comment => comment.createdAt.getTime() > startedAt.getTime() || edited.has(comment.id)).map(comment => comment.id);
+  return others.filter(comment => comment.createdAt.getTime() > startedAt.getTime()
+    || (comment.updatedAt.getTime() > startedAt.getTime() && edited.has(comment.id))).map(comment => comment.id);
 }
 
 export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
