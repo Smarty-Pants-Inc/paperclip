@@ -1162,8 +1162,10 @@ export function redactAgentAdapterConfig(
 // The value opens with an escaped quote first (serialized JSON text: \"...\" at any depth). That opener is indivisible:
 // its value is found by escapedValueEnd, never retried as bare text. Then a quoted value, then a bare one; a bare value
 // never ends on the backslash of an escaped quote, so a serialized record keeps both delimiters and stays parseable.
+// A name starts after a non-word character, or right after an escaped line break or tab (\n, \r, \t in serialized
+// text: the next line of a multi-line command).
 const ENV_SECRET_ASSIGNMENT_RE =
-  /(?<![A-Za-z0-9_])([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?:(\\+)(["'])|("[^"]*"|'[^']*'|(?:[^\s"'`;&|)\\]|\\(?!["']))+))/g;
+  /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?:(\\+)(["'])|("[^"]*"|'[^']*'|(?:[^\s"'`;&|)\\]|\\(?!["']))+))/g;
 // A value longer than this is masked whole without being classified as a public setting.
 const SECRET_ASSIGNMENT_CLASSIFY_MAX = 4096;
 
