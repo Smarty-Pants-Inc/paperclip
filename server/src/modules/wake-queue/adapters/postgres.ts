@@ -28,6 +28,7 @@ import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js"
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
+import { sourceRunInputsAnswered } from "./retry-source-inputs.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
@@ -608,6 +609,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           wake.queuedCommentIds.length > 0 || wake.deferredCommentIds.length > 0 ||
           retry?.schema !== "paperclip.task-retry.v1" || retry.sourceRunId !== finishingRunId ||
           retry.chatActionId || retry.queuedChatRequestId) return false;
+      // A succeeded run is not a published answer: it can finish with no reply. Fold only when every
+      // message the source run received already has a saved reply; otherwise the Retry stays.
+      if (!await sourceRunInputsAnswered(tx, { companyId, issueId, runId: finishingRunId })) return false;
       const rows = await tx.update(agentWakeupRequests)
         .set({ status: "coalesced", runId: finishingRunId, finishedAt: now, updatedAt: now })
         .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.agentId, wake.agentId),

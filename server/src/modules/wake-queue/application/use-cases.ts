@@ -228,7 +228,8 @@ async function runReleaseDrain(
 
     // A person's Retry parked behind the very run it retries: that run resumed
     // by itself (same-run resume) and answered after the Retry was pressed.
-    // Promoting the Retry would answer the same input again (#23397 R50).
+    // Promoting the Retry would answer the same input again. The port folds it
+    // only on a saved reply to every message that run received.
     if (run.status === "succeeded" && await ports.transaction.foldRetryAnsweredBySourceRun?.({
       companyId: run.companyId, issueId: issue.id, wake: candidate, finishingRunId: run.id, now: input.now })) {
       continue;

@@ -1,4 +1,4 @@
-import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
@@ -7,10 +7,10 @@ import { createPostgresWakeQueueAdapter } from "./postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
-// #23397 R50 (r50-G1 on f0d8280e): A's run failed its start, persisted a same-run
-// resume and read `failed`; the owner's Retry of it was accepted and parked
-// behind that run. The run then resumed and answered. Releasing it promoted the
-// parked Retry into a second run, which answered again.
+// A person's chat run A failed its start, persisted a same-run resume and read `failed`; the owner's Retry of it
+// was accepted and parked behind that run. The run then resumed and answered the messages it had received.
+// Releasing it must not promote the parked Retry into a second run that answers them again, but a run that
+// finished WITHOUT publishing an answer to every message it received has answered nothing: the Retry must stay.
 describe.skipIf(!support.supported)("a Retry whose source run answered after it was pressed", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -25,18 +25,39 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
     await database?.cleanup();
   });
 
+  type Reply = "first" | "second";
   async function parkedRetry(input: { sourceStatus: "succeeded" | "failed"; retryAt: Date; finishedAt: Date;
-    payloadExtra?: Record<string, unknown>; coalescedCount?: number }) {
-    const [company] = await db.insert(companies).values({ name: "R50 fixture", issuePrefix: `R${Math.floor(Math.random() * 1e6)}`,
+    payloadExtra?: Record<string, unknown>; coalescedCount?: number;
+    /** One saved agent reply per entry, with the messages its receipt (`continuousReplies`) says it answered. */
+    replies?: Reply[][]; conversation?: boolean; received?: Reply[] }) {
+    const conversation = input.conversation ?? true;
+    const [company] = await db.insert(companies).values({ name: "Retry fixture", issuePrefix: `R${Math.floor(Math.random() * 1e6)}`,
       defaultResponsibleUserId: "owner" }).returning();
-    const [agent] = await db.insert(agents).values({ companyId: company.id, name: "R50 agent", adapterType: "process",
+    const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Retry agent", adapterType: "process",
       runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).returning();
-    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "R50 chat", status: "in_progress",
-      priority: "medium", assigneeAgentId: agent.id }).returning();
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Retry chat", status: "in_progress",
+      priority: "medium", assigneeAgentId: agent.id,
+      ...(conversation ? { conversationAgentId: agent.id, conversationUserId: "owner", conversationState: "active" as const } : {}),
+    }).returning();
+    const asked = new Date(input.retryAt.getTime() - 60_000);
+    const [first, second] = await db.insert(issueComments).values((["first", "second"] as const).map((which, i) => ({
+      companyId: company.id, issueId: issue.id, authorUserId: "owner", authorType: "user" as const,
+      body: `${which} message`, createdAt: new Date(asked.getTime() + i * 1_000) }))).returning();
+    const byName = { first, second };
+    const received = (input.received ?? ["first", "second"]).map(which => byName[which].id);
     const [source] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
       invocationSource: "on_demand", status: input.sourceStatus, finishedAt: input.finishedAt,
-      contextSnapshot: { issueId: issue.id } }).returning();
+      contextSnapshot: { issueId: issue.id, wakeCommentIds: received } }).returning();
     await db.update(issues).set({ executionRunId: source.id }).where(eq(issues.id, issue.id));
+    const receipts: Record<string, unknown> = {};
+    for (const [i, answers] of (input.replies ?? []).entries()) {
+      const [reply] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id, authorAgentId: agent.id,
+        authorType: "agent", createdByRunId: source.id, body: `answer to the ${answers.join(" and ")} message`,
+        createdAt: new Date(input.retryAt.getTime() + 10_000 + i * 1_000) }).returning();
+      receipts[`reply-${i}`] = { commentId: reply.id, questionCommentIds: answers.map(which => byName[which].id) };
+    }
+    if (input.replies?.length) await db.update(heartbeatRuns).set({ resultJson: { continuousReplies: receipts } })
+      .where(eq(heartbeatRuns.id, source.id));
     const [wake] = await db.insert(agentWakeupRequests).values({
       companyId: company.id, agentId: agent.id, source: "on_demand", triggerDetail: "manual", reason: "task_retry",
       status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "owner",
@@ -58,17 +79,55 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
     return { result, after, started, source };
   }
 
-  it("folds the Retry into its source run when that run answered after the Retry was pressed", async () => {
-    const pressed = new Date(Date.now() - 120_000);
-    const { result, after, started, source } = await parkedRetry({ sourceStatus: "succeeded", retryAt: pressed,
-      finishedAt: new Date(pressed.getTime() + 105_000) });
+  const pressed = () => new Date(Date.now() - 120_000);
+  const finishedAfter = (at: Date) => new Date(at.getTime() + 105_000);
+  const kept = (r: Awaited<ReturnType<typeof parkedRetry>>) => {
+    expect(r.after.status).not.toBe("coalesced");
+    expect(r.after.runId).not.toBe(r.source.id);
+  };
+
+  it("folds the Retry into its source run when every message that run received has a saved reply", async () => {
+    const at = pressed();
+    const { result, after, started, source } = await parkedRetry({ sourceStatus: "succeeded", retryAt: at,
+      finishedAt: finishedAfter(at), replies: [["first"], ["second"]] });
     expect(started).toEqual([]);
     expect(result.outcome.kind).not.toBe("promoted");
     expect(after).toMatchObject({ status: "coalesced", runId: source.id });
   });
 
+  it("keeps the Retry when the source run succeeded without publishing any answer", async () => {
+    const at = pressed();
+    const r = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at), replies: [] });
+    kept(r);
+    expect(r.result.outcome.kind).toBe("promoted");
+    expect(r.started).toHaveLength(1);
+  });
+
+  it("keeps the Retry when only one of the two messages the source run received was answered", async () => {
+    const at = pressed();
+    const r = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at), replies: [["second"]] });
+    kept(r);
+    expect(r.result.outcome.kind).toBe("promoted");
+    expect(r.started).toHaveLength(1);
+  });
+
+  it("keeps the Retry when the source run received no message of the conversation", async () => {
+    const at = pressed();
+    const r = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at), received: [],
+      replies: [["first"], ["second"]] });
+    kept(r);
+  });
+
+  it("keeps the Retry of a task that is not a conversation", async () => {
+    const at = pressed();
+    const r = await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at), conversation: false,
+      replies: [["first"], ["second"]] });
+    kept(r);
+  });
+
   // A parked Retry can also carry other input (a merged message, an approval, a
-  // coalesced signal). The run that answered never read it, so it must not fold.
+  // coalesced signal). The run that answered never read it, so it must not fold,
+  // whatever the replies to the messages the source run received.
   it.each([
     ["a merged message", { payloadExtra: { queuedCommentIds: ["00000000-0000-4000-8000-000000000001"] } }],
     ["a merged wake context", { payloadExtra: { _paperclipWakeContext: { wakeReason: "approval_approved",
@@ -76,26 +135,21 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
     ["an approval", { payloadExtra: { approvalId: "00000000-0000-4000-8000-000000000003" } }],
     ["a coalesced signal", { coalescedCount: 1 }],
   ])("never folds a parked Retry that also carries %s", async (_label, extra) => {
-    const pressed = new Date(Date.now() - 120_000);
-    const { after, source } = await parkedRetry({ sourceStatus: "succeeded", retryAt: pressed,
-      finishedAt: new Date(pressed.getTime() + 105_000), ...extra });
-    expect(after.status).not.toBe("coalesced");
-    expect(after.runId).not.toBe(source.id);
+    const at = pressed();
+    kept(await parkedRetry({ sourceStatus: "succeeded", retryAt: at, finishedAt: finishedAfter(at),
+      replies: [["first"], ["second"]], ...extra }));
   });
 
   it("still starts a Retry pressed on a run that had already finished", async () => {
     const finished = new Date(Date.now() - 120_000);
     const { result, started } = await parkedRetry({ sourceStatus: "succeeded", retryAt: new Date(finished.getTime() + 5_000),
-      finishedAt: finished });
+      finishedAt: finished, replies: [["first"], ["second"]] });
     expect(result.outcome.kind).toBe("promoted");
     expect(started).toHaveLength(1);
   });
 
   it("never folds a Retry into a source run that stayed failed", async () => {
-    const pressed = new Date(Date.now() - 120_000);
-    const { after, source } = await parkedRetry({ sourceStatus: "failed", retryAt: pressed,
-      finishedAt: new Date(pressed.getTime() + 105_000) });
-    expect(after.status).not.toBe("coalesced");
-    expect(after.runId).not.toBe(source.id);
+    const at = pressed();
+    kept(await parkedRetry({ sourceStatus: "failed", retryAt: at, finishedAt: finishedAfter(at), replies: [["first"], ["second"]] }));
   });
 });

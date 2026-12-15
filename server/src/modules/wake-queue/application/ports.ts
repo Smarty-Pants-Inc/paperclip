@@ -215,7 +215,8 @@ export interface WakeQueueTransaction {
   skipAlreadyReportedChatWake(input: { companyId: string; issueId: string; wake: DeferredWakeCandidate; now: Date }): Promise<boolean>;
   /**
    * Folds a person's parked Retry of the finishing run into that run when the run
-   * succeeded after the Retry was pressed (it resumed by itself and answered).
+   * succeeded after the Retry was pressed (it resumed by itself) and every message it
+   * received has a saved reply. A success without a published answer never folds.
    * Marks the wake `coalesced` on that run. Returns `false`, with no write, otherwise.
    * Optional: a transaction without it never folds.
    */
