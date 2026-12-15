@@ -13,6 +13,7 @@ import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-
 import { acceptedNativeAdapterResult } from "./native-accepted-result-settlement.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { nativeSha256 } from "./canonical.js";
+import { issueService } from "../issues.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -149,8 +150,7 @@ suite("masked copies of a native run's result", () => {
     expect(copy).not.toContain("TOKEN=ab");
   }, 120_000);
 
-  it("posts one comment when the agent already posted the answer it gives the Board", async () => {
-    const answer = "The deploy key is set: TOKEN=ab is in place. Tell me when to ship.";
+  async function boardAnswer(answer: string, postOwnAnswer: (input: { issueId: string; runId: string }) => Promise<void>) {
     const { issueId, runId } = await completedRun({
       finalReply: answer,
       result: { reportedWorkDisposition: "yielded", summary: answer,
@@ -165,15 +165,29 @@ suite("masked copies of a native run's result", () => {
           payload: { issueId, commentId: question!.id } }).returning();
         await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, startedAt: new Date(Date.now() - 30_000) })
           .where(eq(heartbeatRuns.id, runId));
-        await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
-          createdByRunId: runId, body: answer });
+        await postOwnAnswer({ issueId, runId });
       },
     });
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     expect(decision?.reasonCode).toBe("board_response_waiting");
-    const posted = await db.select().from(issueComments)
-      .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)));
+    return db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)));
+  }
+
+  it("posts one comment when the agent already posted the answer it gives the Board", async () => {
+    const answer = "The deploy key is set: TOKEN=ab is in place. Tell me when to ship.";
+    const posted = await boardAnswer(answer, ({ issueId, runId }) => db.insert(issueComments).values({ companyId, issueId,
+      authorType: "agent", authorAgentId: agentId, createdByRunId: runId, body: answer }).then(() => undefined));
     expect(posted.map(comment => comment.body)).toEqual([answer]);
+  }, 120_000);
+
+  it("posts one comment when the agent's own answer was stored with its link made relative", async () => {
+    // Saving the agent's comment rewrites a link on an invented host; masking changes the value. The answer is the same.
+    const answer = "Uploaded [report](https://paperclip.local/api/attachments/29ddbfd9-3dfc-4798-87d4-84fb99e68764/content). TOKEN=ab is set.";
+    const posted = await boardAnswer(answer, async ({ issueId, runId }) => {
+      await issueService(db).addComment(issueId, answer, { agentId, runId });
+    });
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.body).toContain("(/api/attachments/29ddbfd9-3dfc-4798-87d4-84fb99e68764/content)");
   }, 120_000);
 });
