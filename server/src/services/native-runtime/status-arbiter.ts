@@ -94,6 +94,8 @@ export type NativeStatusEffect =
       kind: "record_recovery";
       cause: string;
       nextAction: string;
+      /** The action for a person when the agent cannot be continued; the agent's next action otherwise. */
+      personAction?: string;
       agentId: string;
     }
   | { kind: "release_checkout" };
