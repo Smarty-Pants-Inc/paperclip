@@ -4,7 +4,8 @@ import express from "express";
 import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, budgetIncidents, budgetPolicies, companies, costEvents, createDb, environmentLeases, heartbeatRunEvents,
+  heartbeatRuns, issues, nativeRunFinalizations, projects } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -13,6 +14,8 @@ import { createHttpLogger, logger } from "../middleware/logger.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { adapterExecutionControls, createAdapterExecutionControl, registerAdapterExecutionControl } from "../services/adapter-execution-control.js";
 import { notifyNativeCancellation } from "../services/native-runtime/native-cancellation-delivery.js";
+import { listPendingBudgetCancellationScopes, pendingBudgetRunIdsForScopeQuery } from "../services/heartbeat/budget-cancellation.js";
+import { markBudgetCancelledWorkForResume } from "../services/budget-resume-continuation.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -90,12 +93,17 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
   const NOT_CONFIRMED = "The pause is recorded. These runs were not confirmed stopped when this answered; stop.runs gives each reason.";
   const CLAIMS_AN_END = /\bended\b|will (?:be )?stop|stops it|ends? them/i;
 
+  let refusals = 0;
   /** PostgreSQL itself refuses one row's update: a fault no code path can tell from a real one. */
   async function failUpdatesOf(table: "heartbeat_runs" | "agent_wakeup_requests", id: string, message: string, when = "true") {
-    const name = `fail_${table}_${id.replace(/-/g, "")}`;
+    const name = `fail_${table}_${id.replace(/-/g, "")}_${++refusals}`;
     await db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin
       if old.id = '${id}' and (${when}) then raise exception '${message}'; end if; return new; end $$`));
     await db.execute(sql.raw(`create trigger ${name} before update on ${table} for each row execute function ${name}()`));
+    return async () => {
+      await db.execute(sql.raw(`drop trigger ${name} on ${table}`));
+      await db.execute(sql.raw(`drop function ${name}()`));
+    };
   }
 
   it.each(["held", "pending"] as const)("a person's Pause stops the other run and records the pause naming the run it could not stop (%s)", async (kind) => {
@@ -428,6 +436,74 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     const paused = await pausedRecords(companyId, agentId);
     expect(paused).toHaveLength(1);
     expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [leaseRunId], runs: named });
+  }, 90_000);
+
+  // One owner acknowledges at once, its sibling stays silent, so the sweep finishes the acknowledged
+  // run only after the shared wait. A project budget Stop commits in that window, before its own
+  // delivery reaches the run. Finishing the pause's Stop must keep the budget's intent on the run.
+  it.each(["fails", "succeeds"] as const)("a budget Stop committed while a Pause waits on a silent sibling stays on the acknowledged run when its terminal write %s", async (terminal) => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const companyId = await newCompany();
+    const { agentId, runIds } = await agentWithRuns(companyId, ["pending", "pending"]);
+    const [acknowledging, silent] = runIds as [string, string];
+    // Both tasks belong to one project whose hard budget is spent; its incident opened before the pause.
+    const [project] = await db.insert(projects).values({ companyId, name: "Over budget" }).returning();
+    await db.update(issues).set({ projectId: project!.id }).where(eq(issues.assigneeAgentId, agentId));
+    const [policy] = await db.insert(budgetPolicies).values({ companyId, scopeType: "project", scopeId: project!.id,
+      windowKind: "lifetime", amount: 1, hardStopEnabled: true, isActive: true, enforcementVersion: 1 }).returning();
+    await db.insert(costEvents).values({ companyId, agentId, projectId: project!.id, provider: "test", model: "overrun",
+      inputTokens: 1, outputTokens: 1, costCents: 2, occurredAt: new Date() });
+    const [incident] = await db.insert(budgetIncidents).values({ companyId, policyId: policy!.id, scopeType: "project",
+      scopeId: project!.id, metric: "billed_cents", windowKind: "lifetime", windowStart: new Date(Date.now() - 86_400_000),
+      windowEnd: new Date(Date.now() + 86_400_000), thresholdType: "hard", amountLimit: 1, amountObserved: 2,
+      createdAt: new Date(Date.now() - 60_000) }).returning();
+    const scope = { companyId, scopeType: "project" as const, scopeId: project!.id, enforcement: { policyId: policy!.id, version: 1 } };
+    // The budget's own delivery has not reached these runs yet: PostgreSQL refuses its first attempt on each.
+    const delivery = "(new.result_json #> '{startupCancellation,budgetEnforcement,lastAttemptAt}') is not null";
+    const allowDelivery = await Promise.all(runIds.map(id => failUpdatesOf("heartbeat_runs", id, "budget delivery not reached", delivery)));
+    if (terminal === "fails") await failUpdatesOf("heartbeat_runs", acknowledging, "run store unavailable", "new.status = 'cancelled'");
+
+    let budgetFencedAt = 0;
+    const budgetStop = (async () => {
+      await ownerAcknowledges(companyId, acknowledging);
+      // The real budget fence, committed while the sweep still waits on the silent run.
+      await expect(heartbeatService(db).cancelBudgetScopeWork(scope)).rejects.toThrow("Budget cancellation delivery remains pending");
+      budgetFencedAt = Date.now();
+      for (const allow of allowDelivery) await allow();
+    })();
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+    const pauseAnsweredAt = Date.now();
+    await budgetStop;
+
+    expect(budgetFencedAt).toBeGreaterThan(0);
+    expect(budgetFencedAt).toBeLessThan(pauseAnsweredAt);
+    const [row] = await db.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, acknowledging));
+    const intent = (row?.result as { startupCancellation?: { budgetEnforcement?: Record<string, unknown> } } | null)
+      ?.startupCancellation?.budgetEnforcement;
+    const budgetScope = { companyId, scopeType: "project", scopeId: project!.id, policyId: policy!.id, version: 1 };
+    if (terminal === "fails") {
+      // The run did not stop, and the budget's Stop is still outstanding for its worker to deliver.
+      const paused = await pausedRecords(companyId, agentId);
+      expect(stopOf(paused[0]?.details)?.runIds).toContain(acknowledging);
+      expect(pause.status).toBe(500);
+      expect(row?.status).toBe("running");
+      expect(intent).toMatchObject(budgetScope);
+      expect(intent?.deliveredAt).toBeUndefined();
+      const outstanding = await pendingBudgetRunIdsForScopeQuery(db, scope);
+      expect(sorted(outstanding.map(run => run.id))).toEqual(sorted([acknowledging, silent]));
+      expect(await listPendingBudgetCancellationScopes(db)).toContainEqual(expect.objectContaining({ companyId,
+        scopeType: "project", scopeId: project!.id, enforcement: { policyId: policy!.id, version: 1 } }));
+    } else {
+      // The run stopped with the budget's scope and its delivery receipt, so the project's resume finds it.
+      expect(pause.status).toBe(202);
+      expect(pause.body.stop.runIds).toEqual([silent]);
+      expect(row?.status).toBe("cancelled");
+      expect(intent).toMatchObject({ ...budgetScope, deliveredAt: expect.any(String) });
+      const resumed = await markBudgetCancelledWorkForResume(db, { companyId, scopeType: "project", scopeId: project!.id,
+        incidentId: incident!.id, incidentOpenedAt: incident!.createdAt, actorUserId: "board" });
+      expect(resumed).toContain(acknowledging);
+    }
   }, 90_000);
 
   it("terminating an agent names only the run that did not stop, even though stopping the other run starts a fresh sweep of the terminated agent", async () => {

@@ -364,6 +364,9 @@ export type CancelRunOptions = {
     /** Settle a durable Stop. Only a fresh executor that exited before dispatch
      * can acknowledge it without waiting for another controller. */
     nativeStopRecovery?: { exitedBeforeDispatch: boolean };
+    /** Finish the Stop this caller already recorded on the run. Its fence keeps the run's
+     * recorded cancellation, with any budget Stop committed since, instead of replacing it. */
+    finishRecordedStop?: boolean;
     /** How long a native Stop waits for another controller's acknowledgement
      * (default 20 s). An agent stop records every run's intent with 0, then waits once. */
     nativeAckWaitMs?: number;
@@ -1715,7 +1718,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         const [fenced] = await tx.update(heartbeatRuns).set({
           // Record handoff intent before native cancellation can finalize and release
           // the run. Only its audited stop acknowledgement suppresses recovery.
-          resultJson: runCancellationFenceSql({ cancellation, errorCode, attribution, preserveCancellation: Boolean(options.nativeStopRecovery),
+          resultJson: runCancellationFenceSql({ cancellation, errorCode, attribution,
+            preserveCancellation: Boolean(options.nativeStopRecovery || options.finishRecordedStop),
             reassignmentStopRequested: options.errorCode === "issue_reassigned" && options.resultJson?.reassignmentStopConfirmed === true }),
         }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
           options.expectedStatus ? [options.expectedStatus] : pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
@@ -1736,7 +1740,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return options.expectedStatus ? null : getRun(runId);
       }
       run = fenced;
-      if (options.nativeStopRecovery) {
+      if (options.nativeStopRecovery || options.finishRecordedStop) {
         cancellation = readRunCancellation(run.resultJson) ?? cancellation;
         reason = cancellation.reason;
         errorCode = readNonEmptyString(parseObject(run.resultJson?.startupCancellation).errorCode) ?? errorCode;
@@ -2118,7 +2122,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             controllerBootId: heartbeatRuns.controllerBootId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)) : [];
           // A run's status alone is no proof of its Stop: only an error after
           // cancelRun's terminal commit (made with that proof) is cleanup.
-          await cancelRunInternal(runId, reason, { errorCode, nativeAckWaitMs: 0, deferNextRunStart: true,
+          // The second pass finishes the Stop the first recorded. A budget Stop may have committed
+          // on the run in between; its intent must stay on the run until the run settles.
+          await cancelRunInternal(runId, reason, { errorCode, nativeAckWaitMs: 0, deferNextRunStart: true, finishRecordedStop: !firstPass,
             onSettlementError: error => cleanup.push({ stage: "settlement", agentId, runId, error }) });
           promote.add(agentId);
           // A legacy execution another controller runs has no handle here and no receipt to wait for:
