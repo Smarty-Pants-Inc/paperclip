@@ -41,7 +41,6 @@ vi.mock("../../runtime-api.js", async importOriginal => ({
 }));
 
 import * as controllerRecovery from "./native-controller-recovery.js";
-import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { registerAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
 import { cancelNativeSession, executePaperclipNativeSession } from "./native-session-executor.js";
@@ -155,19 +154,13 @@ const assignedEnvironment = {
   PAPERCLIP_NATIVE_MCP_TOKEN: "private-stop-token",
 };
 
-// A local target never opens a warm-recovery execution context (only remote sandbox plug-in tasks do), so both cases
-// depend on the startup's own cancellation alone.
+// A local target never opens a warm-recovery execution context (only remote sandbox plug-in tasks do), so this case
+// depends on the startup's own cancellation alone.
 describe("Stop of a native bootstrap waiting for a tool-discovery slot (no execution context)", () => {
   it.each([
     ["a fresh start", async (_current: NativeExecutionInputV1) => ({ coordinator: {}, input: {} })],
-    // The restart claim this controller holds after a restart: same lease owner, boot, pid and generation.
-    ["a restart reattachment", async (current: NativeExecutionInputV1) => ({ coordinator: { leaseOwner: "restarted-controller",
-      controllerBootId: (await currentNativeControllerIdentity()).bootId, controllerPid: process.pid, controllerGeneration: 2 }, input: {
-      leaseOwner: "restarted-controller",
-      restartRecovery: { kind: "reattach_existing_runner", runId: current.binding.runId, leaseOwner: "restarted-controller",
-        controllerGeneration: 2, providerAttempt: 2, restartKind: "hard", recoveryRequestId: null,
-        process: { pid: 2_147_483_000, processGroupId: null, startedAt: "2026-12-15T03:14:25.000Z" } },
-    } })],
+    // A restart reattachment keeps waiting on Stop (its Runner may already have worked): see
+    // native-session-executor.fork-bootstrap-discovery-reattach-stop.test.ts.
   ] as const)("%s leaves the queue without taking a slot, and Stop meets its deadline", async (label, recovery) => {
     const current = execution(`discovery-stop-${label.length}`);
     const { coordinator, input: recoveryInput } = await recovery(current);
