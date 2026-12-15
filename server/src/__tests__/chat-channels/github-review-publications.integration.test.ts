@@ -11,7 +11,6 @@ import {
   companies,
   heartbeatRuns,
   issueComments,
-  issueRecoveryActions,
   issues,
   toolPolicies,
 } from "@paperclipai/db";
@@ -28,9 +27,6 @@ import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { resolveRunScopedMentionedSkillKeys } from "../../services/heartbeat/run-preparation.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { conflict } from "../../errors.js";
-import { createPostgresWakeQueueAdapter } from "../../modules/wake-queue/adapters/postgres.js";
-import { createReleaseIssueExecution } from "../../modules/wake-queue/application/use-cases.js";
-import { requestedRunCancellation } from "../../services/run-cancellation.js";
 import { registerServerAdapter, unregisterServerAdapter } from "../../adapters/index.js";
 import { type TestDb, describeEmbeddedPostgres, makeThread, makeMessage } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
@@ -97,7 +93,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       expect(stop).not.toHaveBeenCalled();
     });
 
-    it.each(["dispatch", "retry", "native"] as const)("stops the stale run and preserves the replacement wake (%s)", async outcome => {
+    it.each(["dispatch", "retry"] as const)("stops the stale run and preserves the replacement wake (%s)", async outcome => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
       const [delivery] = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
       const currentHead = "f".repeat(40);
@@ -123,10 +119,7 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       await db.update(companies).set({ defaultResponsibleUserId: "owner-user" }).where(eq(companies.id, f.companyId));
       await db.update(agents).set({ adapterType, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
         .where(eq(agents.id, f.assignedAgentId));
-      await db.update(heartbeatRuns).set({ startedAt: new Date(),
-        // A native review run (the production runtime) is released through
-        // the native terminal recovery step, which must not block the task.
-        ...(outcome === "native" ? { runtimeMode: "native", nativeIssueId: f.session.issueId } : { runtimeMode: "legacy" }),
+      await db.update(heartbeatRuns).set({ runtimeMode: "legacy", startedAt: new Date(),
         // With no retained stop proof, the release path must leave the
         // replacement for the inbound owner to reconsider.
         resultJson: outcome === "dispatch" ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } : null })
@@ -164,28 +157,9 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       if (outcome === "retry") {
         f.wakeup.mockImplementation(async () => { throw conflict("Wake owner busy", { code: "wake_owner_busy" }); });
       }
-      // A native Stop settles only when the Runner acknowledges it, and this
-      // harness has no Runner. The native variant records the settled Stop
-      // exactly as heartbeat.cancelRun asks for it (the same cancellation
-      // record and error code), then runs the real wake-queue release.
-      const releaseIssueExecution = createReleaseIssueExecution({
-        issueLock: createPostgresWakeQueueAdapter(db, {
-          resolveResponsibleUserId: async () => "owner-user",
-          getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
-          resolveSessionBeforeForWakeup: async () => null,
-        }),
-        recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
-      });
-      const stopSupersededRun = vi.fn(async (runId: string) => {
-        if (outcome !== "native") return heartbeat.cancelRun(runId, "Replacement review queued", {
-          expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true,
-        });
-        await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), errorCode: "github_review_superseded",
-          resultJson: { cancellation: requestedRunCancellation({}, "Replacement review queued") } })
-          .where(eq(heartbeatRuns.id, runId));
-        await releaseIssueExecution({ companyId: f.companyId, runId, now: new Date() });
-        return { status: "cancelled" };
-      });
+      const stopSupersededRun = vi.fn((runId: string) => heartbeat.cancelRun(runId, "Replacement review queued", {
+        expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true,
+      }));
       const service = githubChatReviewService(db, f.providerFetch, stopSupersededRun);
       const readReview = () => service.execute(f.session, "read_pull_request", { section: "metadata" });
       await expect(readReview().catch(async error => {
@@ -207,23 +181,11 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         expect(await replacementRuns()).toEqual([]);
         expect(execute).not.toHaveBeenCalled();
       } else {
-        // The run dispatcher starts the queued replacement. The native variant
-        // released the stopped run outside heartbeat.cancelRun, so it asks the
-        // dispatcher once instead of relying on cancelRun's own follow-up.
-        if (outcome === "native") {
-          expect(await replacementRuns()).toEqual(["queued"]);
-          await heartbeat.resumeQueuedRuns();
-        }
         await expect.poll(replacementRuns, { timeout: 30_000 }).toEqual(["succeeded"]);
         expect(execute).toHaveBeenCalledTimes(1);
       }
       const [issue] = await db.select().from(issues).where(eq(issues.id, f.session.issueId));
       expect(["done", "cancelled"]).not.toContain(issue.status);
-      if (outcome === "native") {
-        // A superseded review is an intended stop with nothing to continue.
-        expect(await db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions)
-          .where(eq(issueRecoveryActions.sourceIssueId, f.session.issueId))).toEqual([]);
-      }
     }, 60_000);
 
     it("loads only the current configured instruction skills, never provider links or another company", async () => {

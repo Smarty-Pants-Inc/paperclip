@@ -8,7 +8,6 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { createSystemRecovery } from "../../../services/system-recovery-state.js";
-import { requestedRunCancellation } from "../../../services/run-cancellation.js";
 import {
   activityLog,
   agentWakeupRequests,
@@ -1207,29 +1206,6 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "in_progress" });
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
     expect(escalateStrandedAssignedIssue).not.toHaveBeenCalled();
-  });
-
-  // A GitHub review run stopped because a newer head's review is queued is an
-  // intended stop. A person's Stop, or the same code without the system's
-  // expected cancellation, still opens the reconciliation incident.
-  it.each([
-    ["superseded review", "github_review_superseded", {}, "in_progress", 0],
-    ["person's Stop", "cancelled", { cancelledByActorType: "user", cancelledByUserId: "board-user" }, "blocked", 1],
-    ["superseded code from a person", "github_review_superseded", { cancelledByActorType: "user", cancelledByUserId: "board-user" }, "blocked", 1],
-  ] as const)("releases a native review run stopped by a %s with the expected task status and incidents", async (_name, errorCode, actor, status, incidents) => {
-    const companyId = await seedCompany();
-    const agentId = await seedAgent({ companyId });
-    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
-    const runId = await seedRun({ companyId, agentId, status: "cancelled", contextSnapshot: { issueId } });
-    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, errorCode,
-      resultJson: { cancellation: requestedRunCancellation(actor, "A replacement GitHub review is queued for the current head") } })
-      .where(eq(heartbeatRuns.id, runId));
-    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
-    const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
-    await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, async () => undefined as never);
-    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status });
-    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
-      .map(action => action.cause)).toEqual(Array(incidents).fill("native_continuation_requires_reconciliation"));
   });
 
   it("still opens a reconciliation incident when termination replaced the pause that stamped the run", async () => {

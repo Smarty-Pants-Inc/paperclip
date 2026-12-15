@@ -126,6 +126,7 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/native-runner-restart-diskless-direct.integration.test.ts",
   "server/src/services/native-runtime/native-runner-restart-diskless-prepared-task.integration.test.ts",
   "server/src/services/native-runtime/native-cut-turn-start-retry.integration.test.ts",
+  "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
   "server/src/services/native-runtime/native-usage-delivery.integration.test.ts",
   "server/src/services/native-runtime/native-warm-checkpoint-ownership.integration.test.ts",
   "server/src/services/native-runtime/native-warm-successor-runner-release.integration.test.ts",
