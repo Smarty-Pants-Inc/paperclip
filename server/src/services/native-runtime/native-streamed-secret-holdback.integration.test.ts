@@ -104,6 +104,93 @@ suite("streamed output split across deltas", () => {
     expect(read.stored).not.toContain(registered.slice(0, 10));
   }, 60_000);
 
+  // A registered value with an underscore is also a name-like run, held for the pattern masker: when it is the item's
+  // last word, its release at the end (the item's, or a stopped turn's) masks it as a known value too.
+  it.each(["item", "interrupted", "cancelled"] as const)("masks a registered value held as the last word when the %s ends", async (end) => {
+    const registered = "SYNTH_reg_value_9z8y4q";
+    const read = await stream(["Done; the value was ", registered], [registered], end);
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain(registered);
+    expect(read.stored).toBe("Done; the value was ***REDACTED***");
+  }, 60_000);
+
+  // A token is held at its prefix, also after a backtick or bracket, and the prefixes are the maskers' shared list.
+  it.each([
+    ["a Google API key", "key `AIzaSyD3k9QwErTyUiOpAsDfGhJkLzXcVbNm12` here\n", "AIzaSyD3k9QwErTyUiOpAsDfGhJkLzXcVbNm12", 14],
+    ["a bracketed Google API key, inside its prefix,", "key (AIzaSyD3k9QwErTyUiOpAsDfGhJkLzXcVbNm12) here\n", "AIzaSyD3k9QwErTyUiOpAsDfGhJkLzXcVbNm12", 2],
+    ["a backticked OpenAI key", "use `sk-proj-SYNTHabcdefghijklmnop1234` now\n", "sk-proj-SYNTHabcdefghijklmnop1234", 9],
+    ["a backticked AWS key id", "use `AKIASYNTH1234567ABCD` now\n", "AKIASYNTH1234567ABCD", 6],
+  ])("masks %s split mid-token", async (_case, line, token, offset) => {
+    const read = await stream(splitAt(line, line.indexOf(token) + offset));
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain(token.slice(0, offset));
+      expect(copy).not.toContain(token.slice(offset));
+    }
+    // As the whole line is masked.
+    expect(read.stored).toBe(redactSensitiveText(line));
+  }, 60_000);
+
+  // A long single-line value (a key file's private_key) is longer than one held run: its line is held to its end.
+  it("masks a 2 KB private_key line split across deltas", async () => {
+    const body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7".repeat(40);
+    const line = `{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\\n${body}\\n-----END PRIVATE KEY-----\\n", "client_email": "bot@example.test"}\n`;
+    expect(line.length).toBeGreaterThan(2_000);
+    const chunks = [line.slice(0, 60), line.slice(60, 700), line.slice(700, 1_500), line.slice(1_500)];
+    const read = await stream([...chunks, "Done.\n"]);
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain("MIIEvQIBADAN");
+      expect(copy).not.toContain(body.slice(700, 760));
+    }
+    expect(read.stored).toBe('{"type": "service_account", "private_key": "***REDACTED***", "client_email": "bot@example.test"}\nDone.\n');
+  }, 60_000);
+
+  // Ordinary text before the start of a known value is text: only the known start follows the known-value rule (kept
+  // under 8 characters, else marked).
+  it.each(["item", "cancelled"] as const)("keeps ordinary text held before a known value's start when the %s ends", async (end) => {
+    const registered = "status-token-9f8e7d6c";
+    const short = await stream(["Run finished. See check_status"], [registered], end);
+    expect(short.stored).toBe("Run finished. See check_status");
+    const long = await stream(["Run finished. See check_status-tok"], [registered], end);
+    expect(long.stored).toBe("Run finished. See check_***REDACTED***");
+  }, 60_000);
+
+  // A sensitive value longer than the hold's bound fails closed: the name is kept, the value marked, and the rest of
+  // its line masked as it arrives; the next line is streamed as usual.
+  it("marks a sensitive value longer than the hold's bound", async () => {
+    const jwt = `eyJhbGciOiJIUzI1NiJ9.${"eyJzdWIiOiJTWU5USCJ9".repeat(1_000)}.SIGsynthABCDEFGHIJKLMNOP`;
+    const line = `Authorization: Bearer ${jwt} trailing\n`;
+    const read = await stream([line.slice(0, 30), line.slice(30, 9_000), line.slice(9_000, 18_000), line.slice(18_000), "Next line.\n"]);
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain("eyJzdWIiOiJTWU5USCJ9");
+      expect(copy).not.toContain("SIGsynth");
+    }
+    expect(read.stored).toBe("Authorization:***REDACTED***\nNext line.\n");
+  }, 60_000);
+
+  // A short secret inside a long minified JSON line (one run of non-space characters) is held from its name.
+  it("masks a short secret split inside a long minified JSON line", async () => {
+    const json = `{${Array.from({ length: 60 }, (_, index) => `"field${index}":"value${index}"`).join(",")},"password":"hunterSYNTH2",`
+      + `${Array.from({ length: 30 }, (_, index) => `"x${index}":${index}`).join(",")}}\n`;
+    expect(json.length).toBeGreaterThan(1_000);
+    const read = await stream(splitAt(json, json.indexOf("hunter") + 3));
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain("hun");
+      expect(copy).not.toContain("terSYNTH2");
+    }
+    expect(read.stored).toBe(redactSensitiveText(json));
+  }, 60_000);
+
+  // A stream stopped inside a quoted value of a sensitive name: the maskers need the closing quote, so the cut value
+  // is masked at release.
+  it.each([
+    ["item", "Setting password=\"abcSYNTH12345"],
+    ["interrupted", "Setting api_key='abcSYNTH12345"],
+    ["cancelled", 'Config {"password": "abcSYNTH12345'],
+  ] as const)("masks a cut-off quoted value when the %s ends", async (end, text) => {
+    const read = await stream([text.slice(0, -6), text.slice(-6)], [], end);
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain("abcSYNTH");
+    expect(read.stored.endsWith("***REDACTED***")).toBe(true);
+  }, 60_000);
+
   // A stop or pause mid-stream ends the turn: the held end is released, masked, so the part-written answer stays whole.
   it.each(["interrupted", "cancelled"] as const)("releases the held end, masked, when the turn is %s mid-stream", async (end) => {
     const chunks = ["Partial answer so far: export AWS_SECRET_ACCESS_KEY=\"SYNTH7Q2W", "9E3R5T7Y1U3I5O7P9A2S4D6F\" and then the wor"];
