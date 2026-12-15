@@ -49,7 +49,10 @@ export function caseHandoffDeliveryService(db: Db, options: { heartbeat: Heartbe
     const at = now(), later = new Date(at.getTime() + delay);
     // Cleanup may have committed after our readiness read but before this retry.
     // Preserve its immediate deadline rather than overwriting it with backoff.
-    const nextAttemptAt = row.state === "awaiting_release" && row.sourceRunId ? sql<Date>`case when exists (
+    // Only a retry from the release gate itself waits on that cleanup. A later
+    // failure (an inactive target, a denied assignment) takes the backoff, or the
+    // release proof would make every sweep claim the handoff again at once.
+    const nextAttemptAt = code === "awaiting_source_release" && row.state === "awaiting_release" && row.sourceRunId ? sql<Date>`case when exists (
       select 1 from ${heartbeatRuns} released where released.id = ${row.sourceRunId}::uuid
         and released.company_id = ${row.companyId}::uuid
         and released.result_json->'caseHandoffExecutionReleased'->>'schema' = 'paperclip.case-handoff-release.v1'
