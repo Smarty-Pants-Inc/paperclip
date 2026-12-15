@@ -132,7 +132,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
-import { personStopOutcome } from "../person-stop-result.js";
+import { personStopOutcome, runStoppedByPerson } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
@@ -1021,6 +1021,8 @@ function isOperatorCancelledRun(
     personStopOutcome(latestRun.resultJson) === "confirmed"
   )
     return true;
+  // A person's Stop of this agent's run, whatever status the run settled in (its runner was unreachable, so it failed): the one common reading.
+  if (latestRun?.agentId === currentAgentId && runStoppedByPerson({ resultJson: parseObject(latestRun.resultJson) })) return true;
   if (!latestRun || latestRun.status !== "cancelled") return false;
   if (latestRun.errorCode === "operator_interrupted") return true;
   const result = parseObject(latestRun.resultJson);
