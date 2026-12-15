@@ -248,8 +248,6 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
         const holdId = await pauseTask(f);
         await endStoppedTurn(f, { stop: "task_pause", holdId });
         const wakes = await resumeTask(f, holdId);
-        console.info("restart wakes", JSON.stringify(wakes.map(wake => ({ reason: wake.reason,
-          carried: queuedCommentIdsFromWakePayload(wake.payload), context: wake.contextSnapshot.wakeCommentIds }))));
         expect(wakes.map(wake => wake.reason)).toEqual(["issue_tree_resumed"]);
         expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload), "the stopped turn's own message goes with the restart")
           .toContain(f.first);
@@ -261,7 +259,6 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
         for (const resumedSession of [false, true]) {
           const prompt = renderPaperclipWakePrompt(payload, { resumedSession });
           const told = prompt.split("\n").find(line => line.includes("are still unanswered"));
-          console.info("restart prompt", resumedSession ? "resumed session:" : "fresh session:", told ?? "(no unanswered line)");
           expect(told, "the restarted run is told #1 is still unanswered").toContain(f.first);
           expect(told).not.toContain(second);
         }
@@ -415,7 +412,6 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       // A later resume pass for the task (the stopped run's end, or the sweep) still finds the interrupted run.
       expect(await resumePass(f, { actorType: "system", actorId: "system" })).toEqual([]);
       const wakes = await restarts(f);
-      console.info("restart wakes after /new", JSON.stringify(wakes.map(wake => wake.reason)));
       expect(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))).toEqual([]);
       expect(wakes.flatMap(wake => (wake.contextSnapshot.carriedQuestionCommentIds as string[] | undefined) ?? [])).toEqual([]);
       void holdId;
@@ -447,7 +443,6 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       const stopped = await endStoppedTurn(f, { stop: "task_pause", holdId });
       expect(stopped.body).toBe("Stopped.");
       const owed = await conversationOwedInputs(db, f.companyId, [f.issueId]);
-      console.info("owed after the Pause", JSON.stringify(owed.get(f.issueId) ?? null));
       expect(owed.get(f.issueId)?.commentId, "\"Stopped.\" must not count as #1's answer").toBe(f.first);
     }, 60_000);
 
@@ -507,15 +502,16 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
       await issueTreeControlService(db).releaseHold(f.companyId, f.issueId, holdId,
         { actor: { actorType: "user", actorId: f.userId, userId: f.userId } });
+      // The paused agent refuses the restart; the claim stays pending, and nothing is saved as a person's message.
       const refused = await resumePass(f, { actorType: "user", actorId: f.userId }, holdId);
-      console.info("resume pass while the agent is paused", JSON.stringify(refused));
+      expect(refused.map(failure => failure.issueId), "the paused agent refuses the restart").toEqual([f.issueId]);
+      expect((await restartReceipts(f)).filter(r => r.status !== "skipped").map(r => [r.status, r.requestedByActorType]),
+        "nothing is saved as a person's message while the agent is paused").toEqual([]);
       await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
       // The agent's resume releases saved messages, and the sweep finishes owed restarts.
       await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
       await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 120_000));
       const receipts = await restartReceipts(f);
-      console.info("restart receipts after both resumes", JSON.stringify(receipts.map(r => ({ status: r.status, runId: r.runId,
-        actor: r.requestedByActorType, error: r.error }))));
       const live = receipts.filter(r => r.runId && r.status !== "cancelled" && r.status !== "skipped");
       expect(live, "one live restart, not consumed as a delivered person message").toHaveLength(1);
       expect(receipts.filter(r => r.status === "cancelled")).toEqual([]);
@@ -595,8 +591,6 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(released.status, JSON.stringify(released.body)).toBeLessThan(300);
       const wakes = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
         eq(agentWakeupRequests.reason, "issue_tree_resumed")))).filter(wake => wake.status !== "skipped");
-      console.info("board resume wakes", JSON.stringify(wakes.map(w => ({ key: w.idempotencyKey, status: w.status,
-        carried: queuedCommentIdsFromWakePayload(w.payload) }))));
       expect(wakes, "one keyed restart, no plain wake beside it").toHaveLength(1);
       expect(wakes[0]!.idempotencyKey).toBe(`tree-hold-resume:${f.runId}`);
       expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload)).toEqual([f.first]);

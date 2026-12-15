@@ -52,16 +52,12 @@ const support = await getEmbeddedPostgresTestSupport();
       activeRunStatus: "running", createdAt: at(input.pauseMs - 10) });
     return { companyId, issueId: issue!.id, runId, holdId: hold!.id };
   }
-  const owed = async (name: string, f: Awaited<ReturnType<typeof seed>>) => {
-    const found = await issueTreeControlService(db).findOwedPauseResume(f.companyId, f.issueId);
-    process.stdout.write(`STOP_THEN_PAUSE ${name} ${JSON.stringify(found && { turnStopped: found.turnStopped })}\n`);
-    return found;
-  };
+  const owed = (f: Awaited<ReturnType<typeof seed>>) => issueTreeControlService(db).findOwedPauseResume(f.companyId, f.issueId);
 
   it.each([false, true])("does not restart a live turn the person stopped before the Pause took its turn stop (chat %s)",
     async chat => {
       const f = await seed({ cancelled: false, stopMs: 30_000, pauseMs: 32_000, chat });
-      expect(await owed(`turn chat=${chat}`, f)).toBeNull();
+      expect(await owed(f)).toBeNull();
     }, 60_000);
 
   // The cancel driven as the Pause route drives it: a person's Stop is still ending the run when the task is paused,
@@ -86,9 +82,11 @@ const support = await getEmbeddedPostgresTestSupport();
       await heartbeatService(db).cancelRun(runId, "Cancelled by a user's subtree pause",
         { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
       const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-      process.stdout.write(`STOP_THEN_PAUSE driven first=${stoppedFirst} ${JSON.stringify({ status: ended!.status,
-        personStop: ended!.resultJson?.personStop ?? null, cancellationAt: (ended!.resultJson?.cancellation as
-          { recordedAt?: string } | undefined)?.recordedAt ?? null, holdCreatedAt: hold.createdAt })}\n`);
+      // The Pause's cancel replaced the run's cancellation record; the person's Stop kept its press.
+      expect(ended!.status).toBe("cancelled");
+      const cancellationAt = (ended!.resultJson?.cancellation as { recordedAt?: string } | undefined)?.recordedAt;
+      expect(new Date(cancellationAt ?? 0).getTime()).toBeGreaterThanOrEqual(new Date(hold.createdAt).getTime());
+      expect(Boolean(ended!.resultJson?.personStop)).toBe(stoppedFirst);
       await svc.releaseHold(companyId, issue!.id, hold.id, { actor });
       const found = await svc.findOwedPauseResume(companyId, issue!.id);
       if (stoppedFirst) expect(found).toBeNull();
@@ -98,23 +96,23 @@ const support = await getEmbeddedPostgresTestSupport();
   it.each([false, true])("does not restart a run the person's Stop was ending before the Pause cancelled it (chat %s)",
     async chat => {
       const f = await seed({ cancelled: true, stopMs: 30_000, pauseMs: 32_000, chat });
-      expect(await owed(`cancelled chat=${chat}`, f)).toBeNull();
+      expect(await owed(f)).toBeNull();
     }, 60_000);
 
   // What must still work: a Pause that took the stop itself is owed its one restart. Its own Stop mark is written
   // just after its turn stop; a run it cancelled carries no person's press, or a press after the Pause.
   it("still restarts a live turn the Pause itself stopped", async () => {
     const f = await seed({ cancelled: false, stopMs: 32_001, pauseMs: 32_000 });
-    expect(await owed("turn pause-owned", f)).toMatchObject({ interruptedRunId: f.runId, holdId: f.holdId, turnStopped: true });
+    expect(await owed(f)).toMatchObject({ interruptedRunId: f.runId, holdId: f.holdId, turnStopped: true });
   }, 60_000);
 
   it("still restarts a run the Pause cancelled with no person's Stop", async () => {
     const f = await seed({ cancelled: true, pauseMs: 32_000 });
-    expect(await owed("cancelled pause-owned", f)).toMatchObject({ interruptedRunId: f.runId, holdId: f.holdId, turnStopped: false });
+    expect(await owed(f)).toMatchObject({ interruptedRunId: f.runId, holdId: f.holdId, turnStopped: false });
   }, 60_000);
 
   it("still restarts a run the Pause cancelled before a person's Stop reached it", async () => {
     const f = await seed({ cancelled: true, stopMs: 40_000, pauseMs: 32_000 });
-    expect(await owed("cancelled stop-after", f)).toMatchObject({ interruptedRunId: f.runId, turnStopped: false });
+    expect(await owed(f)).toMatchObject({ interruptedRunId: f.runId, turnStopped: false });
   }, 60_000);
 });
