@@ -13,6 +13,8 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { heartbeatService } from "../heartbeat.js";
+import { getExecutionBlocker } from "../execution-blocker.js";
 import { resetAbandonedNativeOwnerReleaseForTests } from "./native-failed-run-owner-release.js";
 import { nativePendingResumeHoldsExecution } from "./native-runner-ownership.js";
 
@@ -135,4 +137,28 @@ describe("a person's Stop ends a failed native run's wait for its own resume", (
       coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } });
     expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toHaveLength(1);
   });
+
+  // The Stop ends the wait; the person's NEXT message must then be admitted, not deferred behind the cancelled run that still owns the task's execution slot.
+  it.each([
+    ["running", { status: "running" }],
+    ["failed", { status: "failed", errorCode: "native_session_interrupted" }],
+  ])("after the Stop ends a %s run's wait, the person's next message is admitted as a new run", async (_name, run) => {
+    const { runId, issueId } = await nativeRun({ ...run,
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } });
+    await db.update(heartbeatRuns).set({ resultJson: { personStop: { requestedAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId, executionAgentNameKey: "resume agent", executionLockedAt: new Date(), responsibleUserId: "owner-user" }).where(eq(issues.id, issueId));
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toHaveLength(0);
+    expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+    const heartbeat = heartbeatService(db);
+    try {
+      const wake = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: "owner-user", payload: { issueId },
+        contextSnapshot: { source: "issue.comment", issueId, taskId: issueId } });
+      expect(wake).not.toBeNull();
+      const all = await db.select({ id: heartbeatRuns.id, ctx: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+      expect(all.some(row => row.id !== runId && (row.ctx as { issueId?: string } | null)?.issueId === issueId)).toBe(true);
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }, 120_000);
 });
