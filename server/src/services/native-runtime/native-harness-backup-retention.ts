@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -20,6 +20,14 @@ export async function retireObsoleteNativeHarnessBackup(tx: Transaction, input: 
     sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'sessionScopeSha256' = ${input.scopeDigest}`,
     sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'manifestSha256' = ${candidate.manifestSha256}`)).limit(1);
   if (lease) return false;
+  // A failed start's save of a restored harness names the manifest it restored (restored_from_manifest_sha256), and the Pi
+  // history restore binding follows that chain to the succeeded run's backup. That backup, and every link, stays while a
+  // live backup of this scope still names it. A later unmarked save supersedes the chain and releases it.
+  const [dependent] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
+    eq(nativeHarnessBackups.companyId, input.companyId), eq(nativeHarnessBackups.scopeDigest, input.scopeDigest),
+    eq(nativeHarnessBackups.restoredFromManifestSha256, candidate.manifestSha256),
+    inArray(nativeHarnessBackups.status, ["pending", "current", "superseded"]), ne(nativeHarnessBackups.id, candidate.id))).limit(1);
+  if (dependent) return false;
   if (candidate.status === "pending") {
     const [run] = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt })
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, candidate.runId));
