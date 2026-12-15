@@ -1168,8 +1168,9 @@ const AUTHORIZATION_CONTINUATION_RE = new RegExp(
   String.raw`((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?\*\*\*REDACTED\*\*\*)(\r?\n[ \t]*)([^\s"'` + "`" + String.raw`,;]{8,})(?=["']?[ \t]*(?:\r?\n|$))`,
   "gi",
 );
+// Only a value-taking flag: a negation (--no-password) takes no value, and an item that is itself an option is never one.
 const JSON_ARGV_SECRET_FLAG_RE = new RegExp(
-  String.raw`("-{1,2}${SECRET_FIELD_NAME_PATTERN}"\s*,\s*")((?:[^"\\\r\n]|\\.)+)(")`,
+  String.raw`("-{1,2}(?!no-)${SECRET_FIELD_NAME_PATTERN}"\s*,\s*")((?!-)(?:[^"\\\r\n]|\\.)+)(")`,
   "gi",
 );
 const NESTED_SECRET_VALUE_RE = new RegExp(
