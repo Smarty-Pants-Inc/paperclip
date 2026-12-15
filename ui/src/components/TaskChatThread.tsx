@@ -484,6 +484,13 @@ function savedReplyEndMs(runId: string, status: string, comment: TaskChatThreadP
   return endMs > 0 ? endMs : undefined;
 }
 
+/** When the person pressed Stop on this run (server time); NaN while unknown. A stopped turn ends here. */
+function personStopPressedAtMs(meta: NonNullable<TaskChatThreadProps["linkedRuns"]>[number] | undefined): number {
+  const at = (meta?.resultJson?.personStop as { requestedAt?: unknown } | undefined)?.requestedAt;
+  const ms = typeof at === "string" ? toMs(at) : NaN;
+  return ms > 0 ? ms : NaN;
+}
+
 function nativeReplyKey(comment: TaskChatThreadProps["comments"][number], knownIds: ReadonlySet<string>) {
   const runId = replyRunId(comment);
   const key = comment.clientRequestId;
@@ -1637,27 +1644,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ? new Map(observedRunChains).set(retainedSource.run.id, retainedSource.chain)
     : observedRunChains, [observedRunChains, retainedSource]);
 
-  // Pi's Stop (Esc): the messages it hadn't taken go back into their author's input box, once. Several
-  // people can stop one run, so each returned message goes to the person who wrote it, not to the run's
-  // first stopper. Keyed on state (the returned messages still exist), so a reload or another of the
-  // author's devices restores too.
-  const restoredStopCommentIds = useRef(new Set<string>());
-  useLayoutEffect(() => {
-    const availableIds = new Set(comments.filter(comment => !comment.deletedAt && comment.authorUserId === currentUserId).map(comment => comment.id));
-    for (const meta of linkedRunMetaById.values()) {
-      const stop = meta.resultJson?.personStop as { returned?: unknown } | undefined;
-      if (!onRestoreStoppedMessages || !currentUserId) continue;
-      const orderedIds = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
-      const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
-      if (!returned.length) continue;
-      // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
-      const keys = returned.map(id => `${issueId}:${id}`);
-      keys.forEach(key => restoredStopCommentIds.current.add(key));
-      void onRestoreStoppedMessages(returned, orderedIds).then(done => {
-        if (!done) keys.forEach(key => restoredStopCommentIds.current.delete(key));
-      }, () => { keys.forEach(key => restoredStopCommentIds.current.delete(key)); });
-    }
-  }, [issueId, linkedRunMetaById, comments, currentUserId, onRestoreStoppedMessages]);
   const liveSeenRef = useRef<Set<string>>(new Set());
   const openedAt = useMemo(() => Date.now(), [issueId]);
   const scrollNavigation = useTaskChatScrollNavigation();
@@ -1769,8 +1755,39 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     hydratedRunIds: hydratedNativeRunIds,
     terminalHydratedRunIds,
     terminalFullRunIds,
+    stopReturnedByRun: nativeStopReturnedByRun,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
+  // Pi's Stop (Esc): the messages it hadn't taken go back into their author's input box, once. Several
+  // people can stop one run, so each returned message goes to the person who wrote it, not to the run's
+  // first stopper. Keyed on state (the returned messages still exist), so a reload or another of the
+  // author's devices restores too.
+  const restoredStopCommentIds = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    const ownComments = new Map(comments.filter(comment => !comment.deletedAt && comment.authorUserId === currentUserId).map(comment => [comment.id, comment]));
+    for (const [runId, meta] of linkedRunMetaById) {
+      const stop = meta.resultJson?.personStop as { returned?: unknown; requestedAt?: unknown; userId?: unknown } | undefined;
+      if (!onRestoreStoppedMessages || !currentUserId) continue;
+      const saved = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : null;
+      // The server saves the receipt on the run, but the page reads the run again only when it ends,
+      // seconds later. Pi's receipt itself is already on the page: apply the server's rule to it (the
+      // stopper's own messages sent before the press) so the box fills when the receipt lands.
+      const pressedAtMs = typeof stop?.requestedAt === "string" ? toMs(stop.requestedAt) : NaN;
+      const orderedIds = saved ?? (stop?.userId === currentUserId && Number.isFinite(pressedAtMs)
+        ? (nativeStopReturnedByRun.get(runId) ?? []).filter(id => {
+          const comment = ownComments.get(id);
+          return comment != null && toMs(comment.createdAt) <= pressedAtMs;
+        }) : []);
+      const returned = orderedIds.filter(id => ownComments.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
+      if (!returned.length) continue;
+      // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
+      const keys = returned.map(id => `${issueId}:${id}`);
+      keys.forEach(key => restoredStopCommentIds.current.add(key));
+      void onRestoreStoppedMessages(returned, orderedIds).then(done => {
+        if (!done) keys.forEach(key => restoredStopCommentIds.current.delete(key));
+      }, () => { keys.forEach(key => restoredStopCommentIds.current.delete(key)); });
+    }
+  }, [issueId, linkedRunMetaById, nativeStopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages]);
   const providerRefusalByRun = useMemo(() => {
     const refusals = new Map<string, TranscriptEntry>();
     for (const transcripts of [predecessorTranscriptByRun, nativeTranscriptByRun]) {
@@ -3839,6 +3856,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // catches up. This is display-only and needs that run's terminal entry.
         const markerEnd = personStopped && (nativeStopMarkerId || savedFinalIsStopMarker)
           ? entries.findLast(entry => entry.kind === "run_terminal") : undefined;
+        // "Stopped after N" is fixed at the press, not at the run's later end.
+        const stoppedAtMs = personStopped ? personStopPressedAtMs(meta) : NaN;
         const failed = !sourcePendingWait && segmentIndex === activeSegmentIndex && ((!openSegments && source.status !== "succeeded") || personStopped);
         const cancelled = failed && source.status === "cancelled";
         const stableRunnerSegment = sourceIsPaperclipRunner;
@@ -3876,7 +3895,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const answerComplete = finalResponse && !finalStreaming;
         // A successful answer owns its end. A failed/stopped run ends only
         // after its remaining items, not at an earlier saved answer's clock.
-        const segmentFinishedMs = sourceIsPaperclipRunner && !failed
+        const segmentFinishedMs = Number.isFinite(stoppedAtMs) ? stoppedAtMs : sourceIsPaperclipRunner && !failed
           // Prefer the completed authored item. Only an ended run's own saved
           // reply can stand in when that receipt is unavailable.
           ? !answerComplete
@@ -4605,7 +4624,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     tailTerminal?.runState ?? (tailHasFinalResponse ? "succeeded" : tailRunStatus);
   const tailStatus = tailEndStatus === "succeeded" && isUserStop(tailRunId ?? "") ? "cancelled" : tailEndStatus;
   const tailCompletedAnswer = tailEntries.findLast(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta);
-  const tailFinishedAtMs = tailStatus === "succeeded"
+  // A stopped reply's clock ends at the press: the run's own end comes seconds later.
+  const tailStoppedAtMs = isUserStop(tailRunId ?? "") ? personStopPressedAtMs(linkedRunMetaById.get(tailRunId ?? "")) : NaN;
+  const tailFinishedAtMs = Number.isFinite(tailStoppedAtMs) && isTerminalRunStatus(tailStatus) ? tailStoppedAtMs : tailStatus === "succeeded"
     ? !tailHasFinalResponse
       ? !tailFinalResponse && !tailFinalRef.current.item && isTerminalRunStatus(tailRunStatus) ? tailRunFinishedAtMs : null
       : tailCompletedAnswer ? toMs(tailCompletedAnswer.completedAt ?? tailCompletedAnswer.ts)
