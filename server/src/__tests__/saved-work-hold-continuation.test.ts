@@ -227,6 +227,27 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     expect(s.status !== "blocked" || openHold || Boolean(s.blocker?.canRetry || s.blocker?.canContinue)).toBe(true);
   }, 60_000);
 
+  it("a superseded review whose replacement is gone is never continued: its saved holds keep holding, and nothing runs", async () => {
+    const f = await stoppedRun({ status: "cancelled", errorCode: "github_review_superseded", wakeReason: "issue_assigned" });
+    const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
+    const workspace = await hold(f, { fingerprint: `native-workspace:${f.runId}`, returnOwner: false, save: "complete", settledBlocked: true });
+    await copiedBack(f, workspace.id);
+    await passes();
+    closeProcessRunAdmission();
+    try {
+      const heartbeat = heartbeatService(db);
+      await heartbeat.resumeDeferredExecutionReceipts({});
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId });
+    } finally { resetProcessRunAdmissionForTests(); }
+    const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    expect(holds.filter(h => h.evidence.freshContinuation || h.outcome === "restored"), "no continuation").toEqual([]);
+    expect((await read(continuation.id)).status, "the hold keeps holding").toBe("active");
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, sql`${heartbeatRuns.id} <> ${f.runId}`)), "no run").toEqual([]);
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(task!.status, "the task stays blocked for a person").toBe("blocked");
+  }, 60_000);
+
   it("releasing a superseded review the system stopped, with no replacement left, keeps its work held", async () => {
     const issueId = randomUUID(), runId = randomUUID();
     const startedAt = new Date(Date.now() - 5 * 60_000), finishedAt = new Date(Date.now() - 60_000);
