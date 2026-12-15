@@ -205,6 +205,7 @@ import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
   ISSUE_PAUSED_ERROR_CODE,
   ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+  classifyIssueTreeControlInteractionWake,
   isVerifiedIssueTreeControlInteractionWake,
   pauseSuppressionResult,
 } from "../issue-tree-control.js";
@@ -3884,8 +3885,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         issueId,
       );
       if (activePauseHold) {
-        const treeHoldInteractionWake =
-          await isVerifiedIssueTreeControlInteractionWake(db, {
+        const interaction =
+          await classifyIssueTreeControlInteractionWake(db, {
             companyId: agent.companyId,
             issueId,
             agentId,
@@ -3893,8 +3894,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             requestedByActorType: opts.requestedByActorType,
             requestedByActorId: opts.requestedByActorId,
           });
+        // A person's message that was already waiting when this pause started waits for the release. Its saved
+        // receipt keeps the wait it had, so the pass that reconsidered it sends it once the pause is released.
+        if (interaction === "held" && executionWaitRequestId) return null;
 
-        if (!treeHoldInteractionWake) {
+        if (interaction !== "interaction") {
           const wait = await writeSkippedRequest("issue_tree_hold_active", {}, {
             holdId: activePauseHold.holdId,
           });

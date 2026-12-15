@@ -201,28 +201,85 @@ async function hasVerifiedInteractionWakeRequest(
   return requests.some((request) => actorMatchesComment(request, input.comment));
 }
 
+type InteractionWakeInput = {
+  companyId: string;
+  issueId: string;
+  agentId?: string | null;
+  contextSnapshot: Record<string, unknown> | null | undefined;
+  requestedByActorType?: "user" | "agent" | "system" | string | null;
+  requestedByActorId?: string | null;
+  runId?: string | null;
+  wakeupRequestId?: string | null;
+};
+
+/**
+ * True when an active pause hold on the task or an ancestor was created after the comment. Upstream
+ * refuses a person's message to a paused task ("Resume it before sending a message"), so a person's
+ * message that was already waiting when a pause started is not worked on during that pause either.
+ */
+async function commentPredatesActivePause(
+  dbOrTx: Pick<Db, "select">,
+  input: { companyId: string; issueId: string; commentId: string },
+) {
+  const holds = await dbOrTx.select({ rootIssueId: issueTreeHolds.rootIssueId }).from(issueTreeHolds).where(and(
+    eq(issueTreeHolds.companyId, input.companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"),
+    sql`${issueTreeHolds.createdAt} > (select comment.created_at from issue_comments comment
+      where comment.id = ${input.commentId} and comment.company_id = ${input.companyId})`,
+  ));
+  if (holds.length === 0) return false;
+  const roots = new Set(holds.map((hold) => hold.rootIssueId));
+  let currentIssueId: string | null = input.issueId;
+  const visited = new Set<string>();
+  while (currentIssueId && !visited.has(currentIssueId) && visited.size < MAX_PAUSE_HOLD_ANCESTOR_DEPTH) {
+    if (roots.has(currentIssueId)) return true;
+    visited.add(currentIssueId);
+    const [parent]: Array<{ parentId: string | null }> = await dbOrTx.select({ parentId: issues.parentId }).from(issues)
+      .where(and(eq(issues.id, currentIssueId), eq(issues.companyId, input.companyId)));
+    currentIssueId = parent?.parentId ?? null;
+  }
+  return false;
+}
+
+/** A verified comment interaction. A run already admitted with one passes the claim and checkout gates of a pause. */
 export async function isVerifiedIssueTreeControlInteractionWake(
   dbOrTx: Pick<Db, "select">,
-  input: {
-    companyId: string;
-    issueId: string;
-    agentId?: string | null;
-    contextSnapshot: Record<string, unknown> | null | undefined;
-    requestedByActorType?: "user" | "agent" | "system" | string | null;
-    requestedByActorId?: string | null;
-    runId?: string | null;
-    wakeupRequestId?: string | null;
-  },
+  input: InteractionWakeInput,
+) {
+  return (await verifiedInteractionComment(dbOrTx, input)) !== null;
+}
+
+/**
+ * How a pause treats a waiting wake (pause sweep, admission, deferred promotion, adoption into a new run):
+ * "interaction" passes the pause (an agent's comment, or a person's comment sent after the pause started);
+ * "held" is a person's own comment that was already waiting when an active pause on the task started,
+ * which waits for the release and is then answered once; null is any other wake.
+ */
+export async function classifyIssueTreeControlInteractionWake(
+  dbOrTx: Pick<Db, "select">,
+  input: InteractionWakeInput,
+): Promise<"interaction" | "held" | null> {
+  const comment = await verifiedInteractionComment(dbOrTx, input);
+  if (!comment) return null;
+  if (comment.authorUserId && !comment.authorAgentId
+    && await commentPredatesActivePause(dbOrTx, { companyId: input.companyId, issueId: input.issueId, commentId: comment.id })) {
+    return "held";
+  }
+  return "interaction";
+}
+
+async function verifiedInteractionComment(
+  dbOrTx: Pick<Db, "select">,
+  input: InteractionWakeInput,
 ) {
   const contextSnapshot = input.contextSnapshot ?? null;
   const wakeReason =
     readNonEmptyStringFromRecord(contextSnapshot, "wakeReason") ??
     readNonEmptyStringFromRecord(contextSnapshot, "reason");
-  if (!wakeReason || !ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS.has(wakeReason)) return false;
-  if (!contextSnapshot || !hasVerifiedInteractionSource(wakeReason, contextSnapshot)) return false;
+  if (!wakeReason || !ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS.has(wakeReason)) return null;
+  if (!contextSnapshot || !hasVerifiedInteractionSource(wakeReason, contextSnapshot)) return null;
 
   const commentId = readInteractionWakeCommentId(contextSnapshot);
-  if (!commentId) return false;
+  if (!commentId) return null;
 
   const comment = await dbOrTx
     .select({
@@ -239,15 +296,15 @@ export async function isVerifiedIssueTreeControlInteractionWake(
       ),
     )
     .then((rows) => rows[0] ?? null);
-  if (!comment) return false;
+  if (!comment) return null;
 
   const directActor = {
     requestedByActorType: input.requestedByActorType,
     requestedByActorId: input.requestedByActorId,
   };
-  if (actorMatchesComment(directActor, comment)) return true;
+  if (actorMatchesComment(directActor, comment)) return comment;
 
-  return hasVerifiedInteractionWakeRequest(dbOrTx, {
+  return await hasVerifiedInteractionWakeRequest(dbOrTx, {
     companyId: input.companyId,
     agentId: input.agentId,
     runId: input.runId,
@@ -255,7 +312,7 @@ export async function isVerifiedIssueTreeControlInteractionWake(
     issueId: input.issueId,
     commentId,
     comment,
-  });
+  }) ? comment : null;
 }
 
 function normalizeReleasePolicy(
@@ -1392,15 +1449,16 @@ export function issueTreeControlService(db: Db) {
       } else {
         locked = await tx.select(columns).from(agentWakeupRequests).where(unclaimed).for("update");
       }
-      // A pause passes a person's verified interaction (their own comment on the task) through admission, claim and
-      // deferred promotion. One already waiting when the pause starts is the same interaction as one sent a moment
-      // later, so a pause keeps it. Whether this is a pause is read from the holds themselves: the task is under an
-      // active pause and under no active cancel, so a cancel (including one inside a paused tree) still cancels it.
+      // A pause keeps a verified comment wake. A person's own message already waiting when the pause starts is held
+      // by every pause gate (admission, claim, deferred promotion) and answered once after the release; an agent's
+      // comment passes the pause as before. Whether this is a pause is read from the holds themselves: the task is
+      // under an active pause and under no active cancel, so a cancel (including one inside a paused tree) still
+      // cancels it.
       const interactions: { id: string; issueId: string }[] = [];
       for (const wake of locked) {
         const issueId = typeof wake.payload?.issueId === "string" ? wake.payload.issueId : null;
         const context = wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY];
-        if (issueId && context && typeof context === "object" && await isVerifiedIssueTreeControlInteractionWake(tx, {
+        if (issueId && context && typeof context === "object" && await classifyIssueTreeControlInteractionWake(tx, {
           companyId, issueId, agentId: wake.agentId, contextSnapshot: context as Record<string, unknown>,
           requestedByActorType: wake.requestedByActorType, requestedByActorId: wake.requestedByActorId,
         })) interactions.push({ id: wake.id, issueId });

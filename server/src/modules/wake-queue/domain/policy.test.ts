@@ -280,6 +280,18 @@ describe("decideWakeOutcome", () => {
       expected: { kind: "cancel_pause_hold" },
     },
     {
+      name: "keep_pause_hold: a person's message already waiting when the pause started stays deferred until the release",
+      facts: { ...baseWakeOutcomeFacts,
+        pauseHold: { activePauseHold: true, treeHoldInteractionWake: false, heldUntilRelease: true } },
+      expected: { kind: "keep_pause_hold" },
+    },
+    {
+      name: "keep_pause_hold: the pause keeps a held message for a paused recipient too",
+      facts: { agent: { agentFound: true, invokable: false, paused: true },
+        pauseHold: { activePauseHold: true, treeHoldInteractionWake: false, heldUntilRelease: true } },
+      expected: { kind: "keep_pause_hold" },
+    },
+    {
       name: "promote: an active pause hold but a verified tree-hold interaction wake survives it",
       facts: { ...baseWakeOutcomeFacts, pauseHold: { activePauseHold: true, treeHoldInteractionWake: true } },
       expected: { kind: "promote" },

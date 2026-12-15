@@ -44,6 +44,7 @@ import {
   issueComments,
   issueRecoveryActions,
   issueRelations,
+  issueTreeHolds,
   issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
@@ -60,7 +61,7 @@ import { isExternalChatWaitAuthorizationContention } from "../../../services/nat
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
-import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
+import { classifyIssueTreeControlInteractionWake, issueTreeControlService } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
@@ -467,7 +468,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           releasePolicy: null,
         };
       }
-      const treeHoldInteractionWake = await isVerifiedIssueTreeControlInteractionWake(tx, {
+      const interaction = await classifyIssueTreeControlInteractionWake(tx, {
         companyId,
         issueId,
         agentId: wakeAgentId,
@@ -477,7 +478,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       });
       return {
         activePauseHold: true,
-        treeHoldInteractionWake,
+        treeHoldInteractionWake: interaction === "interaction",
+        heldUntilRelease: interaction === "held",
         holdId: activePauseHold.holdId,
         rootIssueId: activePauseHold.rootIssueId,
         mode: activePauseHold.mode,
@@ -1803,12 +1805,15 @@ export function createFreshIssueRunStore(
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         or(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.nativeIssueId, issueId)),
       )) : [];
-      const candidates = receiptScope
+      const rows = receiptScope
         ? await tx.select({
             id: agentWakeupRequests.id,
+            agentId: agentWakeupRequests.agentId,
             reason: agentWakeupRequests.reason,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
             payload: agentWakeupRequests.payload,
+            requestedByActorType: agentWakeupRequests.requestedByActorType,
+            requestedByActorId: agentWakeupRequests.requestedByActorId,
           }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.companyId, companyId),
             inArray(agentWakeupRequests.agentId, handoff ? [agentId, handoff.agentId] : [agentId]),
@@ -1817,6 +1822,17 @@ export function createFreshIssueRunStore(
             receiptScope.kind === "exact" ? eq(agentWakeupRequests.id, receiptScope.wakeId) : undefined,
           )).orderBy(...wakeDispatchOrder)
         : [];
+      // A run admitted during a pause (an agent's comment) never takes a person's message that the pause holds
+      // until its release.
+      const [paused] = rows.length ? await tx.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
+        eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"))).limit(1) : [];
+      const candidates: typeof rows = [];
+      for (const row of rows) {
+        if (paused && await classifyIssueTreeControlInteractionWake(tx, { companyId, issueId, agentId: row.agentId,
+          contextSnapshot: parseObject(row.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
+          requestedByActorType: row.requestedByActorType, requestedByActorId: row.requestedByActorId }) === "held") continue;
+        candidates.push(row);
+      }
       const blocked = candidates.length > 0 && checkExecutionBlocker && await (
         conversationResetCommentId
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })

@@ -15,10 +15,11 @@ import { deliverPendingPauseResumes, resumePauseInterruptedWork } from "../servi
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-// A person's message already waiting when a subtree pause starts. A pause passes a person's own comment on the
-// task through every gate (admission, claim, deferred promotion), so a message sent during the pause is answered
-// during the pause, once. The pause's wake sweep used to cancel a message that was already waiting, so it was never
-// answered at all. Driven through the real hold routes (pause and release over HTTP, with their run Stops and wake
+// A person's message already waiting when a subtree pause starts. Upstream refuses a person's message to a paused
+// task ("Resume it before sending a message"), so a person's message is not worked on in a paused tree until it is
+// resumed. The pause's wake sweep used to cancel a message that was already waiting, so it was never answered at all.
+// Now the pause keeps it, holds it through the pause, and it is answered once after the release. An agent's comment
+// still passes the pause as before. Driven through the real hold routes (pause and release over HTTP, with their run Stops and wake
 // sweep) on a real database with the production tree control, resume pass, worker pass and heartbeat admission.
 // Nothing is mocked. Process run admission is closed, so an admitted wake stays a queued run read from its row.
 // The messages are written by "alice" and "bob"; the operator who pauses and releases is "operator".
@@ -99,6 +100,19 @@ const support = await getEmbeddedPostgresTestSupport();
     return commentId;
   }
 
+  /** Another agent's comment on the task, sent now through heartbeat admission. */
+  async function sendAgentComment(f: Fixture, authorAgentId: string) {
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "agent",
+      authorAgentId, body: "A note from another agent." });
+    await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId: f.taskId, commentId }, requestedByActorType: "agent", requestedByActorId: authorAgentId,
+      idempotencyKey: `issue-comment:${commentId}`,
+      contextSnapshot: { issueId: f.taskId, taskId: f.taskId, source: "issue.comment", wakeReason: "issue_commented", commentId,
+        wakeCommentId: commentId, wakeCommentIds: [commentId] } });
+    return commentId;
+  }
+
   async function pause(f: Fixture, rootId = f.rootId) {
     const res = await request(app(f.companyId)).post(`/api/issues/${rootId}/tree-holds`).send({ mode: "pause", reason: "operator pause" });
     expect(res.status, JSON.stringify(res.body)).toBeLessThan(300);
@@ -162,6 +176,33 @@ const support = await getEmbeddedPostgresTestSupport();
     return wake!;
   }
 
+  /** Over several drain passes during the pause, nothing answers the message and its wake stays kept. */
+  async function expectHeldDuringPause(f: Fixture, commentId: string, passes = 3) {
+    for (let pass = 0; pass < passes; pass += 1) {
+      await settle(f);
+      const { runs, trace } = await carried(f.companyId, commentId);
+      expect(runs, `pass ${pass + 1} during the pause: ${trace}`).toEqual([]);
+      await expectKept(f, commentId);
+    }
+  }
+
+  /** After the release: exactly one run carries the message, not as a pause interaction, nothing else waits with it,
+   * and further drains never answer it again. The run is the message's own wake, or a release or Retry wake that
+   * took the waiting message with it. */
+  async function expectAnsweredOnceAfterRelease(f: Fixture, commentId: string, passes = 2) {
+    const once = async () => {
+      const { runs, waiting, trace } = await carried(f.companyId, commentId);
+      expect(runs, trace).toHaveLength(1);
+      expect(waiting, trace).toEqual([]);
+      return runs[0]!;
+    };
+    const after = await once();
+    expect(after.contextSnapshot?.treeHoldInteraction, JSON.stringify(after.contextSnapshot)).not.toBe(true);
+    for (let pass = 0; pass < passes; pass += 1) await settle(f);
+    expect((await once()).id).toBe(after.id);
+    return after;
+  }
+
   /** The pause kept the person's waiting wake. */
   async function expectKept(f: Fixture, commentId: string) {
     const wake = await personWake(f, commentId);
@@ -192,23 +233,21 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
   for (const wakeAgents of [false, true]) {
-    it(`a waiting message is answered once, as an interaction during the pause, not again at release (${wakeAgents ? "Wake affected agents" : "release alone"})`, async () => {
+    it(`a waiting message is held through the pause and answered once after the release (${wakeAgents ? "Wake affected agents" : "release alone"})`, async () => {
       const f = await seedTask();
       await priorRun(f);
       const commentId = await waitingMessage(f, "alice");
       const holdId = await pause(f);
       await expectKept(f, commentId);
-      await settle(f);
-      const during = await expectAnsweredOnce(f, commentId, "alice");
-      expect(during.contextSnapshot?.treeHoldInteraction).toBe(true);
+      await expectHeldDuringPause(f, commentId);
       await release(f, holdId, { wakeAgents });
       await settle(f);
-      expect((await expectAnsweredOnce(f, commentId, "alice")).id).toBe(during.id);
+      await expectAnsweredOnceAfterRelease(f, commentId);
     }, 60_000);
   }
 
   for (const wakeAgents of [false, true]) {
-    it(`a message deferred behind a run that has since ended, no live run at the pause: answered once during the pause, not again at release (${wakeAgents ? "Wake affected agents" : "release alone"})`, async () => {
+    it(`a message deferred behind a run that has since ended, no live run at the pause: held through the pause, answered once after the release (${wakeAgents ? "Wake affected agents" : "release alone"})`, async () => {
       const f = await seedTask();
       const live = await liveRun(f);
       // Sent while the run holds the task: admission defers it behind that run.
@@ -219,12 +258,10 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.taskId));
       const holdId = await pause(f);
       await expectKept(f, commentId);
-      await settle(f);
-      const during = await expectAnsweredOnce(f, commentId, "alice");
-      expect(during.contextSnapshot?.treeHoldInteraction).toBe(true);
+      await expectHeldDuringPause(f, commentId);
       await release(f, holdId, { wakeAgents });
       await settle(f, 3);
-      expect((await expectAnsweredOnce(f, commentId, "alice")).id).toBe(during.id);
+      await expectAnsweredOnceAfterRelease(f, commentId);
     }, 60_000);
   }
 
@@ -265,6 +302,29 @@ const support = await getEmbeddedPostgresTestSupport();
     await expectAnsweredOnce(f, commentId, "alice");
   }, 120_000);
 
+  it("execution recovery clears during the pause: still held through the pause; answered once after the release", async () => {
+    const f = await seedTask();
+    const [source] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      status: "failed", finishedAt: new Date(Date.now() - 200_000), createdAt: new Date(Date.now() - 300_000),
+      contextSnapshot: { issueId: f.taskId } }).returning();
+    const [action] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.taskId,
+      kind: "active_run_watchdog", status: "active", ownerType: "board", returnOwnerAgentId: f.agentId,
+      cause: "legacy_execution_requires_reconciliation", fingerprint: source!.id, evidence: { runId: source!.id },
+      nextAction: "Verify execution outcome" }).returning();
+    const commentId = await sendComment(f, "alice");
+    expect((await personWake(f, commentId))).toMatchObject({ status: "deferred_issue_execution",
+      payload: { executionWait: { reason: "execution_recovery" } } });
+    const holdId = await pause(f);
+    await expectKept(f, commentId);
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(), updatedAt: new Date() })
+      .where(eq(issueRecoveryActions.id, action!.id));
+    expect(await getExecutionBlocker(db, f.companyId, f.taskId)).toBeNull();
+    await expectHeldDuringPause(f, commentId);
+    await release(f, holdId);
+    await settle(f, 3);
+    await expectAnsweredOnceAfterRelease(f, commentId);
+  }, 90_000);
+
   it("behind a run the pause stops: answered exactly once, riding the single restart", async () => {
     const f = await seedTask();
     const live = await liveRun(f);
@@ -272,7 +332,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await personWake(f, commentId)).status).toBe("deferred_issue_execution");
     const holdId = await pause(f);
     await expectKept(f, commentId);
-    await settle(f);
+    await expectHeldDuringPause(f, commentId);
     await release(f, holdId);
     // The stopped legacy run's reconciliation settles; the executor's settlement then resumes the task.
     await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(), updatedAt: new Date() })
@@ -286,6 +346,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const restarts = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
       .filter(run => run.contextSnapshot?.interruptedRunId === live.id && run.status !== "cancelled");
     expect(restarts.map(run => run.id), trace).toEqual([runs[0]!.id]);
+    await expectAnsweredOnceAfterRelease(f, commentId);
   }, 60_000);
 
   it("a paused agent: no rows per pass while paused; one run after it is unpaused", async () => {
@@ -324,30 +385,32 @@ const support = await getEmbeddedPostgresTestSupport();
         schema: "paperclip.task-retry.v1", generationId: retryId, sourceRunId: source!.id, actorId: "bob",
         actorSource: "local_implicit", strategy: "evaluate" } } });
     await heartbeat.resumeTaskRetry(f.companyId, retryId);
-    await settle(f);
+    await expectHeldDuringPause(f, commentId);
     await release(f, holdId);
     await settle(f);
     const [retried] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, retryId));
     expect(retried!.error, JSON.stringify(retried)).not.toBe("task_retry_superseded");
-    const { runs, waiting, trace } = await carried(f.companyId, commentId);
-    expect(runs, trace).toHaveLength(1);
-    expect(waiting, trace).toEqual([]);
+    await expectAnsweredOnceAfterRelease(f, commentId);
   }, 90_000);
 
-  it("a nested pause keeps it too: answered once", async () => {
-    const f = await seedTask();
-    await priorRun(f);
-    const commentId = await waitingMessage(f, "alice");
-    const outer = await pause(f);
-    const inner = await pause(f, f.taskId);
-    await expectKept(f, commentId);
-    await settle(f);
-    await release(f, outer);
-    await settle(f);
-    await release(f, inner, { rootId: f.taskId });
-    await settle(f);
-    await expectAnsweredOnce(f, commentId, "alice");
-  }, 60_000);
+  for (const first of ["outer", "inner"] as const) {
+    it(`a nested pause holds it until both are released, then answers it once (${first} released first)`, async () => {
+      const f = await seedTask();
+      await priorRun(f);
+      const commentId = await waitingMessage(f, "alice");
+      const outer = await pause(f);
+      const inner = await pause(f, f.taskId);
+      await expectKept(f, commentId);
+      await expectHeldDuringPause(f, commentId);
+      if (first === "outer") await release(f, outer);
+      else await release(f, inner, { rootId: f.taskId });
+      await expectHeldDuringPause(f, commentId);
+      if (first === "outer") await release(f, inner, { rootId: f.taskId });
+      else await release(f, outer);
+      await settle(f);
+      await expectAnsweredOnceAfterRelease(f, commentId);
+    }, 60_000);
+  }
 
   it("an agent Pause with a subtree pause keeps it: answered once after both lift", async () => {
     const f = await seedTask();
@@ -367,32 +430,39 @@ const support = await getEmbeddedPostgresTestSupport();
     await expectAnsweredOnce(f, commentId, "alice");
   }, 60_000);
 
-  it("drain passes during and after the pause never answer it twice", async () => {
+  it("drain passes during and after the pause: none answers it during the pause, and it is answered once after", async () => {
     const f = await seedTask();
     await priorRun(f);
     const commentId = await waitingMessage(f, "alice");
     const holdId = await pause(f);
-    for (let pass = 0; pass < 3; pass += 1) await settle(f);
-    const during = await expectAnsweredOnce(f, commentId, "alice");
+    await expectHeldDuringPause(f, commentId, 5);
     await release(f, holdId);
     for (let pass = 0; pass < 3; pass += 1) await settle(f);
-    expect((await expectAnsweredOnce(f, commentId, "alice")).id).toBe(during.id);
+    await expectAnsweredOnceAfterRelease(f, commentId, 3);
   }, 60_000);
 
-  it("order: a waiting message and a comment sent during the pause are answered in one run, oldest first", async () => {
+  it("an agent's comment sent during the pause still runs as an interaction; the person's waiting message waits for the release", async () => {
     const f = await seedTask();
     await priorRun(f);
-    const first = await waitingMessage(f, "alice");
+    const reviewerId = randomUUID();
+    await db.insert(agents).values({ id: reviewerId, companyId: f.companyId, name: "Reviewer", status: "idle", adapterType: "process" });
+    const personal = await waitingMessage(f, "alice");
     const holdId = await pause(f);
-    const second = await sendComment(f, "bob");
-    await settle(f);
+    const fromAgent = await sendAgentComment(f, reviewerId);
+    const agentRuns = (await carried(f.companyId, fromAgent)).runs;
+    expect(agentRuns, (await carried(f.companyId, fromAgent)).trace).toHaveLength(1);
+    expect(agentRuns[0]!.contextSnapshot?.treeHoldInteraction).toBe(true);
+    expect(agentRuns[0]!.contextSnapshot?.wakeCommentIds).not.toContain(personal);
+    const { runs: personRuns, trace } = await carried(f.companyId, personal);
+    expect(personRuns, trace).toEqual([]);
+    // The agent's turn ends during the pause; the release drain behind it keeps the person's message.
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, agentRuns[0]!.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.taskId));
+    await expectHeldDuringPause(f, personal);
     await release(f, holdId);
     await settle(f);
-    const a = await carried(f.companyId, first), b = await carried(f.companyId, second);
-    expect(a.runs, a.trace).toHaveLength(1);
-    expect(b.runs.map(run => run.id), b.trace).toEqual([a.runs[0]!.id]);
-    expect([...a.waiting, ...b.waiting], a.trace + b.trace).toEqual([]);
-    expect(a.runs[0]!.contextSnapshot?.wakeCommentIds).toEqual([first, second]);
+    await expectAnsweredOnceAfterRelease(f, personal);
   }, 60_000);
 
   for (const kind of ["deleted", "returned by a Stop"] as const) {
@@ -451,9 +521,13 @@ const support = await getEmbeddedPostgresTestSupport();
     const holdId = await pause(f);
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${commentId}`));
     expect(wake!.status, JSON.stringify([wake!.status, wake!.error])).not.toBe("cancelled");
-    await settle(f);
+    for (let pass = 0; pass < 3; pass += 1) {
+      await settle(f);
+      const { runs, trace } = await carried(f.companyId, commentId);
+      expect(runs, `pass ${pass + 1} during the pause: ${trace}`).toEqual([]);
+    }
     await release(f, holdId);
     await settle(f);
-    await expectAnsweredOnce(f, commentId, "alice");
+    await expectAnsweredOnceAfterRelease(f, commentId);
   }, 60_000);
 });

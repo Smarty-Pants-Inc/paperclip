@@ -174,6 +174,8 @@ export type DeferredWakePauseHoldFacts = {
   activePauseHold: boolean;
   /** True when the wake is a verified issue-tree-control interaction wake that survives a pause hold. */
   treeHoldInteractionWake: boolean;
+  /** True when the wake is a person's own message that was already waiting when the pause started: kept until the release. */
+  heldUntilRelease?: boolean;
 };
 
 export type DeferredWakeOutcomeFacts = {
@@ -184,6 +186,7 @@ export type DeferredWakeOutcomeFacts = {
 export type DeferredWakeOutcomeDecision =
   | { kind: "fail_not_invokable" }
   | { kind: "defer_agent_pause" }
+  | { kind: "keep_pause_hold" }
   | { kind: "cancel_pause_hold" }
   | { kind: "promote" };
 
@@ -214,7 +217,7 @@ export function decideWakeOutcome(facts: DeferredWakeOutcomeFacts): DeferredWake
   }
 
   if (pauseHold.activePauseHold && !pauseHold.treeHoldInteractionWake) {
-    return { kind: "cancel_pause_hold" };
+    return pauseHold.heldUntilRelease ? { kind: "keep_pause_hold" } : { kind: "cancel_pause_hold" };
   }
 
   if (agent.paused) return { kind: "defer_agent_pause" };
