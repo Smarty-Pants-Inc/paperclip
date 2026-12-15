@@ -225,10 +225,6 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     for (const run of queuedEarly) await refuseAtGate(f, run.id);
     await saveFiles(f, hold);
     for (let i = 0; i < 3; i++) await pass();
-    const wakes = await receiverWakes(f);
-    (await import("node:fs")).appendFileSync("/tmp/sl-speed-livelease-1-ksMR/early-26706.out", JSON.stringify({
-      wakes: wakes.map(wake => ({ status: wake.status, executionWait: wake.payload?.executionWait })),
-      runs: (await receiverRuns(f)).map(run => ({ status: run.status, errorCode: run.errorCode })) }) + "\n");
     expect((await receiverRuns(f)).filter(run => run.status === "queued"), "the hand-over runs once").toHaveLength(1);
   }, 60_000);
 
