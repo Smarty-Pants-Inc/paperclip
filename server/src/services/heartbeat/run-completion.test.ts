@@ -19,12 +19,15 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetReservations, caseHandoffs, cases, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetReservations, caseHandoffs, cases, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import * as usageReceipts from "../usage-receipts.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { redactNativeResultText } from "../../redaction.js";
+import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../native-runtime/completion-contracts.js";
+import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { requestedRunCancellation } from "../run-cancellation.js";
@@ -491,6 +494,54 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledOnce();
     expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "succeeded", null, expect.any(Object));
   });
+
+  // The run keeps a masked copy of its result, bounded to the protocol's 12,000-character summary. The live response is
+  // chosen from the accepted result as written, as recovery chooses it, so masking growth never cuts its end.
+  it("posts a continuation's whole summary, masked, while the run's copy stays within the protocol limit", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const ending = "Do not ship.";
+    const summary = `Set TOKEN=ab before the next step. ${"Checked the migration. ".repeat(600)}`.slice(0, 12_000 - ending.length - 1) + ` ${ending}`;
+    expect(summary.length).toBe(12_000);
+    const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Migrate", status: "in_progress",
+      assigneeAgentId: f.agent.id }).returning();
+    await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, f.run.id));
+    const [contract] = await db.insert(completionContracts).values({ companyId: f.run.companyId, issueId: issue.id, revision: 1,
+      schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: { revision: "test", criteria: [] }, canonicalSha256: randomUUID(),
+      createdByActorType: "system", createdByActorId: "test" }).returning();
+    await db.update(heartbeatRuns).set({ completionContractId: contract.id }).where(eq(heartbeatRuns.id, f.run.id));
+    const result = { ...structuredClone(CONTROL_PLANE_CONFORMANCE_RESULT), reportedWorkDisposition: "yielded", summary,
+      completionClaim: { contractRevision: "test", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [],
+      continuation: { kind: "same_agent", summary: "Continue the migration.", idempotencyKey: "live-continuation" } };
+    const terminal = { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" };
+    const [accepted] = await db.insert(nativeRunResults).values({ companyId: f.run.companyId, issueId: issue.id, runId: f.run.id,
+      completionContractId: contract.id, turnId: "turn-1", serverFingerprint: "test", canonicalSha256: "test", schemaStatus: "accepted",
+      resultJson: { result, terminal } }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId: f.run.companyId, issueId: issue.id, runId: f.run.id,
+      phase: "committed", resultId: accepted.id });
+    f.input.issueId = issue.id;
+    f.input.issueRef = issue;
+    f.input.issueContext = await createHeartbeatRunPreparation(db).getIssueExecutionContext(f.run.companyId, issue.id);
+    // The executor's run copy: the result masked, its summary bounded to the protocol limit.
+    f.input.adapterResult.resultJson = { nativeResult: redactNativeResultText(result), nativeTerminal: terminal,
+      finalizationPhase: "committed", finalizationReasonCode: "live_continuation_registered" };
+    f.deps.issuesSvc.addComment.mockImplementation(async (issueId, body) => {
+      const [comment] = await db.insert(issueComments).values({ companyId: f.run.companyId, issueId,
+        authorAgentId: f.agent.id, authorType: "agent", createdByRunId: f.run.id, body }).returning();
+      return { ...comment, authorType: "agent" as const };
+    });
+
+    await f.completion.completeRun(f.input);
+
+    const posted = await db.select().from(issueComments).where(eq(issueComments.issueId, issue.id));
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.body.endsWith(ending)).toBe(true);
+    expect(posted[0]!.body).not.toContain("TOKEN=ab");
+    const stored = String(((await read(f.run.id)).resultJson as { nativeResult?: { summary?: string } }).nativeResult?.summary);
+    expect(Array.from(stored).length).toBeLessThanOrEqual(12_000);
+    expect(stored).not.toContain("TOKEN=ab");
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   // A chat turn can finish while its task keeps waiting: a resubmitted hire
   // approval, an execution stage or a dependency blocker holds the status.

@@ -9,9 +9,10 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import type { PrpEvent, PrpStructuredRunResult, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
-import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
 import { acceptedNativeAdapterResult } from "./native-accepted-result-settlement.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
+import { nativeSha256 } from "./canonical.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -50,7 +51,7 @@ suite("masked copies of a native run's result", () => {
       canonicalSha256: "masked-copies-contract", createdByActorType: "system", createdByActorId: "test" });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native",
       nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId, completionContractId: contractId,
-      completionContractSha256: "masked-copies-contract", contextSnapshot: { issueId } });
+      completionContractSha256: "masked-copies-contract", contextSnapshot: { issueId }, finishedAt: new Date() });
     await input.before?.({ issueId, runId });
     const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId,
       completionContractId: contractId, completionContractSha256: "masked-copies-contract",
@@ -100,6 +101,51 @@ suite("masked copies of a native run's result", () => {
       postResultFailure: { stage: "post_result_execution", category: "runner_settlement_incomplete", resultAlreadyAccepted: true } });
     const copy = (settled?.resultJson?.nativeResult as { continuation?: { summary?: string } } | undefined)?.continuation?.summary ?? "";
     expect(copy.endsWith(lastLine)).toBe(true);
+    expect(copy).not.toContain("TOKEN=ab");
+  }, 120_000);
+
+  it("posts a continuation's whole summary, masked, on recovery, while the run's copy stays within the protocol limit", async () => {
+    // 12,000 characters as written, the protocol's limit; masking the short value early makes it longer.
+    const ending = "Do not ship.";
+    const summary = `Set TOKEN=ab before the next step. ${"Checked the migration. ".repeat(600)}`.slice(0, 12_000 - ending.length - 1) + ` ${ending}`;
+    expect(summary.length).toBe(12_000);
+    // The accepted result as the durable coordinator stores it, then finalization and response recovery.
+    const issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), contractId = randomUUID(), resultId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Masked copies", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "succeeded", contextSnapshot: { issueId }, completionContractId: contractId, finishedAt: new Date() });
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "masked-copies", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "masked-copies", criteria: [] }, canonicalSha256: randomUUID(),
+      createdByActorType: "system", createdByActorId: "test" });
+    const resultJson = {
+      result: { ...structuredClone(CONTROL_PLANE_CONFORMANCE_RESULT), reportedWorkDisposition: "yielded", summary,
+        completionClaim: { contractRevision: "masked-copies", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+        evidence: [], verification: [], attentionRequests: [], artifacts: [],
+        continuation: { kind: "same_agent", summary: "Continue the migration.", idempotencyKey: "masked-copies-live" } },
+      terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" },
+    };
+    const canonicalSha256 = `sha256:${nativeSha256({ result: resultJson.result, terminal: resultJson.terminal, turnId })}`;
+    const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: null, canonicalSha256 })}`;
+    await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId, turnId,
+      serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson, createdAt: new Date(Date.now() - 5_000) });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", resultId });
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded" });
+    expect((await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId)))[0]?.reasonCode)
+      .toBe("live_continuation_registered");
+    await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+    await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+    const posted = await db.select().from(issueComments)
+      .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)));
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.body.endsWith(ending)).toBe(true);
+    expect(posted[0]!.body).not.toContain("TOKEN=ab");
+    const settled = await acceptedNativeAdapterResult(db, { runId, companyId, resultId, model: null, driverKind: "codex",
+      postResultFailure: { stage: "post_result_execution", category: "runner_settlement_incomplete", resultAlreadyAccepted: true } });
+    const copy = String((settled?.resultJson?.nativeResult as { summary?: string } | undefined)?.summary);
+    expect(Array.from(copy).length).toBeLessThanOrEqual(12_000);
     expect(copy).not.toContain("TOKEN=ab");
   }, 120_000);
 
