@@ -434,6 +434,10 @@ export async function resolveEnvironmentExecutionTarget(input: {
       // default, so the surface stays inert on a run with no injected recorder.
       duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
       ...(effectiveCapabilities ? { effectiveCapabilities: Object.freeze({ ...effectiveCapabilities }) } : {}),
+      ...(input.environmentRuntime?.inspectRunnerSandbox && input.lease
+        ? { inspectRunnerSandbox: () => input.environmentRuntime!.inspectRunnerSandbox({
+            environment: input.environment as Environment, lease: input.lease! }) }
+        : {}),
       ...(input.environmentRuntime?.getRunnerIngressEndpoint && input.lease
         ? {
             getRunnerIngressEndpoint: ({ port, path }) =>

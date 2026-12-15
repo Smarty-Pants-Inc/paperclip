@@ -5542,6 +5542,12 @@ export function environmentRuntimeService(
       return await driver.openDuplexChannel(input);
     },
 
+    /** The provider's current state of a lease's box, for a live run's lost connection (undefined: no answer). */
+    async inspectRunnerSandbox(input: { environment: Environment; lease: EnvironmentLease }) {
+      const driver = getDriver(getLeaseDriverKey(input.lease, input.environment));
+      return (await driver?.inspectLeaseResource?.({ environment: input.environment, lease: input.lease }))?.state;
+    },
+
     async getRunnerIngressEndpoint(
       input: EnvironmentDriverRunnerIngressInput,
     ): Promise<RunnerIngressEndpoint> {

@@ -579,6 +579,89 @@ describe("runner provider-ingress WebSocket wire", () => {
     }
   });
 
+  // R0d: the box running a live turn is deleted. Its preview route goes half-open, so only liveness notices; a
+  // deleted box can never answer a redial, so the run must not wait out the 7-minute reconnect grace.
+  function halfOpenThenGone() {
+    const halfOpen = new FakeSocket();
+    let opens = 0;
+    sockets.create = () => {
+      opens += 1;
+      if (opens === 1) return openingSocket(halfOpen);
+      const refused = new FakeSocket();
+      refused.readyState = WebSocket.CONNECTING;
+      queueMicrotask(() => {
+        refused.readyState = WebSocket.CLOSED;
+        refused.emit("error", new Error("fixture box deleted"));
+      });
+      return refused;
+    };
+    const endpoint = {
+      kind: "authenticated_websocket" as const,
+      websocketUrl: "wss://preview.invalid/api/runner/v1/connect/run-box-lost",
+      secretHeaders: [],
+      generation: "generation-box-lost",
+      refresh: vi.fn(async () => endpoint),
+      close: vi.fn(async () => undefined),
+    };
+    const authority = {
+      attachWireConnection: vi.fn(() => ({ isAuthenticated: () => true })),
+      activeRunnerConnectionCount: () => 0,
+    } as unknown as DurablePrpControlPlane;
+    return { halfOpen, endpoint, authority };
+  }
+
+  it("ends the reconnect grace at once with runner_sandbox_lost when the box is confirmed deleted", async () => {
+    vi.useFakeTimers();
+    const create = sockets.create;
+    const { halfOpen, endpoint, authority } = halfOpenThenGone();
+    const states: Array<[string, string | undefined]> = [];
+    const sandboxState = vi.fn(async () => "destroyed" as const);
+    const handle = connectRunnerPrpIngress({ authority, endpoint, sandboxState,
+      onStateChange: (state, code) => states.push([state, code]) });
+    const failure = vi.fn();
+    void handle.failure.catch(failure);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await handle.ready;
+      // Default liveness: a silent half-open route closes within 40 s, not 110 s.
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(halfOpen.terminate).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(sandboxState).toHaveBeenCalled();
+      expect(failure).toHaveBeenCalledWith(expect.objectContaining({ code: "runner_sandbox_lost" }));
+      expect(states).toContainEqual(["failed", "runner_sandbox_lost"]);
+    } finally {
+      await handle.close();
+      sockets.create = create;
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the reconnect grace for a box that still exists", async () => {
+    vi.useFakeTimers();
+    const create = sockets.create;
+    const { halfOpen, endpoint, authority } = halfOpenThenGone();
+    const sandboxState = vi.fn(async () => "active" as const);
+    const handle = connectRunnerPrpIngress({ authority, endpoint, sandboxState, recoveryGraceMs: 60_000 });
+    const failure = vi.fn();
+    void handle.failure.catch(failure);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await handle.ready;
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(halfOpen.terminate).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(sandboxState).toHaveBeenCalled();
+      expect(failure).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(failure).toHaveBeenCalledWith(expect.objectContaining({ code: "runner_ingress_unavailable" }));
+    } finally {
+      await handle.close();
+      sockets.create = create;
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps a quiet but live runner attached through a long silent tool call", async () => {
     vi.useFakeTimers();
     const live = new FakeSocket();

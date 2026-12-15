@@ -10093,11 +10093,19 @@ function loadWarmNativeCheckpoint(
 }
 
 /**
- * The typed run event for the runner connection's state: a person never watches an endless 'Working' while the
- * computer is unreachable. Reconnecting, restored (only after a reconnect) and failed; a box the provider reports
- * deleted or stopped is 'lost' (runner_sandbox_lost). The chat surface reads eventType native.runner_connection and
- * payload.state.
+ * The typed run event for the runner connection's state (R0d): a person never watches an endless 'Working' while the
+ * computer is unreachable. Reconnecting, restored (only after a reconnect) and failed; a deleted or stopped box is
+ * 'lost'. The chat surface reads eventType native.runner_connection and payload.state.
  */
+/** The runner transport's typed 'box deleted or stopped' failure, however wrapped. */
+export function findRunnerSandboxLost(error: unknown, depth = 0): boolean {
+  if (!error || typeof error !== "object" || depth > 5) return false;
+  const value = error as { code?: unknown; message?: unknown; cause?: unknown; errors?: unknown };
+  if (value.code === "runner_sandbox_lost" || (typeof value.message === "string" && /^runner_sandbox_lost: /.test(value.message))) return true;
+  return findRunnerSandboxLost(value.cause, depth + 1)
+    || (Array.isArray(value.errors) && value.errors.slice(0, 3).some(item => findRunnerSandboxLost(item, depth + 1)));
+}
+
 export function nativeRunnerConnectionEvent(state: "authenticated" | "reconnecting" | "failed", failureCode: string | undefined,
   wasDegraded: boolean): AdapterRuntimeEvent | null {
   if (state === "authenticated") return wasDegraded ? { eventType: "native.runner_connection", stream: "system", level: "info",
@@ -10542,6 +10550,7 @@ function classifyNativeSessionFailure(
   | "runner_ingress_access_rejected"
   | "runner_ingress_acquisition_failed"
   | "runner_ingress_startup_failed"
+  | "runner_sandbox_lost"
   | "local_runtime_api_listener_unavailable"
   | typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
   | typeof NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE
@@ -10615,6 +10624,9 @@ function classifyNativeSessionFailure(
     return error.failure.httpStatus === 401 || error.failure.httpStatus === 403
       ? "runner_ingress_access_rejected" : "runner_ingress_acquisition_failed";
   }
+  // R0d: the box running this turn was deleted or stopped (its provider said so). Typed, and recoverable: the same run
+  // resumes from the last saved turn on a new box (a Pi conversation that cannot be resumed exactly is held, typed).
+  if (findRunnerSandboxLost(error)) return "runner_sandbox_lost";
   if (runnerClosedTurnStartSession(error)) return NATIVE_PROVIDER_SESSION_CLOSED;
   const message = error instanceof Error ? error.message : String(error);
   if (message.startsWith("native_provider_output_without_result:")) return "native_provider_output_without_result";

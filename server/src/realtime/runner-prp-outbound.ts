@@ -20,13 +20,20 @@ const STARTUP_REDIAL_MS = 100, STARTUP_FAST_REDIALS = 30;
 // but live runner from a half-open connection (for example a preview proxy that
 // drops the route without a FIN), which otherwise never emits `close` and leaves
 // the run "running" forever. runnerd answers every ping with a pong.
-const DEFAULT_LIVENESS_INTERVAL_MS = 20_000;
-const DEFAULT_LIVENESS_TIMEOUT_MS = 90_000;
+// runnerd answers each ping at once, however quiet its provider is, so a live runner never nears this bound; a deleted
+// box's half-open route is noticed within ~30-40 s instead of ~90-110 s (R0d: a chat showed 'Working' with no event).
+const DEFAULT_LIVENESS_INTERVAL_MS = 10_000;
+const DEFAULT_LIVENESS_TIMEOUT_MS = 30_000;
+// A lost connection asks the box's provider whether the box still exists, at most this often and within this bound.
+const SANDBOX_CHECK_INTERVAL_MS = 10_000;
+const SANDBOX_CHECK_TIMEOUT_MS = 15_000;
 
 export type RunnerIngressFailureCode =
   | "runner_ingress_unavailable"
   | "runner_ingress_auth_failed"
-  | "runner_connection_lease_expired";
+  | "runner_connection_lease_expired"
+  // The box running this runner was deleted or stopped: no redial can reach it.
+  | "runner_sandbox_lost";
 
 export class RunnerIngressConnectionError extends Error {
   constructor(
@@ -328,6 +335,9 @@ export function connectRunnerPrpIngress(input: {
   /** Silence after which an authenticated connection is treated as lost. */
   livenessTimeoutMs?: number;
   random?: () => number;
+  /** The box's provider state (its environment lease's resource). A deleted or stopped box ends the reconnect grace at
+   * once; an active, unknown or unreadable one keeps it (a network blip or a controller restart). */
+  sandboxState?: () => Promise<"active" | "stopped" | "destroyed" | "unknown" | undefined>;
   onStateChange?: (
     state: "connecting" | "authenticated" | "reconnecting" | "failed" | "closed",
     failureCode?: RunnerIngressFailureCode,
@@ -366,6 +376,24 @@ export function connectRunnerPrpIngress(input: {
     // authenticated frame. Keep the authority's reason so the run log and the
     // terminal error name it instead of a generic transport loss.
     let leaseFailureCode: RunnerIngressFailureCode | null = null;
+    let sandboxCheckedAt = 0;
+    const sandboxLost = async (): Promise<boolean> => {
+      if (!input.sandboxState || !readySettled || Date.now() - sandboxCheckedAt < SANDBOX_CHECK_INTERVAL_MS) return false;
+      sandboxCheckedAt = Date.now();
+      try {
+        const state = await awaitWithinDeadline({ operation: () => input.sandboxState!(),
+          deadline: Date.now() + SANDBOX_CHECK_TIMEOUT_MS, signal: abort.signal });
+        return state === "destroyed" || state === "stopped";
+      } catch {
+        return false; // An unreadable provider is not proof the box is gone; the grace still applies.
+      }
+    };
+    const failSandboxLost = () => {
+      const terminal = new RunnerIngressConnectionError("runner_sandbox_lost",
+        "The box running this conversation was deleted or stopped; it cannot be reconnected.");
+      input.onStateChange?.("failed", terminal.code);
+      failureReject(terminal);
+    };
     while (!abort.signal.aborted) {
       try {
         input.onStateChange?.(attempt === 0 ? "connecting" : "reconnecting");
@@ -414,6 +442,7 @@ export function connectRunnerPrpIngress(input: {
         }
         if (abort.signal.aborted) return;
         recoveryDeadline = Date.now() + recoveryGraceMs;
+        if (await sandboxLost()) { failSandboxLost(); return; }
         const leaseFailure = input.authority.connectionLeaseFailure ?? null;
         if (leaseFailure) {
           leaseFailureCode = "runner_connection_lease_expired";
@@ -452,6 +481,7 @@ export function connectRunnerPrpIngress(input: {
             failure = refreshError;
           }
         }
+        if (readySettled && Date.now() < recoveryDeadline && await sandboxLost()) { failSandboxLost(); return; }
         if (Date.now() >= recoveryDeadline) {
           // A lapsed lease is the root cause even when a later reconnect
           // fails authentication; keep that failure as the cause.

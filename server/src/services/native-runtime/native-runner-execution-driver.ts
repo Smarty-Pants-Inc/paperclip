@@ -41,7 +41,8 @@ export interface NativeRunnerExecutionDriverInput {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   /** The run's owner was refused a Runner stop: this controller lost the run. */
   onRunnerStopRefused?: () => void;
-  /** The runner connection's state as the person should learn it: reconnecting, restored, or failed with its code. */
+  /** The runner connection's state as the person should learn it: reconnecting, restored, or failed with its code
+   * (runner_sandbox_lost when the box was deleted or stopped). */
   onTransportState?: (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => void;
 }
 
@@ -318,6 +319,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                   outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: transport.ingress,
+                    sandboxState: input.target.kind === "remote" && "inspectRunnerSandbox" in input.target ? input.target.inspectRunnerSandbox : undefined,
                     onStateChange: (state, failureCode) => {
                       void input.onLog?.(
                         "stderr",
