@@ -19,6 +19,7 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../s
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { PARKED_BEHIND_RECOVERY_HOLD_KEY } from "../services/deferred-execution-notifications.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+import { issueService } from "../services/issues.js";
 
 // A Board hand-over's note is refused at the dispatch gate behind the sender's file hold and parked for the new
 // owner. The files are saved. Before the parked note is admitted again, the person sends another message on the
@@ -151,7 +152,7 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
 
   /** The person's message on the linked chat, accepted by the real chat channel service. */
   async function chatMessage(f: Handover, chat: Awaited<ReturnType<typeof linkChat>>,
-    service: ReturnType<typeof chatChannelService>, body: string) {
+    service: ReturnType<typeof chatChannelService>, body: string, expectAccepted = true) {
     const { companyId, userId, issueId, receiverId } = f;
     const commentId = randomUUID(), providerMessageId = String(Math.floor(Math.random() * 1e9));
     await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: userId, body });
@@ -169,11 +170,13 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
         requestedByActorType: "user", requestedByActorId: userId } as never }).returning();
     await service.processPendingDeliveries(1, delivery!.id, false);
     const [processed] = await db.select().from(chatActions).where(eq(chatActions.id, action!.id));
-    expect(processed!.status, "the chat message is accepted").toBe("processed");
     // The chat message's receipt takes the action's id: no wake row with that id existed before this admission.
     const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, action!.id));
+    if (!expectAccepted) return { commentId, receipt: receipt ?? null, action: processed! };
+    expect(processed!.status, `the chat message is accepted: ${JSON.stringify({ action: processed!.status,
+      result: processed!.result, receipt: receipt ? [receipt.status, receipt.error] : null, task: await taskStatus(f) })}`).toBe("processed");
     expect(receipt?.idempotencyKey?.startsWith("chat-inbound:"), "the chat message's receipt is the action").toBe(true);
-    return { commentId, receipt: receipt! };
+    return { commentId, receipt: receipt!, action: processed! };
   }
 
   /** The hand-over parked behind the hold, the hold cleared, the parked note not yet admitted again. */
@@ -210,7 +213,7 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
       .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload));
     for (const id of [f.commentId, chatCommentId]) {
       const inRuns = runs.filter(run => carried(run).includes(id)).length;
-      expect(inRuns + (saved.includes(id) ? 1 : 0), `message ${id === f.commentId ? "hand-over" : "chat"} is in one run or saved, once`)
+      expect(inRuns + saved.filter(savedId => savedId === id).length, `message ${id === f.commentId ? "hand-over" : "chat"} is in one run or saved, once`)
         .toBe(1);
     }
   }
@@ -239,5 +242,62 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
     });
     await expectNoRunAhead(f, refused.id, "no run starts for the comment ahead of the parked hand-over");
     await expectHandoverFirst(f, refused.id, commentId);
+  }, 60_000);
+
+  // A linked message that waits behind the parked hand-over is saved WITHOUT the hold's marker (no blocker is current
+  // when it arrives). A Cancel of the task then withdraws every saved request, that one included: no pass may reopen the
+  // Cancelled task on its authority.
+  const liveRuns = async (f: Handover, refusedId: string) => (await receiverRuns(f))
+    .filter(run => run.id !== refusedId && ["queued", "running", "scheduled_retry"].includes(run.status));
+  const taskStatus = async (f: Handover) => (await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId)))[0]!.status;
+  const cancelTask = (f: Handover) => issueService(db).updateForCompany(f.issueId, f.companyId, { status: "cancelled", actorUserId: f.userId });
+
+  it.each([["the per-request worker on the linked follower", "follower"], ["the general pass", "general"]] as const)(
+    "a Cancel after an unmarked linked follower is saved behind the parked hand-over withdraws both; %s does not reopen the task",
+    async (_label, worker) => {
+    const { f, refused, parked } = await parkedAndCleared();
+    const chat = await linkChat(f);
+    const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
+    try {
+      const follower = await chatMessage(f, chat, service, "Also add a heading to count.md.");
+      const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, follower.receipt.id));
+      expect({ status: saved!.status, marked: Boolean(saved!.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY]) },
+        "the linked follower waits behind the parked hand-over, without the hold's marker")
+        .toEqual({ status: "deferred_issue_execution", marked: false });
+      expect(Boolean(parked.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY]), "the parked hand-over carries the marker").toBe(true);
+      // The person cancels the task before either request is delivered.
+      await cancelTask(f);
+      for (let i = 0; i < 3; i++) {
+        if (worker === "follower") await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: follower.receipt.id });
+        else await pass();
+        await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      }
+      const waiting = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+      const live = await liveRuns(f, refused.id);
+      const label = (id: string) => id === f.commentId ? "hand-over" : id === follower.commentId ? "follower" : "other";
+      expect({ task: await taskStatus(f), runs: live.length, waiting: waiting.length },
+        `the Cancel stands and withdraws both saved requests; observed ${JSON.stringify({
+          waiting: waiting.map(wake => [wake.id === parked.id ? "hand-over" : wake.id === follower.receipt.id ? "follower" : "other",
+            Boolean(wake.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY])]),
+          runs: live.map(run => [run.status, carried(run).map(label)]) })}`)
+        .toEqual({ task: "cancelled", runs: 0, waiting: 0 });
+    } finally { await service.shutdown(); }
+  }, 60_000);
+
+  it("control: a new linked chat message after the Cancel is declined by its own authorization, as before; nothing runs", async () => {
+    const { f, refused } = await parkedAndCleared();
+    const chat = await linkChat(f);
+    const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
+    try {
+      await cancelTask(f);
+      for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+      const message = await chatMessage(f, chat, service, "Please pick this up again.", false);
+      expect({ action: message.action.status, code: (message.action.result as Record<string, unknown> | null)?.code, receipt: message.receipt },
+        "the inbound wake's own authorization declines a Cancelled task").toEqual({ action: "failed",
+        code: "inbound_wakeup_authorization_changed", receipt: null });
+      for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+      expect({ task: await taskStatus(f), runs: (await liveRuns(f, refused.id)).filter(run => carried(run).includes(message.commentId)).length })
+        .toEqual({ task: "cancelled", runs: 0 });
+    } finally { await service.shutdown(); }
   }, 60_000);
 });
