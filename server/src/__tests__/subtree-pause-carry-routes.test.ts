@@ -5,7 +5,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
-  issueTreeHoldMembers, issueTreeHolds,
+  issueTreeHoldMembers, issueTreeHolds, workspaceOperations,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueTreeControlRoutes } from "../routes/issue-tree-control.js";
@@ -456,4 +456,68 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await member(f, holdId))!.returnedCommentIds).toMatchObject({ settled: "delivered" });
     expect(await abandonments(f)).toEqual([]);
   }, 60_000);
+  // The box's "gr4" shape: the task is reassigned from A2 to A1 while A2's turn is live (A2's run is stopped as
+  // issue_reassigned and leaves a no-replay hold until its workspace is restored; A1's assignment run is queued),
+  // the person comments, the operator pauses and resumes. The pause stops A1's queued run, so the release owes
+  // that run's restart, and the restart cannot go while A2's hold stands. Exactly one run must still carry the
+  // message once the hold clears, with no further release or settlement to trigger it.
+  it("delivers once after a reassign, when the pause stopped the new assignee's queued run behind a hold", async () => {
+    const companyId = randomUUID(), previous = randomUUID(), agentId = randomUUID(), rootId = randomUUID(), taskId = randomUUID();
+    const nativeAgent = { adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } };
+    await db.insert(companies).values({ id: companyId, name: "Reassign", issuePrefix: companyId.slice(0, 8) });
+    await db.insert(agents).values([{ id: previous, companyId, name: "A2", status: "idle", ...nativeAgent },
+      { id: agentId, companyId, name: "A1", status: "idle", ...nativeAgent }]);
+    await db.insert(issues).values({ id: rootId, companyId, title: "Root", status: "todo", priority: "medium" });
+    await db.insert(issues).values({ id: taskId, companyId, parentId: rootId, title: "Task", status: "todo",
+      priority: "medium", assigneeAgentId: agentId, responsibleUserId: "board-user" });
+    const f = { companyId, agentId, rootId, taskId };
+    const stoppedAt = new Date(Date.now() - 30_000);
+    const [old] = await db.insert(heartbeatRuns).values({ companyId, agentId: previous, status: "cancelled",
+      runtimeMode: "native", invocationSource: "assignment", nativeIssueId: taskId, errorCode: "issue_reassigned",
+      startedAt: new Date(stoppedAt.getTime() - 30_000), finishedAt: stoppedAt, createdAt: new Date(stoppedAt.getTime() - 40_000),
+      contextSnapshot: { issueId: taskId, taskId } }).returning();
+    const evidence = { runId: old!.id, automaticRecovery: { policy: "preserve_without_replay_v1", runId: old!.id, replay: "blocked",
+      actionOutcome: "unknown", recordedAt: stoppedAt.toISOString() } };
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: taskId, kind: "active_run_watchdog",
+      cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${old!.id}`, status: "resolved",
+      outcome: "blocked", ownerType: "system", resolvedAt: stoppedAt, createdAt: stoppedAt, updatedAt: stoppedAt, attemptCount: 1,
+      nextAction: "Press Retry to continue from the last saved version in a new workspace.", evidence }).returning();
+    // The reassign's queued assignment run for A1, with its bound wake.
+    const [assignWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
+      reason: "issue_assigned", status: "queued", requestedByActorType: "user", requestedByActorId: "board-user",
+      payload: { issueId: taskId } }).returning();
+    const [queued] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued", invocationSource: "assignment",
+      wakeupRequestId: assignWake!.id, createdAt: new Date(Date.now() - 20_000), contextSnapshot: { issueId: taskId, taskId,
+        wakeReason: "issue_assigned" } }).returning();
+    await db.update(agentWakeupRequests).set({ runId: queued!.id }).where(eq(agentWakeupRequests.id, assignWake!.id));
+    const commentId = await personMessage(f, { ageMs: 10_000 });
+    const holdId = await pause(f);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued!.id)))[0]!.status).toBe("cancelled");
+    expect((await member(f, holdId))!.returnedCommentIds).toMatchObject({ commentIds: [commentId] });
+    await release(f, holdId);
+    await settle(f);
+    // While A2's hold stands nothing runs, and the message stays owed.
+    expect(await getExecutionBlocker(db, companyId, taskId)).toMatchObject({ recoveryActionId: hold!.id });
+    expect((await carried(companyId, commentId)).runs).toEqual([]);
+    // A2's workspace is restored; the hold releases. No release or settlement follows: only the sweep.
+    const recoveryOp = randomUUID(), finishedAt = new Date();
+    await db.insert(workspaceOperations).values([
+      { id: recoveryOp, companyId, issueId: taskId, heartbeatRunId: old!.id, phase: "workspace_recovery", status: "succeeded",
+        metadata: { recoveryActionId: hold!.id }, finishedAt },
+      { companyId, issueId: taskId, heartbeatRunId: old!.id, phase: "workspace_finalize", status: "succeeded",
+        metadata: { owningService: "workspace_recovery", preservationOperationIds: [recoveryOp] }, finishedAt },
+    ]);
+    await db.update(issueRecoveryActions).set({ updatedAt: finishedAt, evidence: { ...evidence,
+      workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1" },
+      systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, sourceRunId: old!.id, state: "complete",
+        preservationOperationIds: [recoveryOp] },
+      workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: old!.id, status: "recovered" } } })
+      .where(eq(issueRecoveryActions.id, hold!.id));
+    expect(await getExecutionBlocker(db, companyId, taskId)).toBeNull();
+    await settle(f, 3);
+    await expectOneRun(companyId, commentId);
+    expect((await member(f, holdId))!.returnedCommentIds).toMatchObject({ settled: "delivered" });
+    await settle(f);
+    await expectOneRun(companyId, commentId);
+  }, 90_000);
 });

@@ -574,23 +574,28 @@ async function deliverPendingHoldCarries(db: Db, wakeup: Wakeup) {
     const treeControl = issueTreeControlService(db);
     for (const row of rows) {
       try {
-        // An owed interrupted run is resumed by release or settlement, and its restart carries these. Past
-        // the horizon they are given up here too (under the same claim, after the delivery check), so a
-        // restart that never comes keeps nothing armed.
+        // An owed interrupted run's restart carries these. Past the horizon they are given up here (under the
+        // same claim, after the delivery check), so a restart that never comes keeps nothing armed.
         const owed = await treeControl.findOwedPauseResume(row.companyId, row.issueId);
         if (owed?.interruptedRunId) {
           const horizon = Date.now() - HOLD_CARRY_HORIZON_MS;
           const old = (await pendingHoldCarries(db, row.companyId, row.issueId)).filter(carry => carry.holdCreatedAt.getTime() < horizon);
           const claimed = await claimHoldCarries(db, old);
-          if (!claimed.length) continue;
           try {
             const remaining = await settleSpentCarries(db, claimed, await openCarriedIds(db, { companyId: row.companyId,
-              issueId: row.issueId, since: claimed[0]!.holdCreatedAt, ids: claimed.flatMap(carry => carry.commentIds),
+              issueId: row.issueId, since: claimed[0]?.holdCreatedAt ?? new Date(), ids: claimed.flatMap(carry => carry.commentIds),
               targetAgentId: owed.agentId, recipients: claimed.map(carry => carry.recipientAgentId), historyReads: false }));
             await releaseHoldCarryClaims(db, remaining);
           } catch (error) {
             await releaseHoldCarryClaims(db, claimed).catch(() => undefined);
             throw error;
+          }
+          // The release found the restart blocked (for example behind a reassigned run's hold) and left it
+          // unclaimed for a later settlement or release that may never come. With a person's messages riding
+          // it, the sweep sends it once the task can run: the restart takes them as its input.
+          if (!owed.unfinished && (await pendingHoldCarries(db, row.companyId, row.issueId)).length
+            && !await getExecutionBlocker(db, row.companyId, row.issueId)) {
+            await resumePauseInterruptedWork(db, { companyId: row.companyId, issueIds: [row.issueId], actor: SYSTEM_ACTOR, wakeup });
           }
           continue;
         }
