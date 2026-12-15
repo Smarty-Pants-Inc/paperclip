@@ -129,7 +129,7 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runCloc
   // work the person waits for, so the run's later finish never changes it, and
   // a missing terminal event cannot leave a working label under the answer.
   const currentRunId = useTaskChatSessionRun();
-  const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
+  const end = answer.completedAtMs ?? (answer.createdAtIso && !answer.nativeEndPending ? Date.parse(answer.createdAtIso) : undefined);
   const duration = end == null ? null
     : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs: runClock?.startedAtMs ?? startedAtMs, finishedAtMs: end }));
   const sealed = end != null && Number.isFinite(end) && duration != null;
