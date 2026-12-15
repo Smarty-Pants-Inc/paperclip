@@ -247,7 +247,7 @@ export function agentFileStore(db: Db) {
   async function authorizeRead(companyId: string, agentId: string, actor: AuthorizationActor) {
     const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     if (!agent) throw notFound("Agent not found");
-    await authorizeInstructionRead(db as unknown as Tx, actor, agent);
+    await authorizeInstructionRead(db, actor, agent);
   }
   /**
    * The save of a run that changed no file. It asks only for the authority

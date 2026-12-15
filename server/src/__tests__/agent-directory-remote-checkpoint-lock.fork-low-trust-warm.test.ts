@@ -117,7 +117,7 @@ describe("low-trust warm agent files", () => {
     await expect(fs.stat(path.join(root, "added.txt"))).rejects.toMatchObject({ code: "ENOENT" });
     // The refused files are kept aside in the sandbox, as a failed save's copy is, never deleted, where the copy says.
     const [kept] = await setAside(copy.executionRoot);
-    expect(saved?.receipt?.refusedSave).toMatchObject({ setAsideRoot: kept });
+    expect(saved?.receipt?.refusedSave).toMatchObject({ setAsideRoot: kept, copyRoot: copy.executionRoot, verified: true });
     expect(await fs.readFile(path.join(kept, entryFile), "utf8")).toBe("# Policy\nLow-trust self-edit\n");
     expect(await fs.readFile(path.join(kept, "added.txt"), "utf8")).toBe("added by the run\n");
     // The next warm turn of the same copy keeps it cleanly: nothing of the refused edit is left to carry.
@@ -164,7 +164,13 @@ describe("low-trust warm agent files", () => {
       const saved = await copies.checkpointWarm({ companyId, runId: copy.runId, target: executionTarget });
       expect(saved).toMatchObject({ errorCode: "AGENT_FILES_CHECKPOINT_UNSTABLE", errorMessage: expect.stringContaining("Agent-file save rejected") });
       const [kept] = await setAside(copy.executionRoot);
-      expect(saved?.receipt?.refusedSave).toMatchObject({ setAsideRoot: kept });
+      expect(saved?.receipt?.refusedSave).toMatchObject({ setAsideRoot: kept, copyRoot: copy.executionRoot, verified: false });
+      // The provider stops and the copy is collected: an unproven put-back is no ordinary save. Both places and the
+      // record of them are kept for recovery, whatever the remaining copy hashes to.
+      const collected = await copies.collectStopped({ companyId, runId: copy.runId, target: executionTarget });
+      expect(collected).toMatchObject({ state: "unavailable", errorCode: "AGENT_FILES_SAVE_FAILED",
+        errorMessage: expect.stringContaining("(not verified)"),
+        receipt: { refusedSave: { setAsideRoot: kept, copyRoot: copy.executionRoot, verified: false } } });
       expect(await fs.readFile(path.join(pinned, "kept.txt"), "utf8")).toBe("kept\n");
       const movedEntry = await fs.readFile(path.join(kept, entryFile), "utf8").catch(() => null);
       const leftEntry = await fs.readFile(path.join(copy.executionRoot, entryFile), "utf8").catch(() => null);

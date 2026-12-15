@@ -55,6 +55,13 @@ function baseline(row: Copy) {
   if (!snapshot || directorySnapshotSha256(snapshot) !== row.baseHash) throw new Error("Agent directory baseline is invalid");
   return snapshot;
 }
+type RefusedSave = { refusal: string; copyRoot: string; setAsideRoot: string; verified: boolean };
+/** The record of a refused change whose put-back was not proven complete, if any. */
+export function unverifiedRefusal(row: Pick<Copy, "receipt">): RefusedSave | null {
+  const refused = row.receipt?.refusedSave as Partial<RefusedSave> | undefined;
+  return refused && refused.verified !== true && typeof refused.setAsideRoot === "string" && typeof refused.copyRoot === "string"
+    ? { refusal: String(refused.refusal ?? ""), copyRoot: refused.copyRoot, setAsideRoot: refused.setAsideRoot, verified: false } : null;
+}
 function actor(row: Copy): AuthorizationActor {
   return { type: "agent", companyId: row.companyId, agentId: row.agentId, runId: row.runId, onBehalfOfUserId: row.responsibleUserId };
 }
@@ -547,9 +554,10 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     const aside = `${row.executionRoot}.refused-${Date.now()}`;
     // Record the refusal and where its files go before anything moves, so every later reader (recovery, the run's
     // save receipt) names the refusal and the kept files, whatever happens next.
-    const refusedSave = { refusal, setAsideRoot: aside, at: new Date().toISOString() };
+    // `verified` turns true only once the files set aside are proven to be the refused files.
+    const refusedSave = { refusal, copyRoot: row.executionRoot, setAsideRoot: aside, verified: false, at: new Date().toISOString() };
     row = await patch(row, { receipt: { ...row.receipt, refusedSave } });
-    const restored = { ...row, baseHash, receipt: { ...row.receipt, baseline: serializeDirectorySnapshot(snapshot) } };
+    const restored: Copy = { ...row, baseHash, receipt: { ...row.receipt, baseline: serializeDirectorySnapshot(snapshot) } };
     {
       const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
       // Move the refused files aside in the sandbox, never deleting them (kept like a failed save's copy). Any move
@@ -570,6 +578,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       try {
         if (directorySnapshotSha256(checkpointSnapshot(keptAside.manifest)) !== refusedHash) throw new Error("Agent files set aside do not match the refused files");
       } finally { await keptAside.cleanup().catch(() => undefined); }
+      row = await patch(row, { receipt: { ...row.receipt, refusedSave: { ...refusedSave, verified: true } } });
+      restored.receipt = { ...row.receipt, baseline: serializeDirectorySnapshot(snapshot) };
       const runtime = await transport(restored, remote, false);
       const previous = transports.get(key(row));
       transports.set(key(row), runtime);
@@ -588,6 +598,17 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
   async function collectStopped(row: Copy, target?: AdapterExecutionTarget | null) {
     if (row.receipt?.retainedByRunId) return row;
     if (!await owns(row) || row.state === "superseded") return row;
+    if (row.receipt?.warm === true && !completed.has(row.state) && unverifiedRefusal(row)) {
+      // A put-back of a refused change stopped part-way: the refused files are split between the copy and the files
+      // set aside. This is no ordinary save: keep both for recovery, and the record that says where they are.
+      const refused = unverifiedRefusal(row)!;
+      row = await patch(row, { state: "unavailable", processStoppedAt: row.processStoppedAt ?? new Date(), errorCode: "AGENT_FILES_SAVE_FAILED",
+        errorMessage: `This run's refused agent-file changes were not saved: ${refused.refusal} Putting the copy back stopped part-way, so `
+          + `the refused files are in the copy at ${refused.copyRoot} and/or set aside at ${refused.setAsideRoot} (not verified). The copy is kept for recovery.`,
+        nextAttemptAt: null });
+      await release(row, target);
+      return (await get(row.companyId, row.runId))!;
+    }
     if (row.receipt?.warm === true && !completed.has(row.state)) {
       row = await checkpoint(row, target, true);
       await release(row, target);
@@ -706,6 +727,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       await patch(row, { receipt: { schema: AGENT_FILES_CONTRACT, state: row.state, appliedCandidateHash: row.candidateHash, storageWarning: row.receipt?.storageWarning ?? null, cleanupPending,
         materializationRunId: row.receipt?.materializationRunId ?? row.runId,
         ...(row.receipt?.directoryRunId ? { directoryRunId: row.receipt.directoryRunId } : {}),
+        ...(row.receipt?.refusedSave ? { refusedSave: row.receipt.refusedSave } : {}),
         ...(keepRemote && row.location !== "local" && !destroyed ? { sandboxCopyRetained: true, cleanup: row.receipt?.cleanup } : {}),
         ...(cleanupPending ? { cleanup: row.receipt?.cleanup, ...(destroyedOnly ? { cleanupDestroyedOnly: true } : {}) } : {}) },
         nextAttemptAt: cleanupPending ? new Date(Date.now() + 30_000) : null });
