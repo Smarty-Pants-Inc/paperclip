@@ -32,11 +32,18 @@ export async function withHumanDirectedWork(
       SELECT r.id, r.retry_of_run_id
       FROM heartbeat_runs r JOIN current_task t ON t.run_id = r.id
       UNION
+      -- Walk each retry link by primary key. LIMIT keeps the lookup per child:
+      -- joined freely, the planner can instead scan every run of the agent.
       SELECT parent.id, parent.retry_of_run_id
-      FROM heartbeat_runs parent JOIN task_runs child ON parent.id = child.retry_of_run_id
+      FROM task_runs child CROSS JOIN LATERAL (
+        SELECT p.id, p.retry_of_run_id, p.context_snapshot
+        FROM heartbeat_runs p
+        WHERE p.id = child.retry_of_run_id
+          AND p.company_id = ${input.companyId}::uuid AND p.agent_id = ${input.agentId}::uuid
+          AND p.status <> 'cancelled'
+        LIMIT 1
+      ) parent
       JOIN current_task t ON t.id::text = coalesce(parent.context_snapshot->>'issueId', parent.context_snapshot->>'taskId')
-      WHERE parent.company_id = ${input.companyId}::uuid AND parent.agent_id = ${input.agentId}::uuid
-        AND parent.status <> 'cancelled'
     )
     SELECT t.id FROM current_task t
     WHERE (t.conversation_agent_id = ${input.agentId}::uuid AND t.conversation_user_id IS NOT NULL)
