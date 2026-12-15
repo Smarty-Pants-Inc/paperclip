@@ -579,7 +579,16 @@ export async function createAssignedMcpTools(input: {
   const assigned = {
     definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[] {
       const direct = [...((input.workMode ?? "standard") === "standard" ? catalog.definitions : catalog.readDefinitions)] as ToolDefinition[];
-      if (input.delivery !== "on_demand" && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;
+      if (input.delivery !== "on_demand" && unchecked.length === 0) {
+        // A description over the Runner limit sends only that tool to search;
+        // every other assigned tool stays direct beside search and call.
+        const heldBack = new Set(overlong);
+        const mixed = heldBack.size === 0 ? direct : [
+          ...direct.filter(definition => !heldBack.has(tools.get(String(definition.name))?.tool.name ?? "")),
+          ...structuredClone(ON_DEMAND_TOOLS),
+        ];
+        if (!fits || fits(mixed)) return mixed;
+      }
       const compact = structuredClone(ON_DEMAND_TOOLS);
       if (fits && !fits(compact)) throw new Error("assigned_mcp_tool_catalog_capacity_exceeded");
       return compact;
