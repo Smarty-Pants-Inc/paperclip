@@ -5686,6 +5686,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ? await (await import("../fresh-continuation-retry-fold.js")).personRetryOwedQuestionIds(tx as unknown as Db,
               { companyId: issue.companyId, issueId: issue.id, agentId, ...personRetryQuestionSource,
                 ...(modelCorrection ? { unstopped: true } : {}) }) : null;
+          // A Retry of a cut turn's owed message's own run is that message's own run too, so a further Retry still owes it.
+          if (owedBySource?.length && personRetryQuestionSource) {
+            const [sourceRun] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, personRetryQuestionSource.sourceRunId)));
+            const ownRun = parseObject(sourceRun?.context).cutRunOwedOwnRun;
+            if (ownRun && typeof ownRun === "object") enrichedContextSnapshot.cutRunOwedOwnRun = ownRun;
+          }
           if (modelCorrection && !owedBySource?.length) {
             await writeDeferredExecutionWait(tx as unknown as Db, { companyId: issue.companyId, requestId: opts.taskRetryRequestId! },
               { reason: "retry_source_changed", message: "There is no longer an unanswered message for this Retry." },

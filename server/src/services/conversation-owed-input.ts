@@ -13,9 +13,13 @@ function committedDeliveryOwner() {
         and w.payload->>'issueId' = issues.id::text
         and w.status in ('queued', 'deferred_issue_execution')
         and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
-        -- A message held behind a cut turn's owed messages waits for their runs; while the latest finished run
-        -- of this task ended without success, the held message promises nothing and that failure keeps its Retry.
-        and not (w.payload ? 'cutRunOwedHeldFor' and coalesce((select latest.status in ('failed', 'cancelled', 'timed_out')
+        -- A message held behind a cut turn's owed messages, and every message saved behind it, waits for their runs;
+        -- while the latest finished run of this task ended without success, they promise nothing and that failure
+        -- keeps its Retry.
+        and not (exists (select 1 from agent_wakeup_requests held where held.company_id = w.company_id
+            and held.agent_id = w.agent_id and held.payload->>'issueId' = w.payload->>'issueId'
+            and held.status = 'deferred_issue_execution' and held.payload ? 'cutRunOwedHeldFor')
+          and coalesce((select latest.status in ('failed', 'cancelled', 'timed_out')
           from heartbeat_runs latest where latest.company_id = w.company_id and latest.agent_id = w.agent_id
             and coalesce(latest.native_issue_id::text, latest.issue_id::text, latest.context_snapshot->>'issueId') = w.payload->>'issueId'
             and latest.finished_at is not null order by latest.finished_at desc limit 1), false))
