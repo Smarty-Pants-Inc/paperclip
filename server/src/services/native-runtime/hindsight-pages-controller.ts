@@ -323,22 +323,32 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
 }
 
 /** A boundary (no record, another agent or entitlement) takes a new per-box epoch by CAS in the box: kill, wipe, verify. */
+/** Guest errors that prove the retire never reached the box: the Boat add-on refuses before dispatch once the run's
+ * lease is closed, and the root gate refuses a command it does not admit. Anything else may have run. */
+const RETIRE_NOT_RUN = /^no_reply:(Boat sandbox lease is no longer active|Refused Hindsight Pages publisher command)/;
+
 async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRecord | null, maxEpoch: number,
   owner: PagesBoxRecord["owner"], box: string, lease8: string): Promise<PagesBoxRecord | string> {
   const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await store.save(rec).catch(() => undefined); };
   if (record && record.unconfirmedRuns.length > 0) { await isolate(record, "records_unconfirmed"); return "box_isolated:records_unconfirmed"; }
   let previous = record?.epoch ?? 0, epoch = Math.max(maxEpoch, previous) + 1;
   let retired = await guest.call("retire", [previous, epoch]);
-  if (retired.error === "epoch_cas" && typeof retired.obj.epoch === "number" && retired.obj.epoch > previous) {
-    // The box holds an epoch no record here knows (a lost record): retire from it; the epoch still only rises.
-    previous = retired.obj.epoch; epoch = Math.max(epoch, previous + 1);
+  if (retired.error === "epoch_cas" && Number.isSafeInteger(retired.obj.epoch) && (retired.obj.epoch as number) >= 0
+    && retired.obj.epoch !== previous) {
+    // The box holds another epoch than the record: higher (a lost record), or lower (a box whose last retire failed
+    // before it wrote its epoch, or a disk that came back without it). Retire from the box's own; the epoch only rises.
+    previous = retired.obj.epoch as number; epoch = Math.max(epoch, previous + 1);
     retired = await guest.call("retire", [previous, epoch]);
   }
   const fresh: PagesBoxRecord = { schema: 1, box, epoch, owner, lease8, rev: record?.rev ?? 0,
     accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [] };
   if (retired.error === "home_link_blocked") return "home_link_blocked"; // refused before any change
-  if (!retired.ok) { // the old epoch, kill, readers or wipe could not be verified: never reuse this box for Pages
-    await isolate({ ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0) }, `retire:${retired.error ?? "unverified"}`);
+  // Refused before dispatch (the run's lease already closed, or the root gate): nothing ran, so the box is as it was.
+  if (!retired.ok && RETIRE_NOT_RUN.test(retired.error ?? "")) return `retire_not_run:${retired.error}`;
+  if (!retired.ok) { // the old epoch, kill, readers or wipe could not be verified: no Pages from this box until one is
+    // The isolated record keeps who owned the box and which generations it may hold; the guard retires it again.
+    await isolate(record ? { ...record, epoch: Math.max(epoch, record.epoch) } : { ...fresh, epoch },
+      `retire:${retired.error ?? "unverified"}`);
     return `retire_unverified:${retired.error ?? "unverified"}`;
   }
   await store.save(fresh);
@@ -355,7 +365,15 @@ export async function guardHindsightPagesBox(input: { runner: PagesGuestRunner; 
   timing.read_ms = Date.now() - readStarted;
   if (!loaded) return "record_unreadable";
   const record = loaded.record, lease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
-  if (record?.isolated) return `box_isolated:${record.isolated}`;
+  if (record?.isolated) { // isolation stops publication, never the wipe: retire again before every first input until it verifies
+    if (lease8.length !== 8) return `box_isolated:${record.isolated}`;
+    const boxStarted = Date.now();
+    try {
+      const retired = await retireBox(new Guest(input.runner, input.program), input.store, record, loaded.maxEpoch,
+        { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope }, input.box, lease8);
+      return typeof retired === "string" ? (retired.startsWith("box_isolated:") ? retired : `box_isolated:${record.isolated};${retired}`) : null;
+    } finally { timing.box_ms = Date.now() - boxStarted; }
+  }
   // A record-less box is retired here too, also when the provider reports it just created: every box starts from a saved
   // image, and an image saved from a box with Pages carries that box's generations and link.
   const boxStarted = Date.now();
