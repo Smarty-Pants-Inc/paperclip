@@ -28,7 +28,13 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../h
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { createNativeControllerRecovery } from "./native-controller-recovery.js";
-import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
+import {
+  claimNativeRestartRecoveries,
+  PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
+} from "./native-restart-recovery.js";
+import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
+import { NativeControllerRecoveryWaitingError } from "./native-controller-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import {
   executePaperclipNativeSession,
@@ -81,6 +87,7 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
     cwd: string;
     prompt: string;
     lifecycleMode?: "warm" | "per_turn";
+    idleTimeoutMs?: number | null;
   }) {
     const [issue] = await input.db.select().from(issues).where(eq(issues.id, input.issueId));
     const [contract] = await input.db
@@ -122,7 +129,7 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
         lifecyclePolicy:
           input.lifecycleMode === "per_turn"
             ? { mode: "per_turn" as const, idleTimeoutMs: null }
-            : { mode: "warm" as const, idleTimeoutMs: 300_000 },
+            : { mode: "warm" as const, idleTimeoutMs: input.idleTimeoutMs ?? 300_000 },
       },
     };
   }
@@ -132,6 +139,7 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
     inheritedPid?: number;
     inheritedStartedAt?: Date;
     lifecycleMode?: "warm" | "per_turn";
+    idleTimeoutMs?: number | null;
     omitSessionIdAfter?: boolean;
   }) {
     const fixtureA = await seedRun(input.label);
@@ -155,6 +163,7 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
       cwd: localCwd,
       prompt: "Turn A completed and left warm Runner ready.",
       lifecycleMode: input.lifecycleMode,
+      idleTimeoutMs: input.idleTimeoutMs,
     });
 
     const checkpointA = {
@@ -1375,5 +1384,354 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
       predecessorWarmFollowUp: true,
     });
     expect(await lastRecoveryHistoryReason(db, runBId)).toBe("remote_runner_never_received_commands");
+  }, 60_000);
+
+  it("POST-CLAIM SHARED BOUND: waitForLiveWarmSessionOwner ignores released per_turn A and bounds warm A(60s)->warm B(300s) by A's 60s window (+180s), matching claimant exactly", async () => {
+    // 1. per_turn A (alive controller, no suspension backup after finishedAt) -> warm B (300s):
+    //    waitForLiveWarmSessionOwner must NOT throw NativeControllerRecoveryWaitingError.
+    const perTurnPred = await seedSettledWarmPredecessor({
+      label: "POST-CLAIM-PER-TURN-A",
+      lifecycleMode: "per_turn",
+    });
+    const processStartedAtMs = await currentProcessStartedAtMs();
+    await perTurnPred.db
+      .update(nativeRunFinalizations)
+      .set({
+        controllerBootId: randomUUID(),
+        controllerPid: process.pid,
+        controllerProcessStartedAt: new Date(processStartedAtMs ?? Date.now() - 30_000),
+        controllerHostHash: perTurnPred.hostHash,
+        updatedAt: new Date(),
+      })
+      .where(eq(nativeRunFinalizations.runId, perTurnPred.runAId));
+
+    const warmB1 = await buildWarmExecution({
+      db: perTurnPred.db,
+      issueId: perTurnPred.issueId,
+      runId: randomUUID(),
+      normalizedSessionId: perTurnPred.normalizedSessionId,
+      cwd: perTurnPred.localCwd,
+      prompt: "Warm B after per_turn A.",
+      lifecycleMode: "warm",
+      idleTimeoutMs: 300_000,
+    });
+    await expect(
+      waitForLiveWarmSessionOwner({
+        db: perTurnPred.db,
+        execution: warmB1,
+        priorRunId: perTurnPred.runAId,
+        checkpointedAt: async () => null,
+      }),
+    ).resolves.toBeUndefined();
+
+    // 2. warm A (60s idleTimeoutMs, finishedAt = t0, alive controller) -> warm B (300s idleTimeoutMs):
+    //    A's window closes at t0 + 60s + 120s = t0 + 180s (NOT B's t0 + 420s!).
+    const warm60Pred = await seedSettledWarmPredecessor({
+      label: "POST-CLAIM-WARM-60-TO-300",
+      lifecycleMode: "warm",
+      idleTimeoutMs: 60_000,
+    });
+    const t0 = new Date(Date.now() - 30_000);
+    await warm60Pred.db
+      .update(heartbeatRuns)
+      .set({ finishedAt: t0 })
+      .where(eq(heartbeatRuns.id, warm60Pred.runAId));
+    await warm60Pred.db
+      .update(nativeRunFinalizations)
+      .set({
+        controllerBootId: randomUUID(),
+        controllerPid: process.pid,
+        controllerProcessStartedAt: new Date(processStartedAtMs ?? Date.now() - 30_000),
+        controllerHostHash: warm60Pred.hostHash,
+        updatedAt: t0,
+      })
+      .where(eq(nativeRunFinalizations.runId, warm60Pred.runAId));
+
+    const warmB2 = await buildWarmExecution({
+      db: warm60Pred.db,
+      issueId: warm60Pred.issueId,
+      runId: randomUUID(),
+      normalizedSessionId: warm60Pred.normalizedSessionId,
+      cwd: warm60Pred.localCwd,
+      prompt: "Warm B (300s) after warm A (60s).",
+      lifecycleMode: "warm",
+      idleTimeoutMs: 300_000,
+    });
+    // Inside A's 60s + 120s = 180s window (at +60s): executor waits.
+    await expect(
+      waitForLiveWarmSessionOwner({
+        db: warm60Pred.db,
+        execution: warmB2,
+        priorRunId: warm60Pred.runAId,
+        checkpointedAt: async () => null,
+        now: new Date(t0.getTime() + 60_000),
+      }),
+    ).rejects.toBeInstanceOf(NativeControllerRecoveryWaitingError);
+
+    // Past A's 180s window (at +181s, STILL well inside B's 420s window): executor does NOT wait (same bound as claimant!).
+    await expect(
+      waitForLiveWarmSessionOwner({
+        db: warm60Pred.db,
+        execution: warmB2,
+        priorRunId: warm60Pred.runAId,
+        checkpointedAt: async () => null,
+        now: new Date(t0.getTime() + 181_000),
+      }),
+    ).resolves.toBeUndefined();
+  }, 60_000);
+
+  it("COMPETING DISPATCHERS AT DEADLINE: ordinary claimNativeSessionResumptions never bypasses predecessor_warm_owner_still_alive wait or steals claim from claimNativeRestartRecoveries", async () => {
+    const pred = await seedSettledWarmPredecessor({ label: "COMPETING-DISPATCHERS-WARM" });
+    const { db, issueId, runAId, normalizedSessionId, runnerInstanceId, providerSessionId, environmentId, providerLeaseId, localCwd, remoteCwd, checkpointA, hostHash } = pred;
+
+    const processStartedAtMs = await currentProcessStartedAtMs();
+    await db
+      .update(nativeRunFinalizations)
+      .set({
+        controllerBootId: randomUUID(),
+        controllerPid: process.pid,
+        controllerProcessStartedAt: new Date(processStartedAtMs ?? Date.now() - 30_000),
+        controllerHostHash: hostHash,
+        updatedAt: new Date(),
+      })
+      .where(eq(nativeRunFinalizations.runId, runAId));
+
+    // Seed failed bootstrap_retry B with predecessor checkpoint, attempt 1, and NO PID (eligible for ordinary claimNativeSessionResumptions!).
+    const runBId = randomUUID();
+    const leaseBId = randomUUID();
+    const execB = await buildWarmExecution({
+      db,
+      issueId,
+      runId: runBId,
+      normalizedSessionId,
+      cwd: localCwd,
+      prompt: "Failed bootstrap_retry B racing ordinary retry dispatcher vs restart recovery.",
+    });
+    const past = new Date(Date.now() - 10_000);
+    await db.insert(heartbeatRuns).values({
+      id: runBId,
+      companyId,
+      agentId,
+      status: "failed",
+      runtimeMode: "native",
+      driverKind: "codex_app_server",
+      nativeIssueId: issueId,
+      nativeSessionId: normalizedSessionId,
+      runnerInstanceId,
+      sessionIdBefore: providerSessionId,
+      sessionIdAfter: null,
+      processPid: null,
+      processGroupId: null,
+      processStartedAt: null,
+      processHostHash: "remote",
+      errorCode: "local_runtime_api_listener_unavailable",
+      finishedAt: past,
+      contextSnapshot: { issueId, conversationSessionGeneration: 0 },
+      runnerProfileJson: {
+        nativeExecutionInput: execB,
+        sessionCheckpoint: { ...checkpointA, identity: { ...checkpointA.identity, runId: runBId } },
+        nativePreparationFencingVersion: 1,
+        nativeWorkspaceSync: { ...remotePreparedWorkspace(), workspaceId: runBId, leaseId: leaseBId, providerLeaseId, remoteCwd },
+      },
+    });
+    await db.update(issues).set({ status: "in_progress", executionRunId: runBId, assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+    await db.insert(environmentLeases).values({
+      id: leaseBId,
+      companyId,
+      environmentId,
+      heartbeatRunId: runBId,
+      issueId,
+      status: "active",
+      provider: "sandbox",
+      providerLeaseId,
+      leasePolicy: "reuse_by_environment",
+      metadata: { remoteCwd },
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: runBId,
+      companyId,
+      issueId,
+      phase: "retryable_failure",
+      attempt: 1,
+      controllerGeneration: 1,
+      controllerBootId: randomUUID(),
+      controllerPid: 2_000_000_001,
+      controllerProcessStartedAt: new Date(Date.now() - 120_000),
+      controllerHostHash: hostHash,
+      leaseOwner: null,
+      leaseExpiresAt: past,
+      nextAttemptAt: past,
+      failureCode: "local_runtime_api_listener_unavailable",
+      failureDetail: {
+        originalFailureCode: "local_runtime_api_listener_unavailable",
+        recoveryMode: "bootstrap_retry",
+        providerSessionEstablished: false,
+        providerEventsExist: false,
+        checkpointExists: true,
+        message: "local_runtime_api_listener_unavailable",
+      },
+      recoveryState: "awaiting_runner_reattach",
+      recoveryHistory: [],
+    });
+
+    // 1. Even if ordinary claimNativeSessionResumptions runs FIRST while A is alive, it MUST NOT claim B
+    //    and MUST persist restartOnlyRouting + defer nextAttemptAt.
+    const t0 = new Date();
+    const ordinaryFirst = await claimNativeSessionResumptions({
+      db,
+      runnerInstanceId: `ordinary-${runnerInstanceId}`,
+      runIds: [runBId],
+      now: t0,
+    });
+    expect(ordinaryFirst).toHaveLength(0);
+    const [coordAfterOrdinary] = await db
+      .select()
+      .from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runBId));
+    expect((coordAfterOrdinary!.failureDetail as Record<string, unknown>)?.restartOnlyRouting).toBe(
+      PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
+    );
+    expect(coordAfterOrdinary!.nextAttemptAt!.getTime()).toBeGreaterThan(t0.getTime());
+
+    // 2. At the deferred deadline while A is STILL alive: compete BOTH dispatchers concurrently!
+    const tDeadline = new Date(coordAfterOrdinary!.nextAttemptAt!.getTime() + 1_000);
+    const [ordinaryAtDeadline, restartAtDeadline] = await Promise.all([
+      claimNativeSessionResumptions({ db, runnerInstanceId: `ordinary-${runnerInstanceId}`, runIds: [runBId], now: tDeadline }),
+      claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [runBId], now: tDeadline }),
+    ]);
+    expect(ordinaryAtDeadline).toHaveLength(0);
+    expect(restartAtDeadline).toHaveLength(1);
+    expect(restartAtDeadline[0]).toMatchObject({
+      kind: "awaiting_evidence",
+      runId: runBId,
+      reason: "predecessor_warm_owner_still_alive",
+    });
+
+    // 3. Once A releases, compete BOTH dispatchers concurrently at the new deadline:
+    //    ordinary claimant MUST STILL lose (blocked by persisted restartOnlyRouting under lock),
+    //    and claimNativeRestartRecoveries MUST win cleanly with bootstrap_incomplete + predecessorWarmFollowUp!
+    const [coordBeforeRelease] = await db
+      .select()
+      .from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runBId));
+    await db
+      .update(nativeRunFinalizations)
+      .set({ controllerPid: 2_000_000_001 })
+      .where(eq(nativeRunFinalizations.runId, runAId));
+    const tAfterRelease = new Date(coordBeforeRelease!.nextAttemptAt!.getTime() + 1_000);
+    const [ordinaryAfterRelease, restartAfterRelease] = await Promise.all([
+      claimNativeSessionResumptions({ db, runnerInstanceId: `ordinary-${runnerInstanceId}`, runIds: [runBId], now: tAfterRelease }),
+      claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [runBId], now: tAfterRelease }),
+    ]);
+    expect(ordinaryAfterRelease).toHaveLength(0);
+    expect(restartAfterRelease).toHaveLength(1);
+    expect(restartAfterRelease[0]).toMatchObject({
+      kind: "bootstrap_incomplete",
+      runId: runBId,
+      predecessorWarmFollowUp: true,
+    });
+    const [coordAfterClaim] = await db
+      .select()
+      .from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runBId));
+    expect((coordAfterClaim!.failureDetail as Record<string, unknown>)?.restartOnlyRouting).toBeUndefined();
+
+    // 4. Positive control: an independent per_turn failed bootstrap_retry B (no PID) is NOT blocked by
+    //    ordinary claimNativeSessionResumptions even while per_turn A's controller process is still alive.
+    const ptPred = await seedSettledWarmPredecessor({ label: "ORDINARY-PER-TURN-CONTROL", lifecycleMode: "per_turn" });
+    await ptPred.db
+      .update(nativeRunFinalizations)
+      .set({
+        controllerBootId: randomUUID(),
+        controllerPid: process.pid,
+        controllerProcessStartedAt: new Date(processStartedAtMs ?? Date.now() - 30_000),
+        controllerHostHash: ptPred.hostHash,
+        updatedAt: new Date(),
+      })
+      .where(eq(nativeRunFinalizations.runId, ptPred.runAId));
+    const ptRunBId = randomUUID();
+    const ptLeaseBId = randomUUID();
+    const ptExecB = await buildWarmExecution({
+      db: ptPred.db,
+      issueId: ptPred.issueId,
+      runId: ptRunBId,
+      normalizedSessionId: ptPred.normalizedSessionId,
+      cwd: ptPred.localCwd,
+      prompt: "Independent per_turn failed bootstrap_retry B.",
+      lifecycleMode: "per_turn",
+    });
+    await ptPred.db.insert(heartbeatRuns).values({
+      id: ptRunBId,
+      companyId,
+      agentId,
+      status: "failed",
+      runtimeMode: "native",
+      driverKind: "codex_app_server",
+      nativeIssueId: ptPred.issueId,
+      nativeSessionId: ptPred.normalizedSessionId,
+      runnerInstanceId: ptPred.runnerInstanceId,
+      sessionIdBefore: ptPred.providerSessionId,
+      sessionIdAfter: null,
+      processPid: null,
+      processGroupId: null,
+      processStartedAt: null,
+      processHostHash: "remote",
+      errorCode: "local_runtime_api_listener_unavailable",
+      finishedAt: past,
+      contextSnapshot: { issueId: ptPred.issueId, conversationSessionGeneration: 0 },
+      runnerProfileJson: {
+        nativeExecutionInput: ptExecB,
+        sessionCheckpoint: { ...ptPred.checkpointA, identity: { ...ptPred.checkpointA.identity, runId: ptRunBId } },
+        nativePreparationFencingVersion: 1,
+        nativeWorkspaceSync: { ...remotePreparedWorkspace(), workspaceId: ptRunBId, leaseId: ptLeaseBId, providerLeaseId: ptPred.providerLeaseId, remoteCwd: ptPred.remoteCwd },
+      },
+    });
+    await ptPred.db.update(issues).set({ status: "in_progress", executionRunId: ptRunBId, assigneeAgentId: agentId }).where(eq(issues.id, ptPred.issueId));
+    await ptPred.db.insert(environmentLeases).values({
+      id: ptLeaseBId,
+      companyId,
+      environmentId: ptPred.environmentId,
+      heartbeatRunId: ptRunBId,
+      issueId: ptPred.issueId,
+      status: "active",
+      provider: "sandbox",
+      providerLeaseId: ptPred.providerLeaseId,
+      leasePolicy: "ephemeral",
+      metadata: { remoteCwd: ptPred.remoteCwd },
+    });
+    await ptPred.db.insert(nativeRunFinalizations).values({
+      runId: ptRunBId,
+      companyId,
+      issueId: ptPred.issueId,
+      phase: "retryable_failure",
+      attempt: 1,
+      controllerGeneration: 1,
+      controllerBootId: randomUUID(),
+      controllerPid: 2_000_000_001,
+      controllerProcessStartedAt: new Date(Date.now() - 120_000),
+      controllerHostHash: ptPred.hostHash,
+      leaseOwner: null,
+      leaseExpiresAt: past,
+      nextAttemptAt: past,
+      failureCode: "local_runtime_api_listener_unavailable",
+      failureDetail: {
+        originalFailureCode: "local_runtime_api_listener_unavailable",
+        recoveryMode: "bootstrap_retry",
+        providerSessionEstablished: false,
+        providerEventsExist: false,
+        checkpointExists: true,
+        message: "local_runtime_api_listener_unavailable",
+      },
+      recoveryState: "awaiting_runner_reattach",
+      recoveryHistory: [],
+    });
+    const ptOrdinaryClaims = await claimNativeSessionResumptions({
+      db: ptPred.db,
+      runnerInstanceId: `ordinary-${ptPred.runnerInstanceId}`,
+      runIds: [ptRunBId],
+      now: new Date(),
+    });
+    expect(ptOrdinaryClaims).toHaveLength(1);
+    expect(ptOrdinaryClaims[0]!.runId).toBe(ptRunBId);
   }, 60_000);
 });

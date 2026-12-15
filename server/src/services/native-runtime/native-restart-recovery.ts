@@ -158,6 +158,22 @@ export type NativeRestartRecoveryDisposition =
 
 export const WARM_OWNER_RECHECK_MS = 5_000;
 const WARM_OWNER_CLOSE_MARGIN_MS = 2 * 60_000;
+export const PREDECESSOR_WARM_OWNER_DEFER_ROUTING = "predecessor_warm_owner_restart_only";
+
+export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs: number | null } | null {
+  const p = profile && typeof profile === "object" ? profile as Record<string, unknown> : null;
+  const execInput = p?.nativeExecutionInput && typeof p.nativeExecutionInput === "object"
+    ? p.nativeExecutionInput as Record<string, unknown>
+    : null;
+  const session = execInput?.session && typeof execInput.session === "object"
+    ? execInput.session as Record<string, unknown>
+    : null;
+  const policy = session?.lifecyclePolicy && typeof session.lifecyclePolicy === "object"
+    ? session.lifecyclePolicy as Record<string, unknown>
+    : null;
+  if (policy?.mode !== "warm") return null;
+  return { idleTimeoutMs: typeof policy.idleTimeoutMs === "number" ? policy.idleTimeoutMs : null };
+}
 
 export async function liveWarmSessionOwnerRetryAt(input: {
   owner: Pick<typeof nativeRunFinalizations.$inferSelect, "controllerBootId" | "controllerPid" | "controllerHostHash"
@@ -183,21 +199,6 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
 }
 
-function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs: number | null } | null {
-  const p = profile && typeof profile === "object" ? profile as Record<string, unknown> : null;
-  const execInput = p?.nativeExecutionInput && typeof p.nativeExecutionInput === "object"
-    ? p.nativeExecutionInput as Record<string, unknown>
-    : null;
-  const session = execInput?.session && typeof execInput.session === "object"
-    ? execInput.session as Record<string, unknown>
-    : null;
-  const policy = session?.lifecyclePolicy && typeof session.lifecyclePolicy === "object"
-    ? session.lifecyclePolicy as Record<string, unknown>
-    : null;
-  if (policy?.mode !== "warm") return null;
-  return { idleTimeoutMs: typeof policy.idleTimeoutMs === "number" ? policy.idleTimeoutMs : null };
-}
-
 /**
  * Resolve whether a settled predecessor warm owner of this session still has a live controller
  * lease or process during controller overlap. Deferring before claiming avoids bumping
@@ -205,7 +206,7 @@ function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs: number
  * Process-liveness deferral applies ONLY when both B and settled predecessor A have persisted
  * `warm` lifecycle policies (a released `per_turn` predecessor has no warm owner).
  */
-async function predecessorWarmOwnerRetryAt(
+export async function predecessorWarmOwnerRetryAt(
   tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "createdAt" | "runnerProfileJson">,
   providerSessionId: unknown,
@@ -2338,6 +2339,9 @@ export async function claimNativeRestartRecoveries(input: {
               .update(nativeRunFinalizations)
               .set({
                 nextAttemptAt: warmOwnerRetryAt,
+                // Persist restart-only routing so ordinary claimNativeSessionResumptions never
+                // races past this live-predecessor deferral at the deadline.
+                failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ restartOnlyRouting: PREDECESSOR_WARM_OWNER_DEFER_ROUTING })}::jsonb`,
                 updatedAt: now,
               })
               .where(
@@ -2414,6 +2418,9 @@ export async function claimNativeRestartRecoveries(input: {
                 ? "resuming_session"
                 : "bootstrap_incomplete",
           recoveryRequestId: input.recoveryRequestId ?? null,
+          ...(row.coordinator.failureDetail && "restartOnlyRouting" in row.coordinator.failureDetail
+            ? { failureDetail: sql`${nativeRunFinalizations.failureDetail} - 'restartOnlyRouting'` }
+            : {}),
           recoveryHistory: appendBoundedRecoveryHistory({
             ...event, progressWatermarkSeq, progressAttempt, noProgressRestarts: restartCredit.noProgressRestarts,
             interruptionStartedAt,

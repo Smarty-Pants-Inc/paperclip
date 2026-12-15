@@ -1,6 +1,11 @@
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
-import { appendBoundedRecoveryHistory } from "./native-restart-recovery.js";
+import {
+  appendBoundedRecoveryHistory,
+  persistedWarmLifecyclePolicy,
+  PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
+  predecessorWarmOwnerRetryAt,
+} from "./native-restart-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
@@ -138,6 +143,7 @@ export async function claimNativeSessionResumptions(input: {
         isNull(heartbeatRuns.processGroupId),
         isNull(nativeRunFinalizations.resultId),
         eq(nativeRunFinalizations.phase, "retryable_failure"),
+        sql`coalesce(${nativeRunFinalizations.failureDetail}->>'restartOnlyRouting', '') <> ${PREDECESSOR_WARM_OWNER_DEFER_ROUTING}`,
         or(
           isNull(nativeRunFinalizations.nextAttemptAt),
           lte(nativeRunFinalizations.nextAttemptAt, now),
@@ -214,6 +220,11 @@ export async function claimNativeSessionResumptions(input: {
       const persistedInput = profile.nativeExecutionInput;
       const checkpoint = profile.sessionCheckpoint;
       const failureDetail = record(row.coordinator.failureDetail);
+      // Enforce persisted restart-only routing under the row lock: runs deferred for a live
+      // predecessor warm owner belong exclusively to claimNativeRestartRecoveries.
+      if (failureDetail.restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING) {
+        return false;
+      }
       const originalFailureCode =
         typeof failureDetail.originalFailureCode === "string"
           ? failureDetail.originalFailureCode
@@ -243,6 +254,35 @@ export async function claimNativeSessionResumptions(input: {
         (typeof checkpointRecord.providerSessionId === "string"
           && checkpointRecord.providerSessionId.length > 0)
         || Object.keys(record(checkpointRecord.providerIdentity)).length > 0;
+      // Even before restart recovery has written restartOnlyRouting, if a failed warm bootstrap_retry
+      // follow-up still has a live warm predecessor controller, route it to restart recovery and defer
+      // rather than letting the ordinary retry dispatcher claim it without checking A.
+      if (
+        !providerEvent
+        && failureDetail.recoveryMode === "bootstrap_retry"
+        && failureDetail.providerSessionEstablished === false
+        && checkpointHasProviderIdentity
+        && persistedWarmLifecyclePolicy(profile) !== null
+      ) {
+        const warmOwnerRetryAt = await predecessorWarmOwnerRetryAt(
+          tx,
+          row.run,
+          checkpointRecord.providerSessionId,
+          now,
+        );
+        if (warmOwnerRetryAt) {
+          await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
+          await tx
+            .update(nativeRunFinalizations)
+            .set({
+              nextAttemptAt: warmOwnerRetryAt,
+              failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ restartOnlyRouting: PREDECESSOR_WARM_OWNER_DEFER_ROUTING })}::jsonb`,
+              updatedAt: now,
+            })
+            .where(eq(nativeRunFinalizations.runId, row.run.id));
+          return false;
+        }
+      }
       const bootstrapRetry =
         !!persistedInput
         && !checkpoint

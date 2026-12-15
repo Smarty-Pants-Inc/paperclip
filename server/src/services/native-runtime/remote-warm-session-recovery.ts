@@ -6,6 +6,7 @@ import {
   currentNativeControllerIdentity,
   evaluateNativeControllerTakeover,
   liveWarmSessionOwnerRetryAt,
+  persistedWarmLifecyclePolicy,
   recordLegacyHostFallbackProof,
   WARM_OWNER_RECHECK_MS,
 } from "./native-restart-recovery.js";
@@ -20,17 +21,25 @@ export async function waitForLiveWarmSessionOwner(input: {
   execution: NativeExecutionInput;
   priorRunId: string;
   checkpointedAt: () => Promise<Date | null>;
+  now?: Date;
 }): Promise<void> {
   const { binding } = input.execution;
   const [owner] = await input.db.select().from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.runId, input.priorRunId), eq(nativeRunFinalizations.companyId, binding.companyId))).limit(1);
   if (!owner) return;
-  const [prior] = await input.db.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+  const [prior] = await input.db.select({
+    finishedAt: heartbeatRuns.finishedAt,
+    runnerProfileJson: heartbeatRuns.runnerProfileJson,
+  }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, input.priorRunId), eq(heartbeatRuns.companyId, binding.companyId),
     eq(heartbeatRuns.agentId, binding.agentId))).limit(1);
+  // Share the exact same persisted warm lifecycle and idle-timeout bound as claimNativeRestartRecoveries:
+  // a released per_turn predecessor has no warm owner, and a warm predecessor is bounded by A's own idleTimeoutMs.
+  const priorWarm = persistedWarmLifecyclePolicy(prior?.runnerProfileJson);
+  if (!priorWarm) return;
   const finishedAt = prior?.finishedAt ?? null;
   const retryAt = await liveWarmSessionOwnerRetryAt({ owner, finishedAt,
-    idleTimeoutMs: input.execution.session.lifecyclePolicy.idleTimeoutMs ?? null });
+    idleTimeoutMs: priorWarm.idleTimeoutMs, now: input.now });
   if (!retryAt || !owner.controllerBootId) return;
   const checkpointedAt = await input.checkpointedAt();
   if (checkpointedAt && finishedAt && checkpointedAt >= finishedAt) return;
