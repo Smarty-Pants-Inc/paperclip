@@ -279,6 +279,23 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(wakes[0]!.contextSnapshot.carriedQuestionCommentIds).toEqual([f.first, second]);
     }, 60_000);
 
+    // Pinned on purpose: a mid-turn note that may have answered #1 is not an answer (its presented reply is the Pause's
+    // note), so the restart carries #1 again with #2. A second, shorter reply is the safer error; never none.
+    it("carries #1 again with #2 when the run had answered #1 in a mid-turn note before the Pause, on a task", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+        authorAgentId: f.agentId, onBehalfOfUserId: f.userId, createdByRunId: f.runId, body: "ONE",
+        clientRequestId: randomUUID(), createdAt: f.at(20_000), updatedAt: f.at(20_000) });
+      const second = await sendSecond(f);
+      await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [second]: { status: "acknowledged" } } } })
+        .where(eq(heartbeatRuns.id, f.runId));
+      const holdId = await pauseTask(f);
+      await endStoppedTurn(f, { stop: "task_pause", holdId });
+      const wakes = await resumeTask(f, holdId);
+      expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload)).toEqual([f.first, second]);
+      expect(wakes[0]!.contextSnapshot.carriedQuestionCommentIds).toEqual([f.first, second]);
+    }, 60_000);
+
     it("carries #1 past a reply from a run that only had it in its history", async () => {
       const f = await seedRunningTurn({ chat: false });
       // Just before #1's own run, a run the person started with no message as input posted a reply: it could only
