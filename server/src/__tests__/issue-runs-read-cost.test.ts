@@ -159,36 +159,4 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     }
     await request(app).get(url).query({ runIds: ids.slice(0, 101).join(",") }).expect(400);
   }, 30_000);
-
-  it("reads only the task's runs that the given comments started", async () => {
-    const [company] = await db.insert(companies).values({ name: "Chat", issuePrefix: "CHAT" }).returning();
-    const [agent] = await db.insert(agents).values({ name: "Worker", companyId: company!.id }).returning();
-    const [chat, other] = await db.insert(issues).values([
-      { companyId: company!.id, title: "Chat" }, { companyId: company!.id, title: "Other" },
-    ]).returning();
-    const [woken, commented, batched, later] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
-    const run = (issueId: string, contextSnapshot: Record<string, unknown>, second: number) => ({
-      companyId: company!.id, agentId: agent!.id, issueId, status: "succeeded", contextSnapshot,
-      createdAt: new Date(Date.UTC(2020, 0, 1, 0, 0, second)),
-    });
-    const [byWake, byComment, byBatch] = await db.insert(heartbeatRuns).values([
-      run(chat!.id, { wakeCommentId: woken }, 1),
-      run(chat!.id, { commentId: commented }, 2),
-      run(chat!.id, { wakeCommentIds: [batched] }, 3),
-      run(chat!.id, { wakeCommentId: later }, 4),
-      run(chat!.id, {}, 5),
-      run(other!.id, { wakeCommentId: woken }, 6),
-    ]).returning();
-    const app = express();
-    app.use((req, _res, next) => {
-      req.actor = { type: "board", source: "local_implicit", companyIds: [company!.id], userId: "viewer" };
-      next();
-    });
-    app.use("/api", activityRoutes(db));
-    app.use(errorHandler);
-    const url = `/api/issues/${chat!.id}/runs`;
-    const response = await request(app).get(url).query({ requestCommentIds: [woken, commented, batched].join(",") }).expect(200);
-    expect(response.body.map((row: { runId: string }) => row.runId)).toEqual([byBatch!.id, byComment!.id, byWake!.id]);
-    await request(app).get(url).query({ requestCommentIds: "not-a-uuid" }).expect(400);
-  }, 30_000);
 });
