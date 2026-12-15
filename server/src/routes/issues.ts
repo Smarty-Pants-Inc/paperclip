@@ -11269,7 +11269,8 @@ export function issueRoutes(
         }
 
         if (outcome === "restored" && isNativeWorkspaceExportRepairCause(activeRecoveryAction.cause)) {
-          throw conflict("Repair the retained sandbox, then use Retry workspace export to finish the accepted result without another provider turn.", { code: "workspace_export_retry_required" });
+          // The task's Retry renews the save (task-retry.ts); no separate export-retry control exists.
+          throw conflict("The agent's files are not saved yet, so this hold cannot be resolved here. Use Retry on the task to try the save again.", { code: "workspace_export_retry_required" });
         }
 
         // Retrying an exhausted disposition repair is an explicit retry of the
