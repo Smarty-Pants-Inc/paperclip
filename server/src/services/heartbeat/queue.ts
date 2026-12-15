@@ -75,7 +75,7 @@ import {
   isCompletedOnboardingHandoffWake,
 } from "../chat-completion-delivery.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { isVerifiedDependencyInteractionResponse, owedAnswerOnDoneTask, readQueuedInteractionResponse } from "../queued-interaction-response.js";
+import { isVerifiedDependencyInteractionResponse, owedAnswerOnDoneTask, readQueuedInteractionResponse, savedPersonRequestOwed } from "../queued-interaction-response.js";
 import {
   isConversation,
   isWaitingConversation,
@@ -2525,27 +2525,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
         .orderBy(...wakeDispatchOrder);
-      const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, hinted.companyId, issueId,
-        hinted.agentId, saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
       // A receipt is still owed when it has an undelivered message, or an answer not yet delivered (a new answer is
       // owed even when the note it is about was delivered earlier). A parked receipt owing neither was delivered,
-      // for example in the first turn of the run its hand-over started: it is consumed, never sent again. An
-      // answer's receipt left with no message is owed only while its answer is: one the receiver already read
-      // (consumed) is settled, so the next saved request runs.
+      // for example in the first turn of the run its hand-over started: it is settled, never sent again. An answer's
+      // receipt left with no message is owed only while its answer is: one the receiver already read (consumed) is
+      // settled as the release drain settles it, so the next saved request runs.
       let wake: (typeof saved)[number] | undefined;
       for (const receipt of saved) {
-        const ids = queuedCommentIdsFromWakePayload(receipt.payload);
-        const answerReceipt = parseObject(receipt.payload).mutation === "interaction"
-          || Boolean(readNonEmptyString(parseObject(receipt.payload).interactionId));
-        const owed = (!ids.length && !answerReceipt) || ids.some(id => undelivered.has(id))
-          || Boolean(await readQueuedInteractionResponse(db, hinted.companyId, issueId, receipt.payload));
-        if (owed) { wake ??= receipt; continue; }
-        if (!parseObject(receipt.payload)[PARKED_BEHIND_RECOVERY_HOLD_KEY]) continue;
-        const now = new Date();
-        await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
-          error: QUEUED_MESSAGES_DELIVERED_REASON }).where(and(eq(agentWakeupRequests.companyId, hinted.companyId),
-          eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-          isNull(agentWakeupRequests.runId)));
+        if (await savedPersonRequestOwed(db, { companyId: hinted.companyId, issueId, agentId: hinted.agentId, payload: receipt.payload })) {
+          wake ??= receipt;
+          continue;
+        }
+        if (parseObject(receipt.payload)[PARKED_BEHIND_RECOVERY_HOLD_KEY]) await settleDeliveredSavedRequest(hinted.companyId, issueId, receipt.id);
       }
       if (!wake || wake.idempotencyKey?.startsWith("chat-inbound:")) continue;
       // Once a false-positive hold disappears, admission no longer sees its
@@ -2560,7 +2551,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // drain's own rules apply: on a done task an undelivered message reopens it, an owed answer reopens it to
         // in_progress, and an answer that blockers keep from in_progress is closed with that reason; anything else
         // on a done or cancelled task is closed out, never run.
-        if (!predatesStop && await settleSavedInputOnClosedTask(hinted.companyId, issueId, wake, undelivered) === "closed") continue;
+        // Admission applies the same decision again under the lock that adopts the request: the task can be finished
+        // between this check and admission.
+        if (!predatesStop && await settleSavedInputOnClosedTask(hinted.companyId, issueId, wake) === "closed") continue;
         // Admit the request as it is now: a discard or a delivery meanwhile changes what it may carry.
         const [fresh] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, hinted.companyId),
           eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
@@ -2576,6 +2569,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           idempotencyKey: admitted.idempotencyKey && !ONCE_ONLY_WAKE_KEY.test(admitted.idempotencyKey) ? admitted.idempotencyKey : undefined,
           allowRunCoalescing: false,
           queuedCommentRequestId: admitted.id,
+          settleSavedInputOnClosedTask: true,
         }, admitted.id, admitted.payload?.interactionOrigin).catch(err => {
           if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
         });
@@ -2777,49 +2771,87 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   }
 
-  async function settleSavedInputOnClosedTask(companyId: string, issueId: string,
-    receipt: typeof agentWakeupRequests.$inferSelect, undelivered: ReadonlySet<string>): Promise<"none" | "reopened" | "closed"> {
+  /**
+   * A saved person's request the task can no longer run as it is, decided under the task lock `tx` holds or takes. On
+   * a done task an owed answer reopens it to in_progress (an answer continues the assignee's own execution, and keeps
+   * the note it is about with it), an undelivered message reopens it to todo, and an answer that blockers keep from
+   * in_progress is closed with that reason. Anything else on a done or cancelled task is closed out, never run.
+   */
+  async function settleSavedInputOnClosedTaskLocked(tx: Db, companyId: string, issueId: string, receiptId: string):
+    Promise<{ kind: "none" | "closed" } | { kind: "reopened"; publication: ActivityPublication }> {
     const { issueService: tasks } = await import("../issues.js");
-    const outcome = await db.transaction(async tx => {
-      const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
-        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
-      if (!task || !["done", "cancelled"].includes(task.status) || task.assigneeAgentId !== receipt.agentId) return { kind: "none" as const };
-      // Re-read the exact request under the task lock: a discard or a delivery may have settled it meanwhile, and only
-      // its current messages count.
-      const [current] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-        eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-        isNull(agentWakeupRequests.runId))).for("update");
-      if (!current) return { kind: "closed" as const };
-      receipt = current;
-      const currentIds = queuedCommentIdsFromWakePayload(current.payload);
-      undelivered = new Set(currentIds.length ? await undeliveredLegacyUserCommentIds(tx as unknown as Db, companyId, issueId,
-        current.agentId, currentIds) : []);
-      const close = async (error: string) => {
-        const now = new Date();
-        await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now, error }).where(and(
-          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, receipt.id),
-          eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
-        return { kind: "closed" as const };
-      };
-      // A person's input never revives a cancelled task.
-      if (task.status === "cancelled") return close(TERMINAL_TASK_DEFERRED_WAKE_REASON);
-      // An owed answer comes first, also when the note it is about is new to the receiver: an answer continues the
-      // assignee's own execution, so it reopens the task to in_progress and keeps that note with it. Only a plain
-      // message reopens it to todo.
-      const answer = await owedAnswerOnDoneTask(tx as unknown as Db, { companyId, issueId, payload: receipt.payload });
-      if (answer === "blocked") return close("Queued answer cannot continue a task with unresolved blockers");
-      const message = queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id));
-      if (answer !== "deliver" && !message) return close(TERMINAL_TASK_DEFERRED_WAKE_REASON);
-      const status = answer === "deliver" ? "in_progress" as const : "todo" as const;
-      const updated = await tasks(tx as unknown as Db).updateForCompany(issueId, companyId, { status, executionState: null }, tx);
-      if (!updated) return { kind: "none" as const };
-      const { publication } = await persistActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "heartbeat",
-        agentId: receipt.agentId, action: "issue.updated", entityType: "issue", entityId: issueId,
-        details: { status, reopened: true, reopenedFrom: "done", source: "saved_person_input" } });
-      return { kind: "reopened" as const, publication };
-    });
+    const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+    if (!task || !["done", "cancelled"].includes(task.status)) return { kind: "none" };
+    // Re-read the exact request under the task lock: a discard or a delivery may have settled it meanwhile, and only
+    // its current messages count.
+    const [receipt] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.id, receiptId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      isNull(agentWakeupRequests.runId))).for("update");
+    if (!receipt) return { kind: "closed" };
+    if (task.assigneeAgentId !== receipt.agentId) return { kind: "none" };
+    const close = async (error: string) => {
+      const now = new Date();
+      await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now, error }).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, receipt.id),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+      return { kind: "closed" as const };
+    };
+    // A person's input never revives a cancelled task.
+    if (task.status === "cancelled") return close(TERMINAL_TASK_DEFERRED_WAKE_REASON);
+    const ids = queuedCommentIdsFromWakePayload(receipt.payload);
+    const message = ids.length > 0 && (await undeliveredLegacyUserCommentIds(tx, companyId, issueId, receipt.agentId, ids)).length > 0;
+    // An owed answer comes first, also when the note it is about is new to the receiver.
+    const answer = await owedAnswerOnDoneTask(tx, { companyId, issueId, payload: receipt.payload });
+    if (answer === "blocked") return close("Queued answer cannot continue a task with unresolved blockers");
+    if (answer !== "deliver" && !message) return close(TERMINAL_TASK_DEFERRED_WAKE_REASON);
+    const status = answer === "deliver" ? "in_progress" as const : "todo" as const;
+    const updated = await tasks(tx).updateForCompany(issueId, companyId, { status, executionState: null }, tx);
+    if (!updated) return { kind: "none" };
+    const { publication } = await persistActivity(tx, { companyId, actorType: "system", actorId: "heartbeat",
+      agentId: receipt.agentId, action: "issue.updated", entityType: "issue", entityId: issueId,
+      details: { status, reopened: true, reopenedFrom: "done", source: "saved_person_input" } });
+    return { kind: "reopened", publication };
+  }
+
+  async function settleSavedInputOnClosedTask(companyId: string, issueId: string,
+    receipt: typeof agentWakeupRequests.$inferSelect): Promise<"none" | "reopened" | "closed"> {
+    const outcome = await db.transaction(tx => settleSavedInputOnClosedTaskLocked(tx as unknown as Db, companyId, issueId, receipt.id));
     if (outcome.kind === "reopened") publishActivity(outcome.publication);
     return outcome.kind;
+  }
+
+  /**
+   * Settles a parked person's request that is no longer owed, under the task lock, as the release drain settles a
+   * consumed answer: reading the answer replaces its continuation's checkout as well as its delivery, so on a task
+   * waiting for review the assignee checks it out again. A refused checkout keeps the request for a later pass.
+   */
+  async function settleDeliveredSavedRequest(companyId: string, issueId: string, receiptId: string) {
+    const { issueService: tasks } = await import("../issues.js");
+    await db.transaction(async tx => {
+      const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+      const [receipt] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.id, receiptId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        isNull(agentWakeupRequests.runId))).for("update");
+      if (!receipt || await savedPersonRequestOwed(tx as unknown as Db, { companyId, issueId, agentId: receipt.agentId,
+        payload: receipt.payload })) return;
+      const payload = parseObject(receipt.payload);
+      const answer = payload.mutation === "interaction" || Boolean(readNonEmptyString(payload.interactionId));
+      if (answer && task?.status === "in_review" && task.assigneeAgentId === receipt.agentId) {
+        try {
+          await tx.transaction(checkout => tasks(checkout as unknown as Db).checkout(issueId, receipt.agentId, ["in_review"], null));
+        } catch (err) {
+          logger.info({ err, requestId: receipt.id, issueId }, "consumed answer keeps its receipt: the task could not be checked out");
+          return;
+        }
+      }
+      const now = new Date();
+      await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
+        error: QUEUED_MESSAGES_DELIVERED_REASON }).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        isNull(agentWakeupRequests.runId)));
+    });
   }
 
   async function resumeQueuedRuns() {
@@ -4109,6 +4141,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           let modelCorrection: PiChatModelRetrySelection | undefined;
+          let reopenedForSavedInput = false;
           let restartCommentIds: string[] = [];
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
@@ -4138,6 +4171,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
             incomingRequestedAt = pending.requestedAt;
+            // The resolved-hold resumer checked the task before this admission, and its run can finish the task in
+            // between: decide a finished or cancelled task again under this lock, which adopts the request.
+            if (opts.settleSavedInputOnClosedTask && opts.queuedCommentRequestId === pending.id && lockedIssue
+                && (lockedIssue.status === "done" || lockedIssue.status === "cancelled")) {
+              const settled = await settleSavedInputOnClosedTaskLocked(tx as unknown as Db, agent.companyId, issueId, pending.id);
+              if (settled.kind === "closed") return { kind: "skipped" as const };
+              if (settled.kind === "reopened") {
+                issueActivityPublications.push(settled.publication);
+                reopenedForSavedInput = true;
+              }
+            }
             if (opts.taskRetryRequestId && durableRequest?.failedRunRetry) {
               if (pending.id !== durableRequest.id || pending.payload?.taskRetryRequestId !== opts.taskRetryRequestId)
                 return { kind: "deferred" as const };
@@ -4402,7 +4446,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           // Durable chat authorization can write through this transaction. A missing
           // row has no lock, so the later read can also see a newly inserted issue.
-          const issue = durableRequest || !lockedIssue ? await lockIssue() : lockedIssue;
+          const issue = durableRequest || !lockedIssue || reopenedForSavedInput ? await lockIssue() : lockedIssue;
 
           if (!issue) {
             if (caseRequest) throw conflict("Case handoff task no longer exists");

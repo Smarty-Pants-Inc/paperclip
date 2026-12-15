@@ -48,7 +48,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
-import { hasConsumedInteractionResponse, owedAnswerOnDoneTask, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { hasConsumedInteractionResponse, owedAnswerOnDoneTask, readQueuedInteractionResponse, savedPersonRequestOwed } from "../../../services/queued-interaction-response.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -298,8 +298,6 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
-              // A request the gate parked behind a recovery hold is re-admitted through ordinary admission only.
-              sql`not coalesce(${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}, false)`,
               excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
@@ -495,6 +493,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     async owedInteractionAnswer({ companyId, issueId, payload }) {
       // in_progress is refused while blockers are unresolved, and reopening would throw inside this drain.
       return owedAnswerOnDoneTask(tx as unknown as Db, { companyId, issueId, payload });
+    },
+
+    async parkedPersonRequest({ companyId, issueId, agentId, payload }) {
+      if (!payload[PARKED_BEHIND_RECOVERY_HOLD_KEY]) return null;
+      return await savedPersonRequestOwed(tx as unknown as Db, { companyId, issueId, agentId, payload }) ? "owed" : "delivered";
+    },
+
+    async hintDeferredRequest({ companyId, requestId }) {
+      await notifyDeferredExecutionWork(tx, { companyId, requestId });
     },
 
     async getCommentSelfAuthorship({ companyId, issueId, finishingRunId, commentIds }) {

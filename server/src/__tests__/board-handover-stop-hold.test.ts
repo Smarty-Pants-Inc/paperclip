@@ -880,6 +880,40 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     } else expect(saved, "nothing is left saved").toEqual([]);
   }, 60_000);
 
+  it("a parked hand-over left with an earlier owner does not hold back the current owner's next message", async () => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    const [parked] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+    expect(parked, "the hand-over is parked").toBeDefined();
+    // The files are saved and the hold is settled (cancelled); no pass has re-admitted the hand-over yet.
+    await saveFiles(f, hold);
+    const settledAt = new Date();
+    await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: settledAt, updatedAt: settledAt,
+      resolutionNote: "Cancelled." }).where(eq(issueRecoveryActions.id, hold.id));
+    // The person hands the task on to a third agent, whose run is live when the person writes again.
+    const thirdId = randomUUID(), runId = randomUUID(), messageId = randomUUID();
+    await db.insert(agents).values({ id: thirdId, companyId: f.companyId, name: "Third", role: "engineer", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" },
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, issueId: f.issueId, agentId: thirdId,
+      status: "running", startedAt: new Date(), contextSnapshot: { issueId: f.issueId } });
+    await db.update(issues).set({ assigneeAgentId: thirdId, status: "in_progress", executionRunId: runId }).where(eq(issues.id, f.issueId));
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Please also add a heading." });
+    await heartbeat.wakeup(thirdId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } });
+    // Its run ends; the release promotes its message, past the receiver's parked hand-over.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await releaseRun()({ companyId: f.companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+    const next = (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      eq(heartbeatRuns.agentId, thirdId), eq(heartbeatRuns.status, "queued"))));
+    expect(next.map(run => run.contextSnapshot?.wakeCommentIds), "the new owner's message runs").toEqual([[messageId]]);
+  }, 60_000);
+
   it("a person's message parked behind a hold that is then cancelled runs once", async () => {
     const f = await seedHandover();
     const hold = await openFileHold(f);

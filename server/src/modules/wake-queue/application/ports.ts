@@ -178,6 +178,14 @@ export interface WakeQueueTransaction {
    * "deliver" when the task can run now; "blocked" when unresolved blockers keep it from in_progress; null otherwise.
    */
   owedInteractionAnswer(input: { companyId: string; issueId: string; payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | null>;
+  /**
+   * For a person's request the dispatch gate parked behind a recovery hold: "owed" while it still carries a message or
+   * an answer the agent has not received, "delivered" once it carries neither. null for any other wake.
+   */
+  parkedPersonRequest(input: { companyId: string; issueId: string; agentId: string; payload: Record<string, unknown> }):
+    Promise<"owed" | "delivered" | null>;
+  /** Hint the saved-input resumer to re-admit this deferred request (after this transaction commits). */
+  hintDeferredRequest(input: { companyId: string; requestId: string }): Promise<void>;
   getCommentSelfAuthorship(input: {
     companyId: string;
     issueId: string;

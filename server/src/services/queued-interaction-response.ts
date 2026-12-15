@@ -4,6 +4,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { deriveCommentId } from "../modules/run-dispatch/index.js";
 import { currentConversationCommentCondition } from "./agent-conversations.js";
 import { projectHumanInteractionResponse } from "./execution-continuation.js";
@@ -34,6 +35,21 @@ export async function owedAnswerOnDoneTask(db: Db, input: { companyId: string; i
   const { issueService } = await import("./issues.js");
   const readiness = await issueService(db).getDependencyReadiness(input.issueId, db);
   return readiness.unresolvedBlockerIssueIds.length > 0 ? "blocked" : "deliver";
+}
+
+/**
+ * Whether a person's saved request is still owed: it has a message not yet delivered to the agent, or an answer not yet
+ * read (a new answer is owed even when the note it is about was delivered earlier). A request with neither a message
+ * nor an answer is owed as it is. One owing nothing was delivered meanwhile (for example in the first turn of the run
+ * its hand-over started): it is settled, never sent again.
+ */
+export async function savedPersonRequestOwed(db: Db, input: { companyId: string; issueId: string; agentId: string; payload: unknown }) {
+  const ids = queuedCommentIdsFromWakePayload(input.payload);
+  const payload = record(input.payload);
+  const answer = payload.mutation === "interaction" || (typeof payload.interactionId === "string" && payload.interactionId.trim() !== "");
+  if (!ids.length && !answer) return true;
+  if ((await undeliveredLegacyUserCommentIds(db, input.companyId, input.issueId, input.agentId, ids)).length) return true;
+  return Boolean(await readQueuedInteractionResponse(db, input.companyId, input.issueId, input.payload));
 }
 
 export async function recordInteractionResponseRead(db: Db, input: {

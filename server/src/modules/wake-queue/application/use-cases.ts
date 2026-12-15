@@ -227,6 +227,21 @@ async function runReleaseDrain(
       }
     }
 
+    // A person's request the gate parked behind a recovery hold is re-admitted through ordinary admission only, by the
+    // resolved-hold resumer. While it is still owed to the task's owner it keeps its place at the head of the queue:
+    // nothing behind it is promoted past it. One delivered meanwhile, or saved for an earlier owner, is left for the
+    // resumer and admission to settle.
+    const parked = await ports.transaction.parkedPersonRequest({ companyId: run.companyId, issueId: issue.id,
+      agentId: candidate.agentId, payload: candidate.payload });
+    if (parked === "owed" && candidate.agentId === issue.assigneeAgentId) {
+      await ports.transaction.hintDeferredRequest({ companyId: run.companyId, requestId: candidate.id });
+      return { outcome: { kind: "released" }, postCommitEffects };
+    }
+    if (parked) {
+      preservedWakeIds.push(candidate.id);
+      continue;
+    }
+
     // An earlier reply in this conversation already reported this wake's
     // outcome. Settle it here so a duplicate report never becomes a run.
     if (await ports.transaction.skipAlreadyReportedChatWake({ companyId: run.companyId, issueId: issue.id, wake: candidate, now: input.now })) {

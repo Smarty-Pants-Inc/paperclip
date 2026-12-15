@@ -790,6 +790,9 @@ export interface WakeupOptions {
   queuedCommentInterruptId?: string;
   /** Internal delivery of an existing undelivered user comment. */
   queuedCommentRequestId?: string;
+  /** Set only by the resolved-hold resumer with `queuedCommentRequestId`: a saved person's request on a task finished or
+   * cancelled meanwhile is decided again under the admission lock (reopened for owed input, or closed out). */
+  settleSavedInputOnClosedTask?: boolean;
   /** Internal delivery of the authenticated task-level Retry receipt. */
   taskRetryRequestId?: string;
   /** Set only by the approvals route: the board decided an approval this agent requested. The
