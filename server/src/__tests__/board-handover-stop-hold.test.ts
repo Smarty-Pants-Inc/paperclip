@@ -407,6 +407,8 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       contextSnapshot: { ...interaction, taskId: f.issueId, wakeReason: "issue_commented", source: "issue.interaction.respond" },
     });
     for (const run of (await receiverRuns(f)).filter(run => run.status === "queued" && !refused.has(run.id))) await refuseAtGate(f, run.id);
+    // Saved-receipt passes while the files are still being saved.
+    for (let i = 0; i < 3; i++) await pass();
     await saveFiles(f, hold);
     for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
     const live = (await receiverRuns(f)).filter(run => ["queued", "scheduled_retry"].includes(run.status));
