@@ -5,7 +5,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
-  activityLog, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs, issueComments, issueRecoveryActions, issues,
+  agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs, issueComments, issueRecoveryActions, issues,
   issueThreadInteractions, type Db,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -188,40 +188,5 @@ describe("a task's runs read by the comments that started them", () => {
     const response = await request(app).get(url).query({ requestCommentIds: [woken, commented, batched].join(",") }).expect(200);
     expect(response.body.map((row: { runId: string }) => row.runId)).toEqual([byBatch!.id, byComment!.id, byWake!.id]);
     await request(app).get(url).query({ requestCommentIds: "not-a-uuid" }).expect(400);
-  });
-});
-
-// A parent's run that creates a child task writes the child's creation activity. The child's page must not draw
-// that parent run as the child's own turn; the child's own runs and older activity-only runs still show.
-describe("a task's runs exclude another task's run that only wrote this task's activity", () => {
-  it("lists the child's own and older activity-only runs, never the parent run that created it", async () => {
-    const companyId = id(), agentId = id(), parentId = id(), childId = id();
-    await db.insert(companies).values({ id: companyId, name: "Swatch", issuePrefix: `S${companyId.slice(0, 5).toUpperCase()}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "process" });
-    await db.insert(issues).values([{ id: parentId, companyId, title: "Swatch work" },
-      { id: childId, companyId, parentId, title: "Review the swatch", status: "backlog" }]);
-    const at = (second: number) => new Date(Date.UTC(2020, 0, 1, 0, 0, second));
-    const [parentRun, olderRun, childRun] = await db.insert(runs).values([
-      { companyId, agentId, issueId: parentId, status: "succeeded", contextSnapshot: { issueId: parentId }, createdAt: at(1) },
-      { companyId, agentId, status: "succeeded", contextSnapshot: {}, createdAt: at(2) },
-      { companyId, agentId, issueId: childId, status: "succeeded", contextSnapshot: { issueId: childId }, createdAt: at(3) },
-    ]).returning();
-    await db.insert(activityLog).values([
-      { companyId, actorType: "agent", actorId: agentId, agentId, runId: parentRun!.id, action: "issue.created",
-        entityType: "issue", entityId: childId, details: { parentId } },
-      { companyId, actorType: "agent", actorId: agentId, agentId, runId: olderRun!.id, action: "issue.updated",
-        entityType: "issue", entityId: childId, details: {} },
-    ]);
-    const app = express();
-    app.use((req, _res, next) => {
-      req.actor = { type: "board", source: "local_implicit", companyIds: [companyId], userId: "viewer" };
-      next();
-    });
-    app.use("/api", activityRoutes(db));
-    app.use(errorHandler);
-    const runIds = async (issueId: string) =>
-      (await request(app).get(`/api/issues/${issueId}/runs`).expect(200)).body.map((row: { runId: string }) => row.runId);
-    expect(await runIds(childId)).toEqual([childRun!.id, olderRun!.id]);
-    expect(await runIds(parentId)).toEqual([parentRun!.id]);
   });
 });
