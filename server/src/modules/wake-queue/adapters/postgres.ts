@@ -61,7 +61,9 @@ import { isExternalChatWaitAuthorizationContention } from "../../../services/nat
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
-import { classifyIssueTreeControlInteractionWake, issueTreeControlService } from "../../../services/issue-tree-control.js";
+import {
+  activeHoldModesCovering, classifyIssueTreeControlInteractionWake, isVerifiedIssueTreeControlInteractionWake, issueTreeControlService,
+} from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
@@ -457,6 +459,16 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async getPauseHoldFacts({ companyId, issueId, wakeAgentId, deferredContextSeed, requestedByActorType, requestedByActorId }) {
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(companyId, issueId);
+      // A comment wake a pause kept is rechecked here, under the task's lock: a cancel that started after the
+      // pause sweep (including one inside the paused tree) cancels it instead of letting it run.
+      const verifiedInput = { companyId, issueId, agentId: wakeAgentId, contextSnapshot: deferredContextSeed,
+        requestedByActorType, requestedByActorId };
+      if ((await activeHoldModesCovering(tx, companyId, [issueId])).get(issueId)?.has("cancel")
+        && await isVerifiedIssueTreeControlInteractionWake(tx, verifiedInput)) {
+        return { activePauseHold: true, treeHoldInteractionWake: false, heldUntilRelease: false,
+          holdId: activePauseHold?.holdId ?? null, rootIssueId: activePauseHold?.rootIssueId ?? null, mode: "cancel",
+          reason: activePauseHold?.reason ?? null, releasePolicy: null };
+      }
       if (!activePauseHold) {
         return {
           activePauseHold: false,

@@ -32,6 +32,7 @@ import {
   type IssueTreePreviewIssue,
   type IssueTreePreviewRun,
   type IssueTreePreviewWarning,
+  isUuidLike,
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import type { IssuePostCommitAction } from "./issues.js";
@@ -213,31 +214,98 @@ type InteractionWakeInput = {
 };
 
 /**
- * True when an active pause hold on the task or an ancestor was created after the comment. Upstream
- * refuses a person's message to a paused task ("Resume it before sending a message"), so a person's
- * message that was already waiting when a pause started is not worked on during that pause either.
+ * The modes ("pause", "cancel") of the active holds on each task or any of its ancestors. A walk cut off
+ * by the ancestry depth limit reports "truncated", so callers can fail closed.
  */
-async function commentPredatesActivePause(
-  dbOrTx: Pick<Db, "select">,
-  input: { companyId: string; issueId: string; commentId: string },
-) {
-  const holds = await dbOrTx.select({ rootIssueId: issueTreeHolds.rootIssueId }).from(issueTreeHolds).where(and(
-    eq(issueTreeHolds.companyId, input.companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"),
-    sql`${issueTreeHolds.createdAt} > (select comment.created_at from issue_comments comment
-      where comment.id = ${input.commentId} and comment.company_id = ${input.companyId})`,
-  ));
-  if (holds.length === 0) return false;
-  const roots = new Set(holds.map((hold) => hold.rootIssueId));
-  let currentIssueId: string | null = input.issueId;
-  const visited = new Set<string>();
-  while (currentIssueId && !visited.has(currentIssueId) && visited.size < MAX_PAUSE_HOLD_ANCESTOR_DEPTH) {
-    if (roots.has(currentIssueId)) return true;
-    visited.add(currentIssueId);
-    const [parent]: Array<{ parentId: string | null }> = await dbOrTx.select({ parentId: issues.parentId }).from(issues)
-      .where(and(eq(issues.id, currentIssueId), eq(issues.companyId, input.companyId)));
-    currentIssueId = parent?.parentId ?? null;
+export async function activeHoldModesCovering(
+  dbOrTx: Pick<Db, "execute">,
+  companyId: string,
+  issueIds: string[],
+): Promise<Map<string, Set<string>>> {
+  const modes = new Map<string, Set<string>>();
+  if (issueIds.length === 0) return modes;
+  const result = await dbOrTx.execute<{ issueId: string; mode: string }>(sql`
+    with recursive chain(start_id, id, depth, path) as (
+      select requested.id, requested.id, 1, array[requested.id]
+      from unnest(${sql.param([...new Set(issueIds)])}::uuid[]) as requested(id)
+      union all
+      select chain.start_id, parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
+      from chain
+      join issues parent on parent.id = chain.id and parent.company_id = ${companyId}
+      where parent.parent_id is not null and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
+        and not parent.parent_id = any(chain.path)
+    )
+    select distinct chain.start_id::text as "issueId", hold.mode as "mode" from chain
+    join issue_tree_holds hold on hold.company_id = ${companyId} and hold.status = 'active'
+      and hold.mode in ('pause', 'cancel') and hold.root_issue_id = chain.id
+    union
+    select distinct chain.start_id::text as "issueId", 'truncated' as "mode" from chain
+    join issues deepest on deepest.id = chain.id and deepest.company_id = ${companyId}
+    where chain.depth >= ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH} and deepest.parent_id is not null`);
+  const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ issueId: string; mode: string }> }).rows ?? [];
+  for (const row of rows) {
+    const set = modes.get(row.issueId) ?? new Set<string>();
+    set.add(row.mode);
+    modes.set(row.issueId, set);
   }
-  return false;
+  return modes;
+}
+
+/** Every id a wake carries, its batch first, then its single comment id. */
+function interactionWakeCommentIds(record: unknown) {
+  if (!record || typeof record !== "object") return [];
+  const value = (record as Record<string, unknown>).wakeCommentIds;
+  const batch = Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0).map((entry) => entry.trim())
+    : [];
+  const single = readNonEmptyStringFromRecord(record, "wakeCommentId") ?? readNonEmptyStringFromRecord(record, "commentId");
+  return [...new Set([...batch, ...(single ? [single] : [])])];
+}
+
+/**
+ * A person's own message waiting when an active pause on its task (or an ancestor) started. Upstream
+ * refuses a person's message to a paused task ("Resume it before sending a message"), so such a message
+ * is not worked on during the pause: it is held until the last pause on the task is released.
+ * Every comment id the wake carries is checked: each is a well-formed id of a comment on this task, the
+ * requester is a person who wrote at least one of them, and all of them are older than an active pause
+ * covering the task (a batch is held whole). A wake an agent or the system requested keeps today's rule.
+ * An ancestry walk cut off by the depth limit fails closed (held).
+ */
+async function isPersonMessageHeldByPause(
+  dbOrTx: Pick<Db, "select" | "execute">,
+  input: InteractionWakeInput,
+) {
+  if (input.requestedByActorType !== "user" || !input.requestedByActorId) return false;
+  const ids = interactionWakeCommentIds(input.contextSnapshot);
+  if (ids.length === 0 || !ids.every((id) => isUuidLike(id))) return false;
+  const comments = await dbOrTx.select({
+    authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId,
+  }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids),
+  ));
+  if (comments.length !== ids.length
+    || !comments.some((comment) => !comment.authorAgentId && comment.authorUserId === input.requestedByActorId)) return false;
+  const result = await dbOrTx.execute<{ held: boolean; truncated: boolean }>(sql`
+    with recursive chain(id, depth, path) as (
+      select ${input.issueId}::uuid, 1, array[${input.issueId}::uuid]
+      union all
+      select parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
+      from chain
+      join issues parent on parent.id = chain.id and parent.company_id = ${input.companyId}
+      where parent.parent_id is not null and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
+        and not parent.parent_id = any(chain.path)
+    ), newer as (
+      select hold.root_issue_id from issue_tree_holds hold
+      where hold.company_id = ${input.companyId} and hold.status = 'active' and hold.mode = 'pause'
+        and hold.created_at > (select max(comment.created_at) from issue_comments comment
+          where comment.company_id = ${input.companyId} and comment.id = any(${sql.param(ids)}::uuid[]))
+    )
+    select exists (select 1 from chain join newer on newer.root_issue_id = chain.id) as "held",
+      (exists (select 1 from newer) and exists (select 1 from chain join issues deepest
+        on deepest.id = chain.id and deepest.company_id = ${input.companyId}
+        where chain.depth >= ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH} and deepest.parent_id is not null)) as "truncated"`);
+  const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ held: boolean; truncated: boolean }> }).rows ?? [];
+  return rows[0]?.held === true || rows[0]?.truncated === true;
 }
 
 /** A verified comment interaction. A run already admitted with one passes the claim and checkout gates of a pause. */
@@ -249,22 +317,27 @@ export async function isVerifiedIssueTreeControlInteractionWake(
 }
 
 /**
- * How a pause treats a waiting wake (pause sweep, admission, deferred promotion, adoption into a new run):
- * "interaction" passes the pause (an agent's comment, or a person's comment sent after the pause started);
- * "held" is a person's own comment that was already waiting when an active pause on the task started,
- * which waits for the release and is then answered once; null is any other wake.
+ * How a pause treats a waiting wake (pause sweep, admission, claim, deferred promotion, adoption into a
+ * new run): "held" is a person's own message that was already waiting when an active pause on the task
+ * started (isPersonMessageHeldByPause), which waits for the release and is then answered once;
+ * "interaction" passes the pause (an agent's comment, or a comment sent after the pause started);
+ * null is any other wake.
  */
 export async function classifyIssueTreeControlInteractionWake(
-  dbOrTx: Pick<Db, "select">,
+  dbOrTx: Pick<Db, "select" | "execute">,
   input: InteractionWakeInput,
 ): Promise<"interaction" | "held" | null> {
-  const comment = await verifiedInteractionComment(dbOrTx, input);
-  if (!comment) return null;
-  if (comment.authorUserId && !comment.authorAgentId
-    && await commentPredatesActivePause(dbOrTx, { companyId: input.companyId, issueId: input.issueId, commentId: comment.id })) {
-    return "held";
-  }
-  return "interaction";
+  // A batch two people wrote names the later author's comment last, so the held rule checks the whole
+  // batch against its own requester instead of the single last comment.
+  if (hasInteractionWakeReasonAndSource(input.contextSnapshot) && await isPersonMessageHeldByPause(dbOrTx, input)) return "held";
+  return await verifiedInteractionComment(dbOrTx, input) ? "interaction" : null;
+}
+
+function hasInteractionWakeReasonAndSource(contextSnapshot: Record<string, unknown> | null | undefined) {
+  const context = contextSnapshot ?? null;
+  const wakeReason = readNonEmptyStringFromRecord(context, "wakeReason") ?? readNonEmptyStringFromRecord(context, "reason");
+  return Boolean(wakeReason && context && ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS.has(wakeReason)
+    && hasVerifiedInteractionSource(wakeReason, context));
 }
 
 async function verifiedInteractionComment(
@@ -279,7 +352,8 @@ async function verifiedInteractionComment(
   if (!contextSnapshot || !hasVerifiedInteractionSource(wakeReason, contextSnapshot)) return null;
 
   const commentId = readInteractionWakeCommentId(contextSnapshot);
-  if (!commentId) return null;
+  // A malformed saved id is no verified comment; never compare it with the uuid column.
+  if (!commentId || !isUuidLike(commentId)) return null;
 
   const comment = await dbOrTx
     .select({
@@ -1432,6 +1506,10 @@ export function issueTreeControlService(db: Db) {
     if (issueIds.length === 0) return [];
     const now = new Date();
     return db.transaction(async tx => {
+      // The tasks' rows are the boundary admission and the release drain also lock: a promotion that runs
+      // after this sweep sees the committed hold and rechecks it (a cancel cancels a kept message there too).
+      await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)))
+        .orderBy(issues.id).for("update");
       const unclaimed = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
@@ -1465,24 +1543,13 @@ export function issueTreeControlService(db: Db) {
       }
       const keptIds = new Set<string>();
       if (interactions.length > 0) {
-        const result = await tx.execute<{ issueId: string; mode: string }>(sql`
-          with recursive chain(start_id, id, depth, path) as (
-            select requested.id, requested.id, 1, array[requested.id]
-            from unnest(${sql.param([...new Set(interactions.map(wake => wake.issueId))])}::uuid[]) as requested(id)
-            union all
-            select chain.start_id, parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
-            from chain
-            join issues parent on parent.id = chain.id and parent.company_id = ${companyId}
-            where parent.parent_id is not null and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
-              and not parent.parent_id = any(chain.path)
-          )
-          select distinct chain.start_id::text as "issueId", hold.mode as "mode" from chain
-          join issue_tree_holds hold on hold.company_id = ${companyId} and hold.status = 'active'
-            and hold.mode in ('pause', 'cancel') and hold.root_issue_id = chain.id`);
-        const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ issueId: string; mode: string }> }).rows ?? [];
-        const paused = new Set(rows.filter(row => row.mode === "pause").map(row => row.issueId));
-        const cancelled = new Set(rows.filter(row => row.mode === "cancel").map(row => row.issueId));
-        for (const wake of interactions) if (paused.has(wake.issueId) && !cancelled.has(wake.issueId)) keptIds.add(wake.id);
+        // Kept only under an active pause and no active cancel. A walk cut off by the ancestry limit could miss a
+        // cancel further up, so it keeps nothing (fail closed).
+        const modes = await activeHoldModesCovering(tx, companyId, interactions.map(wake => wake.issueId));
+        for (const wake of interactions) {
+          const covering = modes.get(wake.issueId);
+          if (covering?.has("pause") && !covering.has("cancel") && !covering.has("truncated")) keptIds.add(wake.id);
+        }
       }
       if (lockedIds) lockedIds = lockedIds.filter(id => !keptIds.has(id));
       const affected = locked.filter(wake => !keptIds.has(wake.id));

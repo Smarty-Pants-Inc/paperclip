@@ -8,6 +8,7 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueTreeControlRoutes } from "../routes/issue-tree-control.js";
+import { issueRoutes } from "../routes/issues.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
@@ -62,6 +63,20 @@ const support = await getEmbeddedPostgresTestSupport();
     return server;
   }
 
+  /** The real comment route, as a person on the board sends a message. */
+  async function routeComment(f: Fixture, author: string) {
+    const server = express();
+    server.use(express.json());
+    server.use((req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId: author, companyIds: [f.companyId],
+        source: "local_implicit", isInstanceAdmin: true };
+      next();
+    });
+    server.use("/api", issueRoutes(db, {} as never));
+    server.use(errorHandler);
+    return request(server).post(`/api/issues/${f.taskId}/comments`).send({ body: `Sent by ${author} through the route.` });
+  }
+
   type Fixture = { companyId: string; agentId: string; rootId: string; taskId: string };
 
   async function seedTask(agent: Partial<typeof agents.$inferInsert> = {}): Promise<Fixture> {
@@ -92,12 +107,36 @@ const support = await getEmbeddedPostgresTestSupport();
     const commentId = randomUUID();
     await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "user",
       authorUserId: author, body: `Sent by ${author}.` });
+    await wakeForComment(f, commentId, author);
+    return commentId;
+  }
+
+  /** The comment route's wake for a comment it already accepted, as heartbeat admission receives it. */
+  async function wakeForComment(f: Fixture, commentId: string, author: string) {
     await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
       payload: { issueId: f.taskId, commentId }, requestedByActorType: "user", requestedByActorId: author,
       idempotencyKey: `issue-comment:${commentId}`,
       contextSnapshot: { issueId: f.taskId, taskId: f.taskId, source: "issue.comment", wakeReason: "issue_commented", commentId,
         wakeCommentId: commentId, wakeCommentIds: [commentId] } }).catch(() => null);
-    return commentId;
+  }
+
+  /** A parked task Retry (saved, not yet admitted) of the task's failed run. */
+  async function parkedRetry(f: Fixture, sourceRunId: string) {
+    const retryId = randomUUID();
+    await db.insert(agentWakeupRequests).values({ id: retryId, companyId: f.companyId, agentId: f.agentId, source: "on_demand",
+      triggerDetail: "manual", reason: "task_retry", idempotencyKey: `task-retry:${randomUUID()}`, requestedByActorType: "user",
+      requestedByActorId: "bob", status: "deferred_issue_execution", payload: { issueId: f.taskId, taskRetry: {
+        schema: "paperclip.task-retry.v1", generationId: retryId, sourceRunId, actorId: "bob",
+        actorSource: "local_implicit", strategy: "evaluate" } } });
+    await heartbeat.resumeTaskRetry(f.companyId, retryId);
+    return retryId;
+  }
+
+  async function failedRun(f: Fixture) {
+    const [source] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed",
+      invocationSource: "on_demand", startedAt: new Date(Date.now() - 200_000), finishedAt: new Date(Date.now() - 180_000),
+      createdAt: new Date(Date.now() - 200_000), contextSnapshot: { issueId: f.taskId, taskId: f.taskId } }).returning();
+    return source!;
   }
 
   /** Another agent's comment on the task, sent now through heartbeat admission. */
@@ -171,10 +210,15 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
   async function personWake(f: Fixture, commentId: string) {
-    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+    const [keyed] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
       eq(agentWakeupRequests.idempotencyKey, `issue-comment:${commentId}`)));
-    return wake!;
+    if (keyed) return keyed;
+    // The comment route saves its wake without that key: the person's wake that carries the comment.
+    const wakes = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.requestedByActorType, "user")))).filter(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId));
+    return wakes[0]!;
   }
+
 
   /** Over several drain passes during the pause, nothing answers the message and its wake stays kept. */
   async function expectHeldDuringPause(f: Fixture, commentId: string, passes = 3) {
@@ -250,8 +294,12 @@ const support = await getEmbeddedPostgresTestSupport();
     it(`a message deferred behind a run that has since ended, no live run at the pause: held through the pause, answered once after the release (${wakeAgents ? "Wake affected agents" : "release alone"})`, async () => {
       const f = await seedTask();
       const live = await liveRun(f);
-      // Sent while the run holds the task: admission defers it behind that run.
-      const commentId = await sendComment(f, "alice");
+      // Sent through the comment route while the run holds the task: admission defers it behind that run.
+      const sent = await routeComment(f, "alice");
+      expect(sent.status, JSON.stringify(sent.body)).toBeLessThan(300);
+      const commentId = sent.body.id as string;
+      // The route wakes the agent after it answers; wait for that wake.
+      for (let tries = 0; tries < 50 && !(await personWake(f, commentId)); tries += 1) await new Promise(r => setTimeout(r, 100));
       expect((await personWake(f, commentId)).status).toBe("deferred_issue_execution");
       // The run ends and releases the task; no live run is left when the pause starts.
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, live.id));
@@ -348,6 +396,32 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(restarts.map(run => run.id), trace).toEqual([runs[0]!.id]);
     await expectAnsweredOnceAfterRelease(f, commentId);
   }, 60_000);
+
+  it("an agent Pause stacked on a task pause that stopped the run: held, never counted delivered by a cancelled receipt; answered once", async () => {
+    const f = await seedTask();
+    const live = await liveRun(f);
+    const commentId = await sendComment(f, "alice");
+    const holdId = await pause(f);
+    await db.update(agents).set({ status: "paused", lifecycleState: "pausing", lifecycleHolds: ["manual"],
+      lifecycleOperation: { pauseCause: { holds: ["manual"] } } as never }).where(eq(agents.id, f.agentId));
+    await heartbeat.agentInvocationStopBlocker([f.agentId], "Agent lifecycle stop requested", { preservePauseDeferred: true });
+    await expectHeldDuringPause(f, commentId);
+    await release(f, holdId, { wakeFailures: true });
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(), updatedAt: new Date() })
+      .where(and(eq(issueRecoveryActions.sourceIssueId, f.taskId), eq(issueRecoveryActions.status, "active")));
+    await resumePauseInterruptedWork(db, { companyId: f.companyId, issueIds: [f.taskId], actor: system, wakeup }).catch(() => null);
+    await settle(f, 2);
+    await expectNeverAnswered(f, commentId);
+    // Still owed: some receipt or a restart that has not run carries it; nothing counted it delivered.
+    const owed = await carried(f.companyId, commentId);
+    expect(owed.waiting.length + owed.runs.length, owed.trace).toBeGreaterThan(0);
+    await db.update(agents).set({ status: "idle", lifecycleState: "ready", lifecycleHolds: [], lifecycleOperation: null })
+      .where(eq(agents.id, f.agentId));
+    await resumePauseInterruptedWork(db, { companyId: f.companyId, issueIds: [f.taskId], actor: system, wakeup });
+    await settle(f, 3);
+    const after = await expectAnsweredOnceAfterRelease(f, commentId);
+    expect(after.contextSnapshot?.interruptedRunId === live.id || after.contextSnapshot?.interruptedRunId === undefined).toBe(true);
+  }, 90_000);
 
   it("a paused agent: no rows per pass while paused; one run after it is unpaused", async () => {
     const f = await seedTask();
@@ -508,6 +582,169 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await personWake(f, commentId)).toMatchObject({ status: "cancelled" });
     await settle(f);
     await expectNeverAnswered(f, commentId);
+  }, 60_000);
+
+  for (const wakeAgents of [false, true]) {
+    it(`a comment accepted just before the pause whose wake arrives during it: saved (not dropped), held, answered once after the release; a parked Retry is not superseded (${wakeAgents ? "Wake affected agents" : "release alone"})`, async () => {
+      const f = await seedTask();
+      const source = await failedRun(f);
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "user",
+        authorUserId: "alice", body: "Accepted just before the pause.", createdAt: new Date(Date.now() - 1_000) });
+      const holdId = await pause(f);
+      await wakeForComment(f, commentId, "alice");
+      const saved = await personWake(f, commentId);
+      expect(saved, JSON.stringify(saved)).toMatchObject({ status: "deferred_issue_execution",
+        payload: { executionWait: { reason: "issue_tree_hold_active" } } });
+      const retryId = await parkedRetry(f, source.id);
+      await expectHeldDuringPause(f, commentId);
+      await release(f, holdId, { wakeAgents });
+      await settle(f);
+      const [retried] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, retryId));
+      const answered = await expectAnsweredOnceAfterRelease(f, commentId);
+      if (!wakeAgents) {
+        expect(retried!.error, JSON.stringify(retried)).not.toBe("task_retry_superseded");
+        expect(retried!.status, JSON.stringify(retried)).not.toBe("skipped");
+      } else {
+        // "Wake affected agents" starts the task itself, which supersedes a parked Retry with or without any
+        // message (existing behaviour). The message rides that release wake; its own wake never supersedes it.
+        expect(answered.contextSnapshot?.wakeReason, JSON.stringify(retried)).toBe("issue_tree_resumed");
+      }
+    }, 90_000);
+  }
+
+  it("a queued run for a held message that reaches its claim during the pause: refused, its message saved, answered once after the release", async () => {
+    const f = await seedTask();
+    await priorRun(f);
+    const commentId = randomUUID(), at = new Date(Date.now() - 60_000);
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "user",
+      authorUserId: "alice", body: "Queued just before the pause.", createdAt: at, updatedAt: at });
+    const holdId = await pause(f);
+    // A run admitted just before the hold committed, which the pause's Stop did not see.
+    const context = { issueId: f.taskId, taskId: f.taskId, source: "issue.comment", wakeReason: "issue_commented", commentId,
+      wakeCommentId: commentId, wakeCommentIds: [commentId] };
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",
+      triggerDetail: "manual", reason: "issue_commented", status: "queued", requestedByActorType: "user", requestedByActorId: "alice",
+      idempotencyKey: `issue-comment:${commentId}`, payload: { issueId: f.taskId, commentId } }).returning();
+    const [queued] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued",
+      invocationSource: "on_demand", triggerDetail: "manual", wakeupRequestId: wake!.id, contextSnapshot: context }).returning();
+    await db.update(agentWakeupRequests).set({ runId: queued!.id }).where(eq(agentWakeupRequests.id, wake!.id));
+    resetProcessRunAdmissionForTests();
+    try {
+      await heartbeat.resumeQueuedRunsAfterDrain({ companyId: f.companyId, agentId: f.agentId });
+    } finally {
+      closeProcessRunAdmission();
+    }
+    const [claimed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued!.id));
+    expect(claimed!.status, JSON.stringify([claimed!.status, claimed!.error])).toBe("cancelled");
+    for (let pass = 0; pass < 3; pass += 1) {
+      await settle(f);
+      const { runs, waiting, trace } = await carried(f.companyId, commentId);
+      expect(runs, `pass ${pass + 1} during the pause: ${trace}`).toEqual([]);
+      expect(waiting.length, trace).toBeGreaterThan(0);
+    }
+    await release(f, holdId);
+    await settle(f, 3);
+    await expectAnsweredOnceAfterRelease(f, commentId);
+  }, 90_000);
+
+  it("the comment route refuses a person's new message while the task is paused; the waiting one is answered once after the release", async () => {
+    const f = await seedTask();
+    await priorRun(f);
+    const commentId = await waitingMessage(f, "alice");
+    const holdId = await pause(f);
+    const refused = await routeComment(f, "bob");
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    await expectHeldDuringPause(f, commentId);
+    await release(f, holdId);
+    await settle(f);
+    await expectAnsweredOnceAfterRelease(f, commentId);
+  }, 60_000);
+
+  it("a comment accepted just before the pause on a task that never ran: saved, held, answered once after the release", async () => {
+    const f = await seedTask();
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "user",
+      authorUserId: "alice", body: "Accepted just before the pause.", createdAt: new Date(Date.now() - 1_000) });
+    const holdId = await pause(f);
+    await wakeForComment(f, commentId, "alice");
+    expect((await personWake(f, commentId)).status).toBe("deferred_issue_execution");
+    await expectHeldDuringPause(f, commentId);
+    await release(f, holdId);
+    await settle(f);
+    await expectAnsweredOnceAfterRelease(f, commentId);
+  }, 60_000);
+
+  it("a batch two people wrote before the pause is held whole and answered once after the release", async () => {
+    const f = await seedTask();
+    await priorRun(f);
+    const first = await waitingMessage(f, "alice");
+    const second = randomUUID();
+    const at = new Date(Date.now() - 30_000);
+    await db.insert(issueComments).values({ id: second, companyId: f.companyId, issueId: f.taskId, authorType: "user",
+      authorUserId: "bob", body: "And from bob.", createdAt: at, updatedAt: at });
+    // Coalesced into alice's receipt: the batch now names bob's comment last.
+    const wake = await personWake(f, first);
+    await db.update(agentWakeupRequests).set({ payload: { ...wake.payload!, commentId: second, _paperclipWakeContext: {
+      ...(wake.payload!._paperclipWakeContext as Record<string, unknown>), commentId: second, wakeCommentId: second,
+      wakeCommentIds: [first, second] } } }).where(eq(agentWakeupRequests.id, wake.id));
+    const holdId = await pause(f);
+    await expectHeldDuringPause(f, first);
+    expect((await carried(f.companyId, second)).runs).toEqual([]);
+    await release(f, holdId);
+    await settle(f);
+    const run = await expectAnsweredOnceAfterRelease(f, first);
+    expect((await expectAnsweredOnceAfterRelease(f, second)).id).toBe(run.id);
+  }, 60_000);
+
+  it("a cancel that starts during the pause still cancels a held message", async () => {
+    const f = await seedTask();
+    await priorRun(f);
+    const commentId = await waitingMessage(f, "alice");
+    const holdId = await pause(f);
+    await expectHeldDuringPause(f, commentId, 1);
+    await cancel(f, f.taskId);
+    expect(await personWake(f, commentId)).toMatchObject({ status: "cancelled" });
+    await release(f, holdId);
+    await settle(f, 3);
+    await expectNeverAnswered(f, commentId);
+  }, 60_000);
+
+  it("a malformed saved comment id never aborts a pause or a cancel", async () => {
+    const f = await seedTask();
+    await priorRun(f);
+    const commentId = await waitingMessage(f, "alice");
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",
+      triggerDetail: "manual", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user",
+      requestedByActorId: "alice", payload: { issueId: f.taskId, commentId: "abc12345", _paperclipWakeContext: { issueId: f.taskId,
+        taskId: f.taskId, source: "issue.comment", wakeReason: "issue_commented", commentId: "abc12345",
+        wakeCommentId: "abc12345", wakeCommentIds: ["abc12345"] } } });
+    const holdId = await pause(f);
+    await expectKept(f, commentId);
+    await cancel(f, f.taskId);
+    expect(await personWake(f, commentId)).toMatchObject({ status: "cancelled" });
+    await release(f, holdId);
+  }, 60_000);
+
+  it("an agent's comment already waiting when the pause starts keeps today's rule: kept, and it runs during the pause", async () => {
+    const f = await seedTask();
+    await priorRun(f);
+    const reviewerId = randomUUID();
+    await db.insert(agents).values({ id: reviewerId, companyId: f.companyId, name: "Reviewer", status: "idle", adapterType: "process" });
+    const commentId = randomUUID(), at = new Date(Date.now() - 60_000);
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "agent",
+      authorAgentId: reviewerId, body: "A note from another agent.", createdAt: at, updatedAt: at });
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",
+      triggerDetail: "manual", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "agent",
+      requestedByActorId: reviewerId, requestedAt: at, idempotencyKey: `issue-comment:${commentId}`,
+      payload: { issueId: f.taskId, commentId, _paperclipWakeContext: { issueId: f.taskId, taskId: f.taskId, source: "issue.comment",
+        wakeReason: "issue_commented", commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] } } });
+    await pause(f);
+    await expectKept(f, commentId);
+    await settle(f);
+    const { runs, trace } = await carried(f.companyId, commentId);
+    expect(runs, trace).toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.treeHoldInteraction).toBe(true);
   }, 60_000);
 
   it("Agent Chat: a conversation's waiting message is kept and answered once", async () => {
