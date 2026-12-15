@@ -162,6 +162,16 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
   };
 }
 
+/** The server's delivery registration of the agent lifecycle queue. */
+export function agentLifecycleDeliveryTask(lifecycle: Pick<ReturnType<typeof startAgentLifecycle>, "sweep" | "hasPending" | "nextRunAt">) {
+  return {
+    retryMs: 1_000,
+    run: () => lifecycle.sweep(),
+    hasPending: () => lifecycle.hasPending(),
+    nextRunAt: () => lifecycle.nextRunAt(),
+  };
+}
+
 export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: LifecycleDriver, canRun: () => boolean) {
   const worker = configureAgentLifecycle(db, effects, driver, canRun);
   let running: Promise<void> | undefined;
