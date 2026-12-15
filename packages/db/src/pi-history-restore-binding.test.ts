@@ -26,14 +26,20 @@ describeEmbeddedPostgres("Pi history restore binding after a failed start on a r
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await sql?.end(); await cleanup?.(); });
 
-  type Case = { marker?: "predecessor" | "unknown_manifest" | "other_session"; saverStatus?: string; laterSucceeded?: "admitted" | "unadmitted" };
+  type Case = {
+    marker?: "predecessor" | "unknown_manifest" | "other_session"; saverStatus?: string; laterSucceeded?: "admitted" | "unadmitted";
+    /** A second failed start on the same conversation: X restored P's backup and failed (saving M_X, marked M_P), then B
+     * restored M_X and failed (saving M_B, marked M_X). The value is X's status. */
+    earlierFailure?: string;
+  };
   /** One conversation: a succeeded turn P saved backup M_P from lease 'p-box'; turn B started on a fresh box, restored
-   * M_P, failed, and its release saved M_B from 'b-box' (now current); turn D runs on 'd-box', stamped from M_B. */
+   * M_P, failed, and its release saved M_B from 'b-box' (now current); turn D runs on 'd-box', stamped from M_B.
+   * With earlierFailure, B restored the backup M_X of an earlier failed turn X (itself a marked save of M_P). */
   async function conversation(c: Case) {
     const company = randomUUID(), environment = randomUUID(), agent = randomUUID(), issue = randomUUID();
-    const p = randomUUID(), b = randomUUID(), d = randomUUID(), other = randomUUID();
+    const p = randomUUID(), b = randomUUID(), d = randomUUID(), other = randomUUID(), x = randomUUID();
     const nativeSession = randomUUID(), otherSession = randomUUID(), runner = randomUUID(), piSession = randomUUID();
-    const scope = "a".repeat(64), mP = `sha256:${"b".repeat(64)}`, mB = `sha256:${"c".repeat(64)}`, mOther = `sha256:${"d".repeat(64)}`;
+    const scope = "a".repeat(64), mP = `sha256:${"b".repeat(64)}`, mB = `sha256:${"c".repeat(64)}`, mOther = `sha256:${"d".repeat(64)}`, mX = `sha256:${"9".repeat(64)}`;
     const now = Date.now(), at = (s: number) => new Date(now + s * 1000);
     const pFinished = at(-300), lastAdmission = at(-330);
     const stamp = (box: string, authorized: string, manifest: string, completedAt: Date) => ({
@@ -51,6 +57,7 @@ describeEmbeddedPostgres("Pi history restore binding after a failed start on a r
       values (${id}, ${company}, ${agent}, ${status}, 'native', 'pi_rpc', ${issue}, ${session}, ${startedAt}, ${finishedAt},
         ${runner}, ${piSession})`;
     await run(p, "succeeded", at(-360), pFinished);
+    if (c.earlierFailure) await run(x, c.earlierFailure, at(-280), at(-250));
     await run(b, c.saverStatus ?? "failed", at(-200), at(-150));
     await run(d, "running", at(-60), null);
     const later = randomUUID();
@@ -75,10 +82,13 @@ describeEmbeddedPostgres("Pi history restore binding after a failed start on a r
     await backup(other, mOther, "superseded", null, "e".repeat(64));
     const marker = c.marker === "predecessor" ? mP : c.marker === "unknown_manifest" ? `sha256:${"f".repeat(64)}`
       : c.marker === "other_session" ? mOther : null;
-    await backup(b, mB, "current", marker);
+    if (c.earlierFailure) await backup(x, mX, "superseded", marker);
+    await backup(b, mB, "current", c.earlierFailure && marker === mP ? mX : marker);
     await sql`insert into public.heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, created_at) values
       (${company}, ${p}, ${agent}, 1, 'turn.accepted', ${at(-331)}), (${company}, ${p}, ${agent}, 2, 'turn.started', ${lastAdmission}),
       (${company}, ${b}, ${agent}, 1, 'turn.accepted', ${at(-199)})`;
+    if (c.earlierFailure) await sql`insert into public.heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, created_at)
+      values (${company}, ${x}, ${agent}, 1, 'turn.accepted', ${at(-279)})`;
     if (c.laterSucceeded === "admitted") await sql`insert into public.heartbeat_run_events (company_id, run_id, agent_id, seq,
       event_type, created_at) values (${company}, ${later}, ${agent}, 1, 'turn.accepted', ${at(-119)})`;
     const rows = await sql`select agent_id::text as agent, predecessor_run_id::text as predecessor, finished_at, session_id,
@@ -101,6 +111,18 @@ describeEmbeddedPostgres("Pi history restore binding after a failed start on a r
   it("refuses a marker that names no backup of this conversation's scope (another identity or settle claim)", async () => {
     expect((await conversation({ marker: "unknown_manifest" })).rows).toHaveLength(0);
     expect((await conversation({ marker: "other_session" })).rows).toHaveLength(0);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("binds after two failed starts in a row: the chain of marked saves is followed back to the succeeded run", async () => {
+    const { rows, p, agent, piSession } = await conversation({ marker: "predecessor", earlierFailure: "failed" });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ agent, predecessor: p, session_id: piSession });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("refuses a chain whose earlier saver did not fail, or with a later succeeded run", async () => {
+    expect((await conversation({ marker: "predecessor", earlierFailure: "succeeded" })).rows).toHaveLength(0);
+    expect((await conversation({ marker: "predecessor", earlierFailure: "running" })).rows).toHaveLength(0);
+    expect((await conversation({ marker: "predecessor", earlierFailure: "failed", laterSucceeded: "unadmitted" })).rows).toHaveLength(0);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("refuses a marker on a save whose run did not fail", async () => {
