@@ -3983,7 +3983,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     ],
   );
   const {
-    data: interactions = [],
+    data: storedInteractions,
     isLoading: interactionsLoading,
     isError: interactionsError,
     refetch: refetchInteractions,
@@ -3996,6 +3996,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     ),
   });
   useRereadAfterJoinedInvalidation(queryClient, queryKeys.issues.interactions(issueId ?? "pending"), !!issueId);
+
+  // The next run can appear before the interaction refresh returns. Retire
+  // Submit on the answer receipt; only the normal read supplies the result.
+  const [answeredQuestions, setAnsweredQuestions] = useState<ReadonlySet<string>>(() => new Set());
+  useCompanyLiveEvent(({ type, companyId, payload }) => {
+    if (type !== "activity.logged" || companyId !== issue?.companyId || payload.entityId !== issue.id ||
+        payload.action !== "issue.thread_interaction_answered") return;
+    const id = payload.answeredQuestionId;
+    if (typeof id !== "string" || !isUuidLike(id)) return;
+    setAnsweredQuestions(previous => previous.has(id) ? previous : new Set(previous).add(id));
+  });
+  const interactions = useMemo(() => (storedInteractions ?? []).map(interaction =>
+    interaction.kind === "ask_user_questions" && interaction.status === "pending" && answeredQuestions.has(interaction.id)
+      ? { ...interaction, status: "answered" as const }
+      : interaction), [storedInteractions, answeredQuestions]);
 
   const {
     data: attachments,
