@@ -158,6 +158,7 @@ import {
   extractIssueWorkModeChanges,
 } from "../lib/issue-timeline-events";
 import { queryKeys } from "../lib/queryKeys";
+import { localAutoSteerChoices } from "../lib/local-comment-send";
 import { keepPreviousDataForSameQueryTail } from "../lib/query-placeholder-data";
 import { useIssueWorkProducts } from "../hooks/useIssueWorkProducts";
 import {
@@ -1738,12 +1739,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
-  const [discardedQueuedComments, setDiscardedQueuedComments] = useState<
+  const [localDiscards, setDiscardedQueuedComments] = useState<
     ReadonlyMap<string, string | null>
   >(() => new Map());
   const discardedQueuedRequestIds = useMemo(() => new Set(
-    [...discardedQueuedComments.values()].filter((requestId) => requestId !== null),
-  ), [discardedQueuedComments]);
+    [...localDiscards.values()].filter((requestId) => requestId !== null),
+  ), [localDiscards]);
   const [localSteeringPlacements, setLocalSteeringPlacements] = useState<
     ReadonlyMap<
       string,
@@ -1871,6 +1872,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     () => [...new Map([...(activity ?? []), ...(inputFacts.data ?? [])].map((event) => [event.id, event])).values()],
     [activity, inputFacts.data],
   );
+  const discardedQueuedComments = useMemo(() => {
+    const discarded = new Set(localDiscards.keys());
+    for (const event of resolvedActivity) {
+      if (event.companyId !== companyId || event.entityType !== "issue" || event.entityId !== issueId) continue;
+      if (event.action !== "issue.comment_cancelled" && event.action !== "issue.queued_comment_discarded") continue;
+      const id = event.details?.commentId;
+      if (typeof id === "string") discarded.add(id);
+    }
+    return discarded;
+  }, [localDiscards, resolvedActivity, companyId, issueId]);
   const resolvedLinkedRuns = linkedRuns ?? [];
   useEffect(() => {
     recordIssueDetailReadiness({ activity: !activityPending, "linked-runs": !linkedRunsPending, runtime: runtimeSelectionKnown });
@@ -5904,6 +5915,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         cancelledQueuedOptimisticCommentIdsRef.current.delete(
           context.optimisticCommentId,
         );
+        localAutoSteerChoices(queryClient).cancelled.add(comment.id);
         setOptimisticComments((current) =>
           current.filter(
             (entry) => entry.clientId !== context.optimisticCommentId,
@@ -6383,6 +6395,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         cancelledQueuedOptimisticCommentIdsRef.current.delete(
           context.optimisticCommentId,
         );
+        localAutoSteerChoices(queryClient).cancelled.add(comment.id);
         setOptimisticComments((current) =>
           current.filter(
             (entry) => entry.clientId !== context.optimisticCommentId,
