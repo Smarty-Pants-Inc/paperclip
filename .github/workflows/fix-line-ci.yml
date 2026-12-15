@@ -24,9 +24,11 @@ env:
   # Empty keeps the default of one Vitest retry (scripts/ci/vitest-retry.mjs).
   PAPERCLIP_VITEST_RETRY: ${{ vars.CI_VITEST_RETRY }}
 
+# A run in progress finishes: fix-line takes merges every few minutes, and cancelling the running suite on each
+# push left no completed post-merge run at all. A newer push replaces only the run still waiting to start.
 concurrency:
   group: fix-line-ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   gate:

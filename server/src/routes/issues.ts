@@ -15659,7 +15659,7 @@ export function issueRoutes(
       }
       next();
     },
-    validateIssueMutationBody(updateIssueRouteSchema),
+    (req, res, next) => (req.body?.literalComment === true ? validateIssueMutationBody(updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() })) : validateIssueMutationBody(updateIssueRouteSchema))(req, res, next),
     async (req, res) => {
       // Snapshot-guarded writes are policy-only. Do not admit task-control
       // actions that can stop execution before the service takes its row lock.
@@ -21109,8 +21109,8 @@ export function issueRoutes(
 
   router.post(
     "/issues/:id/comments",
-    // A /swarm request without a request text gets the route's documented refusal, not a validation error.
-    (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : addIssueCommentRouteSchema)(req, res, next),
+    // A /swarm request without a request text gets the route's documented refusal; a literalBody (board composer) is stored as sent.
+    (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : req.body?.literalBody === true ? addIssueCommentRouteSchema.extend({ body: z.string().min(1) }) : addIssueCommentRouteSchema)(req, res, next),
     async (req, res) => {
       const id = req.params.id as string;
       const issue = await getAccessibleResource(

@@ -369,6 +369,16 @@ function escapeMarkdownLabel(name: string): string {
   return name.replace(/[[\]]/g, "\\$&");
 }
 
+/**
+ * A one-line message is trimmed. A message of several lines keeps each line's
+ * own whitespace (a pasted indented block); only wholly blank leading and
+ * trailing lines go.
+ */
+function trimMessage(body: string): string {
+  const lines = body.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+  return lines.includes("\n") ? lines : lines.trim();
+}
+
 export function TaskChatComposer({
   composerRef,
   onAdd,
@@ -1132,7 +1142,8 @@ export function TaskChatComposer({
       setActionError("Send /swarm without changing the assignee.");
       return;
     }
-    const trimmed = swarmCommand ? swarmCommand.request : planCommand.kind === "send" ? planCommand.text : submittedBody.trim();
+    const trimmed = swarmCommand ? swarmCommand.request : planCommand.kind === "send" ? planCommand.text
+      : creation ? submittedBody.trim() : trimMessage(submittedBody);
     const goalCommand = queuedEdit
       ? ({ matched: false } as const)
       : parseRunnerGoalCommand(submittedBody);
@@ -1250,6 +1261,10 @@ export function TaskChatComposer({
       else clearDraft(draftKey);
     }
     setBody("");
+    // Empty the editor itself too: when the text arrived just before Enter (a
+    // paste), the parent's state may never have held it, so setting it to ""
+    // again is no change and would leave the editor showing the sent text.
+    editorRef.current?.clear?.();
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setActionError(null);
     if (!queuedEdit) setInterruptNoticeDraftKey(null);
@@ -1572,6 +1587,9 @@ export function TaskChatComposer({
       <MarkdownEditor
         ref={editorRef}
         value={body}
+        // A message is the agent's prompt: stored as typed, shown as Markdown in
+        // the thread. A new task's description keeps the Markdown editor.
+        plainText={!creation}
         onChange={(value) => {
           if (!value && bodyRef.current && draftKey && !queuedEdit && !submittingRef.current && !uncertainSubmission)
             discardStoppedCommentDrafts(draftKey);
