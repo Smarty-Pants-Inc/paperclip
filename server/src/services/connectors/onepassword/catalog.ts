@@ -49,6 +49,17 @@ export function isCurrentOnePasswordEntry(entry: { toolName: string; versionHash
   return Boolean(current && current.versionHash === entry.versionHash && current.schemaHash === entry.schemaHash && current.riskLevel === entry.riskLevel);
 }
 
+const SECRET_FIELD_TYPES = new Set(["Concealed", "Totp", "CreditCardNumber", "SshKey"]);
+
+/** The secret values a read hands to the agent: an item's secret-typed fields, or a resolved reference. */
+export function onePasswordSecretValues(tool: string, result: unknown): string[] {
+  const record = result && typeof result === "object" ? result as Record<string, unknown> : {};
+  if (tool === "onepassword_resolve_secret") return typeof record.value === "string" ? [record.value] : [];
+  if (tool !== "onepassword_get_item" || !Array.isArray(record.fields)) return [];
+  return record.fields.flatMap((field: { fieldType?: unknown; value?: unknown }) =>
+    SECRET_FIELD_TYPES.has(String(field?.fieldType)) && typeof field.value === "string" ? [field.value] : []);
+}
+
 export function onePasswordArguments(tool: string, parameters: unknown): Record<string, unknown> {
   const operation = operations.find(entry => entry.name === tool);
   const parsed = operation?.schema.safeParse(parameters);

@@ -610,6 +610,16 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const releaseLiveNativeFinalization = nativeRuntimeResolution.kind === "native"
     ? reserveLiveNativeFinalization(db, { companyId: run.companyId, runId: run.id, issueId: issueRef?.id })
     : undefined;
+  // A tool can hand the agent a secret mid-run (for example a 1Password read);
+  // the gateway registers it for this run. Read the run's values again before
+  // its result, excerpts and errors are written.
+  const addRunToolSecrets = async () => {
+    try {
+      identityRedactor.addSecretValues(await createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id));
+    } catch (error) {
+      logger.warn({ err: error, runId: run.id }, "run secrets registered during the run could not be read before settlement");
+    }
+  };
   try {
     if (nativeRuntimeResolution.kind === "native") {
       if (!nativeExecution || !nativeRunnerInstanceId)
@@ -1046,6 +1056,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (!guardedDispatch.dispatched) return { dispatched: false };
       adapterResult = await guardedDispatch.resultPromise;
     }
+    await addRunToolSecrets();
     adapterResult = identityRedactor.redact(adapterResult);
     if (run.runtimeMode === "legacy" && hasWorkspaceRestoreFailure(adapterResult.resultJson)
         && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox") {
@@ -1171,6 +1182,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       await completeWorkspace();
     }
   } catch (adapterErr) {
+    await addRunToolSecrets();
     if (adapterErr instanceof NativeCancellationPendingRecoveryError) {
       // Durable cancellation is settled by the outer recovery handler;
       // it does not imply a failed workspace or a persisted run result.

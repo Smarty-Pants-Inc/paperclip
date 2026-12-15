@@ -572,11 +572,13 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     flushOutputProgress,
     settleDeferredLogRecovery: async () => { await deferredLogRecovery; },
     // Finalization awaits I/O and can receive more output before persisting excerpts.
+    // Redact again on read: a secret registered after a chunk was appended
+    // (a tool's result) is hidden before the excerpt is persisted.
     get stdoutExcerpt() {
-      return stdoutExcerpt;
+      return identityRedactor.redact(stdoutExcerpt);
     },
     get stderrExcerpt() {
-      return stderrExcerpt;
+      return identityRedactor.redact(stderrExcerpt);
     },
   };
 }

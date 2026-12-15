@@ -97,6 +97,8 @@ import {
   type McpTaskTransport,
 } from "./mcp-tasks.js";
 import { logger } from "../middleware/logger.js";
+import { secretOutputForms } from "./agent-identity-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
 import { connectionSourceSlug, pluginAppSlug } from "@paperclipai/shared";
 import { pluginAppCatalogFor } from "./plugin-app-catalog.js";
@@ -8520,6 +8522,15 @@ export function createToolGatewayService(
         request: (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
           : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()),
         toolName: entry.toolName, parameters, signal, deadlineAt });
+      // Secret values handed to the agent join the run's redaction before the
+      // agent sees them, so the run's excerpts, result, errors and reads hide them.
+      const secrets = (nativeProvider.secretValues?.(entry.toolName, data) ?? [])
+        .filter(value => secretOutputForms([value]).length > 0);
+      if (secrets.length > 0 && session.runId) {
+        const registry = createRunSecretRedactionRegistry(db);
+        for (const value of secrets) await registry.register(session.companyId, session.runId, value);
+        await createRunOutputSecretStore(db).registerAll(session.companyId, session.runId, secrets);
+      }
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     if (isBrowserUseConnection(connection)) {
