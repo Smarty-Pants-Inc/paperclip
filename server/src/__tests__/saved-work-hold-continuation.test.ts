@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
+  activityLog, agents, agentWakeupRequests, authUsers, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
@@ -91,7 +91,7 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     expect(decided(before, after)).toBe(true);
   }, 60_000);
 
-  it("a superseded run's two holds with completed saves are settled, so the replacement's saved wake can start", async () => {
+  it("a superseded run's two holds with completed saves are settled without continuing it, and its own block is lifted", async () => {
     const f = await stoppedRun({ status: "cancelled", errorCode: "github_review_superseded", wakeReason: "External chat message received" });
     const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
     // Only one hold of a task is active at a time: the files' no-replay hold was settled as blocked beside it.
@@ -110,12 +110,69 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     const blocker = await getExecutionBlocker(db, companyId, f.issueId);
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    // The run's own failure block is lifted. Its settled no-replay files hold still holds the same agent's next run
+    // (the blocker read releases such a hold for a different owner only), and says so with the person's route.
     expect({ blocker: blocker && { nextAction: blocker.nextAction, canRetry: blocker.canRetry, canContinue: blocker.canContinue },
-      status: task!.status }, "nothing blocks the replacement any more").toEqual({ blocker: null, status: "todo" });
+      status: task!.status }, "the task is open again and the person is told how to continue").toEqual({ status: "todo",
+      blocker: { nextAction: "Saved work recovered. Send a message to continue.", canRetry: false, canContinue: false } });
     // The superseded review is settled, not continued: its replacement is already queued (a continuation would review
-    // the old head again). GUARD OWED: today the pass continues it ('restored').
+    // the old head again).
     expect(holds.filter(h => h.outcome === "restored" || h.evidence.freshContinuation).map(h => h.fingerprint.split(":")[0]),
       "the superseded review is not continued").toEqual([]);
+  }, 60_000);
+
+  it("a superseded run's completed-save hold leaves a block somebody chose in place", async () => {
+    const f = await stoppedRun({ status: "cancelled", errorCode: "github_review_superseded", wakeReason: "External chat message received" });
+    // A newer status decision owns the block: the hold's receipt names an older status version.
+    await db.update(issues).set({ statusVersion: 5 }).where(eq(issues.id, f.issueId));
+    const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
+    await passes();
+    expect(await read(continuation.id)).toMatchObject({ status: "resolved", outcome: "cancelled" });
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(task!.status, "the newer block stays").toBe("blocked");
+  }, 60_000);
+
+  /** The task's hourly cap: six automatic continuations in the last hour. */
+  async function capped(issueId: string) {
+    for (let i = 0; i < 6; i += 1) await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "x",
+      action: "issue.continued_automatically", entityType: "issue", entityId: issueId, details: { outcome: "queued" },
+      createdAt: new Date(Date.now() - (5 + i) * 60_000) });
+  }
+  async function snapshot(issueId: string) {
+    const blocker = await getExecutionBlocker(db, companyId, issueId);
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    return { status: task!.status, holds,
+      blocker: blocker && { nextAction: blocker.nextAction, canRetry: blocker.canRetry, canContinue: blocker.canContinue } };
+  }
+
+  it("control: the incident shape below the cap is continued from its saved work", async () => {
+    const f = await stoppedRun({ status: "failed", errorCode: "native_continuation_requires_reconciliation", wakeReason: "issue_assigned" });
+    const h = await hold(f, { fingerprint: `native-workspace:${f.runId}`, returnOwner: false, save: "complete" });
+    await passes();
+    const s = await snapshot(f.issueId);
+    expect({ status: s.status, blocker: s.blocker }).toEqual({ status: "todo", blocker: null });
+    expect((await read(h.id)).outcome).toBe("restored");
+  }, 60_000);
+
+  it("at the cap, a hold with a return owner keeps its hold (the person's route at the cap is a separate change)", async () => {
+    const f = await stoppedRun({ status: "failed", errorCode: "adapter_failed", wakeReason: "issue_assigned" });
+    await capped(f.issueId);
+    const h = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
+    await passes();
+    const after = await read(h.id);
+    expect(after.status, "not settled away").toBe("active");
+    expect(after.evidence.freshContinuation).toBeUndefined();
+  }, 60_000);
+
+  it("at the cap, the incident shape is never left Blocked with no open hold and no route", async () => {
+    const f = await stoppedRun({ status: "failed", errorCode: "native_continuation_requires_reconciliation", wakeReason: "issue_assigned" });
+    await capped(f.issueId);
+    await hold(f, { fingerprint: `native-workspace:${f.runId}`, returnOwner: false, save: "complete" });
+    await passes();
+    const s = await snapshot(f.issueId);
+    const openHold = s.holds.some(h => ["active", "escalated"].includes(h.status));
+    expect(s.status !== "blocked" || openHold || Boolean(s.blocker?.canRetry || s.blocker?.canContinue)).toBe(true);
   }, 60_000);
 
   it("control: a hold without a save record is checked again (today's path)", async () => {
