@@ -86,9 +86,9 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   let run = review?.runId
     ? (
         await db
-          .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+          .select({ id: heartbeatRuns.id, status: heartbeatRuns.status, wakeupRequestId: heartbeatRuns.wakeupRequestId })
           .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, review.runId))
+          .where(and(eq(heartbeatRuns.id, review.runId), eq(heartbeatRuns.companyId, action.companyId)))
       )[0]
     : undefined;
   if (review && !run) {
@@ -111,7 +111,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       )).map(link => link.commentId!))];
     if (commentIds.length) {
       [run] = await db
-        .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+        .select({ id: heartbeatRuns.id, status: heartbeatRuns.status, wakeupRequestId: heartbeatRuns.wakeupRequestId })
         .from(heartbeatRuns)
         .where(
           and(
@@ -146,13 +146,19 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       "timed_out",
       "interrupted",
     ].includes(run.status);
-  if (terminal && review && (review.runId || review.event.deliveryId === event.deliveryId)) {
+  if (terminal && run && review) {
     // Read *after* observing the ended attempt. The claimed wake covers the
     // scheduler's decision; then the successor run/wake covers the retry.
-    // Only use the task of a bound run or this event's own receipt.
-    const [quiet] = await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews)
-      .where(and(eq(chatGitHubReviews.id, review.id), eq(chatGitHubReviews.companyId, action.companyId), quietTask()));
-    terminal = !!quiet;
+    // Don't hold a standalone run on unrelated chat work: require a wake
+    // linked in either direction or a retry descending from this attempt.
+    const [held] = await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews).where(and(
+      eq(chatGitHubReviews.id, review.id), eq(chatGitHubReviews.companyId, action.companyId),
+      run.wakeupRequestId ? undefined : sql`(
+        exists (select 1 from agent_wakeup_requests w where w.company_id = ${action.companyId} and w.run_id = ${run.id})
+        or exists (select 1 from heartbeat_runs r where r.company_id = ${action.companyId} and r.retry_of_run_id = ${run.id}))`,
+      sql`not ${quietTask()}`,
+    ));
+    terminal = !held;
   }
   const state: (typeof chatGitHubReviews.$inferSelect)["state"] =
     (!action.payload.admitted && !review) || admissionEnded
