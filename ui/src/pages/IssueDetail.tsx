@@ -545,6 +545,34 @@ function isUserConversationReset(comment: IssueDetailComment): boolean {
     (isConversationSessionStartComment(comment) || comment.body.trim() === "/new");
 }
 
+/**
+ * A system retry (a run with `retryOfRunId`) wakes with the same messages as
+ * the run it retries, so the queue lists them again while the retry waits for
+ * a slot. Messages that a started run of that chain already took were sent:
+ * they belong in the thread, not back in the queue.
+ */
+function retryRequeuedCommentIds(
+  queue: IssueQueuedCommentQueue | null | undefined,
+  runs: readonly RunForIssue[],
+): ReadonlySet<string> {
+  if (!queue?.queueId || queue.state !== "queued" || queue.targetRunId) return new Set();
+  const retry = runs.find(run => run.wakeupRequestId === queue.queueId && run.retryOfRunId);
+  if (!retry) return new Set();
+  const byId = new Map(runs.map(run => [run.runId, run]));
+  const taken = new Set<string>();
+  const seen = new Set<string>();
+  for (let run = byId.get(retry.retryOfRunId!); run && !seen.has(run.runId);
+    run = run.retryOfRunId ? byId.get(run.retryOfRunId) : undefined) {
+    seen.add(run.runId);
+    if (!run.startedAt) continue;
+    for (const id of [...(run.wakeCommentIds ?? []), run.wakeCommentId, run.contextCommentId, ...(run.firstTurnCommentIds ?? [])])
+      if (id) taken.add(id);
+  }
+  return new Set(queue.entries.flatMap(entry =>
+    !entry.source && !entry.comment.authorAgentId && !entry.comment.deletedAt && taken.has(entry.comment.id)
+      ? [entry.comment.id] : []));
+}
+
 // First snapshot wins; authoritative rows replace echoes, never their render keys.
 function reconcileThreadComments(comments: readonly IssueDetailComment[]): IssueDetailComment[] {
   const byId = new Map<string, IssueDetailComment>();
@@ -2452,6 +2480,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     // Stop asks for restoration; only the box's durable receipt hides a row.
     const returnedIds = new Set<string>();
     const deliveredIds = new Set(resolvedLinkedRuns.flatMap(run => Object.keys(run.resultJson?.queuedSteeringAcknowledgements ?? {})));
+    const retriedIds = retryRequeuedCommentIds(authoritativeQueuedCommentQueue, resolvedLinkedRuns);
     // A steer's receipt row keeps its message sent and placed even when this snapshot's copy of it
     // lacks the receipt, as a stale queue entry's copy does when the comments read lags behind.
     const steerReceipts = new Map<string, { runId: string; anchorAt: string; atMs: number }>();
@@ -2504,6 +2533,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         }];
       }
       const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId) ||
+        (retriedIds.has(comment.id) && !returnedIds.has(comment.id)) ||
         steerReceipts.has(comment.id);
       const inThread = sent || incomingIds.has(comment.id);
       const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment &&
