@@ -730,8 +730,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   }
   let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
     : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
-  // A stopped run's turn is never replayed: no continuation is recorded or delivered for it. The restore (and the person's own message,
-  // through normal admission) is all that follows.
+  // A stopped run's turn is never replayed: no continuation is recorded or delivered for it. Only the restore (a person's refused Git-state Retry)
+  // and the person's own message, through normal admission, follow; under a fresh isolation a saved message stays saved_input (a new workspace is
+  // prepared for it), never the Git-state restore wait.
   if (stoppedOnRequest && (delivery === "recorded" || delivery === "caller_owns")) {
     if (!gitStateRetry) return { kind: "person_owned", reason: "stopped_on_request" };
     delivery = "restore_only";
@@ -761,7 +762,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     : writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated
       ? "writer_ended"
       : "fresh_isolated_workspace";
-  if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = stoppedOnRequest ? "restore_only" : "recorded";
+  if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = stoppedOnRequest ? "saved_input" : "recorded";
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
