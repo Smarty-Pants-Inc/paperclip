@@ -1,10 +1,11 @@
 import { createHmac } from "node:crypto";
 
 /**
- * The secret values the product registers for a run (heartbeat_runs.context_snapshot.paperclipSecretRedactions,
+ * The secret values the product registers for a run (heartbeat_runs.context_snapshot.paperclipSecretRedactions, and
+ * the values the run's environment secrets resolved to, paperclipOutputSecretRedactions; both in
  * server/src/services/run-secret-redaction.ts) are masked in that run's events, logs and served search hits, but
  * have no credential shape, so the mirror cannot see them. The ingest refuses a passage that holds one, from a
- * file the operator exports on the host that holds the product's secrets: per run, the keyed digests
+ * file the operator exports on the host that holds the product's secrets: per run, over BOTH registries, the keyed digests
  * HMAC-SHA256(one-time key, UTF-8 bytes of form) of each registered value's redaction forms (the product's
  * redactionForms: the value, its secretOutputForms lines, each JSON-escaped up to twice), with each form's length in
  * JavaScript string units, and the same for every prefix and suffix of 8 or more units (the product masks a value cut

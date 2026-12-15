@@ -315,6 +315,11 @@ describe("search tool", () => {
     expect(literals.filter(text => productWouldRedact(text) !== (real(text) !== text))).toEqual([]);
     const tool = readFileSync(new URL("../../../server/src/services/native-runtime/trace-search-tool.ts", import.meta.url), "utf8");
     expect(tool).toContain("if (productWouldRedact(hit.text) || !search.hitIsShowable(final)) { withheld++; return; }");
+    // Each hit's text is masked with BOTH of its run's registries: the values registered for the run and the values
+    // its environment's secrets resolved to (the product masks those where it captures the run's output; the raw trace
+    // may carry them).
+    expect(tool).toContain("createRunSecretRedactionRegistry(db).prepareRedactorForRuns(companyId, hits.map(hit => hit.runId))");
+    expect(tool).toContain("redactRegisteredSecretValues(hit.text, outputValues.get(hit.id) ?? [])");
     // At least one case per mirrored rule, each changed by the real function and named by the mirror.
     const alnum = (n: number) => "Ab1".repeat(Math.ceil(n / 3)).slice(0, n);
     const perRule: Array<[string, string]> = [

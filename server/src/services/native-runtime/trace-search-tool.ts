@@ -4,7 +4,7 @@ import type * as TraceSearchPackage from "@paperclipai/trace-search";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import { getHeartbeatRunReadDecisions } from "../heartbeat-run-privacy.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
 import { redactCurrentUserValue } from "../../log-redaction.js";
 import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
@@ -133,6 +133,11 @@ async function readableRuns(db: Db, actor: AuthorizationActor, companyId: string
  * returns (routes/agents.ts, GET /heartbeat-runs/:runId/events): the event
  * payload sanitizer, then the current-user censor, then the secrets
  * registered for that hit's own run. The registries are read in one batch.
+ * Both of the run's registries: the values registered for it
+ * (paperclipSecretRedactions) and the values its environment's secrets
+ * resolved to (paperclipOutputSecretRedactions), which the product masks where
+ * it captures the run's output but which the raw trace the index holds may
+ * carry.
  */
 async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: string; text: string }>) {
   if (!hits.length) return [];
@@ -142,7 +147,12 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
     id: hit.runId,
     text: String(redactEventPayload({ text: hit.text })?.text ?? ""),
   }, currentUser));
-  return redactRuns(sanitized).map(hit => hit.text);
+  const outputStore = createRunOutputSecretStore(db);
+  const outputValues = new Map<string, string[]>();
+  for (const runId of new Set(hits.map(hit => hit.runId))) {
+    outputValues.set(runId, (await outputStore.valuesForRun(companyId, runId)).sort((a, b) => b.length - a.length));
+  }
+  return redactRuns(sanitized).map(hit => redactRegisteredSecretValues(hit.text, outputValues.get(hit.id) ?? []));
 }
 
 /**
