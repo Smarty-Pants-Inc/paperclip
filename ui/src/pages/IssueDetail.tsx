@@ -9022,19 +9022,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         itemClassName="inline-flex"
       />
 
-      <PluginSlotOutlet
-        slotTypes={["taskDetailView"]}
-        entityType="issue"
-        context={{
-          companyId: issue.companyId,
-          projectId: issue.projectId ?? null,
-          entityId: issue.id,
-          entityType: "issue",
-        }}
-        className={cn("space-y-3", shellSectionClass)}
-        itemClassName="rounded-lg border border-border p-3"
-        missingBehavior="placeholder"
-      />
+      {!issue.conversationAgentId && (
+        <PluginSlotOutlet
+          slotTypes={["taskDetailView"]}
+          entityType="issue"
+          context={{
+            companyId: issue.companyId,
+            projectId: issue.projectId ?? null,
+            entityId: issue.id,
+            entityType: "issue",
+          }}
+          className={cn("flex flex-col gap-3", shellSectionClass)}
+          itemClassName="rounded-lg border border-border p-3"
+          missingBehavior="placeholder"
+        />
+      )}
     </>
   ) : null;
 
