@@ -1,4 +1,5 @@
 import { runStoppedByPerson } from "../person-stop-result.js";
+import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import { appendBoundedRecoveryHistory } from "./native-restart-recovery.js";
@@ -204,11 +205,24 @@ export async function claimNativeSessionResumptions(input: {
         (row.coordinator.leaseOwner &&
           row.coordinator.leaseExpiresAt &&
           row.coordinator.leaseExpiresAt > now) ||
-        !["running", "failed"].includes(row.run.status) ||
-        // A person's Stop of this run (a held or turn-only Stop leaves it running or failed) is never undone by a resume.
-        runStoppedByPerson(row.run)
+        !["running", "failed"].includes(row.run.status)
       )
         return false;
+      // A person's Stop of this run (a held or turn-only Stop leaves it running or failed) is never undone by a resume. A FAILED run
+      // that waits for its resume still owns the task (it defers every new message and Retry behind it), so the Stop ends that wait:
+      // the coordinator settles as terminal, and the task waits for the person's next message.
+      if (runStoppedByPerson(row.run)) {
+        if (row.run.status === "failed") {
+          await notifyExecutionRunWork(tx as unknown as Db, { companyId: row.run.companyId, runId: row.run.id });
+          await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
+            nextAttemptAt: null, controlDeadlineAt: null, recoveryState: "blocked",
+            failureDetail: { ...record(row.coordinator.failureDetail), reason: "stopped_by_person" }, updatedAt: now,
+          }).where(eq(nativeRunFinalizations.runId, row.run.id));
+          await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now })
+            .where(eq(heartbeatRuns.id, row.run.id));
+        }
+        return false;
+      }
 
       const agent = await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator });
       if (!agent) return false;
