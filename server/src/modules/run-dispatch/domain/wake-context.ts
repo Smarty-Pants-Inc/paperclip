@@ -159,6 +159,26 @@ export function wakeChatConversationsConflict(existing: unknown, incoming: unkno
   return existingId !== null && incomingId !== null && existingId !== incomingId;
 }
 
+/** Where a stage wake keeps the own source and reason of a person's comment that joined it. */
+export const STAGE_JOINED_COMMENT_KEY = "stageJoinedComment";
+
+/**
+ * A stage run that a person's comment joined, read as that comment's own wake
+ * (its source and reason), for a gate that admits the comment but not the
+ * stage: a reply while the task waits on blockers. Null when no comment joined
+ * the run's latest merge.
+ */
+export function joinedCommentReplyContext(contextSnapshot: unknown): Record<string, unknown> | null {
+  const context = parseObject(contextSnapshot);
+  const joined = parseObject(context[STAGE_JOINED_COMMENT_KEY]);
+  const source = readNonEmptyString(joined.source);
+  const wakeReason = readNonEmptyString(joined.wakeReason);
+  if (!source || !wakeReason || !deriveCommentId(context)) return null;
+  const reply: Record<string, unknown> = { ...context, source, wakeReason };
+  delete reply[STAGE_JOINED_COMMENT_KEY];
+  return reply;
+}
+
 /**
  * `allowedWakeReasons` is the issue-tree-control module's own set of wake
  * reasons that excuse an interaction wake. This file stays free of service

@@ -9,7 +9,7 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, projects,
+  agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, projects,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
@@ -113,5 +113,43 @@ const support = await getEmbeddedPostgresTestSupport();
       .filter(wake => wake.reason === "missing_issue_comment")).toHaveLength(1);
     expect(run!.contextSnapshot).toEqual(forTheStage(t));
     expect(queuedCommentIdsFromRunContext(run!.contextSnapshot)).toEqual([commentId]);
+  }, 60_000);
+
+  it("delivers a person's comment that joined the queued review run when the same edit adds an open blocker", async () => {
+    const t = await task();
+    const [company] = await db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, t.companyId));
+    const [blocker] = await db.insert(issues).values({ companyId: t.companyId, title: "Import the ledger", status: "todo",
+      issueNumber: 2, identifier: `${company!.prefix}-2` }).returning();
+    startTaskDrain();
+    await toReview(t);
+    await vi.waitFor(async () => expect((await stageWakes(t)).map(wake => wake.status)).toEqual(["queued"]), { timeout: 10_000 });
+    const [stage] = await stageWakes(t);
+    // One edit by the person: the task now waits on an open blocker, with a comment for the reviewer.
+    const edited = await request(app(t.board)).patch(`/api/issues/${t.issueId}`)
+      .send({ blockedByIssueIds: [blocker!.id], comment: "The ledger import has to land first; meanwhile, are the totals right?" });
+    expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+    const [posted] = await db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId));
+    await vi.waitFor(async () => expect(queuedCommentIdsFromRunContext((await db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, stage!.runId!)))[0]?.contextSnapshot)).toEqual([posted!.id]), { timeout: 10_000 });
+
+    stopTaskDrain();
+    await heartbeat.resumeQueuedRunsForAgent(t.companyId, t.reviewer.id);
+    await vi.waitFor(async () => expect(["queued", "running"]).not.toContain((await db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, stage!.runId!)))[0]?.status), { timeout: 20_000 });
+    await heartbeat.drainActiveRunExecutions();
+    // The comment reaches the reviewer, as a reply: the blocker still holds the review itself.
+    const delivered = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, t.reviewer.id)))
+      .filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(posted!.id));
+    expect(delivered.map(run => run.status)).toEqual(["succeeded"]);
+    expect(delivered[0]!.contextSnapshot).toMatchObject({ wakeReason: "issue_commented", source: "issue.comment",
+      dependencyBlockedInteraction: true });
+    const [after] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, t.issueId));
+    expect(after!.executionState).toMatchObject({ status: "pending", currentStageId: t.stageId });
+
+    // When the blocker is done, the reviewer is woken for the task again.
+    const resolved = await request(app(t.board)).patch(`/api/issues/${blocker!.id}`).send({ status: "done" });
+    expect(resolved.status, JSON.stringify(resolved.body)).toBe(200);
+    await vi.waitFor(async () => expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.reviewer.id)))
+      .filter(wake => wake.reason === "issue_blockers_resolved")).toHaveLength(1), { timeout: 10_000 });
   }, 60_000);
 });
