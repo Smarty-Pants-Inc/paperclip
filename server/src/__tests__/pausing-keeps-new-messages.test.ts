@@ -5,7 +5,8 @@ import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, 
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
-import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { configureAgentLifecycle, createAgentLifecycle, createAgentLifecycleEffects } from "../services/agent-lifecycle.js";
+import { applyAgentPolicyHoldsInTransaction } from "../modules/agent-lifecycle/index.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { createDurableChatWakeupRequest, registerDeferredChatWakeOwner } from "../services/durable-chat-wakeup.js";
 import { settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
@@ -258,7 +259,8 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
   async function cancelledAsBefore(f: Held, wakes: { wakeId: string; commentId?: string }[]) {
     await retryPass(f);
     for (const { wakeId } of wakes) {
-      expect(await wake(wakeId), "handled as a wake made before the Pause: cancelled, not saved").toMatchObject({
+      const row = await wake(wakeId);
+      expect(row, `handled as a wake made before the Pause: cancelled, not saved (${row.reason}${row.idempotencyKey ?? ""})`).toMatchObject({
         status: "cancelled", runId: null });
     }
     expect(await wake(f.earlyWakeId)).toMatchObject({ status: "cancelled", error: "Agent lifecycle stop requested" });
@@ -281,5 +283,38 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
     const noTask = await personCommentWake(f, null, "issue_commented");
     await cancelledAsBefore(f, [mention, noTask]);
     expect((await wake(mention.wakeId)).error).toBe("Agent lifecycle stop requested");
+  }, 120_000);
+
+  it("cancels a timer, an automation, another agent's hand-over with a wait, and a run's input-only receipt, as before", async () => {
+    const f = await pausingAgent();
+    const context = { issueId: f.task.id, taskId: f.task.id };
+    const rows = await db.insert(agentWakeupRequests).values([
+      { companyId: f.companyId, agentId: f.agentId, source: "timer", triggerDetail: "system", reason: "heartbeat_timer",
+        status: "queued", requestedByActorType: "system", payload: { issueId: f.task.id, _paperclipWakeContext: context } },
+      { companyId: f.companyId, agentId: f.agentId, source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved",
+        status: "queued", requestedByActorType: "system", payload: { issueId: f.task.id, _paperclipWakeContext: context } },
+      // Another agent's hand-over, saved with a wait of its own (behind the task's lock).
+      { companyId: f.companyId, agentId: f.agentId, source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+        status: "deferred_issue_execution", requestedByActorType: "agent", requestedByActorId: randomUUID(),
+        payload: { issueId: f.task.id, _paperclipWakeContext: { ...context, wakeReason: "issue_assigned" },
+          executionWait: { reason: "issue_execution_locked", trigger: "lock_released", message: "Waiting for the task's run." } } },
+    ]).returning({ id: agentWakeupRequests.id });
+    // A person's comment the stopped run had already taken, saved again as its input only: not a new act of the person.
+    const inputOnly = await personCommentWake(f, f.task.id, "issue_commented", { preDispatchInputOnly: true });
+    await cancelledAsBefore(f, [...rows.map(row => ({ wakeId: row.id })), inputOnly]);
+  }, 120_000);
+
+  it("cancels a person's message written while an archived company's agent is pausing, as before", async () => {
+    const f = await pausingAgent();
+    // The company is archived while the agent is still stopping: an archived company never resumes.
+    await db.update(companies).set({ status: "archived" }).where(eq(companies.id, f.companyId));
+    await db.transaction(async tx => applyAgentPolicyHoldsInTransaction(tx as never, createAgentLifecycleEffects(), f.companyId, f.agentId,
+      { companyStatus: "archived" }));
+    expect(await current(f)).toMatchObject({ lifecycleState: "pausing" });
+    expect((await current(f)).lifecycleHolds).toContain("company_archived");
+    const message = await personCommentWake(f, f.task.id, "issue_commented");
+    await retryPass(f);
+    expect(await wake(message.wakeId), "an archived company's stop cancels it, not saved").toMatchObject({ status: "cancelled", runId: null });
+    expect(await runsAfterPause(f)).toEqual([]);
   }, 120_000);
 });
