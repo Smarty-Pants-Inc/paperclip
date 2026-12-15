@@ -1,5 +1,5 @@
 import { createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
-import { $getRoot, $getSelection, $isElementNode, $isRangeSelection, type LexicalEditor, type TextNode } from "lexical";
+import { $createParagraphNode, $getRoot, $getSelection, $isElementNode, $isParagraphNode, $isRangeSelection, type LexicalEditor, type TextNode } from "lexical";
 import type { MutableRefObject } from "react";
 
 /** Hands the rich editor's Lexical instance to its owner. */
@@ -12,8 +12,9 @@ export const lexicalHandlePlugin = realmPlugin<{ handle: MutableRefObject<Lexica
   },
 });
 
-/** `atStart`: the caret begins a text node, so at a boundary it stays on the later side. */
-export interface Caret { text: string; before: number; atStart: boolean }
+/** `atStart`: the caret begins a text node, so at a boundary it stays on the later side.
+ * `emptyLine`: the caret is on an empty paragraph, which the stored markdown does not keep. */
+export interface Caret { text: string; before: number; atStart: boolean; emptyLine: boolean }
 
 const textOf = (nodes: TextNode[]) => nodes.map(node => node.getTextContent()).join("");
 
@@ -31,26 +32,34 @@ export function readCaret(editor: LexicalEditor): Caret | null {
     let index = nodes.findIndex(node => node.is(point) || (child !== null && (child.is(node) || ($isElementNode(child) && child.isParentOf(node)))));
     const offset = index >= 0 && nodes[index].is(point) ? focus.offset : 0;
     const atStart = index >= 0 && offset === 0;
+    const emptyLine = $isParagraphNode(point) && point.getTextContentSize() === 0;
     if (index < 0) index = nodes.filter(node => node.isBefore(point)).length;
-    return { text: textOf(nodes), before: textOf(nodes.slice(0, index)).length + offset, atStart };
+    return { text: textOf(nodes), before: textOf(nodes.slice(0, index)).length + offset, atStart, emptyLine };
   });
 }
 
 /** Put the caret back with the text around it after the editor's content was replaced. Text
  * added above the caret (a returned message) or below it leaves the caret where it was. */
-export function $restoreCaret({ text, before, atStart }: Caret) {
+export function $restoreCaret({ text, before, atStart, emptyLine }: Caret) {
   const nodes = $getRoot().getAllTextNodes();
   const next = textOf(nodes);
   let suffix = 0;
   while (suffix < Math.min(text.length, next.length) && text[text.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
   let prefix = 0;
   while (prefix < Math.min(text.length, next.length) - suffix && text[prefix] === next[prefix]) prefix++;
-  const fromEnd = before >= text.length - suffix;
-  let left = fromEnd ? next.length - (text.length - before) : before <= prefix ? before : next.length - suffix;
+  const afterSame = before >= text.length - suffix, beforeSame = before <= prefix;
+  // Exactly where text was added, the caret stays with the text it touches.
+  const fromEnd = afterSame && (!beforeSame || atStart);
+  let left = fromEnd ? next.length - (text.length - before) : beforeSame ? before : next.length - suffix;
   for (let i = 0; i < nodes.length; i++) {
     const size = nodes[i].getTextContentSize();
     if (left < size || (left === size && !(atStart && i + 1 < nodes.length))) {
       nodes[i].select(left, left);
+      if (emptyLine) {
+        const line = $createParagraphNode();
+        nodes[i].getTopLevelElementOrThrow().insertAfter(line);
+        line.select();
+      }
       return;
     }
     left -= size;
