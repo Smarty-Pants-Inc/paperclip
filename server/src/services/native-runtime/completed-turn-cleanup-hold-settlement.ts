@@ -1,3 +1,4 @@
+import { runStoppedByPerson } from "../person-stop-result.js";
 import { and, eq, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
@@ -210,7 +211,8 @@ async function decideBlockedStatus(tx: Db, input: { companyId: string; now: Date
     .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`))
     .limit(1) : [];
-  const continuationHoldId = decision === "released" && !waitingInput ? owner!.id : null;
+  // A run a person stopped is never continued on the system's own.
+  const continuationHoldId = decision === "released" && !waitingInput && !runStoppedByPerson(run) ? owner!.id : null;
   // Register the work before the writes it describes.
   if (decision === "released") {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);

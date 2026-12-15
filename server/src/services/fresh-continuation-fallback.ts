@@ -15,7 +15,7 @@ import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
-import { personStopOutcome } from "./person-stop-result.js";
+import { personStopOutcome, runStoppedByPerson } from "./person-stop-result.js";
 import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
@@ -655,7 +655,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     return { kind: "person_owned", reason: run.errorCode! };
   // A Stop a person (or an agent acting on the task) asked for is never undone.
   const cancellation = readRunCancellation(run.resultJson);
-  if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+  if (runStoppedByPerson(run) || (cancellation && ["user", "agent"].includes(cancellation.initiator.type))
     || object(run.resultJson).operatorInterrupted === true
     || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
     // A cancellation that recorded neither its cause nor a system initiator may

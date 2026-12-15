@@ -1,3 +1,4 @@
+import { runStoppedByPerson } from "../person-stop-result.js";
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import { appendBoundedRecoveryHistory } from "./native-restart-recovery.js";
@@ -203,7 +204,9 @@ export async function claimNativeSessionResumptions(input: {
         (row.coordinator.leaseOwner &&
           row.coordinator.leaseExpiresAt &&
           row.coordinator.leaseExpiresAt > now) ||
-        !["running", "failed"].includes(row.run.status)
+        !["running", "failed"].includes(row.run.status) ||
+        // A person's Stop of this run (a held or turn-only Stop leaves it running or failed) is never undone by a resume.
+        runStoppedByPerson(row.run)
       )
         return false;
 

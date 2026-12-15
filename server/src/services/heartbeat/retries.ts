@@ -1,3 +1,4 @@
+import { runStoppedByPerson } from "../person-stop-result.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -574,6 +575,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       const providerWait = environmentProviderWaitRetry(run, waitNow);
       if (providerWait) opts = { ...providerWait, now: waitNow, ...opts };
     }
+    // A person's Stop of this run is never undone by a retry of it.
+    if (runStoppedByPerson(run)) return { outcome: "not_scheduled" as const, reason: "A person stopped this run; it is not retried.",
+      issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     if (await hasCaseHandoffForRun(run)) return { outcome: "not_scheduled" as const,
       reason: "The durable case handoff owns successor work.", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     if (await failedRunWorkspaceHoldRefusesStart(db, run, (opts?.now ?? new Date()).getTime())) {
