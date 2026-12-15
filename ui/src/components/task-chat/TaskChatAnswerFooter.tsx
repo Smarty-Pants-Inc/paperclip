@@ -42,7 +42,7 @@ export function answerCopyText(items: readonly TaskChatItem[]): string {
 }
 
 /** A sealed answer or a recovery notice owns its complete ending line. */
-export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelled, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false }: {
+export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelled, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false, endPending = false }: {
   runId?: string | null;
   answerId?: string;
   failed?: boolean;
@@ -57,6 +57,8 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
   notice?: TaskChatAnswerNotice;
   retry?: ReactNode;
   placedWithAnswer?: boolean;
+  /** A saved reply whose end is not proven yet: its time and Copy, without "Worked for". */
+  endPending?: boolean;
 }) {
   // A pending question survives independently; it cannot repaint a failed run.
   if (failed && waiting && !cancelled) state = answerEndState({ failed, duration });
@@ -85,12 +87,14 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
   const errorTone = waiting && state === "Paused." || !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failedTone);
   const alertIcon = errorTone ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null;
   const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
+  // A saved reply always keeps its time and Copy; only "Worked for N" waits for a proven end.
+  const timeOnly = endPending && !failed && !waiting && state === "Worked" && !notice;
   // No padding-only ending or detached time line while the seal/time is absent.
-  if (!state || (!failed && !waiting && state === "Worked")) return null;
+  if (!state || (!failed && !waiting && state === "Worked" && !timeOnly)) return null;
   const footer = <div className="w-full min-w-0 pt-2 [&_[data-variant=outline]]:text-foreground" data-testid="task-chat-answer-footer" data-answer-id={answerId}>
     <div className={`flex w-full min-w-0 flex-nowrap ${wrap ? "items-baseline" : "items-center"} justify-between gap-2${wrap ? "" : " whitespace-nowrap"} px-1 text-xs text-muted-foreground`} data-testid="task-chat-answer-footer-line">
       <div className={`flex min-w-0 flex-1 gap-2${wrap ? " items-baseline flex-wrap whitespace-normal" : " items-center"}${errorTone ? " text-destructive" : ""}`}>
-        <>{override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
+        <>{timeOnly ? null : override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
           <span className={labelClass} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span><ChevronDown className={`size-3 shrink-0${open ? " rotate-180" : ""}`} aria-hidden />
         </button> : <span className={labelClass} title={wrap ? undefined : label} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span>}
         {override !== undefined && duration ? <span className="shrink-0" aria-label={`Run length: ${duration}`}>{duration}</span> : null}
@@ -137,6 +141,9 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runCloc
     data-status-pending={!sealed && currentRunId === runId || undefined}>
     {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
       placedWithAnswer state={answerEndState({ duration })} duration={duration}
-      at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}
+      at={end} timestamp={answer.timestamp} copyText={answer.text} />
+      : answer.nativeEndPending && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
+        placedWithAnswer endPending state={answerEndState({})} at={answer.createdAtIso}
+        timestamp={answer.timestamp} copyText={answer.text} /> : null}
   </div>;
 }

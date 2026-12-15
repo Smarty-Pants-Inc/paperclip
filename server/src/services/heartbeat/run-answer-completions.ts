@@ -40,17 +40,22 @@ const finalAnswerEvent = (ev: ReturnType<typeof sql>) => sql`
  * - Steered replies: the `continuousReplies` receipt names the comment, and,
  *   when recorded, its source event (the same exact probe). Older receipts have
  *   only the `native-final:<run>:<item>` key: that item's last completion.
+ * - A comment the agent posted itself during the run and the decision reused
+ *   (`existing_issue_comment`): the answer ended when it was saved, so its save
+ *   time is its end.
  *
  * The time is the event's `prpEvent.emittedAt`, as the live transcript reads
  * it. A time more than 60 seconds after the reply was saved is a skewed clock and
- * is left out. Body-free: only ids and times are returned.
+ * is left out. A summary the server wrote for the run (`semantic_result_summary`)
+ * has no provable native end and is not listed. Body-free: only ids and times.
  */
 export const runNativeAnswerCompletions = sql<NativeAnswerCompletion[]>`
   case when ${heartbeatRuns.runtimeMode} = 'native' then (
     select coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('commentId', answers.comment_id,
-      'itemId', answers.item_id, 'emittedAt', answers.emitted_at, 'savedAt', reply.created_at))), '[]'::jsonb)
+      'itemId', answers.item_id, 'savedAt', reply.created_at,
+      'emittedAt', case when answers.ends_at_save then to_jsonb(reply.created_at) else to_jsonb(answers.emitted_at) end))), '[]'::jsonb)
     from (
-      select ${decision} ->> 'commentId' comment_id, null::text item_id, (
+      select ${decision} ->> 'commentId' comment_id, null::text item_id, false ends_at_save, (
         select ev.payload #>> '{prpEvent,emittedAt}' from heartbeat_run_events ev
         -- Exact lookup on heartbeat_run_events_run_source_event_uq.
         where ev.source_event_id = ${decision} ->> 'sourceEventId' and ev.source_event_id is not null
@@ -60,7 +65,11 @@ export const runNativeAnswerCompletions = sql<NativeAnswerCompletion[]>`
         and jsonb_typeof(${decision} -> 'commentId') = 'string'
         and jsonb_typeof(${decision} -> 'sourceEventId') = 'string'
       union all
-      select receipts.comment_id, receipts.item_id, case when receipts.source_event_id is not null then (
+      select ${decision} ->> 'commentId', null::text, true, null::text
+      where ${decision} ->> 'chosenSource' = 'existing_issue_comment'
+        and jsonb_typeof(${decision} -> 'commentId') = 'string'
+      union all
+      select receipts.comment_id, receipts.item_id, false, case when receipts.source_event_id is not null then (
         select ev.payload #>> '{prpEvent,emittedAt}' from heartbeat_run_events ev
         where ev.source_event_id = receipts.source_event_id and ${finalAnswerEvent(sql`ev`)}
       ) else (
@@ -84,7 +93,7 @@ export const runNativeAnswerCompletions = sql<NativeAnswerCompletion[]>`
     join issue_comments reply on reply.id = case when answers.comment_id ~* ${uuidPattern} then answers.comment_id::uuid end
       and reply.company_id = ${heartbeatRuns.companyId}
       and reply.created_by_run_id = ${heartbeatRuns.id}
-    where answers.emitted_at is not null
+    where answers.emitted_at is not null or answers.ends_at_save
   ) else '[]'::jsonb end
 `.mapWith((value: unknown): NativeAnswerCompletion[] => {
   const parsed = typeof value === "string" ? JSON.parse(value) as unknown : value;

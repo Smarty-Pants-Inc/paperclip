@@ -3545,7 +3545,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               waitingLabel: sourceWaitLabel,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
-              finalResponse: sourceYielded ? sourceYieldedResponse : sourceHasPresentationComment ? sourcePresentationItem : paperclipRunnerFinalResponse([], {
+              // A saved native reply without a proven end keeps its time and Copy, without "Worked for".
+              finalResponse: sourceYielded ? sourceYieldedResponse : sourceHasPresentationComment
+                ? sourcePresentationItem && savedReplyCanSeal && replyEndMs === undefined
+                  ? { ...sourcePresentationItem, nativeEndPending: true } : sourcePresentationItem
+                : paperclipRunnerFinalResponse([], {
                 runId: source.id,
                 agentName: meta?.agentName,
                 fallbackSummary: acceptedSummary,
