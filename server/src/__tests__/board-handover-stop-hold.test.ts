@@ -31,6 +31,7 @@ import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
 import { issueReferenceService } from "../services/issue-references.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 
 // A Board hand-over during the sender's live native run, in the order a real
 // deployment recorded:
@@ -1047,6 +1048,28 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     for (const run of later.filter(run => ["queued", "scheduled_retry"].includes(run.status)))
       await expect(buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.issueId, agentId: f.receiverId,
         context: run.contextSnapshot ?? {}, summary: null, exposeLowTrustRaw: false }), "its context builds").resolves.toBeDefined();
+  }, 60_000);
+
+  it.each([["after the parked hand-over is admitted", true], ["just before the parked hand-over is admitted", false]])(
+    "a Retry pressed as the hold settles, %s, never starts a second run beside it", async (_when, admittedFirst) => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    await saveFiles(f, hold);
+    if (admittedFirst) await pass();
+    // The person presses Retry on the run the page shows (the one the gate refused), as the task Retry route does.
+    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: f.userId,
+      idempotencyKey: randomUUID(), observedRunId: queued.id }).catch(() => null);
+    if (receipt?.accepted && receipt.requestId) await heartbeat.resumeTaskRetry(f.companyId, receipt.requestId).catch(() => undefined);
+    for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    const live = (await receiverRuns(f)).filter(run => ["queued", "running", "scheduled_retry"].includes(run.status));
+    expect(live, "one run").toHaveLength(1);
+    // The hand-over is in that run, or saved for the turn after it: never lost, never a second run beside it.
+    const carried = ((live[0]!.contextSnapshot?.wakeCommentIds ?? []) as string[]).includes(f.commentId);
+    const waiting = (await receiverWakes(f)).some(wake => wake.status === "deferred_issue_execution"
+      && queuedCommentIdsFromWakePayload(wake.payload).includes(f.commentId));
+    expect(carried || waiting, "the hand-over runs in it or waits for the next turn").toBe(true);
   }, 60_000);
 
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
