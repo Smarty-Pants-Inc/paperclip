@@ -2559,17 +2559,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // in_progress, and an answer that blockers keep from in_progress is closed with that reason; anything else
         // on a done or cancelled task is closed out, never run.
         if (!predatesStop && await settleSavedInputOnClosedTask(hinted.companyId, issueId, wake, undelivered) === "closed") continue;
-        if (!predatesStop) await enqueueWakeup(wake.agentId, {
-          source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
-          reason: wake.reason ?? undefined, payload: wake.payload ?? undefined,
-          contextSnapshot: parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
-          requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
+        // Admit the request as it is now: a discard or a delivery meanwhile changes what it may carry.
+        const [fresh] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, hinted.companyId),
+          eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+        if (!fresh) continue;
+        const admitted = fresh;
+        if (!predatesStop) await enqueueWakeup(admitted.agentId, {
+          source: admitted.source as WakeupOptions["source"], triggerDetail: admitted.triggerDetail as WakeupOptions["triggerDetail"],
+          reason: admitted.reason ?? undefined, payload: admitted.payload ?? undefined,
+          contextSnapshot: parseObject(admitted.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
+          requestedByActorType: "user", requestedByActorId: admitted.requestedByActorId ?? undefined,
           // A key that may be held once (an answered card or interaction) stays on this saved request, which the new
           // run adopts and so claims: a second receipt with the same key would violate that key.
-          idempotencyKey: wake.idempotencyKey && !ONCE_ONLY_WAKE_KEY.test(wake.idempotencyKey) ? wake.idempotencyKey : undefined,
+          idempotencyKey: admitted.idempotencyKey && !ONCE_ONLY_WAKE_KEY.test(admitted.idempotencyKey) ? admitted.idempotencyKey : undefined,
           allowRunCoalescing: false,
-          queuedCommentRequestId: wake.id,
-        }, wake.id, wake.payload?.interactionOrigin).catch(err => {
+          queuedCommentRequestId: admitted.id,
+        }, admitted.id, admitted.payload?.interactionOrigin).catch(err => {
           if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
         });
         // Refusal is a saved head, never permission to launch a later receipt.
@@ -2587,18 +2592,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // the files of the run its Stop ended (that run is another agent's).
           // While this hold's saved-work recovery may still clear it, the person is not told to
           // press Retry until it settles.
-          if ((parseObject(wake.payload?.executionWait).savedAtPauseStop === true || (source && source.agentId !== wake.agentId))
+          if ((parseObject(admitted.payload?.executionWait).savedAtPauseStop === true || (source && source.agentId !== admitted.agentId))
             && holdRecoveryInFlight(current)) return;
           const [pending] = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
             .from(agentWakeupRequests).where(and(
-            eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
+            eq(agentWakeupRequests.id, admitted.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
           if (!pending) return;
           // This hold speaks only while it is what still refuses the message; another blocker has its own notice.
           if (readNonEmptyString(parseObject(parseObject(pending.payload).executionWait).recoveryActionId) !== current.id) return;
           // Retry belongs to the stopped run's own agent: a request to the agent the task was handed to is not
           // offered Retry there, so its notice names what happened instead of a button the person does not have.
-          const handedOver = Boolean(source && source.agentId !== wake.agentId);
+          const handedOver = Boolean(source && source.agentId !== admitted.agentId);
           const savedWorkLost = readSystemRecovery(current.evidence)?.state !== "complete";
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
             body: handedOver
@@ -2777,6 +2782,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
         .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
       if (!task || !["done", "cancelled"].includes(task.status) || task.assigneeAgentId !== receipt.agentId) return { kind: "none" as const };
+      // Re-read the exact request under the task lock: a discard or a delivery may have settled it meanwhile, and only
+      // its current messages count.
+      const [current] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        isNull(agentWakeupRequests.runId))).for("update");
+      if (!current) return { kind: "closed" as const };
+      receipt = current;
+      const currentIds = queuedCommentIdsFromWakePayload(current.payload);
+      undelivered = new Set(currentIds.length ? await undeliveredLegacyUserCommentIds(tx as unknown as Db, companyId, issueId,
+        current.agentId, currentIds) : []);
       const close = async (error: string) => {
         const now = new Date();
         await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now, error }).where(and(
@@ -2786,11 +2801,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       };
       // A person's input never revives a cancelled task.
       if (task.status === "cancelled") return close(TERMINAL_TASK_DEFERRED_WAKE_REASON);
-      const message = queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id));
-      const answer = message ? null : await owedAnswerOnDoneTask(tx as unknown as Db, { companyId, issueId, payload: receipt.payload });
+      // An owed answer comes first, also when the note it is about is new to the receiver: an answer continues the
+      // assignee's own execution, so it reopens the task to in_progress and keeps that note with it. Only a plain
+      // message reopens it to todo.
+      const answer = await owedAnswerOnDoneTask(tx as unknown as Db, { companyId, issueId, payload: receipt.payload });
       if (answer === "blocked") return close("Queued answer cannot continue a task with unresolved blockers");
-      if (!message && answer !== "deliver") return close(TERMINAL_TASK_DEFERRED_WAKE_REASON);
-      const status = message ? "todo" as const : "in_progress" as const;
+      const message = queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id));
+      if (answer !== "deliver" && !message) return close(TERMINAL_TASK_DEFERRED_WAKE_REASON);
+      const status = answer === "deliver" ? "in_progress" as const : "todo" as const;
       const updated = await tasks(tx as unknown as Db).updateForCompany(issueId, companyId, { status, executionState: null }, tx);
       if (!updated) return { kind: "none" as const };
       const { publication } = await persistActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "heartbeat",
