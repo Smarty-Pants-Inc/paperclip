@@ -7,12 +7,15 @@ import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 
 // Fork-only: a native session bootstrap waits for a tool-discovery slot instead of failing with 503
 // tool_discovery_busy. Stop and lease loss never cancel that wait: a fresh start keeps the pre-wait slow-startup
-// path (Stop waits for startup, then stays pending and is settled by the late startup owner), and a reused local warm
-// session is not stranded busy when its lease is lost while its bootstrap waits.
+// path (Stop waits for startup, then stays pending and is delivered again after startup ends), and a reused local warm
+// session is not stranded busy when its lease is lost while its bootstrap waits. A backend construction that outlives
+// its startup does not join the queue after the startup's discovery abort has fired.
 type FakeSession = { cancel: ReturnType<typeof vi.fn>; snapshot: () => Promise<unknown> };
 const captured = vi.hoisted(() => ({
   backend: 0,
   execute: undefined as undefined | ((options: { onSession?: (session: FakeSession) => Promise<void> | void; existingSession?: unknown }) => Promise<unknown>),
+  /** Runs inside each wake-binding read, before it resolves; a test can hold a read here. */
+  wakeRead: undefined as undefined | ((runId: string) => Promise<void>),
 }));
 
 vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
@@ -38,7 +41,10 @@ vi.mock("./native-codex-runner.js", () => ({
 }));
 vi.mock("./current-wake-comments.js", async importOriginal => ({
   ...await importOriginal<typeof import("./current-wake-comments.js")>(),
-  resolveCurrentWakeCommentsBinding: async () => null,
+  resolveCurrentWakeCommentsBinding: async (_db: unknown, binding: { runId: string }) => {
+    await captured.wakeRead?.(binding.runId);
+    return null;
+  },
   assertCurrentWakeCommentsRead: async () => undefined,
 }));
 vi.mock("./native-runner-file-handoff.js", async importOriginal => ({
@@ -81,6 +87,7 @@ import {
   closeIdleWarmNativeSessionsForRestart,
   executePaperclipNativeSession,
   idleWarmNativeSessionOwners,
+  nativeSessionScopeInitializing,
   scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
 import { ToolDiscoveryBusyError, toolDiscoveryScheduler, type ToolDiscoveryAdmission } from "../tool-discovery-scheduler.js";
@@ -211,6 +218,7 @@ afterAll(() => {
 beforeEach(() => {
   captured.backend = 0;
   captured.execute = undefined;
+  captured.wakeRead = undefined;
   vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
 });
 
@@ -354,6 +362,88 @@ describe("local lease loss of a reused warm session waiting for a tool-discovery
       await Promise.allSettled(saturated.blockers);
       await running;
       renewal.mockRestore();
+      await closeIdleWarmNativeSessionsForRestart();
+    }
+  }, 60_000);
+});
+
+describe("a context-bearing backend construction that outlives its startup", () => {
+  it("does not join a saturated discovery queue after startup end, and releases its initialization reservation", async () => {
+    // A warm Codex follow-up: its startup gets an execution context and builds its backend inside the context's wait.
+    const first = execution("late-construction-first");
+    const warm = {
+      ...first,
+      session: { ...first.session, normalizedSessionId: "session-late-construction",
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 600_000 } },
+    } as NativeExecutionInputV1;
+    const followUp = { ...warm, binding: { ...warm.binding, runId: "run-late-construction-second" } } as NativeExecutionInputV1;
+    const { session } = sessionDouble(warm);
+    const warmSession = Object.assign(session, { close: vi.fn(async () => undefined) });
+    const result = { result: { summary: "done" }, terminal: { runTerminalState: "succeeded" }, turnId: "turn",
+      normalizedSessionId: warm.session.normalizedSessionId, providerSessionId: "provider-late-construction",
+      driverKind: "codex_app_server", driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    captured.execute = async options => { await options.onSession?.(warmSession); return result; };
+    const firstDb = runDb(warm);
+    registerAssignedMcpGateway(firstDb.db, schedulingGateway(() => undefined, () => undefined));
+    await executePaperclipNativeSession({ db: firstDb.db, execution: warm, runnerInstanceId: "runner-late-construction",
+      useRunnerd: true, runnerEnvironment: assignedEnvironment } as Parameters<typeof executePaperclipNativeSession>[0]);
+    expect(idleWarmNativeSessionOwners().map(owner => owner.normalizedSessionId)).toContain(warm.session.normalizedSessionId);
+    await rm(scopedRunnerdStateRoot(followUp), { recursive: true, force: true });
+    const backendsBefore = captured.backend;
+
+    // A saturated queue: both slots and every queue place (2 active + 32 queued).
+    const saturated = nearlySaturateDiscovery(34);
+    const persistence = runDb(followUp);
+    const listing = { started: 0, input: undefined as undefined | { signal?: AbortSignal } };
+    registerAssignedMcpGateway(persistence.db, schedulingGateway(input => { listing.input = input; }, () => { listing.started += 1; }));
+    // Hold the construction's pre-discovery wake read (the one made while it holds the initialization reservation).
+    let reachedRead!: () => void;
+    const atRead = new Promise<void>(resolve => { reachedRead = resolve; });
+    let releaseRead!: () => void;
+    const readHeld = new Promise<void>(resolve => { releaseRead = resolve; });
+    let held = false;
+    captured.wakeRead = async runId => {
+      if (runId !== followUp.binding.runId || held || !nativeSessionScopeInitializing(followUp)) return;
+      held = true;
+      reachedRead();
+      await readHeld;
+    };
+    let running: Promise<{ value?: unknown; error?: unknown }> | undefined;
+    try {
+      await vi.waitFor(() => expect(saturated.started()).toBe(2));
+      expect(await queueIsFull()).toBe(true);
+      running = executePaperclipNativeSession({
+        db: persistence.db, execution: followUp, runnerInstanceId: "runner-late-construction", useRunnerd: true,
+        runnerEnvironment: assignedEnvironment,
+      } as Parameters<typeof executePaperclipNativeSession>[0]).then(value => ({ value }), error => ({ error }));
+      await Promise.race([atRead, running.then(outcome => {
+        throw new Error(`run ended before its backend construction: ${String(outcome.error)}`);
+      })]);
+      expect(nativeSessionScopeInitializing(followUp)).toBe(true);
+
+      // Stop rejects the outer context wait; the startup ends and its cleanup fires the discovery abort while the
+      // construction is still reading.
+      const stopped = await cancelNativeSession(followUp.binding.runId, "operator Stop", { db: persistence.db, scope: "run" })
+        .then(value => ({ value }), error => ({ error }));
+      expect(stopped).toBeDefined();
+      const outcome = await running;
+      expect(outcome).toHaveProperty("error");
+      expect(listing.input).toBeUndefined();
+
+      // The construction resumes after startup end: it must not enter (or start) a listing, and must release the
+      // initialization reservation instead of waiting behind the saturated queue.
+      releaseRead();
+      await vi.waitFor(() => expect(nativeSessionScopeInitializing(followUp)).toBe(false), { timeout: 5_000 });
+      expect(listing.input).toBeUndefined();
+      expect(listing.started).toBe(0);
+      expect(captured.backend).toBe(backendsBefore);
+      expect(await queueIsFull()).toBe(true);
+      expect(saturated.started()).toBe(2);
+    } finally {
+      releaseRead();
+      saturated.release();
+      await Promise.allSettled(saturated.blockers);
+      await running;
       await closeIdleWarmNativeSessionsForRestart();
     }
   }, 60_000);

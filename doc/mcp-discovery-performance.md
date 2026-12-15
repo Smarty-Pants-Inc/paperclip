@@ -18,7 +18,9 @@ slow-startup path: Stop waits up to 30 seconds for startup, then stays pending
 and is delivered again once startup ends or publishes its session. A stopped or
 lost run's listing can therefore still take one slot later. A waiting bootstrap
 leaves the queue only when its run's startup ends, or, for a replacement
-bootstrap, when its own deadline passes. Waiting bootstraps are never
+bootstrap, when its own deadline passes. A bootstrap whose startup has already
+ended when it reaches discovery does not join the queue; it fails at once, as a
+full queue made it fail before. Waiting bootstraps are never
 refused, so the queue can grow past its limit; they count toward it, so HTTP
 listing requests behind them still receive the 503. The Hindsight Pages listing
 is not a bootstrap and keeps the default admission.
