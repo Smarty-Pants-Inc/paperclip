@@ -5,7 +5,7 @@ import type { Db } from "@paperclipai/db";
 import { ToolGatewayHttpError, toolResultErrorDetails, toolResultErrorMessage, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
   ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES, ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES, assignedSchemaAdmissionCacheSize,
-  assignedToolName, createAssignedMcpTools, getAssignedMcpGateway, PAPERCLIP_REFUSAL_MAX_CHARACTERS, registerAssignedMcpGateway,
+  createAssignedMcpTools, getAssignedMcpGateway, PAPERCLIP_REFUSAL_MAX_CHARACTERS, registerAssignedMcpGateway,
   RUNNER_TOOL_DESCRIPTION_MAX_BYTES,
 } from "./assigned-mcp-tools.js";
 import { admitToolInputSchema, runnerCodexDynamicToolsFit } from "../../vendor/paperclip-runner/index.js";
@@ -274,12 +274,12 @@ describe("assigned MCP runner tools", () => {
     expect(assigned.definitions(runnerCodexDynamicToolsFit).map(tool => tool.name)).toEqual([searchName, callName]);
   });
 
-  it("serves only a tool whose description exceeds the runner's contract limit on demand, and keeps it callable", async () => {
+  it("delivers on demand when one description exceeds the runner's contract limit, and keeps that tool callable", async () => {
     const large = { ...descriptor("sheets.update_spreadsheet", "write"), description: "x".repeat(20_000) };
     const f = fixture([descriptor("app.read"), large]);
     const assigned = await createAssignedMcpTools(f);
     const fits = vi.fn(() => true);
-    expect(assigned.definitions(fits).map(tool => tool.name)).toEqual([assignedToolName("app.read"), searchName, callName]);
+    expect(assigned.definitions(fits).map(tool => tool.name)).toEqual([searchName, callName]);
     const page = await assigned.execute({ tool: searchName, arguments: { query: "update_spreadsheet", limit: 5 } }) as { tools: Array<{ name: string }> };
     expect(page.tools).toHaveLength(1);
     await assigned.execute({ tool: callName, arguments: { name: page.tools[0]!.name, arguments: { query: "fixture" } } });
