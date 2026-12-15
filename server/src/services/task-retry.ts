@@ -10,7 +10,7 @@ import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
 import { and, desc, eq, gte, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, issueTreeHolds, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, issueTreeHoldMembers, issueTreeHolds, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
@@ -438,14 +438,17 @@ function admitTaskRetry(input: TaskRetryRequest) {
     // can be inherited through retry context; only a binding to this exact
     // successor wins. Contending clicks must return that same receipt.
     const [claim] = successor && ["scheduled_retry", "queued", "running"].includes(latest.status)
-      ? await tx.select({ status: heartbeatRuns.status, owner: agentWakeupRequests }).from(heartbeatRuns)
+      ? await tx.select({ status: heartbeatRuns.status, owner: agentWakeupRequests,
+          // A committed Stop fence: promotion honours it, so this run never starts.
+          stopping: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ?| array['startupCancellation', 'cancellation', 'executionCancellation'], false)` })
+          .from(heartbeatRuns)
           .leftJoin(agentWakeupRequests, scheduledTaskRetryBinding())
           .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latest.id),
             eq(heartbeatRuns.agentId, latest.agentId), eq(heartbeatRuns.retryOfRunId, input.observedRunId!)))
           .for("update", { of: heartbeatRuns })
       : [];
-    const observedRunRetryPending = claim?.status === "scheduled_retry" ||
-      Boolean(claim?.owner && ["queued", "running"].includes(claim.status));
+    const observedRunRetryPending = !claim?.stopping && (claim?.status === "scheduled_retry" ||
+      Boolean(claim?.owner && ["queued", "running"].includes(claim.status)));
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
         latest.agentId !== issue.assigneeAgentId || (input.observedRunId !== latest.id && !observedRunRetryPending)) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
@@ -657,12 +660,20 @@ function admitTaskRetry(input: TaskRetryRequest) {
       throw conflict("This saved message can't be repeated exactly as it was sent. Retry continues the task from its saved work instead.",
         { code: "chat_failed_run_retry_not_authorized", reason: "saved_board_message_not_replayable" });
     }
+    // A Cancel hold's members key-lock this task, so a click that misses the
+    // hold committed first and its wake sweep revokes it. A later click names
+    // the hold; the task cancellation then revokes it under the same lock.
+    const [cancelHold] = await tx.select({ id: issueTreeHolds.id }).from(issueTreeHoldMembers)
+      .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId)).where(and(
+        eq(issueTreeHoldMembers.companyId, issue.companyId), eq(issueTreeHoldMembers.issueId, issue.id),
+        eq(issueTreeHoldMembers.skipped, false), eq(issueTreeHolds.mode, "cancel"), eq(issueTreeHolds.status, "active"))).limit(1);
+    const retryPayload = { issueId: issue.id, ...(cancelHold ? { cancelHoldId: cancelHold.id } : {}) };
     await tx.insert(agentWakeupRequests).values({ id, companyId: issue.companyId, agentId: issue.assigneeAgentId,
       source: "on_demand", triggerDetail: "manual", reason: "task_retry", idempotencyKey: key,
       requestedByActorType: "user", requestedByActorId: input.actorId,
       status: active || busy ? "coalesced" : "deferred_issue_execution",
       runId: active?.runId ?? (busy ? latest.id : null),
-      payload: { issueId: issue.id, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
+      payload: { ...retryPayload, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
     // The not-yet-started server retry this Retry joined becomes the Retry's run, as a run the
     // Retry started would be: it carries the Retry's request id.
     if (observedRunRetryPending && !active) {
@@ -686,7 +697,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
         });
       if (prepared) {
         intent.chatActionId = prepared.actionId;
-        await tx.update(agentWakeupRequests).set({ payload: { issueId: issue.id, taskRetry: intent } })
+        await tx.update(agentWakeupRequests).set({ payload: { ...retryPayload, taskRetry: intent } })
           .where(eq(agentWakeupRequests.id, id));
       }
     }

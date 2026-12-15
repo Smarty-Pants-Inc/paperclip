@@ -15,7 +15,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, reconcileTaskChatRetryReceipts, requestPersonCommentRetry } from "../task-retry.js";
-import { scheduledTaskRetryBinding } from "../task-retry-eligibility.js";
+import { canonicalTaskRetryReceipt, scheduledTaskRetryBinding } from "../task-retry-eligibility.js";
 import { SUBTREE_CANCEL_WAKE_ERROR } from "../task-retry-hold.js";
 import { GIT_STATE_RESTORED_KEY } from "../git-state-restore.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
@@ -389,8 +389,16 @@ function runCancellationFenceSql(input: {
  * snapshot. Fence it under the cancelled tasks' locks so even an immediate
  * Restore cannot revive it. The scheduled Stop worker owns settlement. */
 export async function fenceCancelledTaskRetryJoins(tx: Pick<Db, "select" | "update">, input: {
-  companyId: string; issueIds: string[]; actorType: string; userId: string | null;
+  companyId: string; issueIds: string[]; actorType: string; userId: string | null; holdId: string;
 }) {
+  // A click admitted under this Cancel, after its wake sweep, is still
+  // runless. The tasks are locked here; revoke it so Restore cannot revive it.
+  const now = new Date();
+  await tx.update(agentWakeupRequests).set({ status: "cancelled", error: SUBTREE_CANCEL_WAKE_ERROR,
+    finishedAt: now, updatedAt: now }).where(and(eq(agentWakeupRequests.companyId, input.companyId),
+    inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), isNull(agentWakeupRequests.runId),
+    inArray(sql<string>`${agentWakeupRequests.payload}->>'issueId'`, input.issueIds), canonicalTaskRetryReceipt(),
+    sql`${agentWakeupRequests.payload}->>'cancelHoldId' = ${input.holdId}`));
   const joins = await tx.select({ id: heartbeatRuns.id, receiptId: agentWakeupRequests.id }).from(heartbeatRuns)
     .innerJoin(agentWakeupRequests, scheduledTaskRetryBinding())
     .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.issueId, input.issueIds),
@@ -414,7 +422,6 @@ export async function fenceCancelledTaskRetryJoins(tx: Pick<Db, "select" | "upda
     .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, joins.map(run => run.id))));
   // Restore can precede the Stop worker. Revoke the saved click now, in
   // the same commit, so the task never shows a cancelled Retry as waiting.
-  const now = new Date();
   await tx.update(agentWakeupRequests).set({ status: "cancelled", error: SUBTREE_CANCEL_WAKE_ERROR,
     finishedAt: now, updatedAt: now }).where(and(eq(agentWakeupRequests.companyId, input.companyId),
     inArray(agentWakeupRequests.id, joins.map(run => run.receiptId)), eq(agentWakeupRequests.status, "coalesced")));
