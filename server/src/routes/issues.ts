@@ -7969,9 +7969,10 @@ export function issueRoutes(
       (!runToInterrupt || runToInterrupt.status !== "running") &&
       issue.assigneeAgentId
     ) {
+      // The assignee's running run on this task. Its newest run may belong to another of its tasks.
       const activeRun = options?.queueStateOnly
-        ? await heartbeat.getActiveRunIssueControlForAgent(issue.assigneeAgentId)
-        : await heartbeat.getActiveRunForAgent(issue.assigneeAgentId);
+        ? await heartbeat.getActiveRunIssueControlForAgent(issue.assigneeAgentId, issue.id)
+        : await heartbeat.getActiveRunForAgent(issue.assigneeAgentId, issue.id);
       const activeIssueId =
         activeRun &&
         activeRun.contextSnapshot &&
