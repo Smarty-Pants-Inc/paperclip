@@ -280,8 +280,10 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         const theirs = ordered.filter(comment => comment.authorUserId === author).map(comment => comment.id);
         const payload = withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: {
           issueId, wakeReason: "issue_commented", forceFreshSession: false },
+          // savedAtPauseStop keeps the Resume's claim on it when a later admission rewrites the wait's
+          // reason, as for the Pause's own hand-back (native-predispatch-input.ts).
           executionWait: deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
-            { status: "paused", reason: "paused" }) }, theirs);
+            { status: "paused", reason: "paused", savedAtPauseStop: true }) }, theirs);
         const [wake] = await tx.insert(agentWakeupRequests).values({ companyId: run.companyId, agentId: run.agentId,
           source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
           requestedByActorType: "user", requestedByActorId: author, payload,

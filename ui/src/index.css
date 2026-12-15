@@ -553,7 +553,7 @@
   --tc-interaction-card-max-h: 50dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
   /* About 3.5 queued rows, and less on short windows so the conversation stays visible. */
-  --tc-queued-list-max-h: min(calc(var(--spacing) * 40), 28dvh);
+  --tc-queued-list-max-h: min(calc(var(--spacing) * 56), 28dvh);
   --shadow-task-composer: 0 2px 8px -2px color-mix(in oklab, var(--foreground) 7%, transparent),
     0 12px 32px -8px color-mix(in oklab, var(--foreground) 12%, transparent);
   --profile-popover-width: 248px;
@@ -621,6 +621,8 @@
   /* With the dock's pb-1, leave 12px below the card when the nav hides. */
   --tc-composer-hidden-nav-offset: calc(var(--sz-safe-bottom) + var(--spacing) * 2);
   --mobile-nav-overlay-bottom: calc(var(--mobile-nav-height) + var(--spacing) * 3 + var(--sz-safe-bottom));
+  /* On a phone, the gap between the app header and the toast stack below it. */
+  --toast-header-gap: calc(var(--spacing) * 2);
   --mobile-nav-overlay-max-h: calc(100dvh - var(--mobile-nav-overlay-bottom) - var(--spacing) * 4);
 
   /* Dashboard Board (experimental Responsibilities). Every card is this one

@@ -127,6 +127,10 @@ export interface TaskChatTokenUsage {
 export interface TaskChatMessageItem {
   /** This answer's native final completion; independent of the run's tail. */
   completedAtMs?: number;
+  /** The native item this answer is (or was saved from); the same for its native and saved copies. */
+  nativeItemId?: string;
+  /** A native saved answer whose native completion is not recorded yet: its footer shows no number. */
+  nativeEndPending?: boolean;
   origin?: "comment" | "fast_response";
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
@@ -687,8 +691,6 @@ export interface TaskChatTurnItem {
   /** The answer, not its identity header, owns the run's terminal notice. */
   footerNotice?: TaskChatMarkerItem | TaskChatMessageItem;
   footerRetryMarker?: TaskChatMarkerItem;
-  /** A saved final owns its footer, but has not received the run's finish. */
-  awaitingRunFinish?: boolean;
   waitingLabel?: string | null;
   finishedAtMs?: number | null;
   /** New-runner turns keep identity above their ordered timeline. */
@@ -715,6 +717,8 @@ export interface TaskChatTurnItem {
     failed?: boolean;
     cancelled?: boolean;
     personStopped?: boolean;
+    /** Stopped before its run started, while its input is still shown. */
+    notSent?: boolean;
   };
 }
 

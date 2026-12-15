@@ -1,9 +1,10 @@
+import { useCallback } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { agentChatsApi } from "@/api/agentChats";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
-import { useChatReadAtLatest } from "@/lib/open-chat-reading";
+import { useOpenChatReadDue, withOpenChatRead } from "@/lib/open-chat-reading";
 
 
 export function useCachedUnreadChatCount(companyId: string | null) {
@@ -13,13 +14,15 @@ export function useCachedUnreadChatCount(companyId: string | null) {
     enabled: false,
   });
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
+  // The open chat whose read receipt is due counts as read, as in useAgentChatNavigation.
+  const readDue = useOpenChatReadDue();
+  const countUnreadChats = useCallback((chats: Issue[]) =>
+    withOpenChatRead(chats, readDue).filter(chat => chat.isUnreadForMe).length, [readDue]);
   const chats = useQuery({
     queryKey: queryKeys.agentChats.list(companyId, userId),
     queryFn: () => agentChatsApi.list(companyId!),
     enabled: false,
+    select: countUnreadChats,
   });
-  // A reply in the chat the person reads at its latest message is read as it lands.
-  const readAtLatest = useChatReadAtLatest();
-  const unread = chats.data?.filter((chat: Issue) => chat.isUnreadForMe && chat.id !== readAtLatest).length ?? 0;
-  return companyId && session.isSuccess ? unread : 0;
+  return companyId && session.isSuccess ? chats.data ?? 0 : 0;
 }

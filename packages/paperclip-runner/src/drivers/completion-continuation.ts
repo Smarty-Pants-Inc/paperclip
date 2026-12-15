@@ -1,3 +1,4 @@
+import { PRP_NO_CONTINUATION_REFUSAL } from "../contracts/completion-result.js";
 /** Fill provider bookkeeping only from a fresh, run-bound server read. */
 export async function resolveCompletionContinuation(
   value: unknown,
@@ -18,7 +19,7 @@ export async function resolveCompletionContinuation(
       !["monitor", "same_agent", "response_wake"].includes(String(continuation.kind)) ||
       typeof continuation.summary !== "string" || !continuation.summary.trim() ||
       typeof continuation.idempotencyKey !== "string" || !continuation.idempotencyKey.trim()) {
-    throw new Error("Cannot yield without a continuation: no eligible saved monitor or workspace continuation or authorized response wait exists on this task. Save a monitor for a deferred check, provide an explicit response_wake for a real response wait, or continue the unfinished work. Do not repeat completed actions.");
+    throw new Error(PRP_NO_CONTINUATION_REFUSAL);
   }
   if (report.continuation != null && (continuation.kind !== "same_agent" || supplied.summary !== continuation.summary ||
       supplied.idempotencyKey !== continuation.idempotencyKey)) {

@@ -32,7 +32,7 @@ import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
-import { readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
+import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
 import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wait.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
@@ -40,6 +40,7 @@ import { isConversation } from "../agent-conversations.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
 import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import type { CreateIssueThreadInteraction } from "@paperclipai/shared";
 import {
   agentWakeupRequests,
@@ -84,6 +85,7 @@ import {
   resolveExternalChatResponseWaitAuthorizationInTransaction,
 } from "./chat-attachment-reuse.js";
 import { issueService } from "../issues.js";
+import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
@@ -636,6 +638,8 @@ async function materializeDecisionEffect(input: {
   preMaterializedEffects?: ReadonlyMap<string, NativeMaterializedStatusEffect>;
   /** Terminal heartbeat_runs rows this effect wrote. The caller emits agent.task_run for each, after its transaction commits. */
   terminalRunsToEmit?: (typeof heartbeatRuns.$inferSelect)[];
+  /** Runs this effect took from running to terminal. The caller wakes their workspace-busy waiters after commit. */
+  endedRunningRunIds?: string[];
 }): Promise<NativeMaterializedStatusEffect> {
   const { effect } = input;
   if (effect.kind === "create_interaction") {
@@ -1246,7 +1250,7 @@ async function materializeDecisionEffect(input: {
         );
     }
     const [existingRun] = await input.tx
-      .select({ resultJson: heartbeatRuns.resultJson })
+      .select({ resultJson: heartbeatRuns.resultJson, status: heartbeatRuns.status })
       .from(heartbeatRuns)
       .where(
         and(
@@ -1290,6 +1294,7 @@ async function materializeDecisionEffect(input: {
       )
       .returning();
     if (!run) throw new Error("native_continuation_cancellation_run_missing");
+    if (existingRun?.status === "running") input.endedRunningRunIds?.push(run.id);
     await persistActivity(input.tx, {
       companyId: input.companyId,
       actorType: "system",
@@ -1859,6 +1864,7 @@ export async function commitNativeStatusDecision(input: {
   }
   const publications: ActivityPublication[] = [];
   const terminalRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
+  const endedRunningRunIds: string[] = [];
   let completedTask: Parameters<typeof emitAgentTaskCompleted>[1] | null = null;
   const committed = await input.db.transaction(async (tx) => {
     const retiredReview = input.requireReassessmentSource?.retiredAutomaticReview;
@@ -2151,6 +2157,42 @@ export async function commitNativeStatusDecision(input: {
             companyId: input.companyId, issueId: input.issueId, runId: input.runId, executionState: record(issue.executionState),
           })) throw new NativeStatusRaceError();
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+    }
+    if (reasonCode === "scheduled_monitor_cleared") {
+      try {
+        if (input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
+            input.decision.effects.length !== 1 || input.decision.effects[0]?.kind !== "release_checkout") {
+          throw new NativeStatusRaceError();
+        }
+        const [run] = await tx.select({
+          id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson,
+          acceptedAt: nativeRunResults.createdAt,
+        }).from(heartbeatRuns).innerJoin(nativeRunResults, and(
+          eq(nativeRunResults.companyId, input.companyId), eq(nativeRunResults.issueId, input.issueId),
+          eq(nativeRunResults.runId, heartbeatRuns.id), eq(nativeRunResults.id, coordinator.resultId!),
+          eq(nativeRunResults.schemaStatus, "accepted"),
+        )).where(and(
+          eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+          eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.runtimeMode, "native"),
+        )).limit(1).for("share", { of: [heartbeatRuns], noWait: true });
+        if (!run || !hasClearedNativeMonitorWait(issue, run, run.acceptedAt)) throw new NativeStatusRaceError();
+        const executionState = record(issue.executionState);
+        if (executionState.status !== "pending") await lockNativeGovernanceSources({
+          db: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId,
+        });
+        const governanceGate = await pendingNativeGovernance({
+          db: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId,
+          runId: input.runId, executionState,
+        });
+        const pauseHold = await issueTreeControlService(tx as unknown as Db)
+          .getActivePauseHoldGate(input.companyId, input.issueId);
+        if (governanceGate || pauseHold) throw new NativeStatusRaceError();
+      } catch (error) {
+        if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") {
+          throw new NativeStatusRaceError();
+        }
+        throw error;
+      }
     }
     // Recheck under the parent status lock: a child can finish between the
     // finalizer's read and this commit. Re-arbitrate instead of discarding its wake.
@@ -2561,6 +2603,7 @@ export async function commitNativeStatusDecision(input: {
           failpoint: input.failpoint,
           preMaterializedEffects,
           terminalRunsToEmit,
+          endedRunningRunIds,
         }),
       );
     }
@@ -2950,6 +2993,8 @@ export async function commitNativeStatusDecision(input: {
     throw error;
   });
 
+  // Wake first: the wake never throws, so a publication failure cannot skip it.
+  for (const runId of endedRunningRunIds) await wakeWorkspaceWaitersAfterRunEnded(input.db, runId);
   for (const publication of publications) publishActivity(publication);
   for (const terminalRun of terminalRunsToEmit)
     await emitAgentTaskRun(input.db, terminalRun);

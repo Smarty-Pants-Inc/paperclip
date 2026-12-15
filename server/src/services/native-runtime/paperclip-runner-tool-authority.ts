@@ -23,6 +23,7 @@ import { caseHandoffService } from "../case-handoffs.js";
 import { caseIdForApiCapture, createNativeCaseSchema, executeNativeCaseTool, NATIVE_CASE_OPERATIONS } from "./native-case-tools.js";
 import { executeNativeWorkflowTool } from "./native-workflow-tools.js";
 import { assertNoCaseHandoffMutation } from "../heartbeat/case-handoff-lifecycle.js";
+import { readBoundAcceptedInteractionId } from "../stopped-accepted-confirmation.js";
 import { handoffCaseSchema } from "@paperclipai/shared";
 import { skillAccessService } from "../skill-access.js";
 import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
@@ -2079,7 +2080,13 @@ export class PaperclipRunnerToolAuthority {
       return { bytes: Buffer.concat(chunks), filename: asset.originalFilename ?? "file", contentType: asset.contentType };
     }
     if (this.binding.executionTargetKind === "remote") {
-      if (!this.binding.readRemoteApiFile) throw badRequest("Remote workspace file uploads are unavailable for this execution provider");
+      if (!this.binding.readRemoteApiFile) {
+        // Sandbox and SSH targets read deliverables through the lease runner, so name the route this run has.
+        const deliverable = this.definitions().some(tool => tool.name === "register_deliverable");
+        throw badRequest("Remote workspace file uploads are unavailable for this execution provider" + (deliverable
+          ? ". To give a person a workspace file in this task or chat, call register_deliverable instead; it attaches the file to an agent comment they can open."
+          : ""));
+      }
       await this.#boundContext();
       const bytes = await this.binding.readRemoteApiFile(file.path!, RUNNER_API_MAX_BYTES);
       await this.#boundContext();
@@ -2412,7 +2419,13 @@ export class PaperclipRunnerToolAuthority {
             ...(validatedBlocks.length > 0 ? { schemaBlocks: validatedBlocks } : {}),
           })
           .where(and(eq(issueComments.id, comment.id), eq(issueComments.companyId, this.binding.companyId)));
-        const result = { commentId: comment.id, issueId: this.binding.issueId, disposition: "applied" };
+        const boundAcceptedInteractionId = readBoundAcceptedInteractionId(context.run.contextSnapshot);
+        const result = {
+          commentId: comment.id,
+          issueId: this.binding.issueId,
+          ...(boundAcceptedInteractionId ? { interactionId: boundAcceptedInteractionId } : {}),
+          disposition: "applied",
+        };
         const activity = await persistActivity(tx, {
           companyId: this.binding.companyId,
           actorType: "agent",
@@ -2428,6 +2441,7 @@ export class PaperclipRunnerToolAuthority {
             bodySnippet: comment.body.slice(0, 120),
             identifier: context.issue.identifier,
             issueTitle: context.issue.title,
+            ...(boundAcceptedInteractionId ? { interactionId: boundAcceptedInteractionId } : {}),
             authorizationReason: "paperclip_runner_protocol",
             source: "paperclip_runner_protocol",
           },

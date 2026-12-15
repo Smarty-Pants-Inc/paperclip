@@ -76,9 +76,13 @@ describe("one current-run status surface", () => {
     expect(container.querySelectorAll('.shimmer-text,[data-conversation-tool-running="true"]')).toHaveLength(0);
   });
 
-  it.each([{ position: 1, ahead: 0 }, { position: 2, ahead: 1 }, { position: 3, ahead: 2 }])(
-    "shows the 1-based queue position $position as $ahead ahead only in the dock",
-    ({ position, ahead }) => {
+  it.each([
+    { position: 1, words: "Waiting: your agent is finishing another task" },
+    { position: 2, words: "Waiting: your agent is finishing other tasks" },
+    { position: 3, words: "Waiting: your agent is finishing other tasks" },
+  ])(
+    "names a taken run slot in plain words only in the dock (position $position)",
+    ({ position, words }) => {
       const execution = { phase: "queued" as const, label: "Queued", cause: "agent_at_capacity",
         lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 1, recoveryOwner: null,
         nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
@@ -89,8 +93,9 @@ describe("one current-run status surface", () => {
           status: "queued", execution, items: [], stopping: false, reconnecting: false,
         })} />
       </TaskChatSessionLogContext.Provider></MemoryRouter>));
-      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe(`Waiting in line · ${ahead} ahead·Configure9s`);
-      expect(container.textContent?.match(new RegExp(`${ahead} ahead`, "g"))).toHaveLength(1);
+      expect(container.querySelector('[data-testid="task-chat-status-line"]')?.textContent).toBe(`${words}9s`);
+      expect(container.textContent?.split(words)).toHaveLength(2);
+      expect(container.textContent).not.toMatch(/ahead|Configure/);
       expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
     },
   );
@@ -233,7 +238,9 @@ describe("one current-run status surface", () => {
     act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value="new-run"><TaskChatRunStatusScope runId="past">{content}</TaskChatRunStatusScope></TaskChatSessionLogContext.Provider></MemoryRouter>));
     expect(container.innerHTML).toBe(history);
     expect(container.textContent).toContain("Compaction stopped");
-    expect(container.textContent).toContain(status === "succeeded" ? "Worked for 21s" : status === "cancelled" ? "Stopped after 21s" : "Couldn't finish after 21s");
+    // An empty succeeded turn has no answer footer to end ("Worked" is shown only under an answer, 4fb2780b10).
+    if (status === "succeeded") expect(container.textContent).not.toContain("Worked for");
+    else expect(container.textContent).toContain(status === "cancelled" ? "Stopped after 21s" : "Couldn't finish after 21s");
   });
 
   it.each(["failed", "cancelled"])("keeps a %s notice before the active-run cache catches up", status => {

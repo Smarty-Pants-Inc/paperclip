@@ -82,7 +82,7 @@ import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-wo
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime } from "./heartbeat/runtime-selection.js";
-import { createHeartbeatRunCompletion } from "./heartbeat/run-completion.js";
+import { type createHeartbeatRunCompletion, withRunCompletionHandoff } from "./heartbeat/run-completion.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 export {
   MAX_TURN_CONTINUATION_WAKE_REASON,
@@ -582,7 +582,8 @@ import {
 } from "./agent-invokability.js";
 
 
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
 import { environmentService } from "./environments.js";
@@ -594,7 +595,7 @@ import {
 } from "./environment-runtime.js";
 import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
-import { runAttemptOwner, runInRunAttemptScope } from "./run-attempt-owner.js";
+import { hasLocalRunAttempt, runAttemptOwner, runInRunAttemptScope } from "./run-attempt-owner.js";
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
 
 import {
@@ -645,9 +646,6 @@ export { isNonAssigneeWorkspaceBusyRetry };
 // Routes and the scheduler construct separate heartbeatService instances, but
 // they must agree on in-process adapter executions when reaping stale runs.
 const activeRunExecutions = new Set<string>();
-// Covers executor entry/exit gaps too, after active execution teardown and
-// before a same-wake queue handoff. Recovery may clean only when all scopes end.
-const activeRunEntryScopes = new Map<string, number>();
 // A legacy process adapter's signal exit can race the operator cancellation CAS while
 // its owned process group is still being joined. Keep that exit from becoming
 // a successful result (or a competing failure) before Stop settles. This is an
@@ -1110,6 +1108,7 @@ export function heartbeatService(
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     findSharedWorkspaceHolder,
     findExecutionWorkspaceHolder,
+    finishDeferredWake,
     finalizeAiConnectionBusyDeferral,
     finalizeWorkspaceBusyDeferral,
     finalizeAgentDirectoryBusyDeferral,
@@ -1399,6 +1398,7 @@ export function heartbeatService(
     setWakeupStatus,
     appendRunEvent,
     releaseIssueExecutionAndPromote,
+    resumeTaskRetry: (companyId: string, requestId: string) => runControl.resumeTaskRetry(companyId, requestId),
     issuesSvc,
     options,
     publishRunLifecyclePluginEvent,
@@ -1974,7 +1974,7 @@ export function heartbeatService(
     nativeSessionResumeDispatchTimers.set(runId, timer);
   }
 
-  const runCompletion = createHeartbeatRunCompletion(db, {
+  const completionDeps = {
     getRun,
     getAgent,
     resolveNormalizedUsageForSession,
@@ -2009,7 +2009,7 @@ export function heartbeatService(
     traceStore,
     processRunCancellationSettlements,
     failedProcessRunCancellations,
-  });
+  };
 
   async function executeRun(
     runId: string,
@@ -2021,15 +2021,9 @@ export function heartbeatService(
       claim?: typeof heartbeatRuns.$inferSelect;
     } = {},
   ) {
-    const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
-      activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
-      try { await runInRunAttemptScope(() => executeRunAttempt(runId, runOptions)); }
-      finally {
-        const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;
-        if (remaining) activeRunEntryScopes.set(runId, remaining);
-        else activeRunEntryScopes.delete(runId);
-      }
-    }));
+    const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(() =>
+      runInRunAttemptScope(runId, () => withRunCompletionHandoff(db, completionDeps,
+        completion => executeRunAttempt(runId, runOptions, completion)))));
     return localDispatch ? execution.finally(localDispatch.settled) : execution;
   }
 
@@ -2063,6 +2057,7 @@ export function heartbeatService(
     runId: string,
     runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
       onNativeExecutionLeaseAcquired?: () => Promise<void>; claim?: typeof heartbeatRuns.$inferSelect },
+    runCompletion: ReturnType<typeof createHeartbeatRunCompletion>,
   ) {
     const attemptStartedAtMs = Date.now();
     let attestedQuestionResponseAtMs: number | null = null;
@@ -3003,10 +2998,17 @@ export function heartbeatService(
               contextSnapshot: context,
             });
             if (cancelled.updated) {
-              await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: error.message });
-              const retry = await scheduleBoundedRetryForRun(cancelled.run ?? run, agent, { now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "ai_connection_pool_retry", maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1, delayMs: Math.max(1000, Date.parse(error.retryAt) - Date.now()) });
-              if (retry.outcome !== "scheduled") await releaseIssueExecutionAndPromote(cancelled.run ?? run);
-              await finalizeAgentStatus(run.agentId, "cancelled");
+              try {
+                const retry = await scheduleBoundedRetryForRun(cancelled.run ?? run, agent, {
+                  now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "ai_connection_pool_retry",
+                  maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
+                  delayMs: Math.max(1000, Date.parse(error.retryAt) - Date.now()),
+                });
+                if (retry.outcome !== "scheduled") await releaseIssueExecutionAndPromote(cancelled.run ?? run);
+              } finally {
+                await finishDeferredWake(run, now, error.message);
+                await finalizeAgentStatus(run.agentId, "cancelled");
+              }
             }
             return;
           }
@@ -3598,7 +3600,7 @@ export function heartbeatService(
       await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: context,
+          contextSnapshot: runContextWithRedactionHistory(context),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
@@ -3726,7 +3728,7 @@ export function heartbeatService(
             startedAt,
             sessionIdBefore:
               runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-            contextSnapshot: context,
+            contextSnapshot: runContextWithRedactionHistory(context),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id))
@@ -3796,6 +3798,8 @@ export function heartbeatService(
           message: "run started",
         }));
 
+        // The run's log redactor takes the tool values stored for the run before the log and its services start.
+        await registerStoredRunProtectedText(db, currentRun.companyId, currentRun.id);
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onSpanEvent, onDeferredSpanEvents } =
           await timePreparation("run_output", () => runOutput.begin(currentRun));
         if (runScopedMentionedSkillKeys.length > 0) {
@@ -4221,6 +4225,9 @@ export function heartbeatService(
             .where(eq(nativeRunFinalizations.runId, run.id))
             .limit(1)
             .then((rows) => rows[0] ?? null);
+          // Masked again with the run's CURRENT registered values; a failed read drops the detail.
+          const failureDetail = coordinator?.failureDetail
+            ? await createRunSecretRedactionRegistry(db).redactForRun(run.companyId, run.id, coordinator.failureDetail).catch(() => null) : null;
           await appendRunEvent(run, {
             eventType: "lifecycle",
             stream: "system",
@@ -4241,11 +4248,11 @@ export function heartbeatService(
               // event as well: a same-run retry reopens the log stream, so the
               // first attempt's stderr must not be the only explanation for
               // why a live warm runner was replaced.
-              failureDetail: coordinator?.failureDetail ?? null,
+              failureDetail,
             },
           }).catch(() => undefined);
           const failedAttachment = describeFailedAttachment(
-            (coordinator?.failureDetail as { message?: unknown } | null)?.message,
+            (failureDetail as { message?: unknown } | null)?.message,
           );
           if (failedAttachment) {
             await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message: failedAttachment,
@@ -4281,7 +4288,9 @@ export function heartbeatService(
             eventType: "lifecycle",
             stream: "system",
             level: err.terminalFailure ? "error" : "warn",
-            message: err.terminalFailure
+            message: err.reasonCode === "run_secret_protection_failed"
+              ? "native result withheld: the run's registered secrets could not be read"
+              : err.terminalFailure
               ? err.reasonCode === "workspace_sync_out_failed"
                   ? "native result is durable; automatic workspace copy-back retries stopped and saved work is retained for export repair"
                   : "native result is durable, but the sandbox containing unexported workspace changes is unrecoverable"
@@ -4907,7 +4916,7 @@ export function heartbeatService(
   async function recoverUnlaunchedConfiguration(runIds?: string[]) {
     await recoverConfigurationSupersessions(db, {
       runIds,
-      isExecuting: id => activeRunEntryScopes.has(id) || activeRunExecutions.has(id) || runningProcesses.has(id) || adapterExecutionControls.has(id),
+      isExecuting: id => hasLocalRunAttempt(id) || activeRunExecutions.has(id) || runningProcesses.has(id) || adapterExecutionControls.has(id),
       cleanup: async pending => {
         await releaseEnvironmentLeasesForRun({ runId: pending.id, companyId: pending.companyId,
           agentId: pending.agentId, status: pending.status });

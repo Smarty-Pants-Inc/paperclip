@@ -119,6 +119,10 @@ export interface Config extends StorageConfig {
   feedbackExportBackendToken: string | undefined;
   heartbeatSchedulerEnabled: boolean;
   heartbeatSchedulerIntervalMs: number;
+  /** Whole MCP tool listings that run at once in this process. */
+  toolDiscoveryConcurrency: number;
+  /** Queued listings before HTTP listing requests receive 503 `tool_discovery_busy`. */
+  toolDiscoveryQueueLimit: number;
   companyDeletionEnabled: boolean;
   telemetryEnabled: boolean;
   announcementsEnabled: boolean;
@@ -350,6 +354,19 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   const gitRestorePointRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_RETENTION_DAYS", 90));
   const gitRestorePointTerminalDelayDays = nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_TERMINAL_DELAY_DAYS", 3);
   const gitRestorePointIdleDays = nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_IDLE_DAYS", 7);
+  // Tool discovery admission. Unset or empty keeps the default; any other
+  // value must be a whole number in range or startup stops.
+  const toolDiscoveryLimitEnv = (name: string, fallback: number, minimum: number) => {
+    const raw = process.env[name]?.trim();
+    if (!raw) return fallback;
+    const value = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (!Number.isSafeInteger(value) || value < minimum) {
+      throw new Error(`${name} must be a whole number of at least ${minimum}; got ${JSON.stringify(raw)}`);
+    }
+    return value;
+  };
+  const toolDiscoveryConcurrency = toolDiscoveryLimitEnv("PAPERCLIP_TOOL_DISCOVERY_CONCURRENCY", 2, 1);
+  const toolDiscoveryQueueLimit = toolDiscoveryLimitEnv("PAPERCLIP_TOOL_DISCOVERY_QUEUE_LIMIT", 32, 0);
   const taskDirectoryOrphanGraceDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_TASK_DIRECTORY_ORPHAN_GRACE_DAYS", 7));
   const bindValidationErrors = validateConfiguredBindMode({
     deploymentMode,
@@ -441,6 +458,8 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     feedbackExportBackendToken,
     heartbeatSchedulerEnabled: process.env.HEARTBEAT_SCHEDULER_ENABLED !== "false",
     heartbeatSchedulerIntervalMs: Math.max(10000, Number(process.env.HEARTBEAT_SCHEDULER_INTERVAL_MS) || 30000),
+    toolDiscoveryConcurrency,
+    toolDiscoveryQueueLimit,
     companyDeletionEnabled,
     telemetryEnabled: fileConfig?.telemetry?.enabled ?? true,
     announcementsEnabled: process.env.PAPERCLIP_ANNOUNCEMENTS_ENABLED !== "false",

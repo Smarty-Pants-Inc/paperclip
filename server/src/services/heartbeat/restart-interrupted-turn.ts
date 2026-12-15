@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import type { NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
 import { isUserCommentContinuationReason } from "../explicit-native-continuation.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -186,6 +187,7 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
   const userActorId = wake?.requestedByActorType === "user" ? wake.requestedByActorId : null;
   const reason = typeof context.wakeReason === "string" ? context.wakeReason : wake?.reason;
   let actorId = userActorId;
+  let restartCommentIds: string[] | undefined;
   if (!userActorId) {
     // System wakes keep their policy (only a new user turn continues them),
     // except when the controller journal positively proves that no turn was
@@ -215,12 +217,23 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
   } else if (isUserCommentContinuationReason(reason)) {
     const commentId = typeof context.wakeCommentId === "string" ? context.wakeCommentId
       : typeof wake!.payload?.commentId === "string" ? wake!.payload.commentId : null;
-    const [comment] = commentId ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    const ids = commentId ? [...new Set([...queuedCommentIdsFromRunContext(context), commentId])] : [];
+    const comments = ids.length ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
-      sql`${issueComments.id}::text = ${commentId}`, eq(issueComments.authorType, "user"),
+      inArray(sql<string>`${issueComments.id}::text`, ids), eq(issueComments.authorType, "user"),
       eq(issueComments.authorUserId, userActorId), isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId),
     )) : [];
-    if (!comment && reason !== "issue_assigned") return { requested: false, reason: "message_unavailable" };
+    const present = new Set(comments.map(row => row.id));
+    if ((!commentId || !present.has(commentId)) && reason !== "issue_assigned")
+      return { requested: false, reason: "message_unavailable" };
+    // History alone is not a request. Carry the failed wake's own messages only
+    // before the first provider turn; never replay a started or uncertain turn.
+    if (!lastTurn && present.size && reason !== "issue_assigned") {
+      const [activity] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+        inArray(heartbeatRunEvents.eventType, PROVIDER_TURN_ACTIVITY_EVENTS))).limit(1);
+      if (!activity) restartCommentIds = ids.filter(id => present.has(id));
+    }
   } else if (reason === EXTERNAL_CHAT_MESSAGE_WAKE_REASON) {
     // A linked person's chat message is stored by the chat bridge, not always
     // as that person's own comment, so the message itself must still be there.
@@ -237,7 +250,7 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
     const receipt = await requestTaskRetry({ db, companyId: run.companyId, issueId, actorId,
       actorSource: actorId === "local-board" ? "local_implicit" : "session",
       idempotencyKey: `${RESTART_RETRY_KEY_PREFIX}${run.id}`, observedRunId: run.id, initiatedBy: "restart_recovery",
-      prepareChatRetry: interruptedTurnChatRetry });
+      restartCommentIds, prepareChatRetry: interruptedTurnChatRetry });
     return receipt.accepted && receipt.requestId
       ? { requested: true, requestId: receipt.requestId } : { requested: false, reason: "retry_stale" };
   } catch (error) {

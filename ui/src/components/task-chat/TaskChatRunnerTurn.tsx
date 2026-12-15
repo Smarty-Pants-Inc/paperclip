@@ -299,6 +299,7 @@ function RunnerTurnContent({
   personStopped = false,
   footerNotice,
   footerRetry,
+  stopReturnNotice = null,
   showHeader = true,
   header,
   turnId = `${runId}:turn`,
@@ -354,6 +355,8 @@ function RunnerTurnContent({
   personStopped?: boolean;
   footerNotice?: TaskChatAnswerNotice;
   footerRetry?: ReactNode;
+  /** After a Stop: the one line that says the person's queued messages are back in the input box. */
+  stopReturnNotice?: string | null;
   /** The task thread keeps a shared header across native and legacy discovery. */
   showHeader?: boolean;
   /** The page's already-computed shared header stays at its base location. */
@@ -577,7 +580,7 @@ function RunnerTurnContent({
         <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
         <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
           animateEntry={false} hideAgentIdentity footer={savedStopMarker ? null :
-            <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} />
+            <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} runClock={finalRunClock} />
           } />
       </div>,
     });
@@ -587,10 +590,13 @@ function RunnerTurnContent({
   const answerRunClock = final && !failed && !personStopped && !savedMarkerResponse && !pendingWait &&
     !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
   // A person's Stop has one run ending, even if the provider seals its answer
-  // and later reports success. Keep the answer's reserved slot, not a second ending.
+  // and later reports success. A failed or cancelled run also owns its ending:
+  // its saved final never adds a second "Worked for" line under "Couldn't finish".
+  // Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
+    // The native completion ends the answer in every view; saving it keeps that time.
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse} /> : null;
+        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse || failed} /> : null;
   const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} cancelled={cancelled} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
@@ -649,6 +655,7 @@ function RunnerTurnContent({
         parts={parts} renderParts={renderParts}
       />
       {footer}
+      {stopReturnNotice ? <p className="px-1 pt-1 text-xs text-muted-foreground" data-testid="task-chat-stop-returned">{stopReturnNotice}</p> : null}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope>

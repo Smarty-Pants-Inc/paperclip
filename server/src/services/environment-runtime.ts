@@ -991,6 +991,19 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
   return metadata;
 }
 
+/**
+ * Environment keys that decide how a Runner lives on a sandbox (warm or per turn,
+ * its idle window, lease reuse), not which sandbox it is. The provider receives the
+ * run's current idle window on every acquisition (warmRunnerIdleTimeoutMs), so a
+ * change of these keys resumes the same sandbox. A lease fingerprint that hashed
+ * them treated the warm Runner's retained sandbox as obsolete and destroyed it
+ * before that Runner could save its last turn.
+ */
+const RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease"] as const;
+
+/** A lease fingerprint, and the one a lease saved before the Runner lifecycle keys left it carries. */
+type ReusableSandboxLeaseFingerprint = EffectiveRunConfigFingerprint & { legacyFingerprint: string };
+
 async function buildReusableSandboxLeaseFingerprint(input: {
   db: Db;
   companyId: string;
@@ -1007,7 +1020,7 @@ async function buildReusableSandboxLeaseFingerprint(input: {
     packageName: string;
     version: string;
   } | null;
-}): Promise<EffectiveRunConfigFingerprint> {
+}): Promise<ReusableSandboxLeaseFingerprint> {
   const secretMetadata = await buildEnvironmentSecretMetadataForLeaseFingerprint({
     db: input.db,
     companyId: input.companyId,
@@ -1015,7 +1028,9 @@ async function buildReusableSandboxLeaseFingerprint(input: {
   });
   const workspaceMigration = input.executionWorkspaceId
     ? await readNativeWorkspaceMigration(input.db, { companyId: input.companyId, id: input.executionWorkspaceId }) : null;
-  return createEffectiveRunConfigFingerprints({
+  const lifecycleFree = { ...input.providerConfig };
+  for (const key of RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS) delete lifecycleFree[key];
+  const fingerprint = (providerConfig: Record<string, unknown>) => createEffectiveRunConfigFingerprints({
     lease: {
       companyId: input.companyId,
       environment: {
@@ -1029,11 +1044,12 @@ async function buildReusableSandboxLeaseFingerprint(input: {
       adapterType: input.adapterType,
       provider: input.provider,
       providerPlugin: input.providerPlugin ?? null,
-      providerConfig: input.providerConfig,
+      providerConfig,
       secrets: secretMetadata,
     },
     secretManifest: secretMetadata,
   }).leaseFingerprint;
+  return { ...fingerprint(lifecycleFree), legacyFingerprint: fingerprint(input.providerConfig).fingerprint };
 }
 
 function buildReusableSandboxLeaseScope(input: {
@@ -1089,7 +1105,7 @@ function reusableSandboxLeaseScopeMatches(input: {
   adapterType: string | null;
   provider: string;
   config: Record<string, unknown>;
-  leaseFingerprint?: EffectiveRunConfigFingerprint | null;
+  leaseFingerprint?: ReusableSandboxLeaseFingerprint | null;
   allowLegacyRuntimeFingerprint?: boolean;
 }): boolean {
   if ((!input.executionWorkspaceId && !input.issueId) || !input.agentId) return false;
@@ -1110,7 +1126,8 @@ function reusableSandboxLeaseScopeMatches(input: {
   if (expectedLeaseFingerprint) {
     const storedLeaseFingerprint = readLeaseFingerprint(scope.leaseFingerprint);
     if (storedLeaseFingerprint) {
-      return storedLeaseFingerprint === expectedLeaseFingerprint;
+      return storedLeaseFingerprint === expectedLeaseFingerprint
+        || storedLeaseFingerprint === input.leaseFingerprint?.legacyFingerprint;
     }
     if (!input.allowLegacyRuntimeFingerprint) return false;
   }
@@ -2122,16 +2139,18 @@ function createSandboxEnvironmentDriver(
           // A run that could not retire its predecessor's Runner on this
           // sandbox asked for a fresh one. Replace it under the same safety
           // rule as a failed resume; otherwise resume it as before.
-          replacingUnretiredOwner = readReplaceBeforeReuseMarker(reusableLease.metadata) !== null
-            && await reusableSandboxReplacementPlan({
-              db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
-              executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType,
-              cause: new Error(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE),
-            }) === "retire";
+          const unretiredOwner = readReplaceBeforeReuseMarker(reusableLease.metadata);
+          const unretiredOwnerPlan = unretiredOwner ? await reusableSandboxReplacementPlan({
+            db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
+            executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType,
+            cause: new Error(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE),
+            unretiredOwnerRunId: unretiredOwner.predecessorRunId,
+          }) : null;
+          replacingUnretiredOwner = unretiredOwnerPlan !== null;
           let idleStartWaitSpent = false;
           if (replacingUnretiredOwner) {
             replacementReason = "resume_failed";
-            replacementPlan = "retire";
+            replacementPlan = unretiredOwnerPlan;
           } else try {
             // One run spends a bounded budget resuming, retries included; the
             // provider's own start deadline (five minutes on Daytona) is not it.

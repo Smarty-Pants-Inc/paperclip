@@ -24,6 +24,12 @@ import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
+import {
+  confirmedNativePersonStopSql,
+  stoppedRunCommittedToolActionSql,
+  stoppedRunPostedCommentSql,
+  strandedAcceptedConfirmationSql,
+} from "./stopped-accepted-confirmation.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
@@ -127,7 +133,14 @@ export async function loadLatestInterruptionRuns(
 
   const selectedRunId = sql<string>`coalesce(${ownerRun.id}, ${legacyCandidate.id}, ${firstClassCandidate.id}, ${nativeCandidate.id})`;
 
-  const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked')`;
+  const confirmedNativePersonStop = confirmedNativePersonStopSql({
+    companyId: heartbeatRuns.companyId,
+    runId: heartbeatRuns.id,
+    status: heartbeatRuns.status,
+    runtimeMode: heartbeatRuns.runtimeMode,
+    resultJson: heartbeatRuns.resultJson,
+  });
+  const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked' or ${confirmedNativePersonStop})`;
   const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else null end) as rj(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
@@ -172,6 +185,11 @@ export async function loadLatestInterruptionRuns(
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
       agentAdapter: agents.adapterType,
+      // A channel task can outlive its connection. Use the task's origin, not
+      // the presence of a live binding, and read only the wake policy we need.
+      cancelledChannelConfig: sql<Record<string, unknown> | null>`case when ${reqIssue.originKind} = 'chat_channel'
+        and ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.runtimeMode} = 'native'
+        then jsonb_build_object('heartbeat', ${agents.runtimeConfig}->'heartbeat') end`,
       error: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'setup_failed'
         and ${heartbeatRuns.error} = 'Project is outside this low-trust boundary.'
         or ${heartbeatRuns.errorCode} = 'setup_failed'
@@ -204,6 +222,17 @@ export async function loadLatestInterruptionRuns(
       piChatModelRetrySource: sql<boolean>`coalesce(${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
         and ${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}' = 'pi_rpc'
         and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${reqIssue.conversationSessionGeneration}::text, false)`,
+      // A person-accepted confirmation card bound by exact provenance on this
+      // cancelled or live-stopped native run with no durable delivery receipt.
+      strandedAcceptedConfirmation: strandedAcceptedConfirmationSql({
+        requestedUuid,
+        requestedIssueId,
+        issueStatus: reqIssue.status,
+      }),
+      confirmedPersonStop: confirmedNativePersonStop,
+      stoppedRunPostedComment: stoppedRunPostedCommentSql({ requestedUuid }),
+      stoppedRunCommittedToolAction: stoppedRunCommittedToolActionSql(),
+      nativeStopBeforeProviderTurn: sql<boolean>`coalesce(${rjCol("nativeCancellation")}->'beforeProviderTurn' = 'true'::jsonb, false)`,
       // The terminal attempt's own typed refusal (pi-chat-model-retry.ts); the run row keeps the first attempt's.
       piChatTerminalAttempt: sql<PiChatTerminalAttempt | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
         and ${nrf.runId} is not null then jsonb_build_object('phase', ${nrf.phase}, 'failureCode', ${nrf.failureCode},
@@ -357,7 +386,9 @@ export type BatchedRecoveryActionRow = {
   systemRecovery: unknown;
   systemRecoveryState: string | null;
   systemRecoveryActiveAt: unknown;
+  gitStateRestored: unknown;
   hasReplayBlocked: boolean;
+  preservedWithoutReplay: boolean;
   hasFreshContinuation: boolean;
   hasFreshSettlement: boolean;
   hasFreshCheck: boolean;
@@ -425,7 +456,11 @@ export async function loadBatchedRecoveryActions(
     systemRecovery: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecovery'`,
     systemRecoveryState: sql<string | null>`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}'`,
     systemRecoveryActiveAt: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecoveryActiveAt'`,
+    gitStateRestored: sql<unknown>`${issueRecoveryActions.evidence}->'gitStateRestored'`,
     hasReplayBlocked: sql<boolean>`coalesce(${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked', false)`,
+    preservedWithoutReplay: sql<boolean>`coalesce(${issueRecoveryActions.outcome} = 'blocked'
+      and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
+      and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,runId}' = ${issueRecoveryActions.evidence}->>'runId', false)`,
     hasFreshContinuation: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuation'`,
     hasFreshSettlement: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuationSettlement'`,
     hasFreshCheck: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuationCheck'`,
@@ -483,12 +518,15 @@ export function deriveRecoveryActionViews(params: {
   const actionMap = new Map<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">>();
   for (const row of recoveryRows) {
     if (!row.hasSystemRecovery || !row.runId || !runIdSet.has(row.runId)) continue;
-    if (!actionMap.has(row.sourceIssueId)) {
+    // R53: the hold left active as the person's wait after a restore wins the projection.
+    const restoredWait = row.gitStateRestored !== null && ["active", "escalated"].includes(row.status);
+    if (!actionMap.has(row.sourceIssueId) || restoredWait) {
       actionMap.set(row.sourceIssueId, {
         updatedAt: row.updatedAt,
         evidence: {
           systemRecovery: row.systemRecovery,
           ...(row.systemRecoveryActiveAt !== null ? { systemRecoveryActiveAt: row.systemRecoveryActiveAt } : {}),
+          ...(restoredWait ? { gitStateRestored: row.gitStateRestored } : {}),
         },
       });
     }

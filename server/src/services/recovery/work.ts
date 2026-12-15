@@ -297,7 +297,8 @@ export function registerIssueRecoveryWork(
                 : gt(issues.id, cursor.id))
             : undefined,
           statuses ? inArray(issues.status, statuses) : or(isNotNull(issues.checkoutRunId), isNotNull(issues.executionRunId)),
-          statuses ? isNull(issues.hiddenAt) : undefined,
+          // Stranded recovery also loads hidden Agent Chats: it delivers their held messages and nothing else.
+          statuses ? (isStrandedQueue ? or(isNull(issues.hiddenAt), isNotNull(issues.conversationAgentId)) : isNull(issues.hiddenAt)) : undefined,
           statuses ? isNull(issues.assigneeUserId) : undefined,
           statuses ? or(isNotNull(issues.assigneeAgentId), eq(issues.status, "in_review")) : undefined,
           eligible,

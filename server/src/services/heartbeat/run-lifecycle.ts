@@ -22,6 +22,7 @@ import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-pre
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
+import { notifyGitHubReviewSettlement } from "../chat-channels/github/review-projection-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import os from "node:os";
 import {
@@ -1656,24 +1657,57 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
   ) {
     if (!wakeupRequestId) return;
+    let settledReviewRun: typeof heartbeatRuns.$inferSelect | null = null;
     await db.transaction(async tx => {
-      const [current] = await tx.select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status,
-        runId: agentWakeupRequests.runId, issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'` })
+      const [current] = await tx.select({
+        companyId: agentWakeupRequests.companyId,
+        agentId: agentWakeupRequests.agentId,
+        reason: agentWakeupRequests.reason,
+        status: agentWakeupRequests.status,
+        runId: agentWakeupRequests.runId,
+        issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
+      })
         .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId)).for("update");
       if (!current || current.status === "cancelled") return;
-      if (current.status !== (patch?.status ?? status) || patch?.payload !== undefined || patch?.runId !== undefined) {
-        const runId = patch?.runId ?? current.runId;
+      const nextStatus = patch?.status ?? status;
+      const runId = patch?.runId ?? current.runId;
+      if (current.status !== nextStatus || patch?.payload !== undefined || patch?.runId !== undefined) {
         const issueId = current.issueId && /^[0-9a-f-]{36}$/i.test(current.issueId) ? current.issueId : undefined;
+        // A long-running review can outlive the bounded check recovery window. This receipt may be
+        // the last live work, committed separately from the terminal run milestone.
+        if (current.status !== nextStatus && ["completed", "failed", "timed_out", "cancelled", "skipped"].includes(nextStatus)) {
+          await notifyGitHubReviewSettlement(tx, { companyId: current.companyId, issueId, runId: runId ?? undefined });
+        }
         await notifyExternalConversationSettlement(tx, issueId || runId
           ? { companyId: current.companyId, issueId, runId: runId ?? undefined } : { companyId: current.companyId });
       }
       await notifyStrandedAgentStatus(tx, { companyId: current.companyId, agentId: current.agentId });
       await tx.update(agentWakeupRequests)
         .set({ status, ...patch, updatedAt: new Date() })
-
-
         .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
+      const activeWakeStatuses = new Set(["queued", "claimed", "deferred_issue_execution"]);
+      if (
+        current.reason === "native_completion_review" &&
+        activeWakeStatuses.has(current.status) &&
+        !activeWakeStatuses.has(nextStatus) &&
+        runId
+      ) {
+        const [run] = await tx.select().from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, runId)))
+          .limit(1);
+        if (run && ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) {
+          settledReviewRun = run;
+        }
+      }
     });
+    if (settledReviewRun) {
+      const run = settledReviewRun as typeof heartbeatRuns.$inferSelect;
+      publishLiveEvent({
+        companyId: run.companyId,
+        type: "heartbeat.run.status",
+        payload: buildHeartbeatRunStatusLiveEventPayload(run),
+      });
+    }
   }
 
   async function addContinuationExhaustedCommentOnce(input: {
