@@ -1,4 +1,5 @@
-import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -2052,6 +2053,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
     return db.transaction(async tx => {
       if (options.preservePauseDeferred) await savePauseMessages(tx as unknown as Db, uniqueAgentIds);
+      // A message that reached the agent after its Pause began is kept by that pause's own stop, which the
+      // lifecycle worker repeats while the pause cannot yet prove its stop (pausing-new-messages.ts).
+      if (options.preservePauseDeferred) await saveMessagesArrivedWhilePausing(tx as unknown as Db, uniqueAgentIds);
       const wakeups = await tx
         .select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
         .from(agentWakeupRequests)
@@ -2064,6 +2068,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           options.preservePauseDeferred ? sql`not (${agentWakeupRequests.status} = 'deferred_issue_execution'
             and coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') = 'pause_lifted')` : undefined,
           options.preservePauseDeferred ? notKeptByCompanyPauseSql : undefined,
+          options.preservePauseDeferred ? sql`not ${keptWhilePausingSql}` : undefined,
+          // A person's chat receipt or Interrupt queue waiting when any temporary pause stops the agent resumes
+          // through its own path once the pause lifts (pause-turn-before-cancel.ts).
+          options.preservePauseDeferred ? sql`not ${keptPersonPauseMessageSql}` : undefined,
         ));
       if (!wakeups.length) return 0;
       for (const companyId of new Set(wakeups.map(row => row.companyId))) {
