@@ -43,6 +43,27 @@ export function startingQueuedCommentIds(
       ? [entry.comment.id] : []));
 }
 
+export function messagesAfterStop(queue: IssueQueuedCommentQueue | null, runs: readonly RunForIssue[]) {
+  const ids = new Set<string>();
+  if (queue?.state !== "deferred" || queue.executionWait || !queue.entries.length) return ids;
+  let previous: RunForIssue | undefined;
+  for (const run of runs) {
+    if (run.contextIssueId !== queue.issueId || (queue.targetRunId && queue.targetRunId !== run.runId)) continue;
+    if (!previous || Date.parse(run.createdAt) > Date.parse(previous.createdAt)) previous = run;
+  }
+  const stop = record(previous?.resultJson?.personStop);
+  if (!previous || typeof stop?.requestedAt !== "string") return ids;
+  const pressedAt = Date.parse(stop.requestedAt);
+  const finishedAt = previous.finishedAt ? Date.parse(previous.finishedAt) : Infinity;
+  const returned = new Set(Array.isArray(stop.returned) ? stop.returned : []);
+  for (const { comment, source } of queue.entries) {
+    if (source || comment.authorType !== "user" || comment.deletedAt || comment.chatDeliveryIntent || returned.has(comment.id)) continue;
+    const sentAt = new Date(comment.createdAt).getTime();
+    if (sentAt > pressedAt && sentAt <= finishedAt) ids.add(comment.id);
+  }
+  return ids;
+}
+
 function record(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -148,6 +169,7 @@ export interface PendingIssueQueuedComment {
 }
 
 export type DisplayIssueQueuedCommentQueue = IssueQueuedCommentQueue & {
+  afterStopCommentIds?: ReadonlySet<string>;
   /** Later wakes are visible, but never mutate or inherit the head's receipt. */
   pendingQueue?: IssueQueuedCommentQueue | null;
 };
