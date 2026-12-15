@@ -49,6 +49,8 @@ export type FreshIssueRunStore<Run> = {
     conversationResetCommentId?: string | null;
   }): Promise<{ handoffAgentId: string | null; candidates: DeferredCommentCandidate[] }>;
   readUndeliveredLegacyCommentIds(issueId: string, agentId: string, commentIds: string[]): Promise<string[]>;
+  /** The ids among these that are this person's own direct messages on the task (no channel's, run's or agent's). */
+  readDirectHumanCommentIds(issueId: string, userId: string, commentIds: string[]): Promise<string[]>;
   notifyRunMilestones(issueId: string): Promise<void>;
   insertQueuedRun(seed: QueuedRunSeed): Promise<Run>;
   bindReceipts(input: {
@@ -88,6 +90,14 @@ type FreshIssueRunInput = {
   resolveResponsibleUserId(): Promise<string>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
+
+/** A Resume's restart of work a task Pause interrupted (issue-tree-resume.ts). It acts for one person, the interrupted
+ * run's principal. Its hold and interrupted run stay on the context when a later message's context merges into it. */
+export function isPauseRestartContext(context: unknown): boolean {
+  const fields = parseObject(context);
+  return readNonEmptyString(fields.interruptedRunId) !== null &&
+    (fields.source === "issue.tree_resume" || readNonEmptyString(fields.holdId) !== null);
+}
 
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   const payload = parseObject(wake.payload);
@@ -143,9 +153,16 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
+    // A restart acts for one person, its run's principal. It takes in only that person's direct messages;
+    // any other saved message stays apart for its own run.
+    const restartPrincipal = isPauseRestartContext(contextSnapshot) ? await input.resolveResponsibleUserId() : null;
+    const ordinary = candidates.filter((wake) => !input.retryOnlySource && isOrdinaryBoardComment(wake));
+    const principalMessages = restartPrincipal ? new Set(await store.readDirectHumanCommentIds(issue.id, restartPrincipal,
+      ordinary.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload)))) : null;
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
+      wake.id === input.boardRetryReceiptId || (ordinary.includes(wake) &&
+        (!principalMessages || queuedCommentIdsFromWakePayload(wake.payload).every((id) => principalMessages.has(id)))));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
@@ -170,7 +187,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (carried.length) Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
 
     await store.notifyRunMilestones(issue.id);
-    const responsibleUserId = await input.resolveResponsibleUserId();
+    const responsibleUserId = restartPrincipal ?? await input.resolveResponsibleUserId();
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),

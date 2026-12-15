@@ -69,6 +69,7 @@ import { issueRecoveryActionService } from "../../../services/issue-recovery-act
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
+import { directHumanCommentCondition } from "../../../services/issue-participation.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
@@ -102,7 +103,7 @@ import type {
   WakeQueueHost,
   WakeQueueTransaction,
 } from "../application/ports.js";
-import type { FreshIssueRunStore } from "../application/fresh-issue-run.js";
+import { isPauseRestartContext, type FreshIssueRunStore } from "../application/fresh-issue-run.js";
 import type { IssueWakeAdmissionOutcome } from "../application/issue-wake-admission.js";
 import type { RunSummary } from "../application/types.js";
 
@@ -1041,6 +1042,16 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   return true;
 }
 
+/** The ids among these that are this person's own direct messages on the task (directHumanCommentCondition). */
+async function directHumanCommentIdsBy(tx: Db, companyId: string, issueId: unknown, userId: string, commentIds: string[]) {
+  const ids = [...new Set(commentIds)].filter(isUuidLike);
+  if (!ids.length || typeof issueId !== "string" || !isUuidLike(issueId)) return [];
+  const rows = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+    eq(issueComments.issueId, issueId), eq(issueComments.authorUserId, userId), inArray(issueComments.id, ids),
+    directHumanCommentCondition()));
+  return rows.map((row) => row.id);
+}
+
 function assertAdmissionCompany(admittedCompanyId: string, companyId: string) {
   if (companyId !== admittedCompanyId) {
     throw new Error("wake-queue: admission is locked for a different company");
@@ -1199,6 +1210,13 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       if (commentIds.length > 1 && queuedCommentIdsFromRunContext({ wakeCommentIds: mergedContextSnapshot.carriedQuestionCommentIds }).length) {
         commentIds = await inSavedOrder(tx, input.companyId, String(mergedContextSnapshot.issueId), commentIds);
         mergedContextSnapshot = withQueuedCommentIdsInRunContext(mergedContextSnapshot, commentIds);
+      }
+      // A restart acts for one person, the run's principal. It takes in only that person's direct messages and
+      // joins no run holding anyone else's: the wake is saved behind the run instead.
+      if (commentIds.length && (isPauseRestartContext(current.contextSnapshot) || isPauseRestartContext(mergedContextSnapshot))) {
+        const own = current.responsibleUserId ? new Set(await directHumanCommentIdsBy(tx, input.companyId,
+          mergedContextSnapshot.issueId, current.responsibleUserId, commentIds)) : new Set<string>();
+        if (commentIds.some((id) => !own.has(id))) return null;
       }
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the
@@ -1836,6 +1854,9 @@ export function createFreshIssueRunStore(
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);
+    },
+    readDirectHumanCommentIds(issueId, userId, commentIds) {
+      return directHumanCommentIdsBy(tx, companyId, issueId, userId, commentIds);
     },
     notifyRunMilestones(issueId) {
       return notifyChatRunMilestones(tx, { companyId, issueId });
