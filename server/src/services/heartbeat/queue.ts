@@ -2751,7 +2751,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (holdRunId && owner && isHeartbeatWakeOnDemandEnabled(owner)) {
           released.add(key);
           // A person's earlier request that a resumer still takes goes first, through ordinary admission; the release waits.
-          if (await admitPassedOverPersonRequests(wake.companyId, issue.id, wake.agentId!, holdRunId)) continue;
+          // Never on a done or cancelled task: there the drain and the close-out decide.
+          if (issue.status !== "done" && issue.status !== "cancelled"
+            && await admitPassedOverPersonRequests(wake.companyId, issue.id, wake.agentId!, holdRunId)) continue;
           // Each pass visits the least recently tried saved wake first, as the stranded-queue drain does.
           await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id),
             eq(agentWakeupRequests.status, "deferred_issue_execution")));
@@ -2776,8 +2778,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
    * pause-lifted pass sends it), and, while another saved person request waits on a resolved hold of the task, the
    * request the resolved-hold resumer selects (the owner's oldest saved person request with undelivered input). Before
    * the release, those are sent through ordinary admission, in order, exactly as their resumer sends them; one older than
-   * a person's Stop of the hold's run is not. Returns whether one was admitted: it goes first, and the release waits
-   * behind it. A refusal leaves the request saved, and the release passes over it.
+   * a person's Stop of the hold's run is not. Only on an open task of the same owner: admission re-checks the task's
+   * status and owner under the task lock, so a task closed meanwhile starts nothing. Returns whether one was admitted: it
+   * goes first, and the release waits behind it. A refusal leaves the request saved, and the release passes over it.
    */
   async function admitPassedOverPersonRequests(companyId: string, issueId: string, agentId: string, holdRunId: string) {
     const people = await db.select().from(agentWakeupRequests).where(and(
@@ -2811,6 +2814,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
     const barriers = people.filter(wake => passedOver(wake) && owed(wake) && (pauseOwned(wake) || wake.id === resumerPick?.id));
     if (!barriers.length) return false;
+    const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    if (!task || task.status === "done" || task.status === "cancelled" || task.assigneeAgentId !== agentId) return false;
     const [source] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       sql`${heartbeatRuns.id}::text = ${holdRunId}`));
     for (const wake of barriers) {
@@ -2822,6 +2828,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
         idempotencyKey: wake.idempotencyKey ?? undefined, allowRunCoalescing: false,
         queuedCommentRequestId: wake.id,
+        issueStateGuard: { statuses: [task.status], assigneeAgentId: agentId },
       }, wake.id, wake.payload?.interactionOrigin).catch(err => {
         if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
       });
