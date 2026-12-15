@@ -135,6 +135,12 @@ export type NativeRestartRecoveryClaim =
       restartKind: NativeRestartKind;
       recoveryRequestId: string | null;
       portablePreparationLeaseId?: string;
+      /**
+       * True when durable evidence proves this pre-attach bootstrap is a follow-up carrying a
+       * settled predecessor session with no current-run Runner/provider work, so remote warm-owner
+       * recovery may restore the predecessor's projection and adopt or relaunch its warm Runner.
+       */
+      predecessorWarmFollowUp?: boolean;
       /** False when the prior controller suspended this run in a clean drain. */
       chargesProviderAttempt?: boolean;
     };
@@ -2355,10 +2361,28 @@ export async function claimNativeRestartRecoveries(input: {
           },
         } satisfies NativeRestartRecoveryClaim;
       }
+      const predecessorWarmFollowUp =
+        claimKind === "bootstrap_incomplete"
+        && !portablePreparation
+        && !pluginTask
+        && !durableAuthority
+        && stagedAttachment === null
+        && continuedSessionOnly
+        && inheritedCheckpointOnly
+        && !row.run.sessionIdAfter
+        && providerEvents.length === 0
+        && (
+          remoteFollowUpNeverAttached
+          || remoteRunnerNeverReceivedCommands
+          || remoteRunnerNeverLaunched
+          || (unclaimedBootstrap && unclaimedContinuedSessionCandidate)
+        )
+        && await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
       return {
         kind: claimKind,
         ...common,
         ...(claimKind === "bootstrap_incomplete" && portablePreparation && pluginTask ? { portablePreparationLeaseId: pluginTask.id } : {}),
+        ...(predecessorWarmFollowUp ? { predecessorWarmFollowUp: true as const } : {}),
       } satisfies NativeRestartRecoveryClaim;
     }).catch((error: unknown) => {
       if (error === blockedWriteMiss) return null;
