@@ -109,10 +109,10 @@ function runOwnInputIds(contextSnapshot: unknown): string[] {
 }
 
 /**
- * Whether a run still owes its first reply to a person's message it was started for. Until it posts a
+ * Whether a task run still owes its first reply to a person's message it was started for. Until it posts a
  * reply, a later message from a person neither joins its first turn nor is steered into it: that message
  * waits and gets its own turn after the reply, so each message gets its own answer. A progress note
- * (report_progress) is not a reply.
+ * (report_progress) is not a reply. A chat keeps steering a later message into its live turn.
  */
 export async function runAwaitsFirstReply(
   tx: Pick<Db, "select">,
@@ -120,9 +120,10 @@ export async function runAwaitsFirstReply(
 ): Promise<boolean> {
   const ownInput = runOwnInputIds(run.contextSnapshot);
   if (ownInput.length === 0) return false;
-  const [person] = await tx.select({ issueId: issueComments.issueId }).from(issueComments).where(and(
-    eq(issueComments.companyId, run.companyId), inArray(issueComments.id, ownInput),
-    eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt))).limit(1);
+  const [person] = await tx.select({ issueId: issueComments.issueId }).from(issueComments)
+    .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId)))
+    .where(and(eq(issueComments.companyId, run.companyId), inArray(issueComments.id, ownInput),
+      eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt), isNull(issues.conversationAgentId))).limit(1);
   if (!person) return false;
   const [reply] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, person.issueId),

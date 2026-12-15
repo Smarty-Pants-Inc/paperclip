@@ -390,9 +390,9 @@ export async function findAutomaticSteeringHead(
       continue;
     }
     if (!isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) continue;
-    // No steer before the first answer: while this run still owes its first reply to the person's message it
-    // was started for, a later person's message waits and gets its own turn after that reply, and nothing
-    // behind it is steered either.
+    // No steer before the first answer (tasks): while this run still owes its first reply to the person's
+    // message it was started for, a later person's message waits and gets its own turn after that reply, and
+    // nothing behind it is steered either. A chat keeps steering (runAwaitsFirstReply).
     if (!parked && ordered.some(isPersonComment) && await awaitsFirstReply()) return null;
     if (ordered.some(comment => comment.chatDeliveryIntent?.state === "pending" &&
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
@@ -432,7 +432,7 @@ async function queueCommentsForWake(
 /** Release an idle hold for deferred work that cannot be person-message steering.
  * Keep every wake untouched: ordinary terminal cleanup/admission delivers it. */
 export async function closeConversationResetHold(executor: Db, scope: { companyId: string; issueId: string }): Promise<boolean> {
-  const [current] = await executor.select({ issue: issues, runId: heartbeatRuns.id, runContext: heartbeatRuns.contextSnapshot }).from(issues)
+  const [current] = await executor.select({ issue: issues, runId: heartbeatRuns.id }).from(issues)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId),
       eq(heartbeatRuns.companyId, issues.companyId), eq(heartbeatRuns.agentId, issues.conversationAgentId),
       eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native")))
@@ -453,10 +453,7 @@ export async function closeConversationResetHold(executor: Db, scope: { companyI
     const head = comments[0];
     if (head && isAutomaticSteeringComment(head, current.issue.conversationAgentId) &&
         isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) {
-      // A person's message is steered into the held turn, unless that run still owes an earlier message
-      // its first reply: then the message gets its own turn, so the idle hold closes.
-      if (!head.authorAgentId && !await runAwaitsFirstReply(executor,
-        { id: current.runId, companyId: scope.companyId, contextSnapshot: current.runContext })) continue;
+      if (!head.authorAgentId) continue;
     }
     return closeHeldNativeTurn(current.runId);
   }

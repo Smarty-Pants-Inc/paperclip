@@ -266,7 +266,7 @@ function SortableQueuedMessage({
   onCancelAutoSteer: () => void;
 }) {
   const immutableResponse = entry.source?.kind === "interaction";
-  // Behind a run that still owes an earlier message its first reply: not steered, but a task row keeps Interrupt.
+  // Behind a task run that still owes an earlier message its first reply: not steered, but the row keeps Interrupt.
   const earlierReply = queue.executionWait?.reason === "earlier_message_reply";
   const showDeliveryAction = queue.targetRunId || queue.state === "deferred";
   const showHandoff = !queue.targetRunId || queue.protocol === "legacy" || entry.source?.requiresFreshSession ||
@@ -369,7 +369,7 @@ function SortableQueuedMessage({
       ) : null}
 
       {/* A starting run's first turn takes these messages: they join this turn, they are not queued behind it. */}
-      {!stopPending && queue.executionWait?.reason === "first_turn_pending" ? <span className="px-1 text-xs text-muted-foreground">Joins this turn when the agent starts</span> : stopPending || waitingForRun || (earlierReply && conversationMode) ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait && !earlierReply ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
+      {!stopPending && queue.executionWait?.reason === "first_turn_pending" ? <span className="px-1 text-xs text-muted-foreground">Joins this turn when the agent starts</span> : stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait && !earlierReply ? <span className="px-1 text-xs text-muted-foreground">Held</span> : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"
           : joinsLiveReply && !entry.comment.chatDeliveryIntent?.mode ? "Joins this turn when the agent is ready" : "Queued"}</span>
       ) : entry.steeringPending ? (
