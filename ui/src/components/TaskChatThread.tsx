@@ -4590,8 +4590,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return commentItems.find((item): item is TaskChatMessageItem => item.kind === "message" && item.id === reply?.id);
   }, [tailReplyKey, tailRunId, tailFinalResponse?.text, projectedComments, commentItems]);
   // A live native final is saved as a reply right after it completes; until that copy is on
-  // the page its footer waits, so the answer has one clock (the saved time) in every view.
-  const tailAwaitingSavedReply = Boolean(tailReplyKey) && !tailReadReceipt && !isTerminalRunStatus(tailRunStatus);
+  // the page its footer waits (at most 2 s, then it keeps the native end), so the answer has one
+  // clock (the saved time) in every view. The run can end before the copy arrives: keep waiting.
+  const tailAwaitingSavedReply = Boolean(tailReplyKey) && !tailReadReceipt;
   // Match the runner turn's replay latch, including its yielded-wait reset.
   const tailFinalRef = useRef<{ runId: string | null; item?: TaskChatMessageItem; isStopMarker?: boolean }>({ runId: null });
   if (tailFinalRef.current.runId !== tailSegmentKey || (
