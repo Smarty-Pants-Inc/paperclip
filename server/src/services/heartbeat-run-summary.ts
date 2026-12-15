@@ -2,6 +2,7 @@ import type {
   RunPresentationDecision,
   RunPresentationSource,
 } from "@paperclipai/shared";
+import { redactNativeReplyText } from "../redaction.js";
 
 export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
 export const HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS = 4_096;
@@ -570,7 +571,10 @@ export function resolveHeartbeatRunResponse(input: {
       }),
     };
   }
-  const rawFinalAgentText = readCommentText(input.finalAgentMessage?.text);
+  // The server posts this reply as a comment: a copy of the run's final event, masked as the run's events are.
+  // Earlier comments are compared in the same masked form, so a reply the server already posted is still found.
+  const rawFinalAgentText = readCommentText(typeof input.finalAgentMessage?.text === "string"
+    ? redactNativeReplyText(input.finalAgentMessage.text) : null);
   // A run-log preview is an incomplete copy of the agent's message. It never
   // outranks a complete source; it is posted only when no complete text exists.
   const boundedFinalAgentText =
@@ -724,6 +728,7 @@ export function resolveHeartbeatRunResponse(input: {
   }
 
   const existingText = readCommentText(input.existingComment?.body);
+  const comparableExistingText = existingText ? redactNativeReplyText(existingText) : existingText;
   if (input.nativeConversationFinalResponse) {
     if (input.interactionOwnsResponse || (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished)) return {
       text: null,
@@ -737,7 +742,7 @@ export function resolveHeartbeatRunResponse(input: {
             commentAction: "create", reasonCodes: ["server_finished_conversation_terminal_message"] }),
         } : null);
     if (final) {
-      const reuse = !!input.existingComment && final.text === existingText;
+      const reuse = !!input.existingComment && final.text === comparableExistingText;
       return { ...final, decision: { ...final.decision,
         commentAction: reuse ? "reuse" : "create",
         commentId: reuse ? input.existingComment!.id : null,
@@ -753,11 +758,11 @@ export function resolveHeartbeatRunResponse(input: {
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
   // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
   const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
-    !isStructuredSemanticResultText(finalAgentText) && !holdsWholeLines(existingText, finalAgentText) &&
+    !isStructuredSemanticResultText(finalAgentText) && !holdsWholeLines(comparableExistingText!, finalAgentText) &&
     !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
   // An earlier comment of the same run may already hold the final answer, with a later note after it.
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
-    .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", finalAgentText!)), input.resultJson) : null;
+    .filter(comment => holdsWholeLines(redactNativeReplyText(readCommentText(comment.body) ?? ""), finalAgentText!)), input.resultJson) : null;
   const answerText = readCommentText(answerComment?.body);
   if (answerComment && answerText) {
     return {

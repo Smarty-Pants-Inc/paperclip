@@ -1,4 +1,4 @@
-import { redactNativeResultText } from "../../redaction.js";
+import { redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
@@ -407,9 +407,9 @@ export async function readNativeBoardResponseWaitSource(
     },
     summary: result.summary.trim(),
     // The final carries the answer; a question asked only in the summary must not be lost.
-    // The reply is a comment: the summary in it is masked as the run's events are.
+    // The reply is a comment: masked as the run's events are.
     replyText: !finalAgentMessage ? redactNativeResultText(result.summary.trim()) : flat(finalAgentMessage.text).includes(flat(result.summary))
-      ? finalAgentMessage.text : `${finalAgentMessage.text}\n\n${redactNativeResultText(result.summary.trim())}`,
+      ? redactNativeReplyText(finalAgentMessage.text) : `${redactNativeReplyText(finalAgentMessage.text)}\n\n${redactNativeResultText(result.summary.trim())}`,
   };
 }
 

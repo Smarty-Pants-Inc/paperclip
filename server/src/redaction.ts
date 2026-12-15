@@ -1090,6 +1090,14 @@ export function sanitizeRecord(
 }
 
 /**
+ * A reply the server writes from a native run's final message (a task comment), masked as run-event text is
+ * (sanitizeValue's string rule). Unlike a result copy it has no protocol length limit, so nothing is cut.
+ */
+export function redactNativeReplyText(text: string): string {
+  return looksLikeCredentialJwt(text) && !isPublicExecutorToolSelector(text) ? REDACTED_EVENT_VALUE : redactSensitiveText(text);
+}
+
+/**
  * A copy of a native run's structured result (or its checkpoint) that people or models read, with its text masked as
  * run-event text is (sanitizeValue's string rule). The stored result, events and checkpoint stay as received: their
  * digests and replay comparisons are over those bytes. Only string leaves change; keys, numbers, booleans and every
@@ -1098,8 +1106,7 @@ export function sanitizeRecord(
  */
 export function redactNativeResultText<T>(value: T): T {
   if (typeof value === "string") {
-    const masked = looksLikeCredentialJwt(value) && !isPublicExecutorToolSelector(value)
-      ? REDACTED_EVENT_VALUE : redactSensitiveText(value);
+    const masked = redactNativeReplyText(value);
     if (masked === value) return value;
     const limit = Array.from(value).length, points = Array.from(masked);
     return (points.length > limit ? points.slice(0, limit).join("") : masked) as T;
