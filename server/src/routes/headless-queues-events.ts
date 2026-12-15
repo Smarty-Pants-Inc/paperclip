@@ -433,6 +433,7 @@ export function headlessQueuesEventsRoutes(
       actor,
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
+      { heartbeat },
     );
     if (result.channelId) {
       await dispatchManagedChannelPoolBestEffort(db, issue.companyId, result.channelId, {
