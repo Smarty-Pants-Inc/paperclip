@@ -17,6 +17,7 @@ import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredic
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, recoveredWorkMessage, savedWorkOffersRetry, verifiedWorkspaceRepairRunIds, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
+import { heldRecoveryStopAt } from "./held-recovery-stop-at.js";
 import { nativeManualAdmissionHeldRunIds } from "./native-runtime/native-runner-ownership.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
@@ -578,29 +579,11 @@ function withoutRetryAdvice(text: string): string {
   }).join(" ");
 }
 
-/** The fresh-continuation fallback's longest wait. Until the drain side's leaf module
- * (held-recovery-stop-at.ts, heldRecoveryStopAt) is on this base, this mirrors it exactly. */
-const HELD_RECOVERY_BOUND_MS = 30 * 60_000;
-const evidenceObject = (value: unknown): Record<string, unknown> =>
-  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-
-/** When a held saved-work recovery stops waiting, at the latest: the fallback's first pending check plus the bound;
- * else saved-work recovery's own deadline; else its first failure plus the bound; else the hold's creation plus it. */
-function recoveryWaitUntil(action: BlockerAction): number {
-  const check = evidenceObject(action.evidence?.freshContinuationCheck);
-  const recovery = evidenceObject(action.evidence?.systemRecovery);
-  const at = check.kind === "exact_recovery_pending" && typeof check.firstPendingAt === "number" ? check.firstPendingAt + HELD_RECOVERY_BOUND_MS
-    : typeof recovery.deadlineAt === "number" ? recovery.deadlineAt
-      : typeof recovery.firstFailureAt === "number" ? recovery.firstFailureAt + HELD_RECOVERY_BOUND_MS
-        : action.createdAt.getTime() + HELD_RECOVERY_BOUND_MS;
-  return at;
-}
-
 const OVERDUE_RECOVERY_MESSAGE = "Still recovering saved work; this is taking longer than expected.";
 
 /** A stop time still ahead is shown; one already past is never shown as a promise: the recovery is named as overdue. */
-function recoveryStop(stopAt: number): { waitUntil: string } | { message: string } | Record<string, never> {
-  if (!Number.isFinite(stopAt) || Math.abs(stopAt) > 8.64e15) return {};
+function recoveryStop(stopAt: number | null): { waitUntil: string } | { message: string } | Record<string, never> {
+  if (stopAt === null || !Number.isFinite(stopAt) || Math.abs(stopAt) > 8.64e15) return {};
   return stopAt > Date.now() ? { waitUntil: new Date(stopAt).toISOString() } : { message: OVERDUE_RECOVERY_MESSAGE };
 }
 
@@ -629,7 +612,7 @@ function projectExecutionBlocker(input: {
     ? { ...workspaceRecoveryState, message: recoveredWorkMessage(run?.status, retryOffered) }
     : workspaceRecoveryState && { ...workspaceRecoveryState, canRetry: workspaceRecoveryState.canRetry && retryOffered,
       ...(workspaceRecoveryState.status === "queued" || workspaceRecoveryState.status === "recovering"
-        ? recoveryStop(recoveryWaitUntil(action)) : {}) };
+        ? recoveryStop(heldRecoveryStopAt(action.evidence)) : {}) };
   const workspaceRecovery = recoveryState && !recoveryState.canRetry && !retryOffered
     ? { ...recoveryState, message: withoutRetryAdvice(recoveryState.message) } : recoveryState;
   let nextAction = action.status === "active" && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
