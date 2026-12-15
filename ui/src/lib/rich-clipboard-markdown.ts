@@ -88,35 +88,53 @@ interface SourceParts {
   cellTexts: string[];
   /** For each table row, in order, its number of cells. */
   rowCells: number[];
-  /** Line break nodes: all of them, and those ending the selection. */
-  breaks: number;
+  /** For each line break with text before it, that text: the export must end a line there. */
+  textsBeforeBreaks: string[];
+  /** Line breaks at the end of the selection, after its last text, however deep. */
   trailingBreaks: number;
 }
 
 /** The source's text runs, code bodies and table shape, to check the result against. */
 function sourceParts(nodes: SerializedJson[]): SourceParts {
-  const parts: SourceParts = { texts: [], cellTexts: [], rowCells: [], breaks: 0, trailingBreaks: 0 };
+  const parts: SourceParts = { texts: [], cellTexts: [], rowCells: [], textsBeforeBreaks: [], trailingBreaks: 0 };
+  const leaves: SerializedJson[] = [];
   const mdast = (node: MdastJson) => {
     if (node.type === "tableRow") parts.rowCells.push(node.children?.length ?? 0);
     if (node.value) parts.cellTexts.push(node.value);
     node.children?.forEach(mdast);
   };
   const walk = (node: SerializedJson) => {
-    if (node.type === "linebreak") parts.breaks += 1;
+    if (!node.children?.length) leaves.push(node);
+    node.children?.forEach((child, index, siblings) => {
+      const before = siblings[index - 1] && lastText(siblings[index - 1]!);
+      if (child.type === "linebreak" && before) parts.textsBeforeBreaks.push(before);
+    });
     if (node.text) parts.texts.push(node.text);
     if (node.code) parts.texts.push(node.code);
     if (node.mdastNode) mdast(node.mdastNode);
     node.children?.forEach(walk);
   };
   nodes.forEach(walk);
-  // The selection's own last line breaks: at its end, or at the end of its last block.
-  const last = nodes.at(-1);
-  const tail = last?.type === "linebreak" ? nodes : last?.children ?? [];
-  for (let index = tail.length - 1; index >= 0 && tail[index]?.type === "linebreak"; index--) parts.trailingBreaks += 1;
+  // The selection's own last line breaks, wherever its last block nests them
+  // (a list item's line break ends inside the list).
+  for (let index = leaves.length - 1; index >= 0 && leaves[index]?.type === "linebreak"; index--) parts.trailingBreaks += 1;
   return parts;
 }
 
+/** The last text run of an inline node: itself, or the last one inside a link. */
+function lastText(node: SerializedJson): string | undefined {
+  if (node.text) return node.text;
+  for (let index = (node.children?.length ?? 0) - 1; index >= 0; index--) {
+    const text = lastText(node.children![index]!);
+    if (text) return text;
+  }
+  return undefined;
+}
+
 const count = (text: string, part: string) => text.split(part).length - 1;
+const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Markdown that may close inline formatting or a link after a text run. */
+const CLOSERS = "(?:\\*\\*|\\*|__|_|~~|`+|</[a-z]+>|\\]\\([^)\\n]*\\))*";
 
 /** For each table row of `markdown` outside code blocks, its number of cells (GFM: unescaped pipes). */
 function writtenRowCells(markdown: string): number[] {
@@ -144,7 +162,8 @@ function faithful(markdown: string, parts: SourceParts): boolean {
   const sourceBackslashes = [...parts.texts, ...parts.cellTexts].reduce((sum, text) => sum + count(text, "\\"), 0);
   const cellPipes = parts.cellTexts.reduce((sum, text) => sum + count(text, "|"), 0);
   if (count(markdown, "\\") > sourceBackslashes + cellPipes) return false;
-  if (count(markdown, "\n") < parts.breaks) return false;
+  // Each line break ends its line right after the text before it.
+  if (parts.textsBeforeBreaks.some((text) => !new RegExp(`${literal(text)}${CLOSERS}\n`).test(markdown))) return false;
   const written = writtenRowCells(markdown);
   return written.length === parts.rowCells.length && written.every((cells, index) => cells === parts.rowCells[index]);
 }
