@@ -254,7 +254,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
     if (!canRefresh) context.forceFreshSession = true;
   }
-  const wakeSessionResetReason = describeSessionResetReason(context);
+  // Ours: a conversation whose saved history was refused on resume (a restore the store could not serve, a stale or missing
+  // checkpoint) is never replaced because of a WAKE: a forced-fresh request, a recovery or retry successor, a reset wake reason.
+  // Its newest settled run says so (native-session-resume-refusal.ts), on the control plane, whichever box saw the refusal.
+  // A real change of the session's config fingerprint, credential or workspace is not a wake and still resets. /new and a
+  // reset session have another id and are not held.
+  const refusedSessionId = taskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
+  const refusedResume = isNativeSessionId(refusedSessionId) && await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId) !== null;
+  const wakeSessionResetReason = refusedResume ? null : describeSessionResetReason(context);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
     && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
     && canSwitchPiSessionModel(runtimeConfig, issueAssigneeOverrides);
@@ -276,18 +283,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleChangedCategories: piSession ? PI_SESSION_CARRIED_CATEGORIES : undefined,
   });
   const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
-  const resetForWake = shouldResetTaskSessionForWake(context);
+  const resetForWake = !refusedResume && shouldResetTaskSessionForWake(context);
   let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset;
   const sessionResetReasons = [...sessionConfigFreshness.reasons];
-  // Ours: a conversation whose saved history was refused on resume (a restore the store could
-  // not serve, a stale or missing checkpoint) is never replaced by a wake, a retry, a forced-fresh request or a new box: its
-  // newest settled run says so (native-session-resume-refusal.ts), on the control plane, whichever box saw the refusal.
-  // /new and a reset session have another id and are not held.
-  const refusedSessionId = taskSession && resetTaskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
-  if (isNativeSessionId(refusedSessionId) && await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId)) {
-    resetTaskSession = false;
-    sessionResetReasons.length = 0;
-  }
   if (workspaceSelectionChanged) sessionResetReasons.push(WORKSPACE_SELECTION_RESET_REASON);
   // The fingerprint check omits wake reasons when there is no saved task session.
   if (resetForWake && wakeSessionResetReason && !sessionResetReasons.includes(wakeSessionResetReason)) {
