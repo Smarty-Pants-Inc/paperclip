@@ -1099,6 +1099,28 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     }
   });
 
+  it("does not dispatch with the identity of a message discarded after the claim read the run", async () => {
+    // A dispatcher reads the queued assignment run while it still carries a member's message; the member
+    // discards it (the run's messages and stored identity are cleared) before the dispatcher locks the run.
+    const f = await fixture("queued");
+    const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+      authorType: "user", authorUserId: "queue-member", body: "Discarded note" }).returning();
+    const [staleQueued] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-member",
+      contextSnapshot: withQueuedCommentIdsInRunContext({ issueId: f.issue.id, wakeReason: "issue_assigned" }, [comment.id]) })
+      .where(eq(heartbeatRuns.id, f.run.id)).returning();
+    await db.update(agentWakeupRequests).set({ status: "queued", claimedAt: null, runId: f.run.id })
+      .where(eq(agentWakeupRequests.id, f.wake.id));
+    await db.update(heartbeatRuns).set({ responsibleUserId: null,
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" } }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.delete(issueComments).where(eq(issueComments.id, comment.id));
+    await db.update(issues).set({ responsibleUserId: "queue-owner" }).where(eq(issues.id, f.issue.id));
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    // The run dispatches as the task's own responsible user, never as the member whose message is gone.
+    expect(await createHeartbeatQueue(db, deps).claimQueuedRun(staleQueued))
+      .toMatchObject({ id: f.run.id, status: "running", responsibleUserId: "queue-owner" });
+  });
+
   it("keeps the result of a continuation another dispatcher already started and finished", async () => {
     // Two servers overlap during a swap: both read the same queued continuation; one starts it and
     // the run closes the task before the other reaches the closed-task check with its stale copy.

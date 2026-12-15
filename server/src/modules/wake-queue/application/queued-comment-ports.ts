@@ -60,6 +60,7 @@ export type QueuedCommentWakeRow = {
 export type QueuedCommentRunRow = {
   id: string;
   status: string;
+  startedAt?: Date | null;
   runtimeMode: string | null;
   runtimeModeResolvedAt?: Date | null;
   runnerProfileJson?: Record<string, unknown> | null;

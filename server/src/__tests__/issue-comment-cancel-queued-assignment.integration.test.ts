@@ -21,6 +21,7 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     runContext?: Record<string, unknown>;
     runResponsibleUserId?: string;
     note?: string;
+    noteCreatedAt?: Date;
   } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), holderId = randomUUID(), taskId = randomUUID();
     const holderRunId = randomUUID(), runId = randomUUID(), wakeId = randomUUID(), noteId = randomUUID();
@@ -52,7 +53,7 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     await db.insert(issues).values({ id: taskId, companyId, identifier: "CAN-2", title: "Task", status: "todo",
       priority: "medium", assigneeAgentId: agentId, executionRunId: runId, executionLockedAt: new Date() });
     if (options.note) await db.insert(issueComments).values({ id: noteId, companyId, issueId: taskId, authorType: "user",
-      authorUserId: "queue-owner", body: options.note });
+      authorUserId: "queue-owner", body: options.note, ...(options.noteCreatedAt ? { createdAt: options.noteCreatedAt } : {}) });
     return { companyId, agentId, taskId, runId, wakeId, noteId, app: h.app(companyId) };
   }
 
@@ -105,6 +106,18 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     expect(wake).toMatchObject({ status: "deferred_issue_execution",
       payload: { _paperclipWakeContext: expect.objectContaining({ wakeReason: "issue_assigned" }) } });
     expect(JSON.stringify(wake.payload)).not.toContain(f.noteId);
+  });
+
+  // A message written before the task's live run started was in that run's prompt: Discard says it is too late.
+  it("refuses to discard a waiting message the live run already received", async () => {
+    const waiting = { wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: "NOTE", commentId: "NOTE",
+      wakeCommentIds: ["NOTE"] };
+    const f = await seed(h.db, { wakeStatus: "deferred_issue_execution", wakeContext: waiting, note: "TEST early note",
+      noteCreatedAt: new Date(Date.now() - 60_000) });
+    const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${f.noteId}?mode=cancel`);
+    expect(cancel.status).toBe(409);
+    expect(await h.db.select().from(issueComments).where(eq(issueComments.id, f.noteId))).toHaveLength(1);
+    expect((await read(f)).wake.status).toBe("deferred_issue_execution");
   });
 
   // Written before this change: the message is on the queued run, but the assignment's wake does not list it.

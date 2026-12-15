@@ -362,6 +362,11 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         if (!owns && !(input.actor.actorType === "user" && entry.canDiscard)) {
           throw new QueuedCommentMutationForbiddenError("Only the queued message author can discard it");
         }
+        // A message older than the live run's start was in that run's prompt: it is too late to discard it.
+        const liveSince = locked.state === "deferred" && !savedResponse ? locked.activeRun?.startedAt : null;
+        if (liveSince && new Date(entry.comment.createdAt).getTime() <= new Date(liveSince).getTime()) {
+          throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The agent already received this message");
+        }
 
         let deleted: IssueComment;
         if (savedResponse) {
