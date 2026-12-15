@@ -506,8 +506,18 @@ second notification.
 Live response selection and committed response repair retain the accepted
 monitor explanation under the existing reply and publication authorization rules.
 
-Missing receipts, changed ownership, cancellation intents, cleared or quota
-monitors, and unfinished workspace finalization retain their recovery paths.
+A person can clear the monitor after the accepted result row is saved but
+before the run is finalized. That clear settles the run once as
+`scheduled_monitor_cleared`: task status is kept, only the run's own checkout
+is released, no wake is created and no timer is re-armed. The committer
+rechecks the manual clear, the run's ownership, governance and pause holds
+under the task lock. Live response selection and committed response repair
+publish the accepted final as for the other settled monitor waits. A clear
+made before the result row is saved is still refused.
+
+Missing receipts, changed ownership, cancellation intents, other cleared or
+quota monitors, and unfinished workspace finalization retain their recovery
+paths.
 Due and exhausted monitors still belong to the scheduler. This does not change
 their deadlines or attempts, clear unrelated recovery holds, or relax the
 Cloud sleep and wake contract.

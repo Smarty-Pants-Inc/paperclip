@@ -53,6 +53,9 @@ pub const PROVIDER_ATTACH_REFUSED: &str = "provider_attach_refused";
 /// recorded result. Replacing the session could repeat or lose that action.
 pub const PROVIDER_SIDE_EFFECT_PENDING: &str = "provider_side_effect_pending";
 
+/// run.attach refused an unsettled session before changing anything.
+pub const RUN_ATTACH_UNSETTLED: &str = "run_attach_unsettled";
+
 pub const DISPLAY_ACTIVITY_REFUSED: &str = "display_activity_refused";
 
 /// The runner closed this run's provider session after a turn start whose

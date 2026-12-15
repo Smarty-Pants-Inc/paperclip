@@ -18,13 +18,19 @@ permissions:
 jobs:
   ci:
     # Never on a draft. Never on opened/synchronize/reopened: only a review
-    # pass (ready_for_review) or an explicit CI label starts CI.
+    # pass (ready_for_review) or an explicit CI label starts CI. The ci-base/
+    # and ci-tip/ pull requests are drafts on purpose (the fix-line baseline and
+    # the full-suite tip runs), so their CI keeps running on every event.
     if: >-
-      !github.event.pull_request.draft &&
-      ((github.event.action == 'ready_for_review') ||
-       (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
-       ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == 'upstream-merge')) &&
-      !startsWith(github.head_ref, 'mergify/merge-queue/')
+      !startsWith(github.head_ref, 'mergify/merge-queue/') &&
+      (((startsWith(github.event.pull_request.head.ref, 'ci-base/') || startsWith(github.event.pull_request.head.ref, 'ci-tip/')) &&
+        ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+         (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
+         github.event.label.name == 'upstream-merge')) ||
+       (!github.event.pull_request.draft &&
+        ((github.event.action == 'ready_for_review') ||
+         (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
+         ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == 'upstream-merge'))))
     # Master requires CODEOWNERS review for .github/**, including this workflow.
     # The AWS runner group permits pr-trusted.yml@refs/heads/master.
     uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master

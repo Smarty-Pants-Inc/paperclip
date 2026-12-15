@@ -51,7 +51,15 @@ function resumeOpportunity(facts: ResumeFacts, interactionId: string) {
   const consumed = (wake: ResumeFacts["wakes"][number]) => wake.status !== "skipped" || wake.runId !== null;
   // Both simultaneous clicks and a lost response reuse the intent for this Stop.
   const existing = originalWakes.find(wake => wake.payload?.resumeFromRunId === facts.latest.id && consumed(wake));
-  const queued = facts.wakes.some(wake => ["queued", "claimed", "deferred_issue_execution"].includes(wake.status));
+  // The already-finished run's own wake transitions from claimed to completed
+  // right after the run row commits; do not let that settled run's own wake
+  // hide the Resume offer during that window.
+  const queued = facts.wakes.some(
+    wake =>
+      ["queued", "claimed", "deferred_issue_execution"].includes(wake.status) &&
+      wake.id !== facts.latest.wakeupRequestId &&
+      wake.runId !== facts.latest.id,
+  );
   const n = originalWakes.filter(wake => wake.idempotencyKey?.startsWith(key(""))).length + 1;
   return { originalWakes, key, consumed, existing, queued, n, offer: `${facts.latest.id}:${n}` };
 }
