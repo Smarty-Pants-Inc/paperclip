@@ -1711,6 +1711,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ...(pluginTaskError ? { pluginTaskError } : {}),
           ...(nativePromptCauseFromError(err) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(err) } : {}),
           ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
+          // A refused conversation stopped before any provider work names the provider session it enforced, on the run itself: the refusal
+          // reader prefers it over whatever checkpoint the run happened to carry (an inherited or locked one of another session).
+          ...((err as { code?: unknown })?.code === "native_resume_requirement_unmet" ? { checkpointResumeRefusal: {
+            reason: "pi_history_resume_refused", providerCode: "native_resume_requirement_unmet",
+            ...((err as { requirement?: { providerSessionId?: string | null } }).requirement?.providerSessionId
+              ? { boundProviderSessionId: (err as { requirement: { providerSessionId: string } }).requirement.providerSessionId } : {}),
+          } } : {}),
           ...(providerFailure ? { providerFailure: { ...providerFailure,
             message: redactCurrentUserText(identityRedactor.redact(providerFailure.message), currentUserRedactionOptions) } } : {}),
           ...(interruptedExactResume ? { nativeExactResumeRefusal: {
