@@ -4429,7 +4429,7 @@ registry.registerPath({
   tags: ["agents"],
   summary: "Pause an agent",
   request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  responses: { 200: r.ok(), 202: { description: "The pause is committed and recorded, but another controller has not yet acknowledged the Stop of at least one native run. The Stop is recorded on each run and its owner stops it when it does; the body lists those runs under stop." }, 401: r.unauthorized },
 });
 
 registry.registerPath({
@@ -4462,7 +4462,7 @@ registry.registerPath({
   tags: ["agents"],
   summary: "Terminate an agent",
   request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  responses: { 200: r.ok(), 202: { description: "A hiring manager's retirement is committed and recorded, but another controller has not yet acknowledged the Stop of at least one native run. The Stop is recorded on each run and its owner stops it when it does; the body lists those runs under stop." }, 401: r.unauthorized },
 });
 
 registry.registerPath({
