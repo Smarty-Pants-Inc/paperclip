@@ -202,6 +202,28 @@ async function withBudgetStopDelivery<T>(db: Db, work: () => Promise<T>): Promis
  * messages it deferred for delivery once the pause lifts. */
 export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string };
 
+/** An agent stop reached every selected run, but these runs did not take their Stop.
+ * When every failure has the same HTTP status and code (one run's 409
+ * native_stop_pending, say), the error keeps them, so callers classify it as before. */
+export class RunsNotStoppedError extends HttpError {
+  readonly runIds: string[];
+
+  constructor(readonly failures: { runId: string; error: unknown }[]) {
+    const codeOf = (error: HttpError) => (error.details as { code?: unknown } | undefined)?.code;
+    const first = failures[0]?.error;
+    const shared = first instanceof HttpError && failures.every(({ error }) =>
+      error instanceof HttpError && error.status === first.status && codeOf(error) === codeOf(first));
+    const runIds = failures.map(failure => failure.runId);
+    const messages = [...new Set(failures.map(({ error }) => error instanceof Error ? error.message : String(error)))];
+    const firstDetails = shared && first.details && typeof first.details === "object" ? first.details : {};
+    super(shared ? first.status : 500, `Stop did not complete for run ${runIds.join(", ")}: ${messages.join("; ")}`,
+      { ...(shared ? firstDetails : { code: "runs_not_stopped" }), runIds });
+    this.name = "RunsNotStoppedError";
+    this.runIds = runIds;
+    this.cause = failures.length === 1 ? first : new AggregateError(failures.map(failure => failure.error));
+  }
+}
+
 /** Cancellation shares executor ownership and delegates lifecycle and admission effects. */
 
 export interface HeartbeatRunControlDependencies extends Pick<ReturnType<typeof createHeartbeatRunState>,
@@ -2030,10 +2052,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ),
       );
 
+    // One run that cannot take its Stop must not keep the agent's later runs working.
+    const failures: { runId: string; error: unknown }[] = [];
     for (const run of runs) {
-      if (await deferManualPauseForAcceptedResult(db, run.id, reason) || await keepQueuedRunForCompanyPause(db, run.id, reason, stop)) continue;
-      await cancelRunInternal(run.id, reason, { errorCode });
+      try {
+        if (await deferManualPauseForAcceptedResult(db, run.id, reason) || await keepQueuedRunForCompanyPause(db, run.id, reason, stop)) continue;
+        await cancelRunInternal(run.id, reason, { errorCode });
+      } catch (error) {
+        failures.push({ runId: run.id, error });
+      }
     }
+    if (failures.length) throw new RunsNotStoppedError(failures);
 
     return runs.length;
   }
@@ -2088,14 +2117,24 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       (agentId) => agentId.length > 0,
     );
     let runsCancelled = 0;
+    // Every agent and its queued wakes get their Stop before a failure is reported.
+    const notStopped: { runId: string; error: unknown }[] = [];
+    let otherError: { error: unknown } | null = null;
     for (const agentId of uniqueAgentIds) {
-      runsCancelled += await cancelActiveForAgentInternal(agentId, reason, undefined, options);
+      try {
+        runsCancelled += await cancelActiveForAgentInternal(agentId, reason, undefined, options);
+      } catch (error) {
+        if (error instanceof RunsNotStoppedError) notStopped.push(...error.failures);
+        else otherError ??= { error };
+      }
     }
     const wakeupsCancelled = await cancelPendingWakeupsForAgentsInternal(
       uniqueAgentIds,
       reason,
       options,
     );
+    if (otherError) throw otherError.error;
+    if (notStopped.length) throw new RunsNotStoppedError(notStopped);
     return {
       agentIds: uniqueAgentIds,
       runsCancelled,

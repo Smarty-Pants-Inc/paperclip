@@ -6391,7 +6391,17 @@ export function agentRoutes(
       return;
     }
 
-    await heartbeat.cancelActiveForAgent(id);
+    // The pause is committed. A run that cannot take its Stop does not undo it:
+    // the pause is still recorded, naming the runs that did not stop.
+    let stopError: unknown = null;
+    try { await heartbeat.cancelActiveForAgent(id); } catch (error) { stopError = error; }
+    const stopDetails = stopError instanceof HttpError ? stopError.details as { code?: unknown; runIds?: unknown } | undefined : undefined;
+    const stopPending = stopError instanceof HttpError && stopError.status === 409 && stopDetails?.code === "native_stop_pending";
+    const stop = stopError ? {
+      state: stopPending ? "stop_pending" : "not_completed",
+      runIds: Array.isArray(stopDetails?.runIds) ? stopDetails.runIds : [],
+      reason: stopError instanceof HttpError ? `${stopError.status} ${String(stopDetails?.code ?? stopError.message)}` : "stop failed",
+    } : null;
 
     await logActivity(db, {
       companyId: agent.companyId,
@@ -6401,7 +6411,18 @@ export function agentRoutes(
       action: "agent.paused",
       entityType: "agent",
       entityId: agent.id,
+      ...(stop ? { details: { stop } } : {}),
     });
+
+    if (stopError) {
+      // The Stop is recorded and its owner finishes it: the Pause request succeeded.
+      if (stopPending) {
+        res.status(202).json({ ...redactAgentRowForResponse(agent),
+          stop: { state: "pending", runIds: stop!.runIds, reason: (stopError as HttpError).message } });
+        return;
+      }
+      throw stopError;
+    }
 
     res.json(redactAgentRowForResponse(agent));
   });
