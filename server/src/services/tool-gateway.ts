@@ -582,6 +582,7 @@ const ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for t
 /** The secret values a native provider's call handed over, for the call being executed: its stored result summary masks them even when the
  *  session has no run to register them for (an MCP gateway client). Filled by the native-provider branch, read where the summary is made. */
 const secretsHandedOver = new AsyncLocalStorage<string[]>();
+const REDACTED_RESULT_VALUE = "***REDACTED***";
 const RESULT_SUMMARY_WITHHELD = "[result summary withheld: it could not be checked for the run's secret values]";
 
 function failedCallEventError(error: unknown, reasonCode: string): { errorCode: string; errorMessage: string } {
@@ -8557,8 +8558,11 @@ export function createToolGatewayService(
       // Secret values handed over (in the arguments, before the call; in the result, before the agent sees it) join the
       // run's redaction, so the run's excerpts, result, errors and reads hide them. A provider error is redacted with them.
       const protect = async (value: unknown) => {
-        const secrets = (nativeProvider.secretValues?.(entry.toolName, value) ?? []).filter(item => secretOutputForms([item]).length > 0);
-        secretsHandedOver.getStore()?.push(...secrets);
+        const handed = nativeProvider.secretValues?.(entry.toolName, value) ?? [];
+        // Noted as handed over whatever its length: the run's registration below drops a value too short to mask inside other text, but
+        // this call's stored result summary still masks it where it stands whole.
+        secretsHandedOver.getStore()?.push(...handed);
+        const secrets = handed.filter(item => secretOutputForms([item]).length > 0);
         if (secrets.length === 0 || !session.runId) return;
         try {
           await createRunSecretRedactionRegistry(db).registerToolValues(session.companyId, session.runId, secrets);
@@ -10515,6 +10519,29 @@ export function createToolGatewayService(
     }
   }
 
+  /** The mask for a stored RESULT summary: the run's registered values (one registry read; a failed read withholds the summary) and the
+   *  values this very call handed over (noted by the native-provider branch), so a session with no run masks them too. */
+  async function resultSummaryMask(session: { companyId: string; runId?: string | null }, handedOver: readonly string[]): Promise<((text: string) => string) | undefined> {
+    const runMask = await runValuesSummaryMask(session, RESULT_SUMMARY_WITHHELD), handedForms = secretOutputForms(handedOver);
+    // A value that stands whole as a string in the result (a bare `content`, a short PIN) is masked whole, whatever its length.
+    const wholeStrings = [...new Set(handedOver.filter(value => value.length > 0).map(value => JSON.stringify(value)))];
+    if (!runMask && handedForms.length === 0 && wholeStrings.length === 0) return undefined;
+    return (text: string) => {
+      let masked = redactRegisteredSecretValues(runMask ? runMask(text) : text, handedForms);
+      for (const whole of wholeStrings) masked = masked.split(whole).join(JSON.stringify(REDACTED_RESULT_VALUE));
+      return masked;
+    };
+  }
+  /** One scope per executed call: the native-provider branch notes the values it hands over inside `run`, and `mask` is the stored
+   *  result summary's mask (the run's registered values plus those). Used at every site that stores a result summary. */
+  function handedOverScope() {
+    const values: string[] = [];
+    return {
+      run: <T,>(call: () => Promise<T>) => secretsHandedOver.run(values, call),
+      mask: (session: { companyId: string; runId?: string | null }) => resultSummaryMask(session, values),
+    };
+  }
+
   async function runTestToolInvocation(args: {
     session: ToolGatewaySession;
     tool: ToolGatewayDescriptor;
@@ -10565,6 +10592,8 @@ export function createToolGatewayService(
     const startedAt = Date.now();
     let connectedMcpExecution: Awaited<ReturnType<typeof executeRemoteHttpTool>> | Awaited<ReturnType<typeof executeLocalStdioTool>> | null;
     let resultValidation: Awaited<ReturnType<typeof validateToolContent>>;
+    // Secret values a native provider hands over in this call (an operator's test call has no run to register them for).
+    const handed = handedOverScope();
     try {
       await args.managementContext?.reauthorize();
       if (args.managementContext?.actor.type === "agent") {
@@ -10578,7 +10607,7 @@ export function createToolGatewayService(
       const executionTimeoutMs = timeoutMs(args.timeoutMs, args.tool);
       connectedMcpExecution =
         (args.tool.providerType === "mcp_remote_http" || args.tool.providerType === "provider_rest")
-          ? await executeRemoteHttpTool(
+          ? await handed.run(() => executeRemoteHttpTool(
               args.session,
               args.tool,
               args.parameters,
@@ -10586,7 +10615,7 @@ export function createToolGatewayService(
               args.invocationId,
               undefined,
               args.timeoutMs === undefined,
-            )
+            ))
           : args.tool.providerType === "mcp_local_stdio"
             ? await executeLocalStdioTool(
                 args.session,
@@ -10612,6 +10641,7 @@ export function createToolGatewayService(
       }
       const result = connectedMcpExecution.result;
       resultValidation = await validateToolContent({
+        maskSummary: await handed.mask(args.session),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -11467,15 +11497,16 @@ export function createToolGatewayService(
     try {
       await assertCurrentGatewayIssuer(session, tool, parameters, invocation.id, true);
       const executionTimeoutMs = timeoutMs(APPROVED_EXECUTION_TIMEOUT_MS);
+      const handed = handedOverScope();
       const connectedMcpExecution =
         (tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest")
-          ? await executeRemoteHttpTool(
+          ? await handed.run(() => executeRemoteHttpTool(
               session,
               tool,
               parameters,
               executionTimeoutMs,
               invocation.id,
-            )
+            ))
           : tool.providerType === "mcp_local_stdio"
             ? await executeLocalStdioTool(
                 session,
@@ -11503,6 +11534,7 @@ export function createToolGatewayService(
               );
             })();
       const resultValidation = await validateToolContent({
+        maskSummary: await handed.mask(session),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -14546,10 +14578,10 @@ export function createToolGatewayService(
             "agent_context_required",
           );
         }
-        const handedOver: string[] = [];
+        const handed = handedOverScope();
         const connectedMcpExecution =
           (tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest")
-            ? await secretsHandedOver.run(handedOver, () => executeRemoteHttpTool(
+            ? await handed.run(() => executeRemoteHttpTool(
                 session,
                 tool,
                 effectiveParameters,
@@ -14601,10 +14633,7 @@ export function createToolGatewayService(
         const resultValidation = await validateToolContent({
           // A value a native provider handed over (1Password) is registered for this run (when the session has one) before its result gets here,
           // and noted for this call either way: the stored summary masks it, whatever shape the result gives it (a bare text, not only a JSON member).
-          maskSummary: await (async () => {
-            const runMask = await runValuesSummaryMask(session, RESULT_SUMMARY_WITHHELD), handedForms = secretOutputForms(handedOver);
-            return runMask || handedForms.length ? (text: string) => redactRegisteredSecretValues(runMask ? runMask(text) : text, handedForms) : undefined;
-          })(),
+          maskSummary: await handed.mask(session),
           value: result,
           direction: "result",
           sensitiveMode: "redact",
