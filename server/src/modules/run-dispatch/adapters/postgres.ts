@@ -1223,7 +1223,7 @@ export function createPostgresRunDispatchAdapter(
   }
 
   /**
-   * A person's or an owner's request (a message, an assignment or hand-over, a comment wake) to an
+   * A person's request carrying their message (a message, or a hand-over with a note) to an
    * agent that was admitted, then found at the dispatch gate the recovery hold of ANOTHER agent's
    * stopped run of the task (the task changed hands) before it started. Skipping its wake loses
    * the request: only a bounded transient retry may bring it back, and not when the hold outlasts
@@ -1231,8 +1231,8 @@ export function createPostgresRunDispatchAdapter(
    * admission once the hold clears (the hold itself is unchanged: a hold that needs a person keeps
    * the request waiting and the person is told once).
    * The same agent's input behind its own stopped run keeps deferUnstartedUserComment's authority
-   * rules alone. System wakes no saved-receipt resumer re-admits keep today's path: a saved receipt
-   * would only hide their task from the stranded-work sweep.
+   * rules alone. Wakes without a person's message (a bare assignment, system wakes) keep today's
+   * path: a saved receipt would only hide their task from the stranded-work sweep.
    */
   async function deferWakeBehindRecoveryHold(tx: Db, run: HeartbeatRun, issueId: string, now: Date) {
     if (!run.wakeupRequestId || !await isPreDispatchExecutionWaitVerified(tx, run)) return null;
@@ -1258,8 +1258,10 @@ export function createPostgresRunDispatchAdapter(
     if (!wake) return null;
     const runContext = parseObject(run.contextSnapshot);
     const commentIds = queuedCommentIdsFromRunContext(runContext);
-    const resumable = wake.requestedByActorType === "user" || runContext.wakeReason === "issue_assigned" || commentIds.length > 0;
-    if (!resumable) return null;
+    // Only a person's request carrying their message: the resolved-hold resumer re-admits it as their queued
+    // comment. A bare assignment (no message) keeps the gate's skip: the stranded-work sweep's bounded retry
+    // brings it back, and a saved receipt would only hide the task from that sweep.
+    if (wake.requestedByActorType !== "user" || commentIds.length === 0) return null;
     const saving = readSystemRecovery(hold.evidence);
     const message = saving && SAVING_SYSTEM_RECOVERY_STATES.includes(saving.state)
       ? SAVING_HOLD_WAIT_MESSAGE : "Waiting for execution recovery. Your request is kept.";
