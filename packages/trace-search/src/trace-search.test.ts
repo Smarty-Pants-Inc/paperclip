@@ -1,11 +1,11 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
 import { ingestPassagesAllOrNothing, type Notice, type PutRecord } from "./ingest.js";
 import { lineHash, passageIdHash, type Passage } from "./passage.js";
-import { parseRegisteredForms } from "./registered-values.js";
+import { buildRegisteredExport, parseRegisteredExport } from "./registered-values.js";
 import { credentialMatches } from "./credential-check.js";
 import { MIRRORED_PRODUCT_SOURCES, PRODUCT_PATTERN_NAMES } from "./product-patterns.js";
 import { searchFilter } from "./search.js";
@@ -175,20 +175,15 @@ describe("ingest guards", () => {
       expect(notice.reason).toContain(`secret_pattern:${field}:github_token`);
     }
     expect(JSON.stringify(notices)).not.toContain(RUN);
-    // A secret value the product registered for a run (no credential shape, so the mirror cannot see it) is refused
-    // from the operator's keyed export: whole, or cut at an edge from 8 characters; a run the export does not list is
-    // refused (fail closed); the run's clean passage, and a run listed with no registered value, pass.
+    // The company's registered secret values (no credential shape, so the credential check cannot see them) are refused
+    // from the exporter's authenticated, fresh, complete export, COMPANY-WIDE: whole, cut at an edge from 8 characters
+    // (also at a body's start after its header), lying wholly inside a value, or quoted in another listed run's trace;
+    // a run the export does not list, or another company's passage, is refused (fail closed); a clean passage passes.
     const registeredValue = "quiet-" + "heron-" + "lantern-" + "maple";
-    const oneTime = randomBytes(32);
-    const hmac = (form: string) => createHmac("sha256", oneTime).update(form, "utf8").digest("hex");
-    const forms = [registeredValue, JSON.stringify(registeredValue).slice(1, -1)];
-    const edges = (cut: (form: string, n: number) => string) => forms.flatMap(form =>
-      Array.from({ length: form.length - 8 }, (_, i) => cut(form, i + 8)).map(edge => ({ length: edge.length, hmac: hmac(edge) })));
-    const exported = JSON.stringify({ format: "trace-search-registered-forms/v1", company_id: COMPANY, runs: {
-      [RUN]: { forms: forms.map(form => ({ length: form.length, hmac: hmac(form) })),
-        prefixes: edges((form, n) => form.slice(0, n)), suffixes: edges((form, n) => form.slice(-n)) },
-      [THIRD_RUN]: { forms: [], prefixes: [], suffixes: [] } } });
-    const registered = parseRegisteredForms(exported, oneTime.toString("hex"), COMPANY);
+    const oneTime = randomBytes(32).toString("hex");
+    const productForms = [registeredValue, JSON.stringify(registeredValue).slice(1, -1)];
+    const exported = buildRegisteredExport({ companyId: COMPANY, runIds: [RUN, THIRD_RUN], forms: productForms, oneTimeKeyHex: oneTime });
+    const registered = parseRegisteredExport(exported, oneTime, { companyId: COMPANY });
     const inRun = (run: string, p: Passage) => ({ ...p, id: `${run}#${p.seq}`, run_id: run, link: `/TST/agents/a1/runs/${run}`,
       source: `s3://bucket/prefix/${run}/receipt.json#${p.seq * 100}-${p.seq * 100 + 99}` });
     const regNotices: Notice[] = [];
@@ -196,15 +191,30 @@ describe("ingest guards", () => {
       line(passage(400, `$ printenv SEED_MOTTO\n${registeredValue}`)),
       line(passage(401, `the motto ends with ${registeredValue.slice(0, 12)}`)),
       line(passage(402, "a clean passage")),
-      line(inRun(OTHER_RUN, passage(403, `${registeredValue} in a run the export does not list`))),
-      line(inRun(THIRD_RUN, passage(404, `${registeredValue} where it is not registered`))),
+      line(inRun(OTHER_RUN, passage(403, "a clean passage of a run the export does not list"))),
+      line(inRun(THIRD_RUN, passage(404, `${registeredValue} quoted in another run of the company`))),
+      line(passage(405, `[seq 405 · user · 2026-12-14T21:29:00.000Z]\n${registeredValue.slice(-12)} begins this piece`)),
+      line(passage(406, registeredValue.slice(3, 17))),
+      line({ ...passage(407, "a clean passage of another company"), company_id: "7e1d2c3b-4a5f-4e6d-8c7b-9a8f7e6d5c4b" }),
     ], { embedder, bucket: "example-trace-search", dryRun: true, registered, onRefused: notice => regNotices.push(notice) });
-    expect(regReport).toMatchObject({ stoppedBeforeWrite: true, refusedRegistered: 3, refusedSecret: 0, refusedMetadata: 0,
-      registeredForms: { runs: 2 } });
-    expect(regNotices.map(notice => notice.reason).sort())
-      .toEqual(["registered_forms_missing_run", "registered_secret_value", "registered_secret_value_edge"]);
+    expect(regReport).toMatchObject({ stoppedBeforeWrite: true, refusedRegistered: 7, refusedSecret: 0, refusedMetadata: 0,
+      registeredForms: { companyId: COMPANY, runs: 2 } });
+    expect(regNotices.map(notice => notice.reason).sort()).toEqual(["registered_forms_company_mismatch", "registered_forms_missing_run",
+      "registered_secret_value", "registered_secret_value", "registered_secret_value_edge", "registered_secret_value_edge",
+      "registered_secret_value_inside"]);
     expect(JSON.stringify({ regNotices, regReport })).not.toContain(registeredValue.slice(0, 10));
-    expect(() => parseRegisteredForms(exported, "not-a-key", COMPANY)).toThrow(/^trace_search_registered_key_invalid$/);
+    // An export that does not verify is refused, by a fixed code: another key, another company, tampered, stale.
+    const expectCode = (fn: () => unknown, code: string) => expect(fn).toThrow(new RegExp(`^trace_search_registered_${code}$`));
+    expectCode(() => parseRegisteredExport(exported, randomBytes(32).toString("hex"), { companyId: COMPANY }), "forms_mac");
+    expectCode(() => parseRegisteredExport(exported, oneTime, { companyId: THIRD_RUN }), "forms_company");
+    const tampered = JSON.parse(exported) as { content: string };
+    expectCode(() => parseRegisteredExport(JSON.stringify({ ...JSON.parse(exported), content: tampered.content.replace("[", "[ ") }), oneTime,
+      { companyId: COMPANY }), "forms_content");
+    expectCode(() => parseRegisteredExport(exported, oneTime, { companyId: COMPANY, now: new Date(Date.now() + 2 * 3600 * 1000) }), "forms_stale");
+    expectCode(() => parseRegisteredExport(exported, "not-a-key", { companyId: COMPANY }), "key_invalid");
+    // A write without the export reads and writes nothing.
+    await expect(ingestPassagesAllOrNothing(() => [line(passage(408, "a clean passage"))],
+      { embedder, bucket: "example-trace-search", client: { send: async () => ({}) } })).rejects.toThrow(/^trace_search_registered_forms_required$/);
   });
 
   it("never stores the result of a 1Password tool, called directly or from a script or shell, and logs no value", async () => {

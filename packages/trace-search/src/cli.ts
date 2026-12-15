@@ -3,8 +3,9 @@
  * paperclip-trace-search: provision | ingest | search | measure.
  *
  *   provision --company <uuid>... [--create-bucket] [--execute]   (dry run unless --execute)
- *   ingest [--execute] [--threads N] [--batch-bytes N] [--registered-forms FILE --registered-key-pipe FIFO] < passages.ndjson
- *     --execute needs the run-registered secret values' export and its one-time key on a named pipe (exit 6 without them);
+ *   ingest [--execute] [--threads N] [--batch-bytes N] [--company <uuid> --registered-forms FILE --registered-key-pipe FIFO] < passages.ndjson
+ *     --execute needs the company's verified export of registered secret values (server/scripts/trace-search-registered-export.ts)
+ *     and its one-time key on a named pipe (exit 6 without them);
  *     exit 3: disk guard (nothing read or written); exit 4: a passage was refused (over 512 tokens);
  *     exit 5: a passage had a credential pattern in a stored field, a stored field outside its shape,
  *     or a line was not a valid passage (never written). Logs name a refusal only by a hash.
@@ -17,7 +18,7 @@
  * the instance role). Nothing secret is printed. Reports go to stdout as JSON.
  */
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, readFileSync, statSync } from "node:fs";
+import { closeSync, createReadStream, createWriteStream, fstatSync, openSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,7 +30,7 @@ import { createLocalEmbedder } from "./embedder.js";
 import { ingestPassagesAllOrNothing, type IngestReport } from "./ingest.js";
 import { isPassageKey, isUuid, metadataLogicalBytes, parsePassageLine, passageKey, storedRecord } from "./passage.js";
 import { provisionTraceSearch } from "./provision.js";
-import { parseRegisteredForms, type RegisteredForms } from "./registered-values.js";
+import { parseRegisteredExport, type RegisteredExport } from "./registered-values.js";
 import { credentialMatches } from "./credential-check.js";
 import { queryHash, searchTraces, type SearchMode } from "./search.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, NON_FILTERABLE_KEYS, TEXT_FIELD, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
@@ -90,34 +91,43 @@ async function main() {
       }
     }
     const execute = f.has("execute");
-    // The secret values the product registered for each run (registered-values.ts): an --execute needs the operator's
-    // export (--registered-forms FILE) and its one-time key on a named pipe (--registered-key-pipe FIFO, a pipe that
-    // survives the pnpm and tsx wrappers, which pass on no extra descriptor), never on disk or argv; without them
-    // nothing is read or written (exit 6). A dry run may check with them too.
-    let registered: RegisteredForms | undefined;
+    // The company's registered secret values (registered-values.ts): an --execute needs the exporter's verified export
+    // (--registered-forms FILE, mode 0600) for the expected --company, and the one-time key on a named pipe
+    // (--registered-key-pipe FIFO; the opened handle must be a pipe), never on disk or argv. Without them nothing is
+    // read or written (exit 6). Errors are fixed codes only, never content. A dry run may check with them too.
+    let registered: RegisteredExport | undefined;
     const formsFile = f.one("registered-forms");
     const keyPipe = f.one("registered-key-pipe");
-    if (execute && (!formsFile || !keyPipe)) {
-      process.stderr.write("trace_search_registered_forms_required: --execute needs --registered-forms FILE and --registered-key-pipe FIFO\n");
-      process.exitCode = 6;
-      return;
-    }
-    if (formsFile || keyPipe) {
-      if (!formsFile || !keyPipe) {
-        process.stderr.write("trace_search_registered_forms_invalid: give both --registered-forms FILE and --registered-key-pipe FIFO\n");
-        process.exitCode = 6;
-        return;
-      }
+    const company = f.one("company");
+    const refuse = (code: string) => { process.stderr.write(`${code}\n`); process.exitCode = 6; };
+    if (execute && (!formsFile || !keyPipe || !company)) return refuse("trace_search_registered_forms_required");
+    if (formsFile || keyPipe || company) {
+      if (!formsFile || !keyPipe || !company || !isUuid(company)) return refuse("trace_search_registered_forms_invalid");
+      let keyHex = "";
       try {
-        // The key only from a pipe: a regular file would put it on disk.
-        if (!statSync(keyPipe).isFIFO()) throw new Error("trace_search_registered_key_not_a_pipe");
-        registered = parseRegisteredForms(readFileSync(formsFile, "utf8"), readFileSync(keyPipe, "utf8").split("\n")[0] ?? "");
+        const fd = openSync(keyPipe, "r");
+        try {
+          if (!fstatSync(fd).isFIFO()) return refuse("trace_search_registered_key_not_a_pipe");
+          keyHex = readFileSync(fd, "utf8").split("\n")[0] ?? "";
+        } finally { closeSync(fd); }
+      } catch { return refuse("trace_search_registered_key_unreadable"); }
+      let text = "";
+      try {
+        const fd = openSync(formsFile, "r");
+        try {
+          const st = fstatSync(fd);
+          if (!st.isFile() || (st.mode & 0o077) !== 0 || (typeof process.getuid === "function" && st.uid !== process.getuid())) {
+            return refuse("trace_search_registered_forms_permissions");
+          }
+          text = readFileSync(fd, "utf8");
+        } finally { closeSync(fd); }
+      } catch { return refuse("trace_search_registered_forms_unreadable"); }
+      try {
+        registered = parseRegisteredExport(text, keyHex, { companyId: company });
       } catch (error) {
-        // The reason by name only: never the file's or the key's content.
-        process.stderr.write(`${(error instanceof Error ? error.message : "trace_search_registered_forms_invalid").split(":")[0]}\n`);
-        process.exitCode = 6;
-        return;
-      }
+        const code = error instanceof Error ? error.message : "";
+        return refuse(/^trace_search_registered_[a-z_]+$/.test(code) ? code : "trace_search_registered_forms_invalid");
+      } finally { keyHex = ""; text = ""; }
     }
     // All or nothing: stdin is copied to a private file, every line is checked first, and only an input with no
     // refused line is embedded and written. A refusal therefore stops the whole input before any PutVectors.
