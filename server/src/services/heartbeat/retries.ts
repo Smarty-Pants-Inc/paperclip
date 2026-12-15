@@ -52,6 +52,7 @@ import {
   desc,
   eq,
   inArray,
+  isNull,
   ne,
   notInArray,
   or,
@@ -939,7 +940,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "issue_not_in_progress"
             | "continuation_user_authorization_missing"
             | "workspace_verification_cleanup_pending"
-            | "issue_execution_lock_changed";
+            | "issue_execution_lock_changed"
+            | "task_retry_pending";
           issueId: string | null;
           details: Record<string, unknown>;
         };
@@ -976,6 +978,34 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          // A person's accepted Retry of this run owns its successor. Under the
+          // issue lock that Retry admission also takes, an automatic retry
+          // queued beside it would be newer work, and the Retry's dispatch
+          // would retire the Retry as superseded.
+          if (issueId) {
+            const [pendingRetry] = await tx
+              .select({ id: agentWakeupRequests.id })
+              .from(agentWakeupRequests)
+              .where(
+                and(
+                  eq(agentWakeupRequests.companyId, run.companyId),
+                  eq(agentWakeupRequests.reason, "task_retry"),
+                  inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
+                  isNull(agentWakeupRequests.runId),
+                  sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+                  sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${run.id}`,
+                ),
+              )
+              .limit(1);
+            if (pendingRetry)
+              return {
+                outcome: "not_scheduled",
+                reason: "A person's Retry of this run is already accepted and starts its successor.",
+                errorCode: "task_retry_pending",
+                issueId,
+                details: { taskRetryRequestId: pendingRetry.id },
+              };
+          }
           if (transientIssueId !== null) {
             if (transientIssueId !== issueId)
               await tx.execute(

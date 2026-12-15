@@ -6,7 +6,7 @@ import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavai
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
 import { and, desc, eq, gte, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
+import { heldRetryStartsSavedWork, TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
@@ -360,7 +360,7 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     if (failed) presentation = { ...presentation, failure: classifiedRunFailure(failed),
       ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
   }
-  // A board hold refuses Retry by code (task-retry): never offer it, and say why in the 409's words.
+  // A board hold refuses a saved-work Retry by code (task-retry): never offer it, and say why in the 409's words.
   const hold: TaskRetryHold | null = input.treeHold ?? null;
   if (hold && presentation && presentation.state !== "resolved")
     presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
@@ -1127,7 +1127,8 @@ export async function taskInterruptionPresentations(
       projectAccessProjectId: denied?.includes(issue.projectId ?? "") ? issue.projectId : null,
       workspaceSelectionAvailable: required?.available ?? false,
       ...pauseInputs(agentMap.get(issue.assigneeAgentId ?? ""), companyRows[0], pauses.has(issue.id), options?.liftPause === true),
-      treeHold: treeHoldByIssue.get(issue.id),
+      // Only a Retry that would start saved-work recovery is refused under a hold (task-retry).
+      treeHold: heldRetryStartsSavedWork(facts.run, facts.action ? [facts.action.evidence] : []) ? treeHoldByIssue.get(issue.id) : undefined,
       project: projectMap.get(issue.projectId ?? ""), approval: approvalsSet.has(issue.id), question: questions.has(issue.id),
       ownerStopRequired: ownerStopRequired.has(`${issue.id}:${facts.run?.id}`),
       unidentifiedLaunchConfirmable: confirmableLaunches.has(issue.id),

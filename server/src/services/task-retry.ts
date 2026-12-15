@@ -315,8 +315,9 @@ function isTaskRetryContention(error: unknown) {
 }
 
 /** A task under a board hold (a paused subtree on it or an ancestor, such as a custody hold)
- * refuses every Retry by code, a click or an automatic one, and names the hold: Retry never
- * touches work the hold keeps stopped. The page shows the same words (task-interruption-presentation). */
+ * refuses by code, and names the hold, every Retry that would start saved-work recovery
+ * (heldRetryStartsSavedWork), a click or an automatic one: Retry never touches work the hold
+ * keeps stopped. The page shows the same words (task-interruption-presentation). */
 export async function assertTaskNotHeld(db: Db, issue: { id: string; companyId: string }) {
   const { readTaskRetryHold, taskRetryHoldMessage, TASK_RETRY_HELD_CODE, visibleTaskRetryHold } = await import("./task-retry-hold.js");
   const hold = await readTaskRetryHold(db, issue);
@@ -347,7 +348,6 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId))).for("update");
     if (!issue) throw notFound("Task not found");
-    await assertTaskNotHeld(db, issue);
     // R53: a refused Git-state Retry already restored the last saved files; a turn
     // with no new message would repeat the last request. The person's message continues.
     const [restored] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
@@ -380,10 +380,21 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
         and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
         desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    // The server can queue its own retry of the run this person saw just before the
+    // click commits (the stranded-task check when a hold ends, for example). A Retry
+    // of that run joins the retry that has not started and starts it now; it is not stale.
+    const observedRunRetryPending = Boolean(latest && input.observedRunId && latest.id !== input.observedRunId &&
+      latest.status === "scheduled_retry" && latest.retryOfRunId === input.observedRunId);
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
-        latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
+        latest.agentId !== issue.assigneeAgentId || (input.observedRunId !== latest.id && !observedRunRetryPending)) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
+    // An ordinary Retry under a board hold is accepted; dispatch parks it until the hold is released.
+    const { heldRetryStartsSavedWork } = await import("./task-retry-hold.js");
+    if (heldRetryStartsSavedWork(latest, (await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+        inArray(issueRecoveryActions.status, ["active", "escalated"])))).map(action => action.evidence)))
+      await assertTaskNotHeld(db, issue);
     const provider = parseObject(parseObject(latest.runnerProfileJson?.nativeExecutionInput).provider);
     const startupModelRefused = issue.conversationAgentId === latest.agentId && latest.nativeIssueId === issue.id &&
       isPiChatStartupModelRejection(latest, typeof provider.kind === "string" ? provider.kind : null,
@@ -585,6 +596,12 @@ function admitTaskRetry(input: TaskRetryRequest) {
       status: active || busy ? "coalesced" : "deferred_issue_execution",
       runId: active?.runId ?? (busy ? latest.id : null),
       payload: { issueId: issue.id, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
+    // The not-yet-started server retry this Retry joined becomes the Retry's run, as a run the
+    // Retry started would be: it carries the Retry's request id.
+    if (observedRunRetryPending && !active) await tx.update(heartbeatRuns).set({ contextSnapshot:
+      sql`jsonb_set(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb), '{taskRetryRequestId}', to_jsonb(${id}::text))` })
+      .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latest.id),
+        eq(heartbeatRuns.status, "scheduled_retry"), sql`not coalesce(${heartbeatRuns.contextSnapshot} ? 'taskRetryRequestId', false)`));
     if (chat && !boardMessageOrigin && !intent.queuedChatRequestId && !active && !busy && !savedBoardTurn) {
       if (!input.prepareChatRetry && input.initiatedBy) throw conflict("Retry is unavailable for this connected conversation.");
       const prepareChatRetry = input.prepareChatRetry ?? (() => { throw conflict("Retry is unavailable for this connected conversation.",

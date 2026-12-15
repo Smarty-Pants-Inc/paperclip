@@ -1,5 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { agents, authUsers, issues, issueTreeHolds, type Db } from "@paperclipai/db";
+import { readSystemRecovery } from "./system-recovery-state.js";
+import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 
 /** Why Retry is refused on a held task. The API's 409 and the page carry the same words. */
 export const TASK_RETRY_HELD_CODE = "task_retry_held";
@@ -8,6 +10,20 @@ export const TASK_RETRY_HELD_CODE = "task_retry_held";
  * Agent, project and company pauses are not holds here: a Retry under them saves files and never runs the agent. */
 export type TaskRetryHold = { kind: "tree_hold"; holdId: string; rootIssueId: string; rootIdentifier: string | null;
   ownTask: boolean; reason: string | null; placedBy: string | null };
+
+/** A board hold refuses only a Retry that would start saved-work recovery: a native run's kept
+ * workspace, or a workspace or system recovery of the task's saved files. That recovery would
+ * resume the sandbox the hold keeps untouched. An ordinary Retry is accepted and waits on the
+ * hold (dispatch parks it as issue_tree_hold_active), and runs once the hold is released.
+ * A Retry that joins a queued, running or scheduled run starts no recovery. */
+export function heldRetryStartsSavedWork(
+  run: { runtimeMode?: string | null; status?: string | null } | null | undefined,
+  recoveryEvidence: ReadonlyArray<Record<string, unknown> | null | undefined>,
+): boolean {
+  if (!run || ["queued", "running", "scheduled_retry"].includes(run.status ?? "")) return false;
+  return run.runtimeMode === "native"
+    || recoveryEvidence.some(evidence => hasRequiredWorkspaceRecovery(evidence) || readSystemRecovery(evidence) !== null);
+}
 
 const clip = (text: string | null | undefined) => {
   const trimmed = text?.trim();

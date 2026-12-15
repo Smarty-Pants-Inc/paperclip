@@ -1369,6 +1369,14 @@ export function recoveryService(
                 inArray(agentWakeupRequests.status, ["queued", "claimed"]),
                 isNull(agentWakeupRequests.runId),
               ),
+              // An accepted Retry that has not started its run yet is the task's
+              // continuation. A recovery run queued beside it would be newer
+              // work, and the Retry's dispatch would retire it as superseded.
+              and(
+                eq(agentWakeupRequests.reason, "task_retry"),
+                inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+                isNull(agentWakeupRequests.runId),
+              ),
             ),
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
             agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,

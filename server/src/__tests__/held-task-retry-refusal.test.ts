@@ -1,4 +1,5 @@
-// Fork-only: a Retry on a task under a board hold is refused by code and names the hold.
+// Fork-only: an ordinary Retry on a task under a board hold (on the task or a parent) is accepted,
+// waits on the hold, and runs once after release. Only a Retry that would start saved-work recovery is refused.
 // Real server, real Postgres, real HTTP routes and a real local process agent; nothing mocked.
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -47,7 +48,7 @@ describeDatabase("Retry on a held task", () => {
   }, 150_000);
 
   for (const where of ["task", "parent"] as const) {
-    heldTest(`refuses Retry under a subtree hold on the ${where}, names the hold, and runs one Retry after release`, async ({ databaseUrl, expect }) => {
+    heldTest(`parks an ordinary Retry under a subtree hold on the ${where} and runs it once after release`, async ({ databaseUrl, expect }) => {
       const server = await startMaintenanceServer(databaseUrl, { clock: true });
       const fixture = createDb(databaseUrl, { maxConnections: 1 });
       try {
@@ -72,25 +73,17 @@ describeDatabase("Retry on a held task", () => {
         const holdRoot = where === "task" ? task! : parent!;
         await settleClock(server);
 
-        const refused = await server.api("POST", `/issues/${task!.id}/retry`, { observedRunId: source!.id, idempotencyKey: randomUUID() })
-          .then(() => null, (error: Error) => error.message);
-        expect(refused).toContain(": 409 ");
-        expect(refused).toContain("\"code\":\"task_retry_held\"");
-        // A parent's hold is named only generically: its reason and placer belong to that task.
-        if (where === "task") expect(refused).toContain("Custody hold for the review");
-        else { expect(refused).toContain("under a hold on a parent task"); expect(refused).not.toContain("Custody hold for the review"); }
-        expect(refused).toContain(`"holdId":"${taskHold.hold.id}"`);
-        expect(refused).toContain(`"rootIssueId":"${holdRoot.id}"`);
-        const [parked] = await fixture.$client`select count(*)::integer as count from agent_wakeup_requests where company_id=${company.id} and reason='task_retry'`;
-        expect(parked!.count).toBe(0);
+        // An ordinary Retry (no saved-work recovery to start) is accepted under the hold and waits on it.
+        const retry = await server.api<{ accepted: boolean; requestId: string }>("POST", `/issues/${task!.id}/retry`, { observedRunId: source!.id, idempotencyKey: randomUUID() });
+        expect(retry.accepted).toBe(true);
+        await settleClock(server);
+        const [parked] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason from agent_wakeup_requests where id=${retry.requestId}`;
+        expect(parked).toMatchObject({ status: "deferred_issue_execution", run_id: null, reason: "issue_tree_hold_active" });
         const view = await server.api<{ interruption: { canRetry: boolean; retryRefusal?: { code: string; message: string } } | null }>("GET", `/issues/${task!.id}`);
-        expect(view.interruption).toMatchObject({ canRetry: false, retryRefusal: { code: "task_retry_held" } });
-        expect(view.interruption!.retryRefusal!.message).toContain(where === "task" ? "Custody hold for the review" : "under a hold on a parent task");
+        expect(view.interruption?.retryRefusal).toBeUndefined();
         if (where === "parent") expect(JSON.stringify(view)).not.toContain("Custody hold for the review");
 
         await server.api("POST", `/issues/${holdRoot.id}/tree-holds/${taskHold.hold.id}/release`, { reason: "Review done", metadata: { wakeAgents: false } });
-        const retry = await server.api<{ accepted: boolean; requestId: string }>("POST", `/issues/${task!.id}/retry`, { observedRunId: source!.id, idempotencyKey: randomUUID() });
-        expect(retry.accepted).toBe(true);
         await server.realtime();
         let executed: Record<string, unknown> | undefined;
         for (let step = 0; step < 300; step++) {
