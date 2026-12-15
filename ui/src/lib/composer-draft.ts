@@ -78,9 +78,11 @@ function mergeStoppedDraft(draftKey: string, body: string, existing: string[], o
   }
   const top = whole ? order.map(copy).filter(Boolean).join("\n\n") : fresh(order);
   const below = whole ? rest.slice(block.length).replace(/^\n{1,2}/, "") : rest;
-  const isNew = order.map(id => !existing.includes(id));
-  const after = whole && isNew.indexOf(true) > isNew.lastIndexOf(false);
-  return { body: body.slice(0, offset) + [top, below].filter(Boolean).join("\n\n"), typed: below, at: offset + (after ? block.length : 0) };
+  // One run of new returns among intact earlier ones goes after the earlier ones above it.
+  const isNew = order.map(id => !existing.includes(id)), first = isNew.indexOf(true);
+  const run = first >= 0 && isNew.slice(first, isNew.lastIndexOf(true) + 1).every(Boolean);
+  const at = !whole ? offset : run ? offset + order.slice(0, first).map(copy).filter(Boolean).join("\n\n").length : undefined;
+  return { body: body.slice(0, offset) + [top, below].filter(Boolean).join("\n\n"), typed: below, ...(at === undefined ? {} : { at }) };
 }
 
 function saveIncludedComments(draftKey: string, body: string, ids = includedComments.get(draftKey) ?? [], typed = typedBelow.get(draftKey) ?? "") {
