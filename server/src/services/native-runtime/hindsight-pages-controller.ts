@@ -349,17 +349,15 @@ async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRec
  * can read another scope's pages. On this owner's box, a selected generation the record already rejects (expired or
  * distrusted) is deselected first, so the first input never points at it. Null when the box is ready; otherwise why not. */
 export async function guardHindsightPagesBox(input: { runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
-  box: string; leaseId: string; agentId: string; scope: string;
-  /** The provider just created this box (not from a snapshot): it holds no one's pages. */
-  created?: boolean; timing?: { read_ms?: number; box_ms?: number } }): Promise<string | null> {
+  box: string; leaseId: string; agentId: string; scope: string; timing?: { read_ms?: number; box_ms?: number } }): Promise<string | null> {
   const timing = input.timing ?? {}, readStarted = Date.now();
   const loaded = await input.store.load().catch(() => null);
   timing.read_ms = Date.now() - readStarted;
   if (!loaded) return "record_unreadable";
   const record = loaded.record, lease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
   if (record?.isolated) return `box_isolated:${record.isolated}`;
-  // A just-created box with no record has nothing to wipe: its first retire runs with publication, after the first input.
-  if (!record && input.created) return null;
+  // A record-less box is retired here too, also when the provider reports it just created: every box starts from a saved
+  // image, and an image saved from a box with Pages carries that box's generations and link.
   const boxStarted = Date.now();
   try { return await guardBox(input, record, loaded.maxEpoch, lease8); } finally { timing.box_ms = Date.now() - boxStarted; }
 }
@@ -525,8 +523,7 @@ const pagesStartsByBox = new Map<string, Promise<void>>(), pagesGuardsByBox = ne
 export async function prepareHindsightPagesTurnInput(input: {
   db: Db; gateway: () => GatewayLike; providerKind: string;
   target: { kind: string; transport?: string; providerKey?: string | null; environmentId?: string | null; leaseId?: string | null;
-    sandboxLeaseAcquisition?: { providerLeaseId?: string | null; outcome?: string; restoredFromSnapshotAt?: string | null } | null;
-    runner?: PagesGuestRunner } | null | undefined;
+    sandboxLeaseAcquisition?: { providerLeaseId?: string | null } | null; runner?: PagesGuestRunner } | null | undefined;
   binding: { companyId: string; agentId: string; runId: string };
   assignedMcp: { url?: string; token?: string };
   onEvent?: (event: { eventType: string; level?: "info" | "warn" | "error"; message?: string; payload?: Record<string, unknown> }) => Promise<void>;
@@ -558,7 +555,6 @@ export async function prepareHindsightPagesTurnInput(input: {
   // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped
   // first. With no page tools left (or an unreadable listing), a box that still holds pages is wiped, and nothing published.
   const boxKey = `${environmentId}:${box}`, guardStarted = Date.now(), scope = !tools ? "unknown" : tools.toolSets.length ? tools.scope : "none";
-  const created = target.sandboxLeaseAcquisition?.outcome === "created" && !target.sandboxLeaseAcquisition.restoredFromSnapshotAt;
   const timing: { wait_ms?: number; read_ms?: number; box_ms?: number } = {};
   const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(async () => {
     timing.wait_ms = Date.now() - guardStarted;
@@ -568,7 +564,7 @@ export async function prepareHindsightPagesTurnInput(input: {
       timing.read_ms = Date.now() - readStarted;
       if (!record) return null;
     }
-    return guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope, created, timing });
+    return guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope, timing });
   }).catch(error => `guard:${reason(error)}`);
   pagesGuardsByBox.set(boxKey, guarded);
   void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
