@@ -506,6 +506,29 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     }
   }, 90_000);
 
+  it("a native run whose Stop fails after its owner acknowledged is named failed, without the pending code of its first attempt", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const companyId = await newCompany();
+    const { agentId, runIds: [runId] } = await agentWithRuns(companyId, ["pending"]);
+    // The first attempt leaves the Stop pending (409 native_stop_pending). The owner then takes it,
+    // and the second attempt's terminal write fails in PostgreSQL with no code of its own.
+    await failUpdatesOf("heartbeat_runs", runId!, "run store unavailable", "new.status = 'cancelled'");
+
+    const owner = ownerAcknowledges(companyId, runId!);
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+    await owner;
+
+    expect(await runStatus(runId!)).toBe("running");
+    const named = [{ runId, reason: "failed" }];
+    expect(pause.status).toBe(500);
+    expect(pause.body.code).toBe("runs_not_stopped");
+    expect(JSON.stringify(pause.body)).not.toContain("native_stop_pending");
+    const paused = await pausedRecords(companyId, agentId);
+    expect(paused).toHaveLength(1);
+    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "not_completed", runIds: [runId] });
+    expect(stopOf(paused[0]!.details)!.runs).toEqual(named);
+  }, 90_000);
+
   it("terminating an agent names only the run that did not stop, even though stopping the other run starts a fresh sweep of the terminated agent", async () => {
     const companyId = await newCompany();
     const { agentId, runIds: [heldRunId, liveRunId] } = await agentWithRuns(companyId, ["held", "live"], "terminated");

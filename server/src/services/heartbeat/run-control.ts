@@ -2167,7 +2167,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         for (const [index, failure] of pending.entries()) {
           const waited = acknowledged[index]!;
           const result = waited === true ? await attempt(failure.runId, failure.agentId, false) : waited === false ? failure : waited;
-          if (result) failures.push({ ...failure, ...classifyRunStopFailure(result.error), error: result.error });
+          // A fresh entry from the run's ids: a later error's reason never keeps the first Stop's code.
+          if (result) failures.push({ runId: failure.runId, agentId: failure.agentId, ...classifyRunStopFailure(result.error), error: result.error });
         }
       }
 
