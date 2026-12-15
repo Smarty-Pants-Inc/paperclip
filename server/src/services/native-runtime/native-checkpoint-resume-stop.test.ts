@@ -3,6 +3,7 @@ import { NATIVE_CHECKPOINT_RESUME_REFUSED, findNativeCheckpointResumeRefusal, na
   nativeCheckpointRefusalInStoredRunText, nativeCheckpointRefusalInText, nativeCheckpointRefusalProviderFailure,
   nativeCheckpointResumeRefusalEvidence, nativeCheckpointResumeRefusedAction } from "./native-checkpoint-resume-stop.js";
 import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
+import { NativeResumeRequirementUnmetError } from "../../vendor/paperclip-runner/index.js";
 
 // The Pi driver refuses to resume a
 // pi_history_v1 conversation the history store could not restore, typed `pi_history_restore_refused`.
@@ -88,6 +89,18 @@ describe("a Pi history restore refusal stops the run", () => {
     const error = runnerdStartupFailure(piStartup("pi_history_resume_refused", words));
     expect(nativeSessionFailureSourceCode(error)).toBe(NATIVE_CHECKPOINT_RESUME_REFUSED);
     expect(nativeCheckpointRefusalInStoredRunText(`pi_startup_refused: ${words}`)).toBe("pi_history_resume_refused");
+  });
+
+  // The runtime's resume requirement (no replacement, no fresh open, no other identity) stops the run with the same
+  // typed refusal, so the next run's fence still holds; a more specific typed Pi refusal it carries wins.
+  it("classifies the runtime's unmet resume requirement as the typed refusal", () => {
+    const requirement = { normalizedSessionId: "s", providerSessionId: "p-a", refusedRunId: "r" };
+    const unmet = new NativeResumeRequirementUnmetError(requirement, "no saved session was recovered for it");
+    expect(findNativeCheckpointResumeRefusal(unmet)?.reason).toBe("pi_history_resume_refused");
+    expect(nativeSessionFailureSourceCode(unmet)).toBe(NATIVE_CHECKPOINT_RESUME_REFUSED);
+    const carried = new NativeResumeRequirementUnmetError(requirement, "replacement refused");
+    Object.defineProperty(carried, "recoveryProviderFailure", { value: piStartup("pi_history_restore_refused", RESTORE_MESSAGE) });
+    expect(findNativeCheckpointResumeRefusal(carried)?.reason).toBe("pi_history_restore_refused");
   });
 
   it("keeps the stale and missing refusals", () => {

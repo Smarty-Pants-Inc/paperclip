@@ -105,6 +105,10 @@ export function findNativeCheckpointResumeRefusal(error: unknown, depth = 0): Na
     ?? piCheckpointRefusalInProviderFailure(detail?.providerFailure)
     ?? nativeCheckpointRefusalInText(message);
   if (reason) return new NativeCheckpointResumeRefusedError(reason, message || reason, { cause: error });
+  // The runtime refused to open anything but the refused conversation's own session (its resume requirement);
+  // a more specific typed Pi refusal it carries (above) wins.
+  if (value.code === "native_resume_requirement_unmet" && error instanceof Error)
+    return new NativeCheckpointResumeRefusedError("pi_history_resume_refused", message, { cause: error });
   const nested = findNativeCheckpointResumeRefusal(value.cause, depth + 1);
   if (nested) return nested;
   return Array.isArray(value.errors)

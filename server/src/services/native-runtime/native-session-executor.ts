@@ -92,6 +92,7 @@ import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from 
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
+import { readNativeSessionResumeRefusal } from "./native-session-resume-refusal.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointResumeRefusedAction,
   nativeCheckpointResumeRefusalEvidence, nativeCheckpointRefusalProviderFailure,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
@@ -10056,6 +10057,13 @@ function loadWarmNativeCheckpoint(
   return resumed;
 }
 
+/** The runtime's resume requirement for a conversation refused on resume (rfs reader), or undefined. */
+export async function nativeSessionResumeRequirement(db: Db, companyId: string, normalizedSessionId: string | null | undefined) {
+  const refusal = await readNativeSessionResumeRefusal(db, companyId, normalizedSessionId);
+  return refusal ? { normalizedSessionId: refusal.normalizedSessionId, providerSessionId: refusal.providerSessionId,
+    refusedRunId: refusal.runId } : undefined;
+}
+
 export function providerSessionReplaceableAfterStateLoss(
   checkpoint: Pick<PersistedNativeSession, "goal" | "providerRecoveryPolicy">,
   execution: Pick<NativeExecutionInput, "provider">,
@@ -14671,6 +14679,13 @@ async function executePaperclipNativeSessionAttempt(
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
         const runExecution = () => nativeRunnerRegistrationTrace.run({ runId: input.execution.binding.runId, trace }, async () => {
+          // Ours: a conversation refused on resume must resume its own provider session or stop by name (read now, from the
+          // run rows). A kept warm checkpoint of another provider identity is not that session: the stored one is used instead,
+          // and the runtime refuses any replacement, fresh open or other identity it would admit.
+          const resumeRequirement = await nativeSessionResumeRequirement(input.db, input.execution.binding.companyId,
+            nativeSessionKey(input.execution));
+          if (resumeRequirement?.providerSessionId && persistedWarmSession
+              && persistedWarmSession.providerSessionId !== resumeRequirement.providerSessionId) persistedWarmSession = null;
           const stateLossCheckpoint = priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
@@ -14860,8 +14875,9 @@ async function executePaperclipNativeSessionAttempt(
             existingSession: existingWarmSession,
             dynamicTools: runnerdBackend?.dynamicTools,
             persistedSession: persistedWarmSession,
-            replaceAfterConfirmedProviderStateLoss: stateLossCheckpoint
+            replaceAfterConfirmedProviderStateLoss: stateLossCheckpoint && !resumeRequirement
               ? providerSessionReplaceableAfterStateLoss(stateLossCheckpoint, input.execution) : false,
+            ...(resumeRequirement ? { resumeRequirement } : {}),
             keepSessionOpen: warmSessionId !== null,
             sessionGoalControl: input.sessionGoalControl,
             resumeSessionGoalHeartbeat: input.resumeSessionGoalHeartbeat,

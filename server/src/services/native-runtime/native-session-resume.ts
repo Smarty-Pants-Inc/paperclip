@@ -307,12 +307,21 @@ type NativeSessionResumeSelection = {
   beforeCreatedAt: Date;
   /** Recovery discovery must retain an ineligible newest progress barrier. */
   includeProgressBarrier?: boolean;
+  /** A conversation refused on resume resumes only its own provider session: a checkpoint of another provider
+   * identity under the same normalized id (a replacement) is never selected for it. */
+  requiredProviderSessionId?: string | null;
 };
 
 const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
 
 export async function findNativeSessionResumeRun(db: Db, input: NativeSessionResumeSelection) {
+  const selected = await findNativeSessionResumeRunAnyIdentity(db, input);
+  if (!input.requiredProviderSessionId || !selected) return selected;
+  return record(selected.runnerProfileJson.sessionCheckpoint).providerSessionId === input.requiredProviderSessionId ? selected : null;
+}
+
+async function findNativeSessionResumeRunAnyIdentity(db: Db, input: NativeSessionResumeSelection) {
   if (!isNativeSessionId(input.normalizedSessionId)) {
     // TEST build only (smarty-dev#4605).
     try {

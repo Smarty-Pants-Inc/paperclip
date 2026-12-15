@@ -1346,6 +1346,14 @@ const recoveryFakeCodex = resolve(
           expect({ ...after, runnerProfileJson: null }).toEqual({ ...before, runnerProfileJson: null });
           const selected = await findNativeSessionResumeRun(db, selection);
           expect(selected?.id).toBe(previousRunId);
+          // A conversation refused on resume selects only its own provider session, never another identity under this id.
+          const savedProviderSessionId = (source.runnerProfileJson as { sessionCheckpoint: { providerSessionId?: string } })
+            .sessionCheckpoint.providerSessionId;
+          expect(savedProviderSessionId).toBeTruthy();
+          expect((await findNativeSessionResumeRun(db, { ...selection, requiredProviderSessionId: savedProviderSessionId }))?.id)
+            .toBe(previousRunId);
+          expect(await findNativeSessionResumeRun(db, { ...selection, requiredProviderSessionId: "a-replacement-provider-session" }))
+            .toBeNull();
           const rebound = rebindNativeSessionCheckpoint({ previousRun: selected!, currentExecution: execution(currentRunId) });
           if (outcome === "accepted") {
             expect(after.runnerProfileJson).toMatchObject({ ...source.runnerProfileJson,
