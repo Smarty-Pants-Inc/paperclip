@@ -13,6 +13,8 @@ export const AGENT_PAUSE_STOP_REASON = "Cancelled due to agent pause";
 /** A dispatch pass found the agent invokable, then a pause landed before claimQueuedRun read the agent again:
  * the claim cancels the queued run itself, before the pause's own stops reach it (heartbeat/queue.ts). */
 export const AGENT_PAUSED_AT_CLAIM_STOP_REASON = "Cancelled because the agent is not invokable: paused";
+/** A task (subtree) Pause cancels the tree's unclaimed wakes with this reason (routes/issue-tree-control.ts). */
+export const TASK_PAUSE_WAKE_CANCEL_REASON = "Cancelled because an active subtree pause hold was created";
 export const AGENT_TERMINATED_STOP_REASON =
   "Cancelled because the agent was terminated or became invalid-org-chain under a terminated manager";
 export const COMPANY_ARCHIVED_STOP_REASON = "Cancelled because the company was archived";

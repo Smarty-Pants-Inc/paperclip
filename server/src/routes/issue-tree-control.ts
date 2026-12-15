@@ -27,6 +27,7 @@ import {
 import { assertBoard, getAccessibleResource, getActorInfo } from "./authz.js";
 
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { TASK_PAUSE_WAKE_CANCEL_REASON } from "../services/governance-pause-stop.js";
 
 const TREE_RUN_CANCELLATION_RESPONSE_WAIT_MS = 1_000;
 
@@ -254,7 +255,7 @@ export function issueTreeControlRoutes(
         root.companyId,
         root.id,
         result.hold.mode === "pause"
-          ? "Cancelled because an active subtree pause hold was created"
+          ? TASK_PAUSE_WAKE_CANCEL_REASON
           : "Cancelled because a subtree cancel operation was applied",
       );
       for (const wakeup of cancelledWakeups) {

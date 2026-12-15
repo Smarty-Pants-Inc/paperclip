@@ -4,6 +4,7 @@ import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_COD
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
+import { pauseHandBackOwnsInput } from "../native-runtime/native-predispatch-input.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
@@ -611,14 +612,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         issueId: readNonEmptyString(run.contextSnapshot?.issueId),
       };
     }
-    // A person's Pause stopped this run and handed its unsent input back as the receipt the Resume sends
-    // (native-predispatch-input.ts). That receipt is the run's one successor: a retry would send the input twice.
-    if (isManualOnlyPauseStop(run) && (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, run.companyId),
-      eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${run.id}`))).limit(1)).length) {
-      return { outcome: "not_scheduled" as const, reason: "The Pause saved this run's message; the Resume sends it.",
-        issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
-    }
     const now = opts?.now ?? new Date();
     const preparationRecovery = parseObject(run.resultJson?.executionRecovery);
     const interruptedPreparation = ["interrupted", "failed"].includes(run.status) &&
@@ -948,7 +941,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "issue_not_in_progress"
             | "continuation_user_authorization_missing"
             | "workspace_verification_cleanup_pending"
-            | "issue_execution_lock_changed";
+            | "issue_execution_lock_changed"
+            | "pause_handback_owns_input";
           issueId: string | null;
           details: Record<string, unknown>;
         };
@@ -985,6 +979,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          // A person's Pause stopped this run and handed its input back as the receipt the Resume sends: that
+          // receipt is the run's one successor (native-predispatch-input.ts), and a retry would send it twice.
+          if (isManualOnlyPauseStop(run) && await pauseHandBackOwnsInput(tx as unknown as Db, run))
+            return { outcome: "not_scheduled", reason: "The Pause saved this run's message; the Resume sends it.",
+              errorCode: "pause_handback_owns_input", issueId, details: {} };
           if (transientIssueId !== null) {
             if (transientIssueId !== issueId)
               await tx.execute(
@@ -1484,7 +1483,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     if (scheduleResult.outcome === "task_cap_spent") return reportRetryExhausted();
     if (scheduleResult.outcome === "not_scheduled") {
-      await appendRunEvent(run, {
+      if (scheduleResult.errorCode !== "pause_handback_owns_input") await appendRunEvent(run, {
         eventType: "lifecycle",
         stream: "system",
         level: "warn",

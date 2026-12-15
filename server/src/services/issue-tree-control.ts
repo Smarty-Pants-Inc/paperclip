@@ -1377,6 +1377,9 @@ export function issueTreeControlService(db: Db) {
       const unclaimed = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
+        // A message an agent Pause handed back waits as a receipt its Resume sends (native-predispatch-input.ts).
+        // Like the agent Pause's own stop, a task Pause keeps it: it is in no outbox, so a cancel would lose it.
+        sql`not coalesce(${agentWakeupRequests.payload}->'executionWait'->'savedAtPauseStop' = 'true'::jsonb, false)`,
       );
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
       // starts to match during the cancel is treated as one that arrived just after it.
