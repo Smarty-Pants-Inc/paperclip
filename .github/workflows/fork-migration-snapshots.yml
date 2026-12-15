@@ -4,20 +4,30 @@ name: Fork migration snapshots
 # Checks migration snapshot preservation; see .github/scripts/check-pr-migration-snapshots.mjs.
 # Verified fork renumbers must also pass the migration snapshot chain check and the schema/snapshot drift test.
 # The label events re-run it when `upstream-merge` is added or removed.
+# Pull requests: it runs only after review marks the exact head ready (see pr.yml).
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
 
 permissions:
   contents: read
 
+# Another label's event creates no job; its run gets its own group so it cannot
+# cancel a run in progress.
 concurrency:
-  group: fork-migration-snapshots-${{ github.event.pull_request.number }}
+  group: fork-migration-snapshots-${{ github.event.pull_request.number }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'upstream-merge' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   snapshots:
     name: Migration snapshots kept
+    # Drafts create no job here; ci-base/ and ci-tip/ baseline drafts keep it.
+    if: >-
+      (!github.event.pull_request.draft &&
+       (github.event.action == 'ready_for_review' ||
+        ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == 'upstream-merge'))) ||
+      startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
+      startsWith(github.event.pull_request.head.ref, 'ci-tip/')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
