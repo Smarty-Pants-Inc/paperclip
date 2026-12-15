@@ -484,6 +484,64 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
     }, 60_000);
   });
 
+  describe("only the interrupted run's own principal's direct messages", () => {
+    /** Another member of the task's company. */
+    async function otherPerson(f: Turn) {
+      const userId = `user-${randomUUID()}`;
+      await db.insert(authUsers).values({ id: userId, name: "Another person", email: `${userId}@example.test`,
+        createdAt: f.t0, updatedAt: f.t0 });
+      await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: userId,
+        status: "active", membershipRole: "member" });
+      return userId;
+    }
+
+    it("does not restart another person's message under the operator who interrupted to send it", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      // #1 is B's queued message. The operator (the task's person) pressed Interrupt to send it now, so the run is theirs.
+      const b = await otherPerson(f);
+      await db.update(issueComments).set({ authorUserId: b }).where(eq(issueComments.id, f.first));
+      await db.update(agentWakeupRequests).set({ idempotencyKey: `queued-comment-interrupt:${randomUUID()}` })
+        .where(eq(agentWakeupRequests.runId, f.runId));
+      const holdId = await pauseTask(f);
+      await endStoppedTurn(f, { stop: "task_pause", holdId });
+      const wakes = await resumeTask(f, holdId);
+      expect(wakes).toHaveLength(1);
+      expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload), "B's message is not batched under another authority")
+        .not.toContain(f.first);
+      expect(wakes[0]!.run?.responsibleUserId, "the restart keeps the interrupted run's principal").toBe(f.userId);
+    }, 60_000);
+
+    it("carries the run's own person's message, not another person's steer it took in", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      const d = await otherPerson(f);
+      const steer = await sendSecond(f);
+      await db.update(issueComments).set({ authorUserId: d }).where(eq(issueComments.id, steer));
+      await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [steer]: { status: "acknowledged" } } } })
+        .where(eq(heartbeatRuns.id, f.runId));
+      const holdId = await pauseTask(f);
+      await endStoppedTurn(f, { stop: "task_pause", holdId });
+      const wakes = await resumeTask(f, holdId);
+      expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload), "one person per restart").toEqual([f.first]);
+      expect(wakes[0]!.contextSnapshot.carriedQuestionCommentIds).toEqual([f.first]);
+      expect(wakes[0]!.run?.responsibleUserId).toBe(f.userId);
+    }, 60_000);
+
+    it("carries no channel's message, received or handed back, as the person's own", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      // An automatic review posted through a channel, under the person's name, was the run's input.
+      await db.update(issueComments).set({ metadata: { version: 1, sections: [], sourceChannel: "github" } }).where(eq(issueComments.id, f.first));
+      // A message with a channel's sender section, which Pi handed back.
+      const returned = await sendSecond(f);
+      await db.update(issueComments).set({ metadata: { version: 1, sections: [{ title: "GitHub sender",
+        rows: [{ type: "key_value", label: "Provider ID", value: "12345" }] }] } }).where(eq(issueComments.id, returned));
+      const holdId = await pauseTask(f);
+      await endStoppedTurn(f, { stop: "task_pause", holdId, handedBack: [returned] });
+      const wakes = await resumeTask(f, holdId);
+      expect(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))).toEqual([]);
+      expect(wakes.flatMap(wake => (wake.contextSnapshot.carriedQuestionCommentIds as string[] | undefined) ?? [])).toEqual([]);
+    }, 60_000);
+  });
+
   describe("stacked holds, a joined Stop, and the board's own release", () => {
     /** The production queue, as the release route and the sweep use it. */
     const wakeup = (agentId: string, opts: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1]) =>

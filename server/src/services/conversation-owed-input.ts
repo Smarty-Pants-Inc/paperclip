@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { directHumanCommentCondition } from "./issue-participation.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
  * can promise another turn. Correlated with the current issue/assignee; no
@@ -218,6 +219,23 @@ export async function pauseInterruptedRunInputs(db: Pick<Db, "select">, companyI
         and reset.issue_id = person.issue_id and reset.author_user_id is not null and reset.author_agent_id is null
         and reset.deleted_at is null and btrim(reset.body) = '/new' and reset.created_at > person.created_at)`))
     .orderBy(asc(person.createdAt), asc(person.id));
+  return rows.map(row => row.id);
+}
+
+/** Of `commentIds`, in saved order, the ones a Resume restart of `runId` may carry: a person's own direct message
+ * (directHumanCommentCondition: not a channel's inbound or sender-tagged message, nor run- or agent-posted) by the
+ * interrupted run's own principal, its persisted responsible user. The restart then keeps that run's authority and
+ * never batches two people's messages under one (run-preparation takes a batch's identity from its authors). */
+export async function pauseResumeCarry(db: Pick<Db, "select">, companyId: string, issueId: string, runId: string,
+  commentIds: string[]) {
+  const ids = [...new Set(commentIds)].filter(isUuidLike);
+  if (!ids.length) return [];
+  const rows = await db.select({ id: issueComments.id }).from(issueComments)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueComments.companyId), eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.responsibleUserId, issueComments.authorUserId)))
+    .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, ids),
+      directHumanCommentCondition()))
+    .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
   return rows.map(row => row.id);
 }
 

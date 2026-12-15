@@ -6,7 +6,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
-import { inSavedOrder, pauseInterruptedRunInputs } from "./conversation-owed-input.js";
+import { pauseInterruptedRunInputs, pauseResumeCarry } from "./conversation-owed-input.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES, issueTreeControlService } from "./issue-tree-control.js";
 
 type ResumeActor = {
@@ -96,9 +96,11 @@ async function dispatch(db: Db, input: {
   const delivered = heldIds.length ? await deliveredQueuedCommentIds(db, { companyId: input.companyId, issueId: input.issueId,
     agentId: input.agentId, commentIds: heldIds }) : new Set<string>();
   // Messages the interrupted run received but no reply answered (a Pause's turn-stop note is none) ride the restart
-  // with the held ones, in saved order, named as still owed.
-  const owed = await pauseInterruptedRunInputs(db, input.companyId, input.issueId, input.runId, input.holdId);
-  const carried = await inSavedOrder(db, input.companyId, input.issueId, [...owed, ...heldIds.filter(id => !delivered.has(id))]);
+  // with the held ones, in saved order, named as still owed: only a person's direct messages, by the run's own principal.
+  const received = await pauseInterruptedRunInputs(db, input.companyId, input.issueId, input.runId, input.holdId);
+  const carried = await pauseResumeCarry(db, input.companyId, input.issueId, input.runId,
+    [...received, ...heldIds.filter(id => !delivered.has(id))]);
+  const owed = received.filter(id => carried.includes(id));
   const saved = await input.wakeup(input.agentId, {
     source: "assignment",
     triggerDetail: "system",
