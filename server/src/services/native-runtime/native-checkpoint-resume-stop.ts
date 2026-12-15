@@ -22,6 +22,8 @@ export const NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION =
 /** The person's text for this refusal: a protected restore names its safe cause; nothing promises a fresh start. */
 export function nativeCheckpointResumeRefusedAction(error: unknown): string {
   const evidence = nativeCheckpointResumeRefusalEvidence(error);
+  if (evidence?.reason === "pi_history_restore_unconfirmed")
+    return "Restore was not confirmed. The conversation is on hold for reconciliation.";
   if (evidence?.reason === "pi_history_restore_refused" || evidence?.reason === "pi_history_resume_refused")
     return `The saved conversation could not be restored${evidence.cause ? ` (${evidence.cause})` : ""}. No new conversation was started. Repair the restore source, then retry this conversation.`;
   return NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION;
@@ -32,7 +34,7 @@ export function nativeCheckpointResumeRefusedAction(error: unknown): string {
  * refusal record cannot be read. A store refusal never leads to a replacement: the person decides. */
 export type NativeCheckpointResumeRefusalReason =
   | "stale_backup" | "pi_history_checkpoint_stale" | "pi_history_checkpoint_missing" | "pi_history_restore_refused"
-  | "pi_history_resume_refused";
+  | "pi_history_resume_refused" | "pi_history_restore_unconfirmed";
 
 /** The refusal keeps its original message, so its existing readers still find its words. */
 export class NativeCheckpointResumeRefusedError extends Error {
@@ -136,7 +138,18 @@ export function nativeCheckpointRefusalInRecovery(result: {
 
 /** What the run keeps of a refused resume (`resultJson.checkpointResumeRefusal`), so later errors cannot
  * displace it: the reason, the Pi providerCode that named it and the driver's safe cause token, if any. */
-export type NativeCheckpointResumeRefusalEvidence = { reason: NativeCheckpointResumeRefusalReason; providerCode?: string; cause?: string };
+export type NativeCheckpointResumeRefusalEvidence = { reason: NativeCheckpointResumeRefusalReason; providerCode?: string; cause?: string;
+  /** The positively established provider session the conversation is bound to (from the runtime's resume requirement). */
+  boundProviderSessionId?: string };
+
+function requirementIn(error: unknown, depth = 0): { providerSessionId?: unknown } | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  if (value.code === "native_resume_requirement_unmet" && value.requirement && typeof value.requirement === "object")
+    return value.requirement as { providerSessionId?: unknown };
+  return requirementIn(value.cause, depth + 1)
+    ?? (Array.isArray(value.errors) ? value.errors.slice(0, 3).map(item => requirementIn(item, depth + 1)).find(Boolean) ?? null : null);
+}
 
 function piRefusalFailure(error: unknown, depth = 0): { providerCode?: string; message: string; data?: unknown } | null {
   if (!error || typeof error !== "object" || depth > 5) return null;
@@ -156,7 +169,9 @@ export function nativeCheckpointResumeRefusalEvidence(error: unknown): NativeChe
   const failure = piRefusalFailure(error);
   const words = `${failure?.message ?? ""} ${refusal.message}`;
   const cause = /\(cause: ([a-z0-9_]{1,80})\)/.exec(words)?.[1];
-  return { reason: refusal.reason, ...(failure?.providerCode ? { providerCode: failure.providerCode } : {}), ...(cause ? { cause } : {}) };
+  const bound = requirementIn(error)?.providerSessionId;
+  return { reason: refusal.reason, ...(failure?.providerCode ? { providerCode: failure.providerCode } : {}), ...(cause ? { cause } : {}),
+    ...(typeof bound === "string" && bound ? { boundProviderSessionId: bound } : {}) };
 }
 
 /** The refusal's own Pi startup failure, for the run row's providerFailure (this refusal's receipt). */

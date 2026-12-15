@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NATIVE_CHECKPOINT_RESUME_REFUSED, findNativeCheckpointResumeRefusal, nativeCheckpointRefusalInRecovery,
+import { NATIVE_CHECKPOINT_RESUME_REFUSED, NativeCheckpointResumeRefusedError, findNativeCheckpointResumeRefusal, nativeCheckpointRefusalInRecovery,
   nativeCheckpointRefusalInStoredRunText, nativeCheckpointRefusalInText, nativeCheckpointRefusalProviderFailure,
   nativeCheckpointResumeRefusalEvidence, nativeCheckpointResumeRefusedAction } from "./native-checkpoint-resume-stop.js";
 import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
@@ -98,9 +98,21 @@ describe("a Pi history restore refusal stops the run", () => {
     const unmet = new NativeResumeRequirementUnmetError(requirement, "no saved session was recovered for it");
     expect(findNativeCheckpointResumeRefusal(unmet)?.reason).toBe("pi_history_resume_refused");
     expect(nativeSessionFailureSourceCode(unmet)).toBe(NATIVE_CHECKPOINT_RESUME_REFUSED);
+    // The run's evidence keeps the positively bound provider session, so a later refusal cannot lose it.
+    expect(nativeCheckpointResumeRefusalEvidence(unmet)).toMatchObject({ reason: "pi_history_resume_refused", boundProviderSessionId: "p-a" });
+    expect(nativeCheckpointResumeRefusalEvidence(new NativeResumeRequirementUnmetError({ ...requirement, providerSessionId: null }, "x")))
+      .not.toHaveProperty("boundProviderSessionId");
     const carried = new NativeResumeRequirementUnmetError(requirement, "replacement refused");
     Object.defineProperty(carried, "recoveryProviderFailure", { value: piStartup("pi_history_restore_refused", RESTORE_MESSAGE) });
     expect(findNativeCheckpointResumeRefusal(carried)?.reason).toBe("pi_history_restore_refused");
+  });
+
+  // B6: a restored Pi conversation whose resume is unconfirmed is held, never replaced: typed, terminal, honest copy.
+  it("holds an unconfirmed restore", () => {
+    const held = new NativeCheckpointResumeRefusedError("pi_history_restore_unconfirmed",
+      "pi_history_restore_unconfirmed: the restored conversation could not be resumed exactly; it was not replaced");
+    expect(nativeSessionFailureSourceCode(held)).toBe(NATIVE_CHECKPOINT_RESUME_REFUSED);
+    expect(nativeCheckpointResumeRefusedAction(held)).toBe("Restore was not confirmed. The conversation is on hold for reconciliation.");
   });
 
   it("keeps the stale and missing refusals", () => {
