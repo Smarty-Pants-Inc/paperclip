@@ -1389,7 +1389,7 @@ type IssueDetailChatTabProps = {
   onInterruptQueued: (runId: string | null, expected?: QueuedInterruptWitness) => Promise<IssueQueuedCommentQueue | void>;
   onRemoveCommentFromCache: (commentId: string) => Promise<void>;
   onDeleteComment?: (commentId: string) => Promise<void> | void;
-  onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
+  onPauseWorkRun?: (runId: string, feedback?: "composer", options?: { confirmScope?: boolean }) => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
   onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[], availableComments?: readonly IssueDetailComment[]) => Promise<boolean>;
   restoredStoppedCommentIds: ReadonlySet<string>;
@@ -3113,7 +3113,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
                     if (selectedRun && selectedAgent?.adapterType === "paperclip_runner" && selectedAgent.adapterConfig.provider === "grok_bot") {
                       await stopGrokWork.mutateAsync(selectedRun).catch(() => undefined);
                     } else if (onPauseWorkRun) {
-                      await onPauseWorkRun(runId).catch(() => undefined);
+                      // A stopped reply's Pause has no running work to stop: like the menu's,
+                      // it pauses only the scope the page last confirmed.
+                      await onPauseWorkRun(runId, undefined, { confirmScope: !selectedRun }).catch(() => undefined);
                     }
                   }
                 : undefined
@@ -5276,6 +5278,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       scope,
       runId,
       wakeAgents = false,
+      confirmScope = false,
     }: {
       mode: IssueTreeControlMode;
       scope: "leaf" | "subtree";
@@ -5283,6 +5286,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       wakeAgents?: boolean;
       feedback?: "composer";
       pauseScopeIssueId?: string;
+      confirmScope?: boolean;
     }) => {
       if (mode === "resume") {
         const pauseHoldId = treeControlState?.activePauseHold?.holdId;
@@ -5318,7 +5322,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           ? { metadata: { source: "issue_active_run_control", runId } }
           : {}),
         ...(mode === "restore" ? { metadata: { wakeAgents } } : {}),
-        ...(mode === "pause" && scope === "leaf" && !runId ? { expectedScope: "leaf" as const } : {}),
+        ...(mode === "pause" && scope === "leaf" && (!runId || confirmScope) ? { expectedScope: "leaf" as const } : {}),
       });
       if (mode === "pause") {
         // Show the hold promptly; keep Stop pending until termination is verified.
@@ -9735,16 +9739,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     executeTreeControl.isPending &&
                     executeTreeControl.variables?.mode === "pause"
                   }
-                  pauseWorkScope={treeControlScope}
+                  pauseWorkScope={pauseScopeChanged ? "subtree" : treeControlScope}
                   onPauseWorkRun={
                     canManageTreeControl && (classicTaskInterfaceEnabled || pauseScopeConfirmed)
-                      ? (runId, feedback) =>
+                      ? (runId, feedback, options) =>
                           executeTreeControl
                             .mutateAsync({
                               mode: "pause",
                               feedback,
                               runId,
-                              scope: treeControlScope,
+                              scope: pauseScopeChanged ? "subtree" : treeControlScope,
+                              ...(options?.confirmScope ? { confirmScope: true, pauseScopeIssueId: issue.id } : {}),
                             })
                             .then(() => undefined)
                       : undefined
