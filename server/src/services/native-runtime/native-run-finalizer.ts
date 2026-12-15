@@ -1971,7 +1971,7 @@ export async function finalizeNativeRun(input: {
       toolCallLoopContinuation: assessment.reportedDisposition === "yielded"
         && assessment.continuation?.idempotencyKey === toolCallLoopContinuationKey(run.id)
         && !stopRequested,
-      finishRefusedReply: assessment.reportedDisposition === "yielded" && !isConversation(authoritativeIssue)
+      finishRefusedReply: assessment.reportedDisposition === "yielded" && !isConversation(authoritativeIssue) && !reviewContext
         && assessment.continuation?.idempotencyKey === nativeFinishRefusedContinuationKey(run.id),
       ...(reviewContext ? { nativeReviewOutcome: nativeReview
         ? nativeReview.interaction.status === "pending" ? "pending" as const : "resolved" as const

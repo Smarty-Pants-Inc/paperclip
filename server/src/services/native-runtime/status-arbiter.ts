@@ -346,7 +346,8 @@ export function arbitrateNativeStatus(input: {
   // #23873: the agent replied but the completion contract refused every report it made, so the turn ended without
   // an accepted finish. That is not a failure: the task keeps its status and waits for the next input, as after a
   // person's Stop (native-run-finalizer.ts), and the session is kept. No retry, no continuation, no recovery run.
-  if (input.finishRefusedReply && input.terminalState === "succeeded") return {
+  // A review run keeps its own path below: its pending review owns recovery (native_review_unresolved).
+  if (input.finishRefusedReply && input.terminalState === "succeeded" && input.nativeReviewOutcome === undefined) return {
     policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
     statusAction: input.priorIssueStatus === "in_progress" ? "in_progress" : "preserve", toStatus: input.priorIssueStatus,
     reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null,
