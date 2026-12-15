@@ -29,9 +29,13 @@ const createdKey = sql<string>`to_char(${heartbeatRuns.createdAt} at time zone '
 // A conversation with more refusals or later successes than this cannot be read whole; it holds rather than be guessed from a window.
 const HISTORY_CAP = 1000;
 
+// A normalized session id is a UUID; another harness's id (a legacy session string) is never this fence's and must not reach a uuid column.
+const isSessionUuid = (value: unknown): value is string =>
+  typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+
 export async function readNativeSessionResumeRefusal(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string,
   normalizedSessionId: string | null | undefined): Promise<NativeSessionResumeRefusal | null> {
-  if (!normalizedSessionId) return null;
+  if (!isSessionUuid(normalizedSessionId)) return null;
   const columns = { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, agentId: heartbeatRuns.agentId, driverKind: heartbeatRuns.driverKind,
     providerSessionId: checkpointProviderSessionId, finished: finishedKey, created: createdKey };
   const scope = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), isNotNull(heartbeatRuns.finishedAt));
@@ -70,6 +74,21 @@ export async function readNativeSessionResumeRefusal(db: Db | Parameters<Paramet
   return open ? { ...open, providerSessionId: owner?.id ?? null, identityConflict: conflict } : null;
 }
 
+/** The conversation a task's next run would continue and the refusal standing on it: the saved task session's id, or, when the pointer
+ * is missing, the session of the task's newest finished native run by this agent (the scoped identity, not a new UUID). */
+export async function refusalTargetForTask(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], agent: { id: string; companyId: string },
+  issueId: string | null | undefined, savedSessionId: string | null): Promise<{ sessionId: string; refusal: NativeSessionResumeRefusal } | null> {
+  let sessionId = isSessionUuid(savedSessionId) ? savedSessionId : null;
+  if (!sessionId && issueId) {
+    const [latest] = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
+      isNotNull(heartbeatRuns.nativeSessionId), isNotNull(heartbeatRuns.finishedAt))).orderBy(sql`${heartbeatRuns.finishedAt} desc`).limit(1);
+    sessionId = isSessionUuid(latest?.sessionId) ? latest.sessionId : null;
+  }
+  const refusal = sessionId ? await readNativeSessionResumeRefusal(db, agent.companyId, sessionId) : null;
+  return sessionId && refusal ? { sessionId, refusal } : null;
+}
+
 /** A refused conversation whose saved session cannot be resumed as it is (the workspace, configuration or credential no longer
  * match) stops here, by name, with the refusal code: it is never started again as a new conversation. The compatibility checks
  * are not relaxed; a person's own start-fresh is the way out. */
@@ -93,9 +112,9 @@ export async function explicitStartFreshIntent(db: Db | Parameters<Parameters<Db
   const [saved] = await db.select({ params: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions).where(and(
     eq(agentTaskSessions.companyId, agent.companyId), eq(agentTaskSessions.agentId, agent.id),
     eq(agentTaskSessions.adapterType, agent.adapterType), eq(agentTaskSessions.taskKey, taskKey))).limit(1);
-  const sessionId = typeof saved?.params?.sessionId === "string" ? saved.params.sessionId : null;
-  const refusal = sessionId ? await readNativeSessionResumeRefusal(db, agent.companyId, sessionId) : null;
-  return { actorId, sessionId, refusedRunId: refusal?.runId ?? null };
+  const savedId = typeof saved?.params?.sessionId === "string" ? saved.params.sessionId : null;
+  const target = await refusalTargetForTask(db, agent, taskKey, savedId);
+  return target ? { actorId, sessionId: target.sessionId, refusedRunId: target.refusal.runId } : none;
 }
 
 /**

@@ -6,7 +6,7 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
-import { isConnectedTaskRetry, isPersonExplicitStartFresh, NativeSessionResumeBlockedError, readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
+import { isConnectedTaskRetry, isPersonExplicitStartFresh, NativeSessionResumeBlockedError, refusalTargetForTask } from "../native-runtime/native-session-resume-refusal.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -259,15 +259,21 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Its newest settled run says so (native-session-resume-refusal.ts), on the control plane, whichever box saw the refusal.
   // A real change of the session's config fingerprint, credential or workspace is not a wake and still resets. A person's own
   // explicit start-fresh, /new and a reset session are not held.
-  const refusedSessionId = taskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
-  const refusal = isNativeSessionId(refusedSessionId) ? await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId) : null;
-  // A person's own explicit start-fresh lifts the hold only if it was aimed at THIS saved session and THIS refusal (recorded when the
-  // request was created) and this run is the one that request created; anything newer or different is held.
-  const personFresh = refusal !== null && isNativeSessionId(refusedSessionId)
-    && await isPersonExplicitStartFresh(db, agent.companyId, run.id, context, { sessionId: refusedSessionId, refusedRunId: refusal.runId });
+  const savedSessionId = taskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
+  const target = await refusalTargetForTask(db, agent, issueRef?.id, savedSessionId);
+  const refusal = target?.refusal ?? null;
+  // A person's own explicit start-fresh lifts the hold only if it was aimed at THIS session and THIS refusal (recorded when the request
+  // was created) and this run is the one that request created; anything newer or different is held.
+  const personFresh = target !== null
+    && await isPersonExplicitStartFresh(db, agent.companyId, run.id, context, { sessionId: target.sessionId, refusedRunId: target.refusal.runId });
+  // A start-fresh that was aimed at a refusal which no longer stands (the pointer moved, or the conversation repaired) is stale, not
+  // permission to reset whatever is saved now: its forced-fresh flag is ignored.
+  const intent = context.explicitStartFresh as { refusedRunId?: unknown } | null | undefined;
+  const staleStartFresh = !personFresh && typeof intent?.refusedRunId === "string";
   const refusedResume = refusal !== null && !personFresh
     && !await isConnectedTaskRetry(db, agent.companyId, issueRef?.id, context);
-  const wakeSessionResetReason = refusedResume ? null : describeSessionResetReason(context);
+  const holdWake = refusedResume || staleStartFresh;
+  const wakeSessionResetReason = holdWake ? null : describeSessionResetReason(context);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
     && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
     && canSwitchPiSessionModel(runtimeConfig, issueAssigneeOverrides);
@@ -289,7 +295,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleChangedCategories: piSession ? PI_SESSION_CARRIED_CATEGORIES : undefined,
   });
   const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
-  const resetForWake = !refusedResume && shouldResetTaskSessionForWake(context);
+  const resetForWake = !holdWake && shouldResetTaskSessionForWake(context);
   let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset;
   const sessionResetReasons = [...sessionConfigFreshness.reasons];
   if (workspaceSelectionChanged) sessionResetReasons.push(WORKSPACE_SELECTION_RESET_REASON);
@@ -316,8 +322,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   );
   // A refused conversation that cannot be resumed as it is (a real workspace, configuration, credential or content change) stops by
   // name; it never becomes a new conversation. The checks themselves are kept, not relaxed.
-  if (refusal && refusedResume && (resetTaskSession || !taskSessionCredentialCompatible)) {
-    throw new NativeSessionResumeBlockedError(refusal, sessionResetReasons.join("; ") || "credential identity changed");
+  if (refusal && refusedResume && (resetTaskSession || !taskSessionCredentialCompatible || !taskSession)) {
+    throw new NativeSessionResumeBlockedError(refusal, sessionResetReasons.join("; ") || (taskSession ? "credential identity changed" : "no saved session pointer"));
   }
   // A real stored identity change must let stock choose a new native session.
   const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
