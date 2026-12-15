@@ -1778,6 +1778,10 @@ async function buildFeedbackTraceBundleFromRow(
   return bundle;
 }
 
+// A sendable export generation: shared (a destination) with an id. A row without them, such as one an older failed
+// upload once overwrote, is never pending, never selected and never written by the flush.
+const sendableFeedbackExport = and(isNotNull(feedbackExports.exportId), isNotNull(feedbackExports.destination));
+
 export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
   // Serialize explicit flushes and the worker's batches so callers cannot
   // upload the same trace concurrently. HTTP vote handlers only save and notify.
@@ -1866,7 +1870,7 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
         ? or(eq(feedbackExports.status, "pending"), eq(feedbackExports.status, "failed"))
         : eq(feedbackExports.status, "pending");
       return (await db.select({ id: feedbackExports.id }).from(feedbackExports)
-        .where(pending).limit(1)).length > 0;
+        .where(and(pending, sendableFeedbackExport)).limit(1)).length > 0;
     },
 
     flushPendingFeedbackTraces: async (input?: {
@@ -1879,7 +1883,7 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
       const shareClient = options.shareClient;
       input?.signal?.throwIfAborted();
       if (!shareClient) {
-        const filters = [eq(feedbackExports.status, "pending")];
+        const filters = [eq(feedbackExports.status, "pending"), sendableFeedbackExport];
         if (input?.companyId) {
           filters.push(eq(feedbackExports.companyId, input.companyId));
         }
@@ -1890,6 +1894,7 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
         const rows = await db
           .select({
             id: feedbackExports.id,
+            exportId: feedbackExports.exportId,
             attemptCount: feedbackExports.attemptCount,
           })
           .from(feedbackExports)
@@ -1898,8 +1903,9 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           .limit(Math.max(1, Math.min(input?.limit ?? 25, 200)));
 
         const attemptAt = input?.now ?? new Date();
+        let marked = 0;
         for (const row of rows) {
-          await db
+          const updated = await db
             .update(feedbackExports)
             .set({
               status: "failed",
@@ -1908,18 +1914,25 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
               failureReason: FEEDBACK_EXPORT_BACKEND_NOT_CONFIGURED,
               updatedAt: attemptAt,
             })
-            .where(eq(feedbackExports.id, row.id));
+            .where(and(
+              eq(feedbackExports.id, row.id),
+              eq(feedbackExports.exportId, row.exportId ?? ""),
+              eq(feedbackExports.status, "pending"),
+            ))
+            .returning({ id: feedbackExports.id });
+          marked += updated.length;
         }
 
         return {
-          attempted: rows.length,
+          attempted: marked,
           sent: 0,
-          failed: rows.length,
+          failed: marked,
         };
       }
       const limit = Math.max(1, Math.min(input?.limit ?? 25, 200));
       const filters = [
         or(eq(feedbackExports.status, "pending"), eq(feedbackExports.status, "failed")),
+        sendableFeedbackExport,
       ];
       if (input?.companyId) {
         filters.push(eq(feedbackExports.companyId, input.companyId));
