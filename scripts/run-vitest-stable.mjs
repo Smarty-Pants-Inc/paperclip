@@ -50,6 +50,7 @@ const nonServerProjects = [
   "@paperclipai/plugin-daytona",
   "@paperclipai/plugin-sdk",
   "@paperclipai/create-paperclip-plugin",
+  "@paperclipai/trace-search",
   "@paperclipai/ui",
   "paperclipai",
 ];
