@@ -16,6 +16,8 @@ import { applyAgentPolicyHoldsInTransaction } from "../../modules/agent-lifecycl
 import { createLifecycleStore } from "../../modules/agent-lifecycle/adapters/postgres.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueTreeControlRoutes } from "../../routes/issue-tree-control.js";
+import { issueTreeControlService } from "../issue-tree-control.js";
+import { companyService } from "../companies.js";
 
 // An Agent Chat (tracker #26858, tracker #26930): the person sends ORIGINAL, whose run is queued, and pauses
 // the agent before that run starts. A dispatch pass that had already found the agent invokable reads the
@@ -345,17 +347,75 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
       expect((await liveRunsCarrying(f, nextId)).length + (await unboundWakesCarrying(f, nextId)).length).toBe(1);
     }, 60_000);
 
-  // A receipt that a task Pause cancelled before task Pauses kept it, while ORIGINAL was still owed: the stopped
-  // run's bounded retry restores the receipt, once, and sends nothing itself. Input deleted since is not restored,
-  // and a receipt cancelled for another reason (a person's Stop that returned the input leaves none) stays cancelled.
-  it.each([["owed", 1], ["deleted", 0], ["cancelled for another reason", 0]] as const)(
-    "restores a receipt a task Pause cancelled only while ORIGINAL is owed (%s)", async (state, runs) => {
+  // A budget stop of the agent cancels the scope's unclaimed wakes while the agent is paused. It keeps the receipt,
+  // as the agent Pause's own stop does, and after Resume ORIGINAL is sent once (ahead of NEXT, sent while paused).
+  it.each([["the claim's own cancel", true, false], ["the Pause route's own stop", false, false],
+    ["the Pause route's own stop, with NEXT sent while paused", false, true]] as const)(
+    "answers ORIGINAL exactly once after %s, then a budget stop of the agent while paused, and Resume", async (label, viaClaim, withNext) => {
+      const f = await seed();
+      if (viaClaim) await dispatchWith(f, () => pausePerson(f));
+      else await pausePerson(f);
+      await finishPause(f);
+      const nextId = withNext ? await sendNext(f) : undefined;
+      if (withNext) expect(await deliverConversationComments(db, f.chat, heartbeat.wakeup)).toBe("deferred");
+      await heartbeat.cancelBudgetScopeWork({ companyId: f.companyId, scopeType: "agent", scopeId: f.agentId });
+      expect(await handBacks(f)).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+      await resume(f);
+      await report(`${label}, budget stop while paused, resumed:`, f, nextId);
+      const original = await liveRunsCarrying(f, f.originalId);
+      expect(original).toHaveLength(1);
+      expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+      if (nextId) {
+        expect(carries(original[0]!.contextSnapshot, nextId)).toBe(false);
+        expect((await liveRunsCarrying(f, nextId)).length + (await unboundWakesCarrying(f, nextId)).length).toBe(1);
+      }
+    }, 60_000);
+
+  // A company pause while the agent is paused adds its hold to the paused agent; nothing it runs cancels the receipt.
+  // After the company resumes and the person resumes the agent, ORIGINAL is sent once.
+  it("answers ORIGINAL exactly once after a company pause and resume while the agent is paused", async () => {
+    const f = await seed();
+    await dispatchWith(f, () => pausePerson(f));
+    await finishPause(f);
+    const companiesSvc = companyService(db);
+    const hold = (companyStatus: "paused" | "active") => db.transaction(tx => applyAgentPolicyHoldsInTransaction(
+      tx as never, effects, f.companyId, f.agentId, { companyStatus }));
+    await companiesSvc.update(f.companyId, { status: "paused" });
+    await hold("paused");
+    expect(await handBacks(f)).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+    await companiesSvc.update(f.companyId, { status: "active" });
+    await hold("active");
+    await resume(f);
+    await report("company paused and resumed while paused, resumed:", f);
+    expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
+    expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+  }, 60_000);
+
+  // What must still hold: a stop that discards the work still discards a Pause's saved message: a subtree cancel
+  // operation (it shares the task Pause's cancel), and an agent termination's stop.
+  it.each(["a subtree cancel operation", "an agent termination's stop"] as const)("lets %s cancel a Pause's saved message", async (stop) => {
+    const f = await seed();
+    await pausePerson(f);
+    await finishPause(f);
+    if (stop === "a subtree cancel operation") await issueTreeControlService(db).cancelUnclaimedWakeupsForTree(f.companyId, f.issueId,
+      "Cancelled because a subtree cancel operation was applied");
+    else await heartbeat.agentInvocationStopBlocker([f.agentId], AGENT_LIFECYCLE_STOP_REASON);
+    expect(await handBacks(f)).toMatchObject([{ status: "cancelled", runId: null }]);
+  }, 60_000);
+
+  // A receipt that a task Pause or a budget stop cancelled before they kept it, while ORIGINAL was still owed: the
+  // stopped run's bounded retry restores the receipt, once, and sends nothing itself. Input deleted since is not
+  // restored, and a receipt cancelled for another reason (a person's Stop that returned the input leaves none) stays
+  // cancelled.
+  it.each([["owed", 1], ["owed, cancelled by a budget stop", 1], ["deleted", 0], ["cancelled for another reason", 0]] as const)(
+    "restores a receipt a task Pause or budget stop cancelled only while ORIGINAL is owed (%s)", async (state, runs) => {
       const f = await seed();
       await dispatchWith(f, () => pausePerson(f));
       await finishPause(f);
-      // The text the task Pause's route wrote on the wakes it cancelled.
+      // The text the task Pause's route, or the budget stop, wrote on the wakes it cancelled.
       await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(),
-        error: state === "cancelled for another reason" ? null : "Cancelled because an active subtree pause hold was created" })
+        error: state === "cancelled for another reason" ? null : state === "owed, cancelled by a budget stop"
+          ? "Cancelled due to budget pause" : "Cancelled because an active subtree pause hold was created" })
         .where(and(eq(agentWakeupRequests.companyId, f.companyId),
           sql`${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'`));
       if (state === "deleted") await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, f.originalId));
@@ -363,7 +423,7 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
       // Repeated passes add nothing.
       await heartbeat.scheduleBoundedRetry((await firstRun(f)).id);
       await resume(f, { lifecycle: false });
-      await report(`receipt cancelled by a task Pause before (${state}), resumed:`, f);
+      await report(`receipt cancelled before (${state}), resumed:`, f);
       expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(runs);
       expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
     }, 60_000);
