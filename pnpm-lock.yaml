@@ -1176,9 +1176,6 @@ importers:
       '@paperclipai/paperclip-runner':
         specifier: workspace:*
         version: link:../packages/paperclip-runner
-      '@paperclipai/trace-search':
-        specifier: workspace:*
-        version: link:../packages/trace-search
       '@types/compression':
         specifier: ^1.8.1
         version: 1.8.1
