@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
@@ -14,6 +14,7 @@ import { LockedIssueChip, isLockedIssueStub } from "./LockedIssueChip";
 import { PreviousServerStopConfirmation } from "./WorkspaceExportRecovery";
 import { issuesApi } from "../api/issues";
 import { formatTaskChatTimestamp } from "./task-chat/task-chat-adapter";
+import { RECOVERY_TAKING_LONGER, recoveryWindowEnds, useRecoveryWindowPassed } from "./RecoveryWindow";
 
 const recoveryStepText: Record<NonNullable<TaskInterruptionPresentation["recoveryStep"]>, string> = {
   checking_previous_run: "Checking that the previous attempt stopped",
@@ -220,24 +221,9 @@ function statusCopy(text: string, content: ReactNode) {
   return <TaskStatusCopy text={text}>{content}</TaskStatusCopy>;
 }
 
-/** True once a recovery's stop time has passed. A timer redraws the notice at that moment; once passed, it stays passed
- * for that stop time. */
-function useRecoveryStopPassed(waitUntil: string | undefined) {
-  const stopAt = Date.parse(waitUntil ?? "");
-  const [passed, setPassed] = useState<string | null>(null);
-  useEffect(() => {
-    if (!waitUntil || !Number.isFinite(stopAt) || passed === waitUntil) return;
-    const remaining = stopAt - Date.now();
-    if (remaining <= 0) { setPassed(waitUntil); return; }
-    const timer = setTimeout(() => setPassed(waitUntil), Math.min(remaining, 2_147_483_647));
-    return () => clearTimeout(timer);
-  }, [waitUntil, stopAt, passed]);
-  return Boolean(waitUntil) && (passed === waitUntil || (Number.isFinite(stopAt) && stopAt <= Date.now()));
-}
-
 export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof ExecutionBlockerNoticeContent>, "heldVisible" | "retainingSlowStatus" | "recoveryStopPassed">) {
   const { heldVisible } = useTaskChatStatus();
-  const recoveryStopPassed = useRecoveryStopPassed(props.blocker?.workspaceRecovery?.waitUntil);
+  const recoveryStopPassed = useRecoveryWindowPassed(props.blocker?.workspaceRecovery?.waitUntil);
   // Optimism is only a placeholder. Server-owned setup/access/repair facts
   // already have their own branches below, and must remain reachable.
   const optimistic = props.optimistic && !(props.presentation?.projectAccess || props.presentation?.setupFailure || props.presentation?.workspaceFailure || props.presentation?.runtimeSecretFailure);
@@ -312,11 +298,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // already past is never shown: the recovery is named as taking longer.
   const recoveryInProgress = repairStatus === "queued" || repairStatus === "recovering";
   const recoveryStopAt = recoveryInProgress ? Date.parse(blocker?.workspaceRecovery?.waitUntil ?? "") : Number.NaN;
-  const recoveryWindowEnds = Number.isFinite(recoveryStopAt) && !recoveryStopPassed && recoveryStopAt > Date.now()
-    ? formatTaskChatTimestamp(new Date(recoveryStopAt)) : undefined;
-  const recoveryStopText = Number.isFinite(recoveryStopAt) && !recoveryWindowEnds ? "This is taking longer than expected." : "";
-  const withRecoveryWindow = (text: string) => recoveryWindowEnds && text.startsWith(RECOVERING_SAVED_WORK)
-    ? `Recovering saved work; its retry window ends at ${recoveryWindowEnds}.${text.slice(RECOVERING_SAVED_WORK.length)}` : text;
+  const windowEnds = recoveryInProgress ? recoveryWindowEnds(blocker?.workspaceRecovery?.waitUntil, recoveryStopPassed) : undefined;
+  const recoveryStopText = Number.isFinite(recoveryStopAt) && !windowEnds ? RECOVERY_TAKING_LONGER : "";
+  const withRecoveryWindow = (text: string) => windowEnds && text.startsWith(RECOVERING_SAVED_WORK)
+    ? `Recovering saved work; its retry window ends at ${windowEnds}.${text.slice(RECOVERING_SAVED_WORK.length)}` : text;
   const repairStateText = blocker?.workspaceRecovery?.message
     ? [withRecoveryWindow(blocker.workspaceRecovery.message), recoveryStopText].filter(Boolean).join(" ") : undefined;
   // A recovered receipt supersedes the old progress sentence, not the saved

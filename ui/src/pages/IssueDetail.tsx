@@ -16,7 +16,7 @@ import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type { ExecutionBlocker, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useCompanyLiveEvent, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import { useRetryDrawn, useVerifiedTaskRetry } from "../hooks/useVerifiedTaskRetry";
@@ -3680,6 +3680,18 @@ function IssueDetailActivityTab({
   );
 }
 
+/**
+ * Where a held task's saved-work recovery facts are shown. The retained-file panel owns the recovery when it reports
+ * its own control (a verified source): it then shows the recovery's retry window, and the task notice gets no blocker.
+ * Otherwise the task notice gets the blocker and shows the window. The window is shown in exactly one place.
+ */
+export function retainedRecoveryDisplay(executionBlocker: ExecutionBlocker | null | undefined, panelOwnsRetry: boolean) {
+  return {
+    noticeBlocker: panelOwnsRetry ? null : executionBlocker ?? null,
+    panelRecoveryWaitUntil: panelOwnsRetry ? executionBlocker?.workspaceRecovery?.waitUntil : undefined,
+  };
+}
+
 export function IssueDetail({ tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"] }) { return <TaskDetailSurface tasksTab={tasksTab} />; }
 
 /** One controller and surface for both task URLs and agent conversations. */
@@ -4394,6 +4406,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // Retained-file recovery reports whether it offers its own control. The task's
   // Retry stays visible whenever it does not, so a retryable hold never dead-ends.
   const [retainedRecoveryOwnsRetry, setRetainedRecoveryOwnsRetry] = useState(true);
+  const recoveryDisplay = retainedRecoveryDisplay(issue?.executionBlocker, retainedRecoveryOwnsRetry);
   // One Retry for a failed attempt, drawn not enabled until a fresh read confirms the run the task names.
   const verifiedRetry = useVerifiedTaskRetry(queryClient, chatViewer === "owner" ? issue ?? undefined : undefined, issueId,
     !classicTaskInterfaceEnabled && Boolean(issue?.conversationAgentId));
@@ -9294,6 +9307,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               showStatus={!issue.interruption && !issue.executionBlocker?.workspaceRecovery}
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               retryHeld={Boolean(issue.interruption?.retryRefusal)}
+              recoveryWaitUntil={recoveryDisplay.panelRecoveryWaitUntil}
               action={issue.activeRecoveryAction ?? null} />
           )}
           {resolvedDetailTab === "chat" && continuationHold ? (
@@ -9311,7 +9325,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               observedRunPending={observedRunPending}
               observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
               observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
-              blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
+              blocker={recoveryDisplay.noticeBlocker}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
               canRetry={pageCanRetry && chatViewer === "owner" && verifiedRetry.state !== "removed"}
               onRetry={verifiedRetry.runId ? () => taskRetry.retryRun(verifiedRetry.runId!) : taskRetry.retry} retryWaiting={verifiedRetry.state === "waiting"}
