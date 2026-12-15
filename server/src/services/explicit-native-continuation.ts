@@ -428,7 +428,10 @@ export async function admitExplicitNativeContinuation(input: {
     // The task was handed to this agent after another agent's run stopped: that run's hold is not
     // this agent's to continue. The request waits for the hold to clear like any execution recovery,
     // then starts through ordinary admission; "owner changed" here would never be re-admitted.
-    if (run && run.agentId !== agentId && terminal.includes(run.status) && run.finishedAt &&
+    // Only a request carrying the person's own message waits this way: the resumer delivers saved messages. A request
+    // without one (an answer whose question had no source comment) keeps the owner-changed wait, whose drain delivers
+    // the interaction itself.
+    if (commentId && run && run.agentId !== agentId && terminal.includes(run.status) && run.finishedAt &&
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) === issueId)
       return blocked("execution_recovery", HANDED_OVER_HOLD_WAIT_MESSAGE);
     if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
