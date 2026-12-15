@@ -1827,14 +1827,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages]);
   // The one line that says so, for the person they went back to. It is drawn in the same paint as
   // this screen's box refill and the bubbles leaving (the page hides a message only once its box
-  // took it), never before; after a reload, once those messages are gone from the thread.
+  // took it), never before; after a reload, for messages this screen never saw in its thread.
+  // Returned messages this screen saw in its thread: if one leaves without this screen putting it in
+  // its box (another screen took it), this screen's box does not have it, so no line here.
+  const seenLiveReturns = useRef(new Set<string>());
   const stopReturnNoticeByRun = useMemo(() => {
     const notices = new Map<string, string>();
     const live = new Set(comments.filter(comment => !comment.deletedAt).map(comment => comment.id));
+    for (const ids of stopReturnedByRun.values()) for (const id of ids) if (live.has(id)) seenLiveReturns.current.add(id);
     for (const [runId, ids] of stopReturnedByRun) {
       const stop = linkedRunMetaById.get(runId)?.resultJson?.personStop as { userId?: unknown } | undefined;
-      if (!currentUserId || stop?.userId !== currentUserId ||
-        !ids.every(id => !live.has(id) || (restoredHere.has(id) && hiddenThreadCommentIds?.has(id)))) continue;
+      if (!currentUserId || stop?.userId !== currentUserId || !ids.every(id => restoredHere.has(id)
+        ? !live.has(id) || hiddenThreadCommentIds?.has(id) : !live.has(id) && !seenLiveReturns.current.has(id))) continue;
       notices.set(runId, ids.length === 1 ? "Your message went back to the input box" : `Your ${ids.length} messages went back to the input box`);
     }
     return notices;
