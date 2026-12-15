@@ -1,4 +1,5 @@
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
+import { pauseOwnsStopSql } from "./conversation-owed-input.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -1342,14 +1343,15 @@ export function issueTreeControlService(db: Db) {
       or(isNull(issueTreeHolds.releasedAt),
         sql`${issueTreeHolds.releasedAt} >= ${endedAt.toISOString()}::timestamptz`),
     );
-    const memberHold = (snapshotRunId?: string) => db.select({ id: issueTreeHolds.id }).from(issueTreeHoldMembers)
+    const memberHold = (snapshotRunId?: string) => db.select({ id: issueTreeHolds.id, createdAt: issueTreeHolds.createdAt })
+      .from(issueTreeHoldMembers)
       .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId))
       .where(and(
         eq(issueTreeHoldMembers.companyId, companyId), eq(issueTreeHoldMembers.issueId, issueId),
         snapshotRunId ? eq(issueTreeHoldMembers.activeRunId, snapshotRunId) : undefined,
         eq(issueTreeHoldMembers.skipped, false), activeAtCancellation,
       )).orderBy(asc(issueTreeHolds.createdAt)).limit(1);
-    let hold: { id: string } | undefined;
+    let hold: { id: string; createdAt?: Date } | undefined;
     if (run.errorCode === ISSUE_PAUSED_ERROR_CODE) {
       const suppressedBy = readPauseSuppressionHoldId(run.resultJson);
       // The gate recorded the pause it observed. A run refused before gates
@@ -1362,6 +1364,14 @@ export function issueTreeControlService(db: Db) {
       // A Stop, or a pause's turn stop, is owed only when the pause snapshot named the stopped run.
       [hold] = await memberHold(run.id);
       if (run.status !== "cancelled" && hold?.id !== turnStopHoldId) hold = undefined;
+      // A Pause that found a person's Stop already ending the work only joined it: that Stop is the person's, and
+      // Resume must not restart what they stopped (conversation-owed-input.ts pauseOwnsStopSql, the carry's rule too).
+      if (hold?.createdAt) {
+        const [stopped] = await db.select({ byPause: pauseOwnsStopSql(sql`${heartbeatRuns}`,
+          sql`${hold.createdAt.toISOString()}::timestamptz`) }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+        if (!stopped?.byPause) return null;
+      }
     }
     if (!hold) return null;
     if (await getActivePauseHoldGate(companyId, issueId)) return null;
