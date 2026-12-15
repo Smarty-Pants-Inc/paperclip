@@ -1,5 +1,8 @@
-import { and, asc, eq, gt, isNull, ne, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueTreeHolds, issues, type Db } from "@paperclipai/db";
+import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issueTreeHolds, issues, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
+import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
+import { directHumanCommentCondition } from "./issue-participation.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { logActivity } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -101,7 +104,13 @@ async function dispatch(db: Db, input: {
   const carried = await pauseResumeCarry(db, input.companyId, input.issueId, input.runId,
     [...received, ...heldIds.filter(id => !delivered.has(id))]);
   const owed = received.filter(id => carried.includes(id));
-  if (input.onlyIfCarrying && !carried.length) return false;
+  // Another person's direct messages, received or handed back, are not batched with this restart; each person gets
+  // their own saved message once the restart is settled (handBackToAuthors).
+  const others = [...received, ...heldIds.filter(id => !delivered.has(id))].filter(id => !carried.includes(id));
+  if (input.onlyIfCarrying && !carried.length) {
+    await handBackToAuthors(db, input, others);
+    return false;
+  }
   const saved = await input.wakeup(input.agentId, {
     source: "assignment",
     triggerDetail: "system",
@@ -135,9 +144,40 @@ async function dispatch(db: Db, input: {
   // eligibility check. A skipped request is no receipt, so the claim stays
   // pending and the sweep retries once the task is runnable again.
   if (saved === "not_admitted" && !await findPauseResumeReceipt(db, input.companyId, input.agentId, input.runId)) return true;
+  await handBackToAuthors(db, input, others);
   await setResumeState(db, { companyId: input.companyId, runId: input.runId, expectedClaimedAt: input.claimedAt,
     next: { holdId: input.holdId, state: "delivered", claimedAt: input.claimedAt, deliveredAt: new Date().toISOString() } });
   return true;
+}
+
+/** One saved message per person for their direct messages among `commentIds` (not a channel's, not deleted), as a
+ * Stop readmits another person's input (person-stop-before-turn.ts): it waits behind the task's run and runs under
+ * its author. Saved once per interrupted run and first message. */
+async function handBackToAuthors(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string },
+  commentIds: string[]) {
+  const ids = [...new Set(commentIds)].filter(isUuidLike);
+  if (!ids.length) return;
+  const rows = await db.select({ id: issueComments.id, author: issueComments.authorUserId }).from(issueComments)
+    .where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+      inArray(issueComments.id, ids), isNull(issueComments.deletedAt), directHumanCommentCondition()))
+    .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+  await db.transaction(async tx => {
+    for (const author of new Set(rows.map(row => row.author))) {
+      const theirs = rows.filter(row => row.author === author).map(row => row.id);
+      if (!author || !theirs.length) continue;
+      const idempotencyKey = `pause-returned:${input.runId}:${theirs[0]}`;
+      const [existing] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+        eq(agentWakeupRequests.idempotencyKey, idempotencyKey))).limit(1);
+      if (existing) continue;
+      await tx.insert(agentWakeupRequests).values({ companyId: input.companyId, agentId: input.agentId, source: "issue",
+        triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
+        requestedByActorType: "user", requestedByActorId: author, idempotencyKey,
+        payload: withQueuedCommentIdsInWakePayload({ issueId: input.issueId, _paperclipWakeContext: {
+          issueId: input.issueId, wakeReason: "issue_commented", forceFreshSession: false } }, theirs) });
+    }
+    await notifyDeferredWakesForIssue(tx, { companyId: input.companyId, issueId: input.issueId });
+  });
 }
 
 /**

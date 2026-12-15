@@ -510,6 +510,10 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
   });
 
   describe("only the interrupted run's own principal's direct messages", () => {
+    /** The messages saved to wait behind the task's run: who asked, and which messages. */
+    const savedFor = async (f: Turn) => (await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"))))
+      .map(wake => ({ by: wake.requestedByActorId, ids: queuedCommentIdsFromWakePayload(wake.payload) }));
     /** Another member of the task's company. */
     async function otherPerson(f: Turn) {
       const userId = `user-${randomUUID()}`;
@@ -534,6 +538,7 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload), "B's message is not batched under another authority")
         .not.toContain(f.first);
       expect(wakes[0]!.run?.responsibleUserId, "the restart keeps the interrupted run's principal").toBe(f.userId);
+      expect(await savedFor(f), "B's message waits as B's own").toEqual([{ by: b, ids: [f.first] }]);
     }, 60_000);
 
     it("carries the run's own person's message, not another person's steer it took in", async () => {
@@ -549,6 +554,33 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload), "one person per restart").toEqual([f.first]);
       expect(wakes[0]!.contextSnapshot.carriedQuestionCommentIds).toEqual([f.first]);
       expect(wakes[0]!.run?.responsibleUserId).toBe(f.userId);
+      expect(await savedFor(f), "the steer waits as its author's own").toEqual([{ by: d, ids: [steer] }]);
+    }, 60_000);
+
+    it("gives another person's handed-back steer its own saved message, run under them after the restart", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      const b = await otherPerson(f);
+      const steer = await sendSecond(f);
+      await db.update(issueComments).set({ authorUserId: b }).where(eq(issueComments.id, steer));
+      const holdId = await pauseTask(f);
+      await endStoppedTurn(f, { stop: "task_pause", holdId, handedBack: [steer] });
+      const [restart] = await resumeTask(f, holdId);
+      expect(queuedCommentIdsFromWakePayload(restart!.payload), "the restart is the run's own person's").toEqual([f.first]);
+      expect(await savedFor(f), "B's steer waits as B's own message").toEqual([{ by: b, ids: [steer] }]);
+      // Another pass and sweep save it no second time.
+      await resumePass(f, { actorType: "system", actorId: "system" });
+      await deliverPendingPauseResumes(db, (id, opts) => heartbeatService(db).wakeup(id, opts), new Date(Date.now() + 240_000));
+      expect((await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution")))).length).toBe(1);
+      // The restart's run ends; B's message then runs on its own, under B.
+      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, restart!.run!.id));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.issueId));
+      await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      const queued = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        eq(heartbeatRuns.status, "queued")));
+      expect(queued.map(run => [queuedCommentIdsFromRunContext(run.contextSnapshot ?? {}), run.responsibleUserId]),
+        "answered once, under B").toEqual([[[steer], b]]);
     }, 60_000);
 
     it("carries no channel's message, received or handed back, as the person's own", async () => {
