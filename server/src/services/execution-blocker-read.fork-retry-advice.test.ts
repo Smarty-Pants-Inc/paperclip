@@ -7,7 +7,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { NATIVE_SANDBOX_DISK_FULL_ACTION } from "./native-runtime/native-sandbox-disk-full.js";
 import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "./remote-workspace-snapshot-archive.js";
-import { CONTINUE_FROM_SAVED_STATE_TEXT, systemRecoverySchema } from "./system-recovery-state.js";
+import { CONTINUE_FROM_SAVED_STATE_TEXT, createSystemRecovery, readSystemRecovery, systemRecoverySchema } from "./system-recovery-state.js";
+import { updateSystemRecovery } from "./system-recovery.js";
 import { workspaceRecoverySchema } from "./workspace-recovery-receipt.js";
 
 // Retry advice shows only beside an offered Retry, and its facts and other routes stay. A saved-work recovery in
@@ -100,12 +101,32 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
       systemRecovery: system(runId, { deadlineAt, firstFailureAt: deadlineAt - 30 * 60_000, nextAttemptAt: now + 60_000 }) }));
     expect((await blockerOf(f)).workspaceRecovery).toMatchObject({ status: "recovering", message: "Recovering saved work…",
       waitUntil: new Date(deadlineAt).toISOString() });
-    // Once the fresh-continuation fallback has checked the hold, its bound from that first check is the latest stop.
-    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    // A hold with no saved-work recovery: the fresh-continuation fallback's bound from its first pending check.
     const firstPendingAt = now - 5 * 60_000;
-    await db.update(issueRecoveryActions).set({ evidence: { ...action!.evidence,
-      freshContinuationCheck: { kind: "exact_recovery_pending", firstPendingAt } } }).where(eq(issueRecoveryActions.id, action!.id));
-    expect((await blockerOf(f)).workspaceRecovery).toMatchObject({ waitUntil: new Date(firstPendingAt + 30 * 60_000).toISOString() });
+    const g = await held("failed", "Inspect the source run.", runId => ({ workspaceRecovery: recovery(runId, "recovering"),
+      freshContinuationCheck: { kind: "exact_recovery_pending", firstPendingAt } }));
+    expect((await blockerOf(g)).workspaceRecovery).toMatchObject({ waitUntil: new Date(firstPendingAt + 30 * 60_000).toISOString() });
+  });
+
+  it("names no stop and no delay for a recovery a person's Retry re-armed, until the new attempt fails", async () => {
+    const now = Date.now();
+    // An exhausted recovery from an hour ago, with the fallback's old pending check.
+    const f = await held("failed", "Inspect the source run.", runId => ({ workspaceRecovery: recovery(runId, "blocked", { retryable: true }),
+      systemRecovery: system(runId, { state: "exhausted", attempts: 6, revision: 6, retriesUsed: 5, attemptId: randomUUID(),
+        deadlineAt: now - 30 * 60_000, firstFailureAt: now - 60 * 60_000 }),
+      freshContinuationCheck: { kind: "exact_recovery_pending", firstPendingAt: now - 40 * 60_000 } }));
+    // The person's Retry starts a new generation with a fresh budget, as task Retry writes it.
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const previous = readSystemRecovery(action!.evidence)!;
+    const intentId = randomUUID();
+    await updateSystemRecovery(db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: action!.id }, previous,
+      { ...createSystemRecovery(previous.sourceRunId, intentId), revision: previous.revision + 1,
+        preservationOperationIds: previous.preservationOperationIds, providerCooldownAt: previous.providerCooldownAt,
+        nextAttemptAt: previous.providerCooldownAt });
+    const blocker = await blockerOf(f);
+    expect(blocker.workspaceRecovery).toMatchObject({ status: "queued", message: "Recovering saved work…" });
+    expect(blocker.workspaceRecovery).not.toHaveProperty("waitUntil");
+    expect(blocker.nextAction).not.toMatch(/taking longer/i);
   });
 
   it("never names a stop time already past: a re-armed recovery says it is taking longer", async () => {
