@@ -123,13 +123,17 @@ export async function resumeAgentPauseTurnStops(db: Db, input: { companyId: stri
 const prp = sql`${heartbeatRunEvents.payload}->'prpEvent'`;
 
 /**
- * The tool call item kinds the Runner records on item.started and item.completed: the Codex driver's dynamic tool
- * call (recorded before its handler runs, with no tool.execution.* record of its own), the Codex ThreadItem kinds it
- * passes through (builtinToolCall from the OpenCode and Cursor app-server proxies) and the Cursor Cloud driver's
- * `tool`. Such an item is a tool started on the input.
+ * The only item kinds (item.started, item.completed) a Pi turn that a Pause stopped before any answer records after
+ * the run's first turn.started, read from recorded live Pi runs: the provider's input item of the opening
+ * (userMessage), the model's reasoning (reasoning), the interrupt's acknowledgement (interrupt_acknowledgement) and
+ * Pi's stop item (agentMessage, allowed only as the turn's `<turn>:stopped` final). Closed by default: the Runner
+ * passes any provider item through as its own kind, so any other kind, or an item with no kind, is work on the input
+ * (a tool call, a delegation, a kind a newer provider or driver adds, a finished model request's usage, the model's
+ * progress text) and blocks the carry. Not allowed either, as no recorded stopped Pi turn has them: plan, sleep,
+ * hookPrompt (a hook can run commands), review and compaction items.
  */
-const RUNNER_TOOL_ITEM_KINDS: ReadonlySet<string> = new Set(["dynamicToolCall", "commandExecution", "fileChange",
-  "mcpToolCall", "builtinToolCall", "collabAgentToolCall", "webSearch", "imageView", "imageGeneration", "tool"]);
+const STOPPED_TURN_ITEM_KINDS: ReadonlySet<string> = new Set(["userMessage", "reasoning", "interrupt_acknowledgement",
+  "agentMessage"]);
 const runnerEvent = (runId: string) => sql`${heartbeatRunEvents.protocolSchemaVersion} in (1, 2, 3) and ${prp} @> jsonb_build_object(
   'schema', 'paperclip.prp.event.v' || ${heartbeatRunEvents.protocolSchemaVersion}, 'schemaVersion', ${heartbeatRunEvents.protocolSchemaVersion},
   'sourceKind', 'runner', 'runId', ${runId}::text)`;
@@ -140,8 +144,10 @@ const runnerEvent = (runId: string) => sql`${heartbeatRunEvents.protocolSchemaVe
  * turn stop (pauseTurnStop) the run's one turn acknowledged after the press (its interrupt_acknowledgement
  * item), and whose only final reply and presented comment are that turn's stop item (<turn>:stopped). Any
  * other turn, final reply, presented comment or tool run is work on the input: nothing is carried. A tool run is
- * any tool.execution.* record, or any tool call item (RUNNER_TOOL_ITEM_KINDS) started or completed after the run's
- * first turn.started, even without a tool.execution.* record of it. The ids
+ * any tool.execution.* record. After the run's first turn.started every item started or completed must be of a kind
+ * such a stopped turn records (STOPPED_TURN_ITEM_KINDS), its agentMessage only the stop item itself; any other item
+ * blocks the carry, even without a tool.execution.* record of it. A sub-agent's own items reach the run only as a
+ * harness.diagnostic of its notification classified `descendant`; any such record is work on the input too. The ids
  * are the run's own opening ids, re-read as the chat owner's current, undeleted messages of this session.
  *
  * Not another turn: the Runner's own startup diagnostics (harness.diagnostic, code provider_startup_ownership)
@@ -159,6 +165,7 @@ async function pauseAckOnlyOpening(db: Db, run: { companyId: string; agentId: st
     at: heartbeatRunEvents.createdAt, turn: sql<string | null>`${prp}->>'turnId'`, item: sql<string | null>`${prp}->>'itemId'`,
     kind: sql<string | null>`${prp}#>>'{payload,kind}'`, channel: sql<string | null>`${prp}#>>'{payload,channel}'`,
     status: sql<string | null>`${prp}#>>'{payload,status}'`, code: sql<string | null>`${prp}#>>'{payload,code}'`,
+    classification: sql<string | null>`${prp}#>>'{payload,classification}'`,
     runner: sql<boolean>`coalesce(${runnerEvent(run.runId)}, false)` })
     .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.runId)))
     .orderBy(asc(heartbeatRunEvents.seq));
@@ -172,8 +179,9 @@ async function pauseAckOnlyOpening(db: Db, run: { companyId: string; agentId: st
   if (!marker || !turn || marker.item !== `${turn}:stopped` || !isFinal(marker)
     || events.some(event => event.turn && event.turn !== turn && !startup.has(event)) || events.some(event => event !== marker && isFinal(event))
     || events.some(event => event.type.startsWith("tool.execution."))
+    || events.some(event => event.type === "harness.diagnostic" && event.classification === "descendant")
     || events.some((event, index) => index > firstTurn && (event.type === "item.started" || event.type === "item.completed")
-      && event.kind !== null && RUNNER_TOOL_ITEM_KINDS.has(event.kind))
+      && (event.kind === null || !STOPPED_TURN_ITEM_KINDS.has(event.kind) || event.kind === "agentMessage" && event !== marker))
     || !events.some(event => event.runner && event.turn === turn && event.type === "item.completed"
       && event.kind === "interrupt_acknowledgement" && event.status === "acknowledged" && event.at >= new Date(pressedAt))) return [];
   const presented = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, run.companyId),
