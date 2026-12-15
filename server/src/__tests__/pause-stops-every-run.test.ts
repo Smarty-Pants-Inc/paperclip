@@ -9,6 +9,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { adapterExecutionControls, createAdapterExecutionControl, registerAdapterExecutionControl } from "../services/adapter-execution-control.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -143,6 +144,38 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(pause.body.error).toContain(heldRunId);
     expect(pause.body.error).not.toContain(liveRunId);
     expect(JSON.stringify(pause.body)).not.toContain("wake store unavailable");
+  }, 90_000);
+
+  it("a run that ended without a provider termination receipt is reported as not stopped, not as stopped with failed cleanup", async () => {
+    const companyId = await newCompany();
+    const { agentId, runIds: [unconfirmedRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
+    // This process's adapter owns the run. On Stop it ends the run as cancelled, but
+    // its remote teardown failed, so it records no termination receipt: the Stop
+    // stays "requested", as run completion leaves it.
+    const control = createAdapterExecutionControl();
+    control.controller.signal.addEventListener("abort", () => {
+      void db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, unconfirmedRunId!)).then(() => control.finish());
+    });
+    await registerAdapterExecutionControl(unconfirmedRunId!, control);
+    try {
+      const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+
+      expect(await runStatus(liveRunId!)).toBe("cancelled");
+      const [ended] = await db.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, unconfirmedRunId!));
+      expect(ended).toMatchObject({ status: "cancelled", result: { executionCancellation: { state: "requested" } } });
+      const paused = await pausedRecords(companyId, agentId);
+      expect(paused).toHaveLength(1);
+      expect(stopOf(paused[0]!.details)).toMatchObject({ state: "not_completed", runIds: [unconfirmedRunId],
+        runs: [{ runId: unconfirmedRunId, reason: "unconfirmed" }] });
+      expect(stopOf(paused[0]!.details)?.cleanup).toBeUndefined();
+      expect(pause.status).toBe(409);
+      expect(pause.body).toMatchObject({ code: "provider_stop_unconfirmed" });
+      expect(pause.body.error).toContain(unconfirmedRunId);
+    } finally {
+      adapterExecutionControls.delete(unconfirmedRunId!);
+    }
   }, 90_000);
 
   it("an unexpected failure is answered and recorded without its raw message", async () => {

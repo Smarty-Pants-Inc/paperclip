@@ -206,7 +206,7 @@ export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?:
 
 /** Why a run did not take its Stop. Only these words, never an error's own text,
  * reach a caller or an activity record. */
-export type RunStopFailureReason = "pending" | "ownership_unverified" | "failed";
+export type RunStopFailureReason = "pending" | "ownership_unverified" | "unconfirmed" | "failed";
 export type RunStopFailure = { runId: string; agentId: string; reason: RunStopFailureReason; code?: string; error: unknown };
 /** Work after a Stop that is not any run's Stop: cleanup after a run already
  * ended, starting the agent's next run, reading its runs, cancelling its wakes. */
@@ -222,6 +222,7 @@ export function classifyRunStopFailure(error: unknown): { reason: RunStopFailure
   if (error instanceof HttpError && error.status === 409 && code === "native_stop_pending") return { reason: "pending", code };
   if (error instanceof NativeRunnerOwnershipUnverifiedError
     || (error instanceof Error && error.message === NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE)) return { reason: "ownership_unverified" };
+  if (error instanceof HttpError && code === "provider_stop_unconfirmed") return { reason: "unconfirmed", code };
   // A 4xx code is a typed answer written for callers; a 5xx or plain error may carry diagnostics.
   return error instanceof HttpError && error.status < 500 && code ? { reason: "failed", code } : { reason: "failed" };
 }
@@ -229,6 +230,7 @@ export function classifyRunStopFailure(error: unknown): { reason: RunStopFailure
 const REASON_WORDS: Record<RunStopFailureReason, string> = {
   pending: "Stop recorded; its owning controller has not acknowledged it yet",
   ownership_unverified: "its runner ownership could not be verified",
+  unconfirmed: "it ended, but its provider's termination is not confirmed",
   failed: "Stop failed",
 };
 
@@ -413,6 +415,9 @@ export type CancelRunOptions = {
     nativeStopRecovery?: { exitedBeforeDispatch: boolean };
     /** The caller starts the agent's next queued run itself, after all its Stops. */
     deferNextRunStart?: boolean;
+    /** Takes a failure of the cleanup after this run's terminal commit, which
+     * then does not throw: the run stopped. Without it, the failure is thrown. */
+    onSettlementError?: (error: unknown) => void;
   };
 
 function issueCancelRunActor(saved: { actorType: string | null; agentId: string | null } | undefined) {
@@ -1914,6 +1919,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               ) {
                 throw conflict(
                   "Execution ended, but provider termination could not be verified. Inspect the stopped run before continuing.",
+                  { code: "provider_stop_unconfirmed", runId: run.id },
                 );
               }
               // The owned adapter already finalized this run and its lifecycle.
@@ -2031,7 +2037,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         abortRunPreparation(run.id, reason);
       }
 
-      if (cancellation.updated && cancelled) {
+      // The run's terminal state is committed with its Stop proof. A failure from
+      // here on is this run's cleanup, not its Stop; a caller that keeps the two
+      // apart takes it through onSettlementError.
+      if (cancellation.updated && cancelled) await (async () => {
         if (readNativeStartupCleanup(cancelled)) await settleStartupCleanup(cancelled);
         await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),
@@ -2082,7 +2091,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
         });
         if (!options.deferNextRunStart) await startNextQueuedRunForAgent(run.agentId);
-      }
+      })().catch((error: unknown) => {
+        if (!options.onSettlementError) throw error;
+        options.onSettlementError(error);
+      });
       return cancelled;
     } finally {
       stopOwnership?.release();
@@ -2106,10 +2118,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const cleanup: StopCleanupFailure[] = [];
       const promote = new Set<string>();
       let runsSelected = 0;
-      // A run cancelled by now stopped, whatever threw: only the work after its Stop failed.
-      const runWasCancelled = (runId: string) => db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, runId)).then(([row]) => row?.status === "cancelled", () => false);
-
       for (const agentId of owned) {
         let runs: { id: string }[];
         try {
@@ -2123,15 +2131,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         for (const run of runs) {
           try {
             if (await deferManualPauseForAcceptedResult(db, run.id, reason) || await keepQueuedRunForCompanyPause(db, run.id, reason, stop)) continue;
-            await cancelRunInternal(run.id, reason, { errorCode, deferNextRunStart: true });
+            // A run's status alone is no proof of its Stop: only an error after
+            // cancelRun's terminal commit (made with that proof) is cleanup.
+            await cancelRunInternal(run.id, reason, { errorCode, deferNextRunStart: true,
+              onSettlementError: error => cleanup.push({ stage: "settlement", agentId, runId: run.id, error }) });
             promote.add(agentId);
           } catch (error) {
-            if (await runWasCancelled(run.id)) {
-              promote.add(agentId);
-              cleanup.push({ stage: "settlement", agentId, runId: run.id, error });
-            } else {
-              failures.push({ runId: run.id, agentId, ...classifyRunStopFailure(error), error });
-            }
+            failures.push({ runId: run.id, agentId, ...classifyRunStopFailure(error), error });
           }
         }
       }
