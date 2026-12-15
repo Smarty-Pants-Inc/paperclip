@@ -37,6 +37,7 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import type { IssuePostCommitAction } from "./issues.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { readRunCancellation } from "./run-cancellation.js";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
 
 type IssueRow = typeof issues.$inferSelect;
 type HoldRow = typeof issueTreeHolds.$inferSelect;
@@ -1378,18 +1379,55 @@ export function issueTreeControlService(db: Db) {
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
       );
+      const columns = { id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId, payload: agentWakeupRequests.payload,
+        requestedByActorType: agentWakeupRequests.requestedByActorType, requestedByActorId: agentWakeupRequests.requestedByActorId };
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
       // starts to match during the cancel is treated as one that arrived just after it.
       let lockedIds: string[] | null = null;
-      let affected: { agentId: string }[];
+      let locked: { id: string; agentId: string; payload: Record<string, unknown> | null;
+        requestedByActorType: string | null; requestedByActorId: string | null }[];
       if (crossProcessWorkEnabled()) {
-        const locked = await tx.select({ id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
-          .where(unclaimed).orderBy(agentWakeupRequests.id).for("update");
+        locked = await tx.select(columns).from(agentWakeupRequests).where(unclaimed).orderBy(agentWakeupRequests.id).for("update");
         lockedIds = locked.map(wake => wake.id);
-        affected = locked;
       } else {
-        affected = await tx.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(unclaimed).for("update");
+        locked = await tx.select(columns).from(agentWakeupRequests).where(unclaimed).for("update");
       }
+      // A pause passes a person's verified interaction (their own comment on the task) through admission, claim and
+      // deferred promotion. One already waiting when the pause starts is the same interaction as one sent a moment
+      // later, so a pause keeps it. Whether this is a pause is read from the holds themselves: the task is under an
+      // active pause and under no active cancel, so a cancel (including one inside a paused tree) still cancels it.
+      const interactions: { id: string; issueId: string }[] = [];
+      for (const wake of locked) {
+        const issueId = typeof wake.payload?.issueId === "string" ? wake.payload.issueId : null;
+        const context = wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY];
+        if (issueId && context && typeof context === "object" && await isVerifiedIssueTreeControlInteractionWake(tx, {
+          companyId, issueId, agentId: wake.agentId, contextSnapshot: context as Record<string, unknown>,
+          requestedByActorType: wake.requestedByActorType, requestedByActorId: wake.requestedByActorId,
+        })) interactions.push({ id: wake.id, issueId });
+      }
+      const keptIds = new Set<string>();
+      if (interactions.length > 0) {
+        const result = await tx.execute<{ issueId: string; mode: string }>(sql`
+          with recursive chain(start_id, id, depth, path) as (
+            select requested.id, requested.id, 1, array[requested.id]
+            from unnest(${sql.param([...new Set(interactions.map(wake => wake.issueId))])}::uuid[]) as requested(id)
+            union all
+            select chain.start_id, parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
+            from chain
+            join issues parent on parent.id = chain.id and parent.company_id = ${companyId}
+            where parent.parent_id is not null and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
+              and not parent.parent_id = any(chain.path)
+          )
+          select distinct chain.start_id::text as "issueId", hold.mode as "mode" from chain
+          join issue_tree_holds hold on hold.company_id = ${companyId} and hold.status = 'active'
+            and hold.mode in ('pause', 'cancel') and hold.root_issue_id = chain.id`);
+        const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ issueId: string; mode: string }> }).rows ?? [];
+        const paused = new Set(rows.filter(row => row.mode === "pause").map(row => row.issueId));
+        const cancelled = new Set(rows.filter(row => row.mode === "cancel").map(row => row.issueId));
+        for (const wake of interactions) if (paused.has(wake.issueId) && !cancelled.has(wake.issueId)) keptIds.add(wake.id);
+      }
+      if (lockedIds) lockedIds = lockedIds.filter(id => !keptIds.has(id));
+      const affected = locked.filter(wake => !keptIds.has(wake.id));
       for (const agentId of new Set(affected.map(wake => wake.agentId))) await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId });
       return tx
@@ -1400,7 +1438,8 @@ export function issueTreeControlService(db: Db) {
           error: reason,
           updatedAt: now,
         })
-        .where(lockedIds ? and(inArray(agentWakeupRequests.id, lockedIds), unclaimed) : unclaimed)
+        .where(lockedIds ? and(inArray(agentWakeupRequests.id, lockedIds), unclaimed)
+          : keptIds.size > 0 ? and(unclaimed, notInArray(agentWakeupRequests.id, [...keptIds])) : unclaimed)
         .returning({
           id: agentWakeupRequests.id,
           agentId: agentWakeupRequests.agentId,
