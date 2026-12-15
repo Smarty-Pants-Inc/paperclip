@@ -51,7 +51,7 @@ export type PagesReceipt = {
   start_wait_ms: number; publish_ms: number | null; readback_ms: number | null; accept_ms: number;
   published: string | null; unavailable: string | null; counts_as_7b_success: boolean;
   generation_id: string | null; generation_digest: string | null;
-  refresh_stamps?: Record<string, string>; stale_pages?: string[]; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
+  refresh_stamps?: Record<string, string>; stale_pages?: string[]; replaced?: string; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
 };
 
 export type PagesRunStart = { receipt: PagesReceipt; background: Promise<unknown> };
@@ -233,7 +233,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     if (!switched.ok || !switched.readback) switched = await guest.call("readback", [E]); // settle by readback only
     const why2 = switched.ok ? await accept(gen, switched.readback, "selected") : `readback:${switched.error}`;
     if (why2) return `accept2:${why2}`;
-    rec.previous = rec.accepted?.gen ?? null;
+    rec.previous = rec.accepted?.gen ?? rec.previous;
     rec.accepted = gen;
     rec.pending = null;
     await input.store.save(rec);
@@ -260,32 +260,52 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     return typeof staged === "string" ? { async: staged } : { async: "staged", pending: staged.gen };
   })().catch(error => ({ async: `failed:${reason(error)}` }));
 
-  if (rec.accepted || rec.pending) { // Existing generation: fast local checks only, never a source fetch on the start path.
+  /** Derive, stage and publish a new generation now: the first run for this owner, or after a selected one was rejected. */
+  const publishFresh = async (prefix: string): Promise<PagesRunStart> => {
+    let fresh: Generation & { pages: Record<string, string> };
+    try { fresh = await derive(); } catch (error) { return finish(null, `${prefix}source:${reason(error)}`, rec); }
+    const staged = await stage(fresh);
+    if (typeof staged === "string") return finish(null, `${prefix}${staged}`, rec);
+    const why = await publishPending(staged);
+    return finish(why ? null : rec.accepted, why ? `${prefix}${why}` : null, rec);
+  };
+
+  if (rec.accepted || rec.pending) { // Existing generation: fast local checks only, never a source fetch while it is accepted.
     const keep = [rec.pending?.gen, rec.previous].filter((g): g is string => typeof g === "string" && GEN.test(g) && g !== rec.accepted?.gen);
     // No recover when the readback already equals the record with nothing extra; anything else (stale stage too) is recovered.
     const extra = Object.keys(first.readback?.tree ?? {}).some(key => !key.includes("/") && ![".epoch", ".lock", "current", rec.accepted?.gen, ...keep].includes(key));
     const exact = !rec.pending && rec.accepted && rec.distrusted !== rec.accepted.gen && !extra && !treeMismatch(first.readback, rec, rec.accepted, "selected");
     const recovered = exact ? first : await guest.call("recover", [E, first.readback?.selector_token ?? "-", rec.accepted?.gen ?? "-", ...keep.slice(0, 3)]);
-    if (!recovered.ok) {
-      background = rebuildLater(true);
-      return finish(null, `recover:${recovered.error}`, rec);
-    }
     const distrust = async (why: string | null) => { if (why && rec.accepted) { rec.distrusted = rec.accepted.gen; await input.store.save(rec).catch(() => undefined); } };
-    // A changed selected generation is reported even when a verified replacement is waiting; it goes out next run.
-    const live = rec.pending && rec.accepted && rec.distrusted !== rec.accepted.gen
-      ? treeMismatch(recovered.readback, rec, rec.accepted, "selected") : null;
-    if (live) { await distrust(live); background = rebuildLater(false); return finish(null, live, rec); }
-    if (rec.pending) {
-      const why = await publishPending(rec.pending);
+    let why: string | null;
+    if (!recovered.ok) why = `recover:${recovered.error}`;
+    else {
+      // A changed selected generation is reported even when a verified replacement is waiting.
+      const live = rec.pending && rec.accepted && rec.distrusted !== rec.accepted.gen
+        ? treeMismatch(recovered.readback, rec, rec.accepted, "selected") : null;
+      if (live) { await distrust(live); why = live; }
+      else if (rec.pending) why = await publishPending(rec.pending);
+      else {
+        // Only a tree mismatch distrusts a generation, and a distrusted one is never accepted again.
+        why = rec.distrusted === rec.accepted!.gen ? `distrusted:${rec.accepted!.gen}` : await accept(rec.accepted!, recovered.readback, "selected");
+        await distrust(why && treeMismatch(recovered.readback, rec, rec.accepted!, "selected"));
+      }
       if (!why) { background = rebuildLater(false); return finish(rec.accepted, null, rec); }
-      background = rebuildLater(true);
-      return finish(null, why, rec);
     }
-    // Only a tree mismatch distrusts a generation, and a distrusted one is never accepted again.
-    const why = rec.distrusted === rec.accepted!.gen ? `distrusted:${rec.accepted!.gen}` : await accept(rec.accepted!, recovered.readback, "selected");
-    await distrust(why && treeMismatch(recovered.readback, rec, rec.accepted!, "selected"));
-    background = rebuildLater(Boolean(why));
-    return finish(why ? null : rec.accepted, why, rec);
+    // Another writer moved the record on: it owns the selection, so this run changes nothing in the box.
+    if (/^(accept[12]:)?(superseded|unexpected_n)$/.test(why)) { background = rebuildLater(true); return finish(null, why, rec); }
+    // The controller rejected what is (or may be) selected: nothing stays selected, and a fresh generation is published now.
+    // The rejected generations stay on the box, private, until a later cleanup.
+    const rb = await guest.call("readback", [E]);
+    const kept = [...new Set([rec.accepted?.gen, rec.pending?.gen, rec.previous].filter((g): g is string => typeof g === "string" && GEN.test(g)))];
+    const cleared = rb.ok ? await guest.call("recover", [E, rb.readback?.selector_token ?? "-", "-", ...kept.slice(0, 3)]) : rb;
+    if (!cleared.ok) return finish(null, `${why};deselect:${cleared.error}`, rec);
+    receipt.replaced = why;
+    rec.previous = rec.accepted?.gen ?? rec.previous;
+    rec.accepted = null;
+    rec.pending = null;
+    await input.store.save(rec);
+    return publishFresh(`${why};`);
   }
 
   const token = first.readback?.selector_token ?? "-"; // First run on this box for this owner.
@@ -293,12 +313,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     const cleared = await guest.call("recover", [E, token, "-"]);
     if (!cleared.ok) return finish(null, `recover:${cleared.error}`, rec);
   }
-  let fresh: Generation & { pages: Record<string, string> };
-  try { fresh = await derive(); } catch (error) { return finish(null, `source:${reason(error)}`, rec); }
-  const staged = await stage(fresh);
-  if (typeof staged === "string") return finish(null, staged, rec);
-  const why = await publishPending(staged);
-  return finish(why ? null : rec.accepted, why, rec);
+  return publishFresh("");
 }
 
 /** A boundary (no record, another agent or entitlement) takes a new per-box epoch by CAS in the box: kill, wipe, verify. */
@@ -468,7 +483,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
   if (!same) throw new Error("source_changed_during_derivation");
   return { pages, stamps: Object.fromEntries(listed.map(page => [page.path, page.stamp])),
     mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now(),
-    stale: listed.filter(page => page.stale).map(page => page.path) };
+    stale: listed.filter((page, i) => page.stale || again[i]!.stale).map(page => page.path) }; // stale on either read
 }
 
 const pagesStartsByBox = new Map<string, Promise<void>>(), pagesGuardsByBox = new Map<string, Promise<unknown>>();
