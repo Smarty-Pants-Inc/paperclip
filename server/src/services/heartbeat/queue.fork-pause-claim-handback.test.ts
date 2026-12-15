@@ -361,7 +361,7 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
       const f = await seed();
       const run = await firstRun(f);
       await db.execute(sql.raw(`create or replace function pause_claim_hold_cancel() returns trigger language plpgsql as $$
-        begin perform pg_advisory_xact_lock_shared(26930); return new; end $$`));
+        begin perform pg_advisory_xact_lock_shared(41057); return new; end $$`));
       await db.execute(sql.raw(`create trigger pause_claim_hold_cancel after update of status on heartbeat_runs
         for each row when (old.status = 'queued' and new.status = 'cancelled' and new.id = '${run.id}')
         execute function pause_claim_hold_cancel()`));
@@ -369,7 +369,7 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
       const released = new Promise<void>(resolve => { release = resolve; });
       const holding = new Promise<void>(resolve => { held = resolve; });
       const holder = db.transaction(async tx => {
-        await tx.execute(sql`select pg_advisory_xact_lock(26930)`);
+        await tx.execute(sql`select pg_advisory_xact_lock(41057)`);
         held();
         await released;
       });
