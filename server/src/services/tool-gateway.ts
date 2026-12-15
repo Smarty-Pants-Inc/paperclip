@@ -551,6 +551,32 @@ export function toolResultErrorDetails(result: Record<string, unknown>): { toolC
   return { ...(toolCode ? { toolCode } : {}), ...(retryable ? { retryable: true as const } : {}) };
 }
 
+const TOOL_ERROR_WITHHELD = "The tool call failed. Its error text was withheld because it could not be checked for secret values.";
+
+/** A copy of an error with the scrubbed text: the same class and fields when its message is a plain own field (every
+ * error this gateway raises), otherwise (a DOMException's getter-only message, a frozen error) a plain Error. */
+function scrubbedErrorCopy(error: Error, message: string, stack: string | undefined): Error {
+  try {
+    const own = Object.getOwnPropertyDescriptor(error, "message");
+    if (own && "value" in own) {
+      const copy = Object.create(Object.getPrototypeOf(error)) as Error;
+      for (const key of Reflect.ownKeys(error)) {
+        const descriptor = Object.getOwnPropertyDescriptor(error, key);
+        if (descriptor && key !== "message" && key !== "stack" && key !== "cause") Object.defineProperty(copy, key, descriptor);
+      }
+      Object.defineProperty(copy, "message", { value: message, writable: true, configurable: true, enumerable: false });
+      Object.defineProperty(copy, "stack", { value: stack ?? `${copy.name}: ${message}`, writable: true, configurable: true, enumerable: false });
+      return copy;
+    }
+  } catch {
+    // Fall through to a plain error.
+  }
+  const plain = new Error(message);
+  try { plain.name = String(error.name); } catch { plain.name = "Error"; }
+  if (stack) plain.stack = stack;
+  return plain;
+}
+
 function failedCallEventError(error: unknown, reasonCode: string): { errorCode: string; errorMessage: string } {
   const toolCode = error instanceof ToolGatewayHttpError && typeof error.details.toolCode === "string" ? error.details.toolCode : undefined;
   return { errorCode: toolCode ?? reasonCode, errorMessage: error instanceof Error ? error.message : String(error) };
@@ -8541,11 +8567,9 @@ export function createToolGatewayService(
         request: (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
           : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()),
         toolName: entry.toolName, parameters, signal, deadlineAt }).catch(async (error: unknown) => {
-        if (!session.runId || !(error instanceof Error)) throw error;
-        const redact = await createRunSecretRedactionRegistry(db).redactorForRun(session.companyId, session.runId);
-        error.message = redact(error.message);
-        if (error.stack) error.stack = redact(error.stack); // The request log prints the stack, which repeats the message.
-        throw error;
+        // A scrubbed copy goes on (the request log prints the stack, which repeats the message); the provider's error is
+        // never changed, and scrubbing never throws, so the call's failure is still recorded.
+        throw (await scrubToolError(session, parameters, error)).error;
       });
       await protect(data);
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
@@ -10442,15 +10466,29 @@ export function createToolGatewayService(
    * events, and audit entries.
    */
   /** A failed call's error text, stored, logged and forwarded with the run's CURRENT registered values and the provider
-   * secrets in the call's arguments, also for a call bound to no run (a Test-tab or board call). Scrubs the error too. */
-  async function scrubToolError(session: ToolGatewaySession, parameters: unknown, error: unknown) {
-    const redactRun = session.runId ? await createRunSecretRedactionRegistry(db).redactorForRun(session.companyId, session.runId) : null;
-    const handed = providerSecretValues(parameters);
-    const scrub = (text: string) => redactRegisteredSecretValues(redactRun ? redactRun(text) : text, handed);
-    if (!(error instanceof Error)) return scrub(String(error));
-    error.message = scrub(error.message);
-    if (error.stack) error.stack = scrub(error.stack);
-    return error.message;
+   * secrets in the call's arguments, also for a call bound to no run (a Test-tab or board call). Never throws and never
+   * changes the error it is given, so the call's failure is always recorded: it returns the scrubbed text and a copy of
+   * the error carrying it, and the fixed text when the run's values cannot be read or the error cannot be read. */
+  async function scrubToolError(session: ToolGatewaySession, parameters: unknown, error: unknown): Promise<{ message: string; error: unknown }> {
+    let message = TOOL_ERROR_WITHHELD;
+    let stack: string | undefined;
+    try {
+      const redactRun = session.runId ? await createRunSecretRedactionRegistry(db).redactorForRun(session.companyId, session.runId) : null;
+      const handed = providerSecretValues(parameters);
+      const scrub = (text: string) => redactRegisteredSecretValues(redactRun ? redactRun(text) : text, handed);
+      message = scrub(error instanceof Error ? String(error.message) : String(error));
+      stack = error instanceof Error && typeof error.stack === "string" ? scrub(error.stack) : undefined;
+    } catch {
+      message = TOOL_ERROR_WITHHELD;
+      stack = undefined;
+    }
+    if (!(error instanceof Error)) return { message, error };
+    try {
+      if (error.message === message && (typeof error.stack === "string" ? error.stack : undefined) === stack) return { message, error };
+    } catch {
+      // An unreadable error is replaced below.
+    }
+    return { message, error: scrubbedErrorCopy(error, message, stack) };
   }
 
   async function runTestToolInvocation(args: {
@@ -10572,7 +10610,9 @@ export function createToolGatewayService(
           : err instanceof ToolGatewayHttpError
             ? err.reasonCode
             : "tool_execution_failed";
-      const message = await scrubToolError(args.session, args.parameters, err);
+      const scrubbed = await scrubToolError(args.session, args.parameters, err);
+      const message = scrubbed.message;
+      err = scrubbed.error;
       await persistToolTestOutcome(db, args.invocationId, {
         status: status === 504 ? "timed_out" : status === 429 ? "rate_limited" : "failed",
         errorCode: reasonCode, errorMessage: message,
@@ -14658,7 +14698,7 @@ export function createToolGatewayService(
           result: resultValidation.value,
         };
       } catch (err) {
-        const normalizedError =
+        let normalizedError =
           err instanceof ToolRuntimeSupervisorError
             ? new ToolGatewayHttpError(
                 err.status,
@@ -14683,7 +14723,9 @@ export function createToolGatewayService(
             reasonCode === "runtime_restart_backoff" ||
             reasonCode === "runtime_restart_suppressed");
         const isDeferred = status === 504 || isRuntimeDeferred;
-        const message = await scrubToolError(session, effectiveParameters, normalizedError);
+        const scrubbed = await scrubToolError(session, effectiveParameters, normalizedError);
+        const message = scrubbed.message;
+        normalizedError = scrubbed.error;
         if (reasonCode === "elicitation_required") {
           throw normalizedError;
         }
