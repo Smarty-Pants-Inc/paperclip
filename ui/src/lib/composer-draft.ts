@@ -53,6 +53,11 @@ function mergeStoppedOrder(existing: readonly string[], received: readonly strin
     : [...existing.slice(0, first), ...receivedIds, ...existing.slice(first).filter(id => !receivedIds.has(id))];
 }
 
+/** True when this browser's box took the returned message (its durable per-message record). */
+export function hasStoppedCommentDraft(draftKey: string, id: string): boolean {
+  try { return readStoppedBody(draftKey, id) !== undefined; } catch { return false; }
+}
+
 function readStoppedBody(draftKey: string, id: string): string | undefined {
   const row = JSON.parse(localStorage.getItem(stoppedKey(draftKey, id)) ?? "null");
   return row?.id === id && typeof row.body === "string" ? row.body : undefined;
@@ -60,8 +65,9 @@ function readStoppedBody(draftKey: string, id: string): string | undefined {
 
 /** Place returns by what the box holds when they arrive. Earlier returns still
  * whole at the top keep the sent order. If they were edited but the text typed
- * below them is intact, new returns go between the two; otherwise above everything. */
-function mergeStoppedDraft(draftKey: string, body: string, existing: string[], order: string[], added: ReadonlyMap<string, string>, typed: string, offset = 0) {
+ * below them is intact, new returns go between the two; otherwise above everything.
+ * `at` is where in the old body the new returns went, for the editor's caret. */
+function mergeStoppedDraft(draftKey: string, body: string, existing: string[], order: string[], added: ReadonlyMap<string, string>, typed: string, offset = 0): { body: string; typed: string; at?: number } {
   if (order.length === existing.length && order.every((id, i) => id === existing[i])) return { body, typed };
   const copy = (id: string) => added.get(id) ?? readStoppedBody(draftKey, id) ?? "";
   const fresh = (ids: string[]) => ids.filter(id => !existing.includes(id)).map(copy).filter(Boolean).join("\n\n");
@@ -71,12 +77,17 @@ function mergeStoppedDraft(draftKey: string, body: string, existing: string[], o
     ? rest.slice(0, -typed.length).replace(/\n{1,2}$/, "") : "";
   if (edited.trim()) {
     const first = Math.max(0, order.findIndex(id => existing.includes(id)));
-    const next = [fresh(order.slice(0, first)), edited, fresh(order.slice(first)), typed];
-    return { body: body.slice(0, offset) + next.filter(Boolean).join("\n\n"), typed };
+    const later = fresh(order.slice(first));
+    const next = [fresh(order.slice(0, first)), edited, later, typed];
+    return { body: body.slice(0, offset) + next.filter(Boolean).join("\n\n"), typed, at: offset + (later ? edited.length : 0) };
   }
   const top = whole ? order.map(copy).filter(Boolean).join("\n\n") : fresh(order);
   const below = whole ? rest.slice(block.length).replace(/^\n{1,2}/, "") : rest;
-  return { body: body.slice(0, offset) + [top, below].filter(Boolean).join("\n\n"), typed: below };
+  // One run of new returns among intact earlier ones goes after the earlier ones above it.
+  const isNew = order.map(id => !existing.includes(id)), first = isNew.indexOf(true);
+  const run = first >= 0 && isNew.slice(first, isNew.lastIndexOf(true) + 1).every(Boolean);
+  const at = !whole ? offset : run ? offset + order.slice(0, first).map(copy).filter(Boolean).join("\n\n").length : undefined;
+  return { body: body.slice(0, offset) + [top, below].filter(Boolean).join("\n\n"), typed: below, ...(at === undefined ? {} : { at }) };
 }
 
 function saveIncludedComments(draftKey: string, body: string, ids = includedComments.get(draftKey) ?? [], typed = typedBelow.get(draftKey) ?? "") {
@@ -99,13 +110,36 @@ export function discardStoppedCommentDrafts(draftKey: string, ids = includedComm
   } catch { /* The receipt copies are independent of their order hint. */ }
 }
 
+export function retireResubmittedDrafts(draftKey: string, body: string, resent: ReadonlySet<string>): string | null {
+  const included = includedComments.get(draftKey) ?? [];
+  const retired = included.filter(id => resent.has(id));
+  if (!retired.length) return null;
+  try {
+    const storage = draftStorage(draftKey);
+    if (storage.getItem(`${draftKey}:submission:v1`) !== null) return null;
+    const copies = included.map(id => readStoppedBody(draftKey, id));
+    if (copies.some(text => !text)) return null;
+    const block = copies.join("\n\n");
+    if (body !== block && !body.startsWith(`${block}\n\n`)) return null;
+    const rest = body.slice(block.length + 2);
+    const keep = included.filter(id => !resent.has(id));
+    const next = [...copies.filter((_, i) => !resent.has(included[i]!)), rest].filter(Boolean).join("\n\n");
+    storage.setItem(draftKey, next);
+    saveIncludedComments(draftKey, next, keep, rest);
+    discardStoppedCommentDrafts(draftKey, retired);
+    return next;
+  } catch {
+    return null;
+  }
+}
+
 /** Only this positive receipt permits a returned comment to leave the server. */
 export function restoreStoppedCommentDrafts(
   draftKey: string,
   body: string,
   comments: readonly RestoredCommentDraft[],
   orderedIds: readonly string[] = comments.map(comment => comment.id),
-): { body: string; commentIds: string[] } | null {
+): { body: string; commentIds: string[]; insertedAt?: number } | null {
   try {
     // Do not replace a send whose delivery is still uncertain. Read directly so
     // unavailable storage cannot masquerade as an absent submission fence.
@@ -134,11 +168,11 @@ export function restoreStoppedCommentDrafts(
     localStorage.setItem(stoppedOrderKey(draftKey), storedOrder);
     if (localStorage.getItem(stoppedOrderKey(draftKey)) !== storedOrder) return null;
     const ids = mergeStoppedOrder(included, durable);
-    const { body: next, typed } = mergeStoppedDraft(draftKey, body, included, ids, added, typedBelow.get(draftKey) ?? "");
+    const { body: next, typed, at } = mergeStoppedDraft(draftKey, body, included, ids, added, typedBelow.get(draftKey) ?? "");
     draftStorage(draftKey).setItem(draftKey, next);
     saveIncludedComments(draftKey, next, ids, typed);
     includedComments.set(draftKey, ids);
-    return { body: next, commentIds: comments.map((comment) => comment.id) };
+    return { body: next, commentIds: comments.map((comment) => comment.id), ...(at === undefined ? {} : { insertedAt: at }) };
   } catch {
     // No acknowledgment on ANY storage failure. The source stays in the thread.
     return null;

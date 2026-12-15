@@ -1,6 +1,7 @@
 import { redactCommandText } from "@paperclipai/adapter-utils";
 import {
   containsStandaloneSecretToken,
+  isOrdinaryDiagnosticEnvSetting,
   isPublicExecutorToolSelector,
   looksLikeCredentialJwt,
 } from "@paperclipai/adapter-utils/command-redaction";
@@ -489,18 +490,18 @@ function isTrustedQuotedValueBoundary(input: string, index: number) {
   return boundary === "hard" || boundary === "provisional";
 }
 
+const LINE_BREAK_RE = /[\r\n]/g;
+// One scan that stops at the first line break (CR or LF), so finding each line's end costs only that line.
+function lineEndFrom(input: string, from: number): number {
+  LINE_BREAK_RE.lastIndex = from;
+  return LINE_BREAK_RE.exec(input)?.index ?? input.length;
+}
+
 function startsIndependentCredentialLine(input: string, index: number) {
   if (input[index] !== "\r" && input[index] !== "\n") return false;
   let lineStart = index + 1;
   if (input[index] === "\r" && input[lineStart] === "\n") lineStart += 1;
-  const lineEndCandidates = [
-    input.indexOf("\r", lineStart),
-    input.indexOf("\n", lineStart),
-  ].filter((candidate) => candidate >= 0);
-  const lineEnd =
-    lineEndCandidates.length > 0
-      ? Math.min(...lineEndCandidates)
-      : input.length;
+  const lineEnd = lineEndFrom(input, lineStart);
   const words = input
     .slice(lineStart, lineEnd)
     .trimStart()
@@ -1153,6 +1154,231 @@ export function redactAgentAdapterConfig(
   return { ...(redactEventPayload(rest) ?? {}), env: redactedEnv };
 }
 
+// Linear time: each pattern can start only where its first class does not continue a run (a lookbehind, or a quote),
+// so a long run is entered once, and the name pattern's unbounded prefix class then backtracks only within that run.
+// Credential shapes the rules above leave in clear: a secret-named assignment, the value after any other
+// Authorization scheme, a URL password, a token-like line that continues a masked Authorization value, the value
+// after a secret flag in a JSON argv, and a secret field's nested {"value": ...}.
+// A bare value ends before a backslash run that ends in a quote, and at an escaped line break or tab of the layer it
+// is in (decided by serializedDepthAt and encodedBreakAt), so it never takes the next line of a serialized command,
+// and matching resumes there; a literal backslash and n one layer down stays in the value.
+// No value spans a real line break: a quoted value closes on its line, or (a quote that does not close, with no other
+// quote after it on the line and no JSON structure right after it: the first line of a multi-line shell value) is
+// masked to the line end, so one line's value never takes the next record. The value opens with an escaped quote first (serialized JSON text: \"...\" at any depth). That opener is indivisible:
+// its value is found by escapedValueEnd, never retried as bare text. Then a quoted value, then a bare one; a bare value
+// never ends on the backslash of an escaped quote, so a serialized record keeps both delimiters and stays parseable.
+// A name starts after a non-word character, or right after an escaped line break or tab (\n, \r, \t in serialized
+// text: the next line of a multi-line command).
+const ENV_SECRET_ASSIGNMENT_RE =
+  /(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?:(\\+)(["'])|("[^"\r\n]*"|'[^'\r\n]*'|"[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|'[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|(?:[^\s"'`;&|)\\]|\\+(?![\\"']))+))/g;
+// A value longer than this is masked whole without being classified as a public setting.
+const SECRET_ASSIGNMENT_CLASSIFY_MAX = 4096;
+
+
+// How many layers of serialized text escape a quote: each layer turns k backslashes before it into 2k + 1, so the
+// odd run is halved until it is even. A quote with an even run (0 layers) ends a string of the outermost layer.
+function escapeLayers(backslashes: number): number {
+  let run = backslashes;
+  let layers = 0;
+  while (run % 2 === 1) {
+    run = (run - 1) / 2;
+    layers += 1;
+  }
+  return layers;
+}
+
+const QUOTE_CHAR_RE = /["']/g;
+type EscapedValueEnd =
+  | { kind: "close"; start: number; end: number } // the closing escaped quote
+  | { kind: "boundary"; at: number } // the enclosing string ends first: a complete record, not this value's end
+  | { kind: "truncated"; at: number }; // neither before the line end: a truncated record
+
+// Where a value opened by an escaped quote `layers` deep ends, decoding each quote's layers on the line: the first
+// quote of the opener's kind exactly that deep closes it (backslashes beyond its own delimiter are the value's data);
+// a double quote fewer layers deep ends the enclosing string first.
+function escapedValueEnd(input: string, from: number, lineEnd: number, layers: number, quote: string): EscapedValueEnd {
+  const delimiterBackslashes = 2 ** layers - 1;
+  QUOTE_CHAR_RE.lastIndex = from;
+  for (let found = QUOTE_CHAR_RE.exec(input); found !== null && found.index < lineEnd; found = QUOTE_CHAR_RE.exec(input)) {
+    const q = found.index;
+    let start = q;
+    while (start > from && input[start - 1] === "\\") start -= 1;
+    const quoteLayers = escapeLayers(q - start);
+    if (input[q] === '"' && quoteLayers < layers) return { kind: "boundary", at: start };
+    if (input[q] === quote && quoteLayers === layers) {
+      return { kind: "close", start: q - delimiterBackslashes, end: q + 1 };
+    }
+  }
+  return { kind: "truncated", at: lineEnd };
+}
+
+// The serialized strings open at increasing positions of one text: a quote escaped through L layers closes the
+// strings opened deeper (L below the depth) or opens one (L equal to it); a deeper quote is data. A real line break
+// ends a record. Each quote and line break is read once, and the next one's position is kept between calls.
+function serializedDepthAt(input: string): (index: number) => number {
+  const marks = /["\r\n]/g;
+  let next = -2; // the next unread mark: -2 not yet searched, -1 none left
+  let depth = 0;
+  return (index: number) => {
+    for (;;) {
+      if (next === -2) next = marks.exec(input)?.index ?? -1;
+      if (next === -1 || next >= index) return depth;
+      if (input[next] !== '"') {
+        depth = 0;
+      } else {
+        let start = next;
+        while (start > 0 && input[start - 1] === "\\") start -= 1;
+        const layers = escapeLayers(next - start);
+        if (layers < depth) depth = layers;
+        else if (layers === depth) depth = layers + 1;
+      }
+      next = -2;
+    }
+  };
+}
+
+// Where a bare value inside a string `depth` layers deep reaches an escaped line break or tab of that layer: a
+// backslash run before n, r or t whose length is an odd multiple of 2^(depth - 1). -1 if none (or outside a string).
+function encodedBreakAt(value: string, depth: number): number {
+  if (depth < 1) return -1;
+  const unit = 2 ** (depth - 1);
+  for (const run of value.matchAll(/\\+(?=[nrt])/g)) {
+    const length = run[0].length;
+    if (length % unit === 0 && (length / unit) % 2 === 1) return run.index;
+  }
+  return -1;
+}
+
+// Linear time: matching resumes after each consumed value; the line end is found once per line, and a search that
+// found no close is reused (per depth and quote) by a later opener before the same end.
+function redactSecretAssignments(input: string): string {
+  const re = new RegExp(ENV_SECRET_ASSIGNMENT_RE.source, ENV_SECRET_ASSIGNMENT_RE.flags);
+  const publicValue = (name: string, value: string) =>
+    value.length === 0 || value.startsWith("$") || /^[0-9]+$/.test(value)
+    || isOrdinaryDiagnosticEnvSetting(name.replace(/[ \t]*=[ \t]*$/, ""), value);
+  let out = "";
+  let copied = 0;
+  let lineEnd = -1;
+  const noClose = new Map<string, { from: number; result: EscapedValueEnd }>();
+  const depthAt = serializedDepthAt(input);
+  for (let match = re.exec(input); match !== null; match = re.exec(input)) {
+    const [whole, name, slashes, quote, plain] = match as unknown as [string, string, string?, string?, string?];
+    let replacement = whole;
+    let end = match.index + whole.length;
+    const depth = depthAt(match.index);
+    if (slashes !== undefined && quote !== undefined) {
+      const layers = escapeLayers(slashes.length);
+      // An even run is no opener (the quote ends a string of the outermost layer), nor is a double quote shallower than
+      // the string the assignment is in (it ends that string): the text is left as it is.
+      if (layers > 0 && !(quote === '"' && layers < depth)) {
+        if (end > lineEnd) lineEnd = lineEndFrom(input, end);
+        const key = `${layers}${quote}`;
+        const cached = noClose.get(key);
+        const result = cached && cached.result.kind !== "close" && cached.from <= end && end < cached.result.at
+          ? cached.result
+          : escapedValueEnd(input, end, lineEnd, layers, quote);
+        if (result.kind !== "close") noClose.set(key, { from: end, result });
+        if (result.kind === "close") {
+          const value = input.slice(end, result.start);
+          const keep = value === REDACTED_EVENT_VALUE
+            || (value.length <= SECRET_ASSIGNMENT_CLASSIFY_MAX && publicValue(name, value));
+          replacement = `${whole}${keep ? value : REDACTED_EVENT_VALUE}${input.slice(result.start, result.end)}`;
+          end = result.end;
+        } else if (result.kind === "truncated") {
+          // A value running to the end of a truncated record is masked to the line end, never left in clear.
+          const value = input.slice(end, result.at);
+          const keep = value === REDACTED_EVENT_VALUE
+            || (value.length <= SECRET_ASSIGNMENT_CLASSIFY_MAX && publicValue(name, value));
+          replacement = `${whole}${keep ? value : REDACTED_EVENT_VALUE}`;
+          end = result.at;
+        }
+        // A boundary: the record closes before this value does, so the text is left as it is.
+        re.lastIndex = end;
+      }
+    } else if (plain?.startsWith('"') && depth > 0) {
+      // A plain double quote inside a serialized string ends that string: no value, and the text is left as it is.
+      end = match.index + name.length;
+      re.lastIndex = end;
+      replacement = name;
+    } else {
+      let value = plain ?? "";
+      const cut = /^["']/.test(value) ? -1 : encodedBreakAt(value, depth);
+      if (cut !== -1) {
+        value = value.slice(0, cut);
+        end = match.index + name.length + cut;
+        re.lastIndex = end;
+      }
+      const quoteChar = /^["']/.test(value) ? value[0] : "";
+      const closed = quoteChar !== "" && value.length >= 2 && value.endsWith(quoteChar);
+      const bare = quoteChar === "" ? value : value.slice(1, closed ? -1 : undefined);
+      // Only a value that is exactly a marker was masked already; one that merely contains a marker is masked whole.
+      replacement = value === REDACTED_EVENT_VALUE || bare === REDACTED_EVENT_VALUE || publicValue(name, bare)
+        ? `${name}${value}` : `${name}${quoteChar}${REDACTED_EVENT_VALUE}${closed ? quoteChar : ""}`;
+    }
+    out += input.slice(copied, match.index) + replacement;
+    copied = end;
+  }
+  return copied === 0 ? input : out + input.slice(copied);
+}
+const AUTHORIZATION_OTHER_SCHEME_RE =
+  /((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?[A-Za-z][A-Za-z0-9_-]{0,32}[ \t]+)([^\s"'`,;]{6,})/gi;
+// A scheme starts only where no scheme character precedes it, and every part is bounded, so a long run of scheme
+// characters is scanned once (linear time).
+const URL_PASSWORD_RE = /((?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/@:'"]{1,256}:)([^\s@/'"]{1,512})(@)/gi;
+const AUTHORIZATION_CONTINUATION_RE = new RegExp(
+  String.raw`((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?\*\*\*REDACTED\*\*\*)(\r?\n[ \t]*)([^\s"'` + "`" + String.raw`,;]{8,})(?=["']?[ \t]*(?:\r?\n|$))`,
+  "gi",
+);
+// Only a value-taking flag, read as a whole option (no prefix backtracking): a negation (--no-password, --no_auth) takes
+// no value, and an item that is itself an option is never one.
+const JSON_ARGV_SECRET_FLAG_RE = new RegExp(
+  String.raw`("--?(?!-|no[-_])${SECRET_FIELD_NAME_PATTERN}"\s*,\s*")((?!-)(?:[^"\\\r\n]|\\.)+)(")`,
+  "gi",
+);
+const NESTED_SECRET_VALUE_RE = new RegExp(
+  String.raw`((?:"|')${SECRET_FIELD_NAME_PATTERN}(?:"|')\s*:\s*\{\s*(?:"|')(?:value|secret|token|key|password|plain)(?:"|')\s*:\s*(?:"|'))([^"'\r\n]+)((?:"|'))`,
+  "gi",
+);
+
+// An HTTP field line: a field-name token (RFC 9110), then a colon.
+const HTTP_FIELD_LINE_RE = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+):/;
+const SECRET_HEADER_NAME_RE = new RegExp(String.raw`^${SECRET_FIELD_NAME_PATTERN}$`, "i");
+
+const AUTH_SCHEME_RE =
+  /^(?:basic|bearer|digest|token|negotiate|ntlm|hoba|mutual|vapid|scram-sha-\d+|aws4-hmac-sha256|api-?key|key|ssws|oauth|mac|hawk|signature|genie-?key|splunk|sso-key|sharedkey|dsn)$/i;
+
+function characterClasses(text: string): number {
+  return [/[a-z]/, /[A-Z]/, /[0-9]/, /[-_.+/=~]/].filter((re) => re.test(text)).length;
+}
+
+function redactCredentialShapes(input: string): string {
+  const masked = (value: string) => value.includes(REDACTED_EVENT_VALUE);
+  const plainWord = (value: string) => /^[A-Za-z]+[.!?,:;]?$/.test(value); // "denied", "Finished."
+  return redactSecretAssignments(input)
+    // After a real scheme any value is masked; after any other word, only a credential-shaped one ("access denied" stays).
+    .replace(AUTHORIZATION_OTHER_SCHEME_RE, (whole, head: string, value: string) =>
+      masked(value) || (!AUTH_SCHEME_RE.test(/([A-Za-z][A-Za-z0-9_-]*)[ \t]+$/.exec(head)?.[1] ?? "") && plainWord(value))
+        ? whole : `${head}${REDACTED_EVENT_VALUE}`)
+    .replace(URL_PASSWORD_RE, (whole, head: string, password: string, at: string) =>
+      masked(password) ? whole : `${head}${REDACTED_EVENT_VALUE}${at}`)
+    // A continuation is a token-shaped line, never a plain word or prose ("Finished."). The next HTTP header
+    // ("Content-Type:application/json") is no continuation: it stays, and only a secret-named one's value is masked.
+    .replace(AUTHORIZATION_CONTINUATION_RE, (whole, head: string, gap: string, value: string) => {
+      if (masked(value) || plainWord(value)) return whole;
+      const field = HTTP_FIELD_LINE_RE.exec(value);
+      if (field) {
+        const fieldValue = value.slice(field[0].length);
+        return SECRET_HEADER_NAME_RE.test(field[1]!) && fieldValue.length > 0 && !masked(fieldValue)
+          ? `${head}${gap}${field[0]}${REDACTED_EVENT_VALUE}` : whole;
+      }
+      return characterClasses(value) < 3 ? whole : `${head}${gap}${REDACTED_EVENT_VALUE}`;
+    })
+    .replace(JSON_ARGV_SECRET_FLAG_RE, (whole, head: string, value: string, tail: string) =>
+      masked(value) ? whole : `${head}${REDACTED_EVENT_VALUE}${tail}`)
+    .replace(NESTED_SECRET_VALUE_RE, (whole, head: string, value: string, tail: string) =>
+      masked(value) ? whole : `${head}${REDACTED_EVENT_VALUE}${tail}`);
+}
+
 export function redactSensitiveText(
   input: string,
   options?: RedactionOptions,
@@ -1161,7 +1387,7 @@ export function redactSensitiveText(
   const preserveTransferCapabilities =
     options?.preserveTransferCapabilities === true;
   if (!preserveTransferCapabilities) {
-    return redactCommandText(
+    return redactCredentialShapes(redactCommandText(
       redactStandaloneBearerCredentials(redactAuthorizationCredentials(input))
         .replace(JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`)
         .replace(
@@ -1170,7 +1396,7 @@ export function redactSensitiveText(
         ),
       REDACTED_EVENT_VALUE,
       { preserveTransferCapabilities: false },
-    );
+    ));
   }
   const structured = protectStructuredTransferCapabilitiesInText(
     input,
@@ -1191,7 +1417,7 @@ export function redactSensitiveText(
     REDACTED_EVENT_VALUE,
     { preserveTransferCapabilities: false },
   );
-  return structured.restore(urls.restore(redacted));
+  return structured.restore(urls.restore(redactCredentialShapes(redacted)));
 }
 
 /**

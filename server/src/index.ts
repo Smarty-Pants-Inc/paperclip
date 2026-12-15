@@ -117,6 +117,7 @@ import { reconcileAbandonedExecutionControl } from "./services/execution-control
 import { acknowledgeNativeStartupCleanup } from "./services/native-runtime/native-startup-cleanup.js";
 import { NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON } from "./services/native-runtime/native-startup-requeue.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./services/execution-control-work.js";
+import { PERSON_INPUT_PASS_SPACING_MS } from "./services/execution-control-deadline.js";
 import { connectionIntentDeliveryService } from "./services/connection-intent-delivery.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import type { Server, RequestListener } from "node:http";
@@ -255,6 +256,7 @@ import { migrateCloudConfiguration } from "./services/cloud-configuration-migrat
 import { qualifyCloudConfigurationForCurrentImage } from "./services/cloud-configuration-qualification.js";
 import { systemdNotify } from "./services/systemd-notify.js";
 import { flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { toolDiscoveryScheduler } from "./services/tool-discovery-scheduler.js";
 import {
   createEmbeddedPostgresSupervisor,
   type EmbeddedPostgresSupervisor,
@@ -837,6 +839,7 @@ async function startServerWithDatabaseTeardown(
   const restoredCloudRuntimeIdentity = await initializeCloudRuntimeIdentity(db as any);
   if (restoredCloudRuntimeIdentity) config = loadConfig();
   if (isCloudManagedInstance()) initializeRuntimeConfigConsumers(config);
+  toolDiscoveryScheduler.configure({ concurrency: config.toolDiscoveryConcurrency, queueLimit: config.toolDiscoveryQueueLimit });
 
   // The volume-free data gate can refuse to start. Its inputs are the migrated
   // database and the owner marker claimed above, so it runs here: before the
@@ -1623,6 +1626,13 @@ async function startServerWithDatabaseTeardown(
         await deliverBudgetResumeContinuations(db, { ...budgetResumeDelivery,
           resumeTaskRetry: (companyId, requestId) => heartbeat.resumeTaskRetry(companyId, requestId) });
       }, next: executionSchedule.continuation },
+      // A person's input during a recovery back-off: settle and deliver now.
+      // It runs only when a person's input asks, so it keeps a 1-second floor
+      // instead of the system passes' 15-second spacing.
+      { queue: DELIVERY_QUEUES.executionPersonInput, run: async () => {
+        await settleUnrecoverableExecutions(db);
+        await deliverReconciledExecutions(db, heartbeat.wakeup);
+      }, next: async () => null, spacingMs: PERSON_INPUT_PASS_SPACING_MS },
     ] : []),
   ], () => !heartbeatSchedulerStopped);
 

@@ -134,6 +134,7 @@ import {
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
@@ -146,6 +147,7 @@ import { visibleIssueCondition } from "../issue-visibility.js";
 import { projectGitAuthorizationService } from "../project-git-authorization.js";
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
@@ -859,8 +861,9 @@ export function classifyContinuationFailure(
       errorCode,
     };
   }
+  // A process that exited with an error code by itself would fail the same way again.
   if (isAiAuthenticationBlocked(latestRun) || isProviderQuotaActionRequired(latestRun)
-      || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode))) {
+      || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode)) || (latestRun && isUnclassifiedExitFailure(latestRun))) {
     return {
       kind: "non_retryable",
       maxAttempts: 0,
@@ -5038,7 +5041,9 @@ export function recoveryService(
           opts?.issueCreatedAtGte
             ? gte(issues.createdAt, opts.issueCreatedAtGte)
             : undefined,
-          isNull(issues.hiddenAt),
+          // A hidden Agent Chat is still its person's live conversation: it stays a candidate so a message held
+          // while its agent was paused is delivered on resume; nothing else below runs for it.
+          or(isNull(issues.hiddenAt), isNotNull(issues.conversationAgentId)),
           not(unadmittedChatWakeupCondition(issues.id, issues.companyId)),
           notExists(db.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
             eq(caseHandoffs.companyId, issues.companyId),
@@ -5148,7 +5153,7 @@ export function recoveryService(
           }
         }
       }
-      if (isWaitingConversation(issue)) { result.skipped += 1; continue; }
+      if (issue.hiddenAt || isWaitingConversation(issue)) { result.skipped += 1; continue; }
       const executionState = issue.status === "in_review"
         ? parseIssueExecutionState(issue.executionState)
         : null;
@@ -7242,6 +7247,9 @@ export function recoveryService(
       return { terminalized: false, status: current?.status ?? run.status };
     }
 
+    // The run left running without writeRunStatus: wake its workspace-busy
+    // waiters now that the end has committed.
+    await wakeWorkspaceWaitersAfterRunEnded(db, run.id);
     // Telemetry is best-effort background work; it must not delay clearing
     // the stale lock below, so fire it and do not await it.
     void emitAgentTaskRun(db, updated);
@@ -7477,6 +7485,9 @@ export function recoveryService(
         for (const runId of new Set([locked.checkoutRunId, locked.executionRunId])) {
           if (runId && await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
             { companyId: issue.companyId, runId, issueId: issue.id })) return null;
+        }
+        if (owner?.errorCode === "process_lost" || owner?.errorCode === "server_shutdown_interrupted") {
+          await notifyChatRunMilestones(tx, { companyId: issue.companyId, issueId: issue.id });
         }
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
         await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });

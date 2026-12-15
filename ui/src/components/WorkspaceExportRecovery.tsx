@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { IssueRecoveryAction, WorkspaceSourceInspection } from "@paperclipai/shared";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { isTransientError } from "../api/errors";
@@ -23,6 +23,22 @@ function ReportRecoveryControl({ owns, onChange }: { owns: boolean; onChange?: (
     return () => onChange?.(false);
   }, [owns, onChange]);
   return null;
+}
+
+/** A Retry that restored the last saved files leaves one hold active as the person's wait. It keeps its old failure
+ * as history, so this panel must not read that failure as current: the task's restored notice owns the next step. */
+function restoredSavedFiles(action: IssueRecoveryAction | null | undefined) {
+  return action?.evidence.gitStateRestored != null;
+}
+
+/** The page observes a task under its route ref (its identifier or its id), and this panel knows only the id:
+ * refresh every cached detail read of this task, whichever ref it is keyed by. */
+function refreshTaskDetail(client: QueryClient, issueId: string) {
+  void client.invalidateQueries({ predicate: query => {
+    const [scope, kind, ref] = query.queryKey as readonly unknown[];
+    return scope === "issues" && kind === "detail"
+      && (ref === issueId || (query.state.data as { id?: unknown } | undefined)?.id === issueId);
+  } });
 }
 
 const CONTROLLER_HOST_UNVERIFIED = "native_controller_host_unverified";
@@ -49,10 +65,16 @@ export function isPreviousServerStopCause(cause: string | null | undefined) {
 }
 
 /** Requests preservation; the existing worker owns stop, copyback and verification. */
-export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange }: {
+export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange, retryHeld = false, settleOnOwnRead = false }: {
   className?: string; action: IssueRecoveryAction | null; issueId?: string; companyId?: string; showStatus?: boolean;
   onRecoveryControlChange?: (owns: boolean) => void;
+  /** A board hold refuses Retry (the task's notice names it): never say Retry is the way on. */
+  retryHeld?: boolean;
+  /** A caller with no task detail to follow (the run page's one-off inspection) lets this panel's own read settle it. */
+  settleOnOwnRead?: boolean;
 }) {
+  // The task detail that draws the restored notice carries this action, so both change in the same paint.
+  if (restoredSavedFiles(action)) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
   // A restart killed the copyback owner of retained saved-work recovery. Recovery
   // and any accepted Retry wait on its receipt; the confirmation is the one action.
   const retainedOwnerToken = action && issueId && companyId && isRetainedExport(action, issueId, companyId)
@@ -65,7 +87,7 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
   if (action && issueId && companyId && isRetainedExport(action, issueId, companyId)) {
     return <RetainedFilesRecovery key={`${companyId}:${issueId}:${action.id}:${action.evidence.runId}`}
       action={action} issueId={issueId} companyId={companyId} className={className}
-      onRecoveryControlChange={onRecoveryControlChange} />;
+      onRecoveryControlChange={onRecoveryControlChange} retryHeld={retryHeld} settleOnOwnRead={settleOnOwnRead} />;
   }
   // An ephemeral server cannot judge a pre-upgrade controller row by PID.
   if (action?.cause === CONTROLLER_HOST_UNVERIFIED && issueId && companyId
@@ -117,6 +139,8 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
     </p></>;
 }
 
+const SETTING_UP = "Paperclip is still setting up file recovery. Check its status again in a moment.";
+
 function isRetainedExport(action: IssueRecoveryAction, issueId: string, companyId: string) {
   return action.companyId === companyId && action.sourceIssueId === issueId
     && action.kind === "active_run_watchdog" && ["active", "escalated"].includes(action.status)
@@ -124,6 +148,11 @@ function isRetainedExport(action: IssueRecoveryAction, issueId: string, companyI
     && isRetainedWorkspaceExportCause(action.cause)
     && typeof action.evidence.runId === "string" && action.evidence.runId.length > 0;
 }
+
+/** What Retry or a new message does after a save the workspace's Git state refuses (the server's wait text says the same). */
+const CONTINUE_FROM_SAVED_STATE = "You can use Retry to save them once more, or send a message; if that save is refused again, "
+  + "the last saved files are restored and a message continues the task there. The files that run did not save are kept aside "
+  + "for recovery, not applied.";
 
 /** Saved-work recovery ended on a deterministic workspace state requiring user action before Retry. */
 function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | "unsupported_git_setting" | null {
@@ -233,9 +262,9 @@ function unverifiedSourceText(inspected: WorkspaceSourceInspection | undefined):
     : `Paperclip can’t verify the saved files’ recorded source (${code}).`;
 }
 
-function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange }: {
+function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange, retryHeld, settleOnOwnRead }: {
   action: IssueRecoveryAction; issueId: string; companyId: string; className?: string;
-  onRecoveryControlChange?: (owns: boolean) => void;
+  onRecoveryControlChange?: (owns: boolean) => void; retryHeld: boolean; settleOnOwnRead: boolean;
 }) {
   const runId = action.evidence.runId as string;
   const owner = useDraftOwner();
@@ -274,6 +303,12 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       && state.runId === runId && state.schema === "paperclip.workspace-recovery.v1"
       && inspected?.actionId === action.id && inspected.runId === runId ? current : null;
   }
+  // The same action before the system adopts it: no recovery record yet. Not a replacement.
+  function settingUp(data: typeof source.data) {
+    const same = data?.actions.find(item => item.id === action.id);
+    return Boolean(same && isRetainedExport(same, issueId, companyId) && same.evidence.runId === runId
+      && asObject(same.evidence.workspaceRecovery).schema === undefined);
+  }
   const sourceVerified = (data: typeof source.data) => Boolean(boundAction(data)) && data?.sourceInspection?.status === "verified";
   const current = sourceReady ? boundAction(source.data) : null;
   const verified = sourceReady && sourceVerified(source.data);
@@ -290,6 +325,13 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
     void client.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId) });
     void client.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
   };
+  // This panel's own read can see a restore before the task detail does. It does not settle on its own (the task
+  // notice and its Retry still show the detail's state); it refreshes the detail at once, and the restored detail
+  // then settles the panel and the notice in the same paint.
+  const sourceSawRestore = restoredSavedFiles(current);
+  useEffect(() => {
+    if (sourceSawRestore) refreshTaskDetail(client, issueId);
+  }, [sourceSawRestore, client, issueId]);
   const request = useMutation({ retry: false, mutationFn: async (restartFailedAttempt: boolean) => { // query-error-ok: recovery requests require an explicit action and receipt reconciliation.
     if (busy.current) return;
     busy.current = true;
@@ -343,6 +385,8 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       // The task's current recovery replaced this record. Reload the task so it
       // shows that recovery, instead of asking for a refresh that changes nothing.
       invalidate();
+      // Still being set up: the panel's status line says so; nothing failed.
+      if (settingUp(observed.data)) return;
       throw new Error("This file recovery was replaced. Showing the task’s current recovery.");
     }
     const state = asObject(fresh.evidence.workspaceRecovery);
@@ -358,10 +402,10 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   const waiting = !failedReceipt && !saved && (restoring || acknowledged || serverAcknowledged);
   const unconfirmed = Boolean(pending && !acknowledged && !serverAcknowledged);
   const sourceLoading = sourceView.kind === "loading" || sourceView.kind === "reconnecting";
-  // A save that rested on a deterministic workspace state (such as a full
-  // sandbox disk or an in-progress Git operation) is resumed by the task's
-  // Retry, which saves the files again and then applies the saved result. Its
-  // note names Retry, so this panel offers no separate control for it.
+  // A save that rested on a deterministic workspace state is handled by the
+  // task's Retry: a full sandbox disk saves again after reclaiming caches; a
+  // Git state the save refuses again continues from the last saved state.
+  // Its note names Retry, so this panel offers no separate control for it.
   const userActionSaveRest = userActionWorkspaceSaveRestCause(current ?? action);
   // A verified source makes this panel the governed recovery path. Otherwise the
   // task's own Retry (renewed, re-verified recovery) remains the next action.
@@ -369,23 +413,26 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // `waiting` already excludes a failed accepted request, so the reason stays
   // visible after a failed attempt and hides only while recovery is running.
   const unverified = Boolean(current && !verified && !saved && !waiting);
+  // With no task detail to follow, this panel's own read of the restore settles it (the run page).
+  if (settleOnOwnRead && sourceSawRestore) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
   return <div className={cn("flex flex-col gap-2 text-sm", className)} data-testid="retained-file-recovery">
     <ReportRecoveryControl owns={ownsRecoveryControl} onChange={onRecoveryControlChange} />
     <p role="status">{saved ? "Saved files recovered. Task recovery is still being checked."
       : userActionSaveRest === "sandbox_disk_full" && !waiting
         ? "The sandbox disk filled up while Paperclip was saving the files. Use Retry to reclaim caches and save them without repeating the agent’s work."
       : userActionSaveRest === "git_operation_in_progress" && !waiting
-        ? "A Git operation was still in progress when Paperclip saved the files. Finish or abort it, then use Retry to save them and finish the task."
+        ? "A Git operation (such as a merge or rebase) was still in progress when Paperclip saved the files, so the save cannot finish."
+          + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
       : userActionSaveRest === "unsupported_git_setting" && !waiting
         ? "A Git repository in the workspace has a setting or file that Paperclip does not save"
           + (refusedGitSetting(current ?? action) ? ` (${refusedGitSetting(current ?? action)})` : "")
-          + ". Correct or remove it, then use Retry to save the files and finish the task."
+          + ", so the save cannot finish." + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
       : failedReceipt ? "File recovery has not finished. The saved source remains protected."
       : restoring ? "Recovering saved files. Work remains paused until recovery is verified."
         : waiting ? "File recovery is queued. Waiting for verified saved files."
           : "The saved files need recovery before work can continue."}</p>
     {canMutate ? <>
-      {current && verified && retryable && !waiting && !userActionSaveRest && (!pending || unconfirmed && checkedUnconfirmed || confirmedFailedAttempt) ? <Button variant="outline" size="sm"
+      {current && verified && retryable && !waiting && !userActionSaveRest && !retryHeld && (!pending || unconfirmed && checkedUnconfirmed || confirmedFailedAttempt) ? <Button variant="outline" size="sm"
         className="self-start" disabled={request.isPending || check.isPending}
         onClick={() => request.mutate(confirmedFailedAttempt)}>{request.isPending ? "Requesting file recovery…"
           : confirmedFailedAttempt ? "Try file recovery again" : "Recover saved files"}</Button> : null}
@@ -402,7 +449,8 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       {unverified ? <p role="status" className="text-muted-foreground">
         {unverifiedSourceText(source.data?.sourceInspection)} Paperclip does not apply files it can’t verify.
       </p> : null}
-      {sourceReady && !current ? <p role="alert">This file recovery was replaced. Check its status to show the task’s current recovery.</p> : null}
+      {sourceReady && !current ? settingUp(source.data) ? <p role="status">{SETTING_UP}</p>
+        : <p role="alert">This file recovery was replaced. Check its status to show the task’s current recovery.</p> : null}
     </> : accessView.kind === "error" ? <p role="alert" className="text-sm text-destructive">Task access could not be checked. Refresh before requesting file recovery.</p>
       : accessView.kind === "loading" || accessView.kind === "reconnecting" || !owner ? <p role="status" className="text-xs text-muted-foreground">Checking file recovery access…</p>
         : <p className="text-xs text-muted-foreground">A user with task access can request file recovery.</p>}

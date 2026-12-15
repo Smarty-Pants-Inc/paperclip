@@ -664,10 +664,27 @@ function fileChangeDiffEntries(
   return entries;
 }
 
+/**
+ * The person's words for the runner connection's state (`native.runner_connection`,
+ * payload.state). Restored, or a state this build does not know, draws nothing.
+ */
+function runnerConnectionLabel(payload: Record<string, unknown> | null): string | undefined {
+  switch (payload?.state) {
+    case "reconnecting": return "Lost connection to this conversation's computer; reconnecting…";
+    case "lost": return "The computer running this conversation was lost. Resuming from your last saved turn.";
+    // The run then ends; its failure and Retry line replace the status line.
+    case "failed": return "Could not reconnect to this conversation's computer.";
+    default: return undefined;
+  }
+}
+
 /** Current receipt-backed activity, not elapsed-time guesses or retrospective span starts. */
 export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): string | undefined {
   let stage = 0;
   let label: string | undefined;
+  // While the computer is unreachable the person reads that, not a ticking 'Working'.
+  // A later runner receipt proves the connection again, as does 'restored'.
+  let connection: string | undefined;
   const advance = (next: number, value: string) => {
     if (next > stage) { stage = next; label = value; }
   };
@@ -675,8 +692,17 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
   const active = new Map<string, string>();
   const requests = new Set<string>();
   const seen = new Set<string>();
+  // The agent is writing its answer until it starts other work. A reasoning or tool item that
+  // only completes while the answer streams (a provider seals its thinking late) is not new work:
+  // the line keeps reading 'Writing an answer' instead of falling back to 'Working'.
+  let answering = false;
+  const idle = () => answering ? "Writing an answer" : "Working";
   for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
     const outer = record(event.payload);
+    if (event.eventType === "native.runner_connection") {
+      connection = runnerConnectionLabel(outer);
+      continue;
+    }
     if (event.eventType === "lifecycle" && ["snapshot.git", "snapshot.baseline", "pack", "stage.workspace"].includes(String(outer?.phase))) {
       advance(1, "Preparing run…");
     }
@@ -692,10 +718,12 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
     if (sourceId) seen.add(sourceId);
     const payload = record(envelope.payload);
     if (!payload) continue;
+    connection = undefined;
     if (["session.started", "session.resumed", "run.attached"].includes(event.eventType)) advance(3, "Conversation ready");
     // Submitted precedes the provider request; only accepted acknowledges it.
     if (event.eventType === "turn.submitted") {
       active.clear();
+      answering = false;
       stage = 4;
       label = "Sending message…";
     }
@@ -712,16 +740,21 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
         || (event.eventType === "item.completed" && tool?.details.result !== undefined)) active.delete(`tool:${toolId}`);
       else if (["tool.execution.started", "tool.execution.progressed", "item.started", "item.delta"].includes(event.eventType)) {
         active.set(`tool:${toolId}`, payload.operation === "edit" ? "Editing files" : "Running a tool");
+        answering = false;
       }
       stage = 6;
-      label = [...active.values()].at(-1) ?? "Working";
+      label = [...active.values()].at(-1) ?? idle();
     } else if (id && identity.kind === "reasoning" && isItemIdentityEvent(event.eventType)) {
       if (event.eventType === "item.completed") active.delete(`thinking:${id}`);
-      else if (event.eventType === "item.started" || normalizedItemText(payload)) active.set(`thinking:${id}`, "Thinking");
+      else if (event.eventType === "item.started" || normalizedItemText(payload)) {
+        active.set(`thinking:${id}`, "Thinking");
+        answering = false;
+      }
       stage = 6;
-      label = [...active.values()].at(-1) ?? "Working";
+      label = [...active.values()].at(-1) ?? idle();
     } else if (isAssistantItemKind(identity.kind) && ["item.delta", "item.completed"].includes(event.eventType) && normalizedItemText(payload)) {
       stage = 6;
+      answering = event.eventType === "item.delta";
       label = "Writing an answer";
     }
     if (event.eventType.startsWith("runtime_request.")) {
@@ -733,7 +766,7 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
       }
     }
   }
-  return requests.size ? "Waiting for you" : label;
+  return connection ?? (requests.size ? "Waiting for you" : label);
 }
 
 export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]): TranscriptEntry[] {
@@ -1363,7 +1396,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
           toolUseId: executionId,
           toolName: presentation.name,
           content,
-          isError: payload.status === "failed" || nativeToolItem?.isError === true,
+          ...(payload.status === "interrupted"
+            ? { toolInterrupted: true, isError: false }
+            : { isError: payload.status === "failed" || nativeToolItem?.isError === true }),
         });
       }
       continue;

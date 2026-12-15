@@ -1,5 +1,6 @@
 import { notifyActiveRunSilence, notifyLiveRunRecovery, notifyLiveResourceRecovery } from "../../../services/live-run-recovery-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../../../services/workspace-busy-wake-after-run-end.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../../../services/native-status-reassessment-notifications.js";
@@ -577,30 +578,42 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
 
     if (!transactionResult) return { kind: "stale" };
     const finalizedRun = transactionResult;
+    // The fold ended a running run without writeRunStatus: wake its
+    // workspace-busy waiters now that the end has committed. With an admission
+    // the run's process may still be running, so the wake follows the attempt
+    // to clean it up: a waiter is not made due before the process has been
+    // asked to stop, and a failed cleanup or receipt write still wakes it.
     if (input.admission) {
-      // The fold is committed: send the cleanup for that decided run, then, in one
-      // step guarded by the run's pending marker, replace that marker with the
-      // receipt on the run, its lifecycle event and its activity entry.
-      const cleanup = await input.admission.cleanup();
-      const receipt = sql`${JSON.stringify(cleanup)}::jsonb`;
-      await db.transaction(async tx => {
-        const [settled] = await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
-          '{sourceResolvedWatchdogFold,cleanup}', ${receipt})` })
-          .where(and(eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, companyId),
-            eq(heartbeatRuns.status, finalRunStatus),
-            sql`${heartbeatRuns.resultJson} #>> '{sourceResolvedWatchdogFold,cleanup,outcome}' = 'after_fold'`))
-          .returning({ id: heartbeatRuns.id });
-        if (!settled) return;
-        if (foldRecords.eventId !== undefined) await tx.update(heartbeatRunEvents).set({
-          level: cleanup.outcome === "failed" ? "warn" : "info",
-          payload: sql`jsonb_set(${heartbeatRunEvents.payload}, '{cleanup}', ${receipt})` })
-          .where(and(eq(heartbeatRunEvents.id, foldRecords.eventId), eq(heartbeatRunEvents.runId, input.run.id),
-            sql`${heartbeatRunEvents.payload} #>> '{cleanup,outcome}' = 'after_fold'`));
-        if (foldRecords.activityId !== undefined) await tx.update(activityLog).set({
-          details: sql`jsonb_set(${activityLog.details}, '{cleanup}', ${receipt})` })
-          .where(and(eq(activityLog.id, foldRecords.activityId), eq(activityLog.runId, input.run.id),
-            sql`${activityLog.details} #>> '{cleanup,outcome}' = 'after_fold'`));
-      });
+      try {
+        // The fold is committed: send the cleanup for that decided run, then, in one
+        // step guarded by the run's pending marker, replace that marker with the
+        // receipt on the run, its lifecycle event and its activity entry.
+        const cleanup = await input.admission.cleanup();
+        const receipt = sql`${JSON.stringify(cleanup)}::jsonb`;
+        await db.transaction(async tx => {
+          const [settled] = await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+            '{sourceResolvedWatchdogFold,cleanup}', ${receipt})` })
+            .where(and(eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, companyId),
+              eq(heartbeatRuns.status, finalRunStatus),
+              sql`${heartbeatRuns.resultJson} #>> '{sourceResolvedWatchdogFold,cleanup,outcome}' = 'after_fold'`))
+            .returning({ id: heartbeatRuns.id });
+          if (!settled) return;
+          if (foldRecords.eventId !== undefined) await tx.update(heartbeatRunEvents).set({
+            level: cleanup.outcome === "failed" ? "warn" : "info",
+            payload: sql`jsonb_set(${heartbeatRunEvents.payload}, '{cleanup}', ${receipt})` })
+            .where(and(eq(heartbeatRunEvents.id, foldRecords.eventId), eq(heartbeatRunEvents.runId, input.run.id),
+              sql`${heartbeatRunEvents.payload} #>> '{cleanup,outcome}' = 'after_fold'`));
+          if (foldRecords.activityId !== undefined) await tx.update(activityLog).set({
+            details: sql`jsonb_set(${activityLog.details}, '{cleanup}', ${receipt})` })
+            .where(and(eq(activityLog.id, foldRecords.activityId), eq(activityLog.runId, input.run.id),
+              sql`${activityLog.details} #>> '{cleanup,outcome}' = 'after_fold'`));
+        });
+      } finally {
+        // Never throws (it logs a failure), so it cannot hide a cleanup error.
+        await wakeWorkspaceWaitersAfterRunEnded(db, input.run.id);
+      }
+    } else {
+      await wakeWorkspaceWaitersAfterRunEnded(db, input.run.id);
     }
 
     await executeIssuePostCommitActions(db, postCommitIssueActions);

@@ -1,7 +1,7 @@
 import { preserveAgentInteractionPermissions } from "../../../lib/agent-interaction-permissions.js";
 import type { LifecycleEffects } from "./effects.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, notInArray, sql } from "drizzle-orm";
 import { agents, agentApiKeys, companies, type Db } from "@paperclipai/db";
 import { conflict, notFound } from "../../../errors.js";
 import { agentRecordQueries, type CreateAgentOptions, type CreateAgentData } from "../../../lib/agent-records.js";
@@ -16,6 +16,12 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
       if (Object.keys(data).some(key => key.startsWith("lifecycle"))) throw conflict("Lifecycle fields belong to the lifecycle module");
       return effects.transaction(db, companyId, async (txDb, publications) => {
         const tx = txDb;
+        // The hire's membership and grant inserts fire the connector-runtime trigger, which locks every live agent
+        // of the company in id order (paperclip_invalidate_connector_company). Take those locks first, in that
+        // order: locking our own setup row before them deadlocked two concurrent hires in one company (40P01, 500).
+        await tx.select({ id: agents.id }).from(agents)
+          .where(and(eq(agents.companyId, companyId), notInArray(agents.status, ["pending_approval", "terminated"])))
+          .orderBy(agents.id).for("no key update");
         const setupId = options?.setupAgentId ?? (options?.setupOnly ? data.id : undefined);
         const [setup] = setupId ? await tx.select().from(agents).where(eq(agents.id, setupId)).for("update") : [];
         if (setup && setup.companyId !== companyId) {
