@@ -510,13 +510,12 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
 }
 
 /** A hold's saved-work recovery that may still clear it: in flight within its own deadline,
- * or, before its first failure sets one, within the recovery window from when it started.
- * Files still owed by a hold that recovery has not adopted yet count from the hold's creation. */
+ * or, before its first failure sets one, within the recovery window from the hold's creation.
+ * That start never moves: a live save marks itself active every 15 s, so its mark cannot bound
+ * the wait. Files still owed by a hold that recovery has not adopted yet count the same way. */
 function holdRecoveryInFlight(action: { createdAt: Date; evidence: Record<string, unknown> }, now = Date.now()) {
   const recovery = readSystemRecovery(action.evidence);
-  const activeAt = action.evidence.systemRecoveryActiveAt;
-  const startedAt = typeof activeAt === "number" ? activeAt : action.createdAt.getTime();
-  const withinWindow = now < startedAt + SYSTEM_RECOVERY_WINDOW_MS;
+  const withinWindow = now < action.createdAt.getTime() + SYSTEM_RECOVERY_WINDOW_MS;
   if (!recovery) return action.evidence.workspaceRestoreRecovery != null && withinWindow;
   if (!["scheduled", "running", "awaiting_evidence"].includes(recovery.state)) return false;
   return recovery.deadlineAt !== null ? now < recovery.deadlineAt : withinWindow;
