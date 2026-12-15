@@ -47,7 +47,7 @@ import { AgentChatDraftTasksPanel } from "@/components/chat/AgentWorkPanels";
 import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
-import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused, isPersonStoppedRun } from "../components/ExecutionBlockerNotice";
+import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused } from "../components/ExecutionBlockerNotice";
 import { WorkspaceReconstructionRecovery } from "../components/WorkspaceReconstructionRecovery";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
@@ -1810,24 +1810,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [...queryKeys.issues.runs(issueQueryRef), "comment-window"], observedRunIds,
     ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
   );
-  // A person's Stop ends its own turn. When a retry later answers that request, the stopped run
-  // wrote no comment and no input fact names it, so neither read above takes it. The retry names
-  // it (retryOfRunId): read it as well, so a reload draws the stopped turn the open page drew.
-  const retryPredecessorRunIds = useMemo(() => {
-    if (!conversationMode || historyExpanded) return [];
-    const read = [...(Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []), ...commentRuns.data];
-    const known = new Set(read.map(run => run.runId));
-    return [...new Set(read.flatMap(run => run.retryOfRunId && !known.has(run.retryOfRunId) && isUuidLike(run.retryOfRunId)
-      ? [run.retryOfRunId] : []))].sort();
-  }, [conversationMode, historyExpanded, linkedRunHistory, commentRuns.data]);
-  const retryPredecessorRuns = useIssueIdBatches(
-    [...queryKeys.issues.runs(issueQueryRef), "retry-predecessors"], retryPredecessorRunIds,
-    ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
-  );
-  // Only a stopped attempt is its own turn; any other attempt belongs to its retry's turn.
-  const stoppedRetryPredecessorRuns = useMemo(
-    () => retryPredecessorRuns.data.filter(run => isPersonStoppedRun(run)),
-    [retryPredecessorRuns.data],
+  // A run that a person's message started but that wrote no comment (a person-stopped turn, or a turn
+  // that only asked a question card) is in neither read above. Read the runs that the person messages
+  // on the page started, so a reload draws every turn the open page drew.
+  const requestCommentIds = useMemo(() => conversationMode && !historyExpanded
+    ? [...new Set(comments.filter(comment => comment.authorType === "user" && !comment.deletedAt && isUuidLike(comment.id))
+      .map(comment => comment.id))].sort()
+    : [], [comments, conversationMode, historyExpanded]);
+  const requestRuns = useIssueIdBatches(
+    [...queryKeys.issues.runs(issueQueryRef), "request-window"], requestCommentIds,
+    ids => activityApi.runsByRequestCommentsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
   );
   // A compact task keeps only its newest run, but a steer on the page is drawn
   // inside the run it went into, so that run is fetched by ID as well. Input
@@ -1850,7 +1842,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const history = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
     const byId = new Map(history.map(run => [run.runId, run]));
     // The poll owns receipts, but a stale non-terminal row cannot undo completion.
-    for (const run of historyExpanded ? [] : conversationMode ? [...commentRuns.data, ...stoppedRetryPredecessorRuns] : steeredRunIds.length ? steeredRuns.data ?? [] : []) {
+    for (const run of historyExpanded ? [] : conversationMode ? [...commentRuns.data, ...requestRuns.data] : steeredRunIds.length ? steeredRuns.data ?? [] : []) {
       const polled = byId.get(run.runId);
       if (!polled) byId.set(run.runId, run);
       else if (isTerminalRunStatus(run.status) && !isTerminalRunStatus(polled.status)) {
@@ -1862,7 +1854,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     }
     return [...byId.values()];
-  }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data, stoppedRetryPredecessorRuns, steeredRunIds.length, steeredRuns.data]);
+  }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data, requestRuns.data, steeredRunIds.length, steeredRuns.data]);
   const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
   const earlierNativeFailedRunId = linkedRunsPlaceholder
     ? queryClient.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(issueQueryRef))?.earlierNativeFailedRunId
@@ -3097,7 +3089,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityPending ||
               linkedRunsPending ||
               (conversationMode && observedRunIds.length > 0 && commentRuns.isPending) ||
-              (conversationMode && retryPredecessorRunIds.length > 0 && retryPredecessorRuns.isPending) ||
+              (conversationMode && requestCommentIds.length > 0 && requestRuns.isPending) ||
               (steeredRunIds.length > 0 && (steeredRuns.isPending || steeredRuns.isPlaceholderData)) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
@@ -3108,6 +3100,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               (!historyExpanded && inputFacts.isError) ||
               linkedRunsError ||
               (conversationMode && commentRuns.isError) ||
+              (conversationMode && requestCommentIds.length > 0 && requestRuns.isError) ||
               (steeredRunIds.length > 0 && steeredRuns.isError) ||
               liveRunsError ||
               (activeRunQueryEnabled && activeRunError)
@@ -3118,7 +3111,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               if (!historyExpanded && inputCommentIds.length) void inputFacts.refetch();
               void refetchLinkedRuns();
               if (conversationMode && observedRunIds.length) void commentRuns.refetch();
-              if (conversationMode && retryPredecessorRunIds.length) void retryPredecessorRuns.refetch();
+              if (conversationMode && requestCommentIds.length) void requestRuns.refetch();
               if (steeredRunIds.length) void steeredRuns.refetch();
               void refetchLiveRuns();
               if (activeRunQueryEnabled) void refetchActiveRun();
