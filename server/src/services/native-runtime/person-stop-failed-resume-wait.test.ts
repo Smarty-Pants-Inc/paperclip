@@ -97,4 +97,13 @@ describe("a person's Stop ends a failed native run's wait for its own resume", (
     expect(await nativePendingResumeHoldsExecution(db, { companyId, runId })).toBe(false);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]).toMatchObject({ status: "failed", nativePhase: "terminal_failure" });
   });
+
+  // A mixed state: the retained-source fallback already decided this run's continuation (replacementDenied) while the coordinator still reads retryable_failure.
+  it("a run whose replacement was already decided is not also resumed in place, and holds nothing", async () => {
+    const { runId } = await nativeRun({ status: "failed", errorCode: "native_session_interrupted",
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session",
+        failureDetail: { replacementDenied: "retained_source_unverifiable_continued_from_last_saved" } } });
+    expect(await nativePendingResumeHoldsExecution(db, { companyId, runId })).toBe(false);
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toHaveLength(0);
+  });
 });

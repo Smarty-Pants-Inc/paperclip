@@ -99,7 +99,7 @@ const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = ["openai_dot", "muse"] as const;
 const UNFINISHED_RUN_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
 
 type ClassifiedRun = Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCode" | "retryOfRunId" | "scheduledRetryReason"
-  | "contextSnapshot"> & { error?: string | null; runnerProfileJson?: unknown; resultJson?: unknown };
+  | "contextSnapshot"> & { error?: string | null; runnerProfileJson?: unknown; resultJson: unknown };
 
 const TRANSIENT_SETUP_FAILURE_CODES = [
   REUSABLE_SANDBOX_RESUME_FAILED, "remote_workspace_prepare_timeout", "environment_provider_unavailable",
@@ -116,7 +116,7 @@ export function isSystemOwnedFailureCode(code: string | null | undefined): boole
     && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code);
 }
 
-export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson"> & { resultJson?: unknown }): boolean {
+export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson"> & { resultJson: unknown }): boolean {
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
   // A run a person stopped fails with a system code when its runner cannot be reached; that is still the person's Stop, never a system cause.
   if (runStoppedByPerson({ resultJson: object(run.resultJson) })) return false;

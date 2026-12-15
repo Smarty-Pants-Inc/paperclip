@@ -38,7 +38,10 @@ function nativeSessionResumptionStopped(run: typeof heartbeatRuns.$inferSelect,
   return (cancellation?.source === "operator" && cancellation.expected) ||
     (["run", "issue"].includes(String(nativeCancellation?.scope)) &&
       ["pending", "acknowledged"].includes(String(nativeCancellation?.dispatchState))) ||
-    typeof coordinator.failureDetail?.successorRunId === "string";
+    typeof coordinator.failureDetail?.successorRunId === "string" ||
+    // A replacement already decided for this run (the retained-source fallback's continuation, an operator's reconciliation, a person's Retry)
+    // owns the continuation: a same-run resume beside it would be a second owner.
+    Boolean(coordinator.failureDetail?.replacementDenied);
 }
 
 export async function readNativeSessionResumptionAgent(db: Db, input: {
