@@ -11,13 +11,16 @@ import { createDurableChatWakeupRequest, registerDeferredChatWakeOwner } from ".
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 
 // A person's message saved for an agent BEFORE its Pause, still waiting (queued, or saved behind the
-// task's run) when the Pause's stop runs. Whatever caused the pause (a budget hold, a manual Pause
-// with another hold, a manual Pause alone), the message is the person's accepted work: the stop keeps
-// it, and it is sent once when the pause lifts. A wake that is not a person's (a timer, an automation,
-// another agent's hand-over) is cancelled as before. Real PostgreSQL, the real lifecycle worker and
-// driver, the production heartbeat queue. Run admission is closed, so an admitted run stays queued.
+// task's run) when the Pause's lifecycle stop runs. The message is the person's accepted work: the
+// lifecycle stop keeps it, and it is sent once when the pause lifts. A wake that is not a person's (a
+// timer, an automation, another agent's hand-over) is cancelled as before. The pauses here: a manual
+// Pause alone; a manual Pause on an agent with a budget hold; a budget hold alone. The budget hold is
+// recorded directly on the agent, so these cases cover the lifecycle stop only. The budget hard stop
+// also runs its own sweep of the agent's waiting wakes, which still cancels such a message, as before
+// this change; that sweep is not run here. Real PostgreSQL, the real lifecycle worker and driver, the
+// production heartbeat queue. Run admission is closed, so an admitted run stays queued.
 const support = await getEmbeddedPostgresTestSupport();
-describe.skipIf(!support.supported)("a person's message saved before a Pause of any cause", () => {
+describe.skipIf(!support.supported)("a person's message saved before a Pause, through the lifecycle stop", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let heartbeat: ReturnType<typeof heartbeatService>;
@@ -186,7 +189,7 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause of 
 
   it.each([
     ["a manual Pause", [] as string[]],
-    ["a manual Pause on an agent that also has a budget hold", ["budget"]],
+    ["a manual Pause on an agent that also has a budget hold recorded directly", ["budget"]],
   ])("keeps a person's earlier messages through %s, and sends each once after it lifts", async (_label, extraHolds) => {
     const f = await seed();
     if (extraHolds.includes("budget")) {
@@ -219,7 +222,7 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause of 
     await expectDeliveredOnce(f);
   }, 120_000);
 
-  it("keeps a person's earlier messages through a budget pause, and sends each once after the budget hold lifts", async () => {
+  it("keeps a person's earlier messages through a budget hold recorded directly, and sends each once after it lifts", async () => {
     const f = await seed();
     await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as never, f.companyId, f.agentId, true));
     expect((await current(f)).lifecycleOperation).toMatchObject({ pauseCause: { holds: ["budget"] } });
