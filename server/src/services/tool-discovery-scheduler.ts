@@ -54,10 +54,18 @@ export function createToolDiscoveryScheduler(concurrency = 2, queueLimit = 32) {
       drain();
     });
   }
-  /** Fork: apply the server's startup settings to the process scheduler. */
-  function configure(limits: { concurrency: number; queueLimit: number }) {
-    assertLimits(limits.concurrency, limits.queueLimit);
-    ({ concurrency, queueLimit } = limits);
+  /**
+   * Fork: apply the server's startup settings to the process scheduler. A limit the
+   * configuration leaves unset keeps its current value, so a partial configuration
+   * (as startup tests build it) cannot fail server startup.
+   */
+  function configure(limits: { concurrency?: number; queueLimit?: number }) {
+    const next = {
+      concurrency: limits.concurrency ?? concurrency,
+      queueLimit: limits.queueLimit ?? queueLimit,
+    };
+    assertLimits(next.concurrency, next.queueLimit);
+    ({ concurrency, queueLimit } = next);
     drain();
   }
   return { run, configure };
