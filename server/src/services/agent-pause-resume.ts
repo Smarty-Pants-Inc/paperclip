@@ -104,10 +104,15 @@ export async function resumeAgentPauseTurnStops(db: Db, input: { companyId: stri
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
       eq(agentWakeupRequests.idempotencyKey, key), ne(agentWakeupRequests.status, "skipped"))).limit(1);
     if (receipt) continue;
-    // Admission can skip the restart without a row (a bare wake of a waiting chat, a stale carried opening).
+    // Admission can skip the restart without a row (a bare wake of a waiting chat, a stale carried opening): an
+    // expected outcome, logged so it can be counted. A failure logs only the error's class and code: a database
+    // error's message can carry the query's bound values.
+    const failureCode = failure !== null && typeof failure === "object" && "code" in failure
+      && typeof (failure as { code?: unknown }).code === "string" ? (failure as { code: string }).code : undefined;
     logger.warn({ runId: run.id, issueId: run.issueId, agentId: input.agentId, carriedCommentIds: carried,
       outcome: failure === undefined ? "skipped" : "failed",
-      reason: failure === undefined ? "restart wake not admitted" : failure instanceof Error ? failure.message : String(failure) },
+      ...(failure === undefined ? { reason: "restart wake not admitted" }
+        : { errorClass: failure instanceof Error ? failure.name : typeof failure, ...(failureCode ? { errorCode: failureCode } : {}) }) },
       "agent pause resume: the restart was not saved; its claim is released");
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'agentPauseResume'` })
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId),
