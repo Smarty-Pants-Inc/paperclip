@@ -77,7 +77,9 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
           .where(eq(heartbeatRuns.id, review.runId))
       )[0]
     : undefined;
-  if (review && !run) {
+  // The run woken by this check's own delivery is found through the
+  // delivery's comments, also before the delivery's review exists.
+  if (!run) {
     // Read the delivery's few comments first. A join lets the planner walk
     // the agent's whole run history by creation time; a known comment list
     // uses the wake-comment index, and no comment means no run to find.
