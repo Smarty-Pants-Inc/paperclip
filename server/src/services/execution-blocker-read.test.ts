@@ -28,6 +28,8 @@ import { EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-dea
 import { LEGACY_WORKSPACE_RECOVERY_MIGRATION } from "./legacy-workspace-recovery-migration.js";
 import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "./remote-workspace-epoch-abandonment.js";
 import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "./remote-workspace-snapshot-archive.js";
+import { systemRecoverySchema } from "./system-recovery-state.js";
+import { workspaceRecoverySchema } from "./workspace-recovery-receipt.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("execution blocker PostgreSQL read projection", () => {
@@ -552,5 +554,54 @@ describe.skipIf(!support.supported)("execution blocker PostgreSQL read projectio
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
+  });
+
+  // #25981: Retry advice only beside an offered Retry; a recovery in progress names when it stops waiting.
+  it("gives no Retry advice while Retry is not offered", async () => {
+    const f = await fixture({ status: "running", finishedAt: null, errorCode: null, error: null });
+    await db.update(issueRecoveryActions).set({ nextAction: "Saving the agent's files failed. Retry to try again." })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
+    expect(blocker).toMatchObject({ canRetry: false });
+    expect(blocker!.nextAction).toBe("Saving the agent's files failed.");
+  });
+
+  it("gives no Retry advice in a blocked saved-work recovery that offers no Retry", async () => {
+    const now = Date.now();
+    const f = await fixture({ status: "running", finishedAt: null, errorCode: null, error: null });
+    await db.update(issueRecoveryActions).set({ evidence: { runId: f.run.id,
+      workspaceRecovery: { schema: workspaceRecoverySchema.shape.schema.value, runId: f.run.id, stage: "restoring_files", status: "blocked", attempt: 1, retryable: false, requestIds: [] },
+      systemRecovery: { schema: systemRecoverySchema.shape.schema.value, policyVersion: 1, capturePolicyVersion: REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION, phase: "preserve_files", state: "exhausted",
+        failure: { code: "export_interrupted", retryClass: "retry_transient", evidenceFingerprint: "b".repeat(64) }, attempts: 6, intentId: null, revision: 6,
+        attemptId: randomUUID(), deadlineAt: now - 60_000, retriesUsed: 5, sourceRunId: f.run.id, generationId: randomUUID(), nextAttemptAt: null,
+        firstFailureAt: now - 31 * 60_000, freshAttemptRunId: null, providerCooldownAt: null, preservationOperationIds: [] } } })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
+    expect(blocker).toMatchObject({ canRetry: false, workspaceRecovery: { status: "blocked", canRetry: false } });
+    for (const text of [blocker!.nextAction, blocker!.workspaceRecovery!.message])
+      expect(text).not.toMatch(/(?:^|[.!?]\s+|\b(?:press|use|click|choose|select|then)\s+)Retry\b|\bretry\s+to\b/i);
+  });
+
+  it("says when a saved-work recovery in progress stops waiting", async () => {
+    const now = Date.now();
+    const f = await fixture({ status: "failed" });
+    const deadlineAt = now + 20 * 60_000;
+    await db.update(issueRecoveryActions).set({ evidence: { runId: f.run.id,
+      workspaceRecovery: { schema: workspaceRecoverySchema.shape.schema.value, runId: f.run.id, stage: "restoring_files", status: "recovering", attempt: 1, requestIds: [] },
+      systemRecovery: { schema: systemRecoverySchema.shape.schema.value, policyVersion: 1, capturePolicyVersion: REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION, phase: "preserve_files", state: "scheduled",
+        failure: { code: "export_interrupted", retryClass: "retry_transient", evidenceFingerprint: "c".repeat(64) }, attempts: 1, intentId: null, revision: 1,
+        attemptId: null, deadlineAt, retriesUsed: 1, sourceRunId: f.run.id, generationId: randomUUID(), nextAttemptAt: now + 60_000,
+        firstFailureAt: deadlineAt - 30 * 60_000, freshAttemptRunId: null, providerCooldownAt: null, preservationOperationIds: [] } } })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
+    expect(blocker!.workspaceRecovery).toMatchObject({ status: "recovering", message: "Recovering saved work…",
+      waitUntil: new Date(deadlineAt).toISOString() });
+    // Once the fresh-continuation fallback has checked the hold, its bound from that first check is the latest stop.
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const firstPendingAt = now - 5 * 60_000;
+    await db.update(issueRecoveryActions).set({ evidence: { ...action!.evidence,
+      freshContinuationCheck: { kind: "exact_recovery_pending", firstPendingAt } } }).where(eq(issueRecoveryActions.id, action!.id));
+    expect((await getExecutionBlocker(db, f.companyId, f.issueId))!.workspaceRecovery)
+      .toMatchObject({ waitUntil: new Date(firstPendingAt + 30 * 60_000).toISOString() });
   });
 });

@@ -26,6 +26,8 @@ export interface ExecutionBlocker {
     stage: "verifying_stop" | "restoring_files" | "saving_receipts";
     canRetry: boolean;
     message: string;
+    /** While queued or recovering: when the hold stops waiting (ISO time). */
+    waitUntil?: string;
   };
 }
 
