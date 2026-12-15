@@ -123,8 +123,8 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
                     and position('## Current request and continuation context' in coalesce(submitted.payload #>> '{prpEvent,payload,text}', '')) > 0)))
           or jsonb_path_exists(delivered_run.context_snapshot, '$.paperclipWake.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text)))))
-    or ${firstTurnDeliveredSql(companyId, issueId, input.agentId)}
-    or ${steeredInputDeliveredSql(companyId, issueId, input.agentId)}
+    or ${firstTurnDeliveredSql(companyId, issueId, input.agentId, input.exceptCarriedByRunId)}
+    or ${steeredInputDeliveredSql(companyId, issueId, input.agentId, input.exceptCarriedByRunId)}
     or ${historyReadDeliveredSql(companyId, issueId, input.agentId)}
     or ${replacedSwarmRequestSql(companyId)})`,
   ));
@@ -199,10 +199,21 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
     )).orderBy(issueComments.id, heartbeatRunEvents.createdAt, heartbeatRuns.id);
 }
 
-function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: string) {
+/**
+ * A run a manual Pause stopped before any answer, whose own resume claim carries the comment (or which is the run
+ * being proven, `exceptRunId`), did not deliver it through its own records (agent-pause-resume.ts). Only that run
+ * is exempt: any other run's delivery still counts.
+ */
+function notPauseCarriedSql(run: SQL, exceptRunId?: string) {
+  return sql`not coalesce(${run}.result_json #> '{agentPauseResume,carriedCommentIds}', '[]'::jsonb) ? ${issueComments.id}::text
+    ${exceptRunId ? sql`and ${run}.id <> ${exceptRunId}` : sql``}`;
+}
+
+function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: string, exceptCarriedByRunId?: string) {
   return sql`exists (select 1 from ${heartbeatRuns} steered_run
     join ${heartbeatRunEvents} entered on entered.company_id = steered_run.company_id and entered.run_id = steered_run.id
     where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
+      and ${notPauseCarriedSql(sql.raw("steered_run"), exceptCarriedByRunId)}
       and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId})
       and steered_run.status = 'succeeded'
       and steered_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
@@ -400,9 +411,10 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * The comment row was taken into an accepted first provider turn of a run of
  * this agent on this task, and not edited after that run sealed its input.
  */
-function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: string) {
+function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: string, exceptCarriedByRunId?: string) {
   return sql`exists (select 1 from ${heartbeatRuns} first_turn_run
       where first_turn_run.company_id = ${companyId} and first_turn_run.agent_id = ${agentId}
+        and ${notPauseCarriedSql(sql.raw("first_turn_run"), exceptCarriedByRunId)}
         and (first_turn_run.native_issue_id = ${issueId} or first_turn_run.context_snapshot->>'issueId' = ${issueId})
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'schema' = 'paperclip.first-turn-queued-input.v1'
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'runId' = first_turn_run.id::text
