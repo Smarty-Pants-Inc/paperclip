@@ -459,9 +459,11 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const addedReason = hasOtherContinuation(failureCopy) && hasRetryInstruction(reasonCopy)
       ? `Alternatively, ${reasonCopy}` : reasonCopy;
     const shownCopy = recovering && !decisive ? calmText : failureCopy;
-    // A saved-work recovery in progress shows its own stop line (or nothing), never the open-ended calm line.
-    const countdown = recovering && recoveryInProgress && !retryTime ? recoveryStopText
-      : recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason))) ? calmText : "";
+    // A saved-work recovery in progress shows its own stop line (or nothing), never the open-ended calm line. Once its
+    // window has passed, the overdue line stays beside a scheduled retry's time.
+    const stopLine = recovering && recoveryInProgress ? recoveryStopText : "";
+    const countdown = recovering && recoveryInProgress && !retryTime ? stopLine
+      : [stopLine, recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason))) ? calmText : ""].filter(Boolean).join(" ");
     const alternative = (savedWait && hasRetryInstruction(addedReason))
       || /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""
       : retryEnabled && (recovering || hasOtherContinuation(failureCopy)) ? retryAlternative
