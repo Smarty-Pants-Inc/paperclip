@@ -391,7 +391,7 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     expect(f.calls).toHaveLength(calls);
     expect((await f.read()).state).toBe("queued");
     const migration = await readFile(path.resolve(path.dirname(fileURLToPath(import.meta.url)),
-      "../../../../packages/db/src/migrations/0538_recover_exhausted_github_review_checks.sql"), "utf8");
+      "../../../../packages/db/src/migrations/0539_recover_exhausted_github_review_checks.sql"), "utf8");
     await db.$client.unsafe(migration);
     const byId = (rows: typeof untouched) => [...rows].sort((a, b) => a.id.localeCompare(b.id))
       .map(row => [row.id, row.status, row.result]);
@@ -401,10 +401,32 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     expect(await f.action()).toMatchObject({ status: "failed",
       result: { attempts: 0, retryable: true, code: "recovered_after_exhausted_retries" } });
     Object.assign(f.pull, change);
+    const writes = f.checks.length;
     await f.worker.processPending();
     expect(await f.read()).toMatchObject({ state, assessment: null });
     expect((await f.action()).status).toBe(status);
-    if (status === "processed") expect(f.checks.at(-1)).toMatchObject({ status: "completed",
-      title: "Agent finished without a complete assessment" });
+    // A merged pull request gets no check text: its review is settled locally.
+    if (status === "processed") {
+      expect(await f.action()).toMatchObject({ result: { code: "pull_request_closed", state: "incomplete" } });
+      expect(f.checks).toHaveLength(writes);
+      expect(await finishedInIdleHistory((await f.action()).id)).toBe(true);
+    }
+  });
+
+  it.each([
+    ["merged", { state: "closed", merged: true }],
+    ["closed", { state: "closed", merged: false }],
+  ] as const)("settles a review locally and posts no check when its pull request was %s during the outage", async (_name, change) => {
+    const f = await admittedReview();
+    f.setOutage(401);
+    await f.startRun("succeeded");
+    for (let attempt = 0; attempt < 8; attempt++) await f.pass();
+    Object.assign(f.pull, change);
+    f.setOutage(null);
+    const writes = f.checks.length;
+    await f.pass();
+    expect(await f.read()).toMatchObject({ state: "incomplete", conclusion: "action_required", assessment: null });
+    expect(await f.action()).toMatchObject({ status: "processed", result: { code: "pull_request_closed", state: "incomplete" } });
+    expect(f.checks).toHaveLength(writes);
   });
 });

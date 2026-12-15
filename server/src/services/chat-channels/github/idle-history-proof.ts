@@ -36,7 +36,7 @@ export function completedGithubAction(a: string): string {
     OR (${a}.kind = 'github_webhook_ingress' AND (${completedIngress(a)}))
     OR (${a}.kind = 'github_review_check' AND (
       (${a}.status = 'processed' AND (${a}.result->>'state' IN ('manual_required', 'incomplete', 'error')
-        OR ${a}.result->>'code' = 'head_owned_by_other_pr'
+        OR ${a}.result->>'code' IN ('head_owned_by_other_pr', 'pull_request_closed')
         OR (${a}.result->>'code' = 'assessment_owns_check' AND EXISTS (
           SELECT 1 FROM chat_github_reviews review WHERE review.id::text = ${a}.result->>'reviewId'
             AND review.company_id = ${a}.company_id AND review.endpoint_id = ${a}.endpoint_id AND review.assessment IS NOT NULL))))
