@@ -250,6 +250,7 @@ import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
 import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
+import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
@@ -501,6 +502,28 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
   if (!waiting) return false;
   await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: run.companyId }));
   return true;
+}
+
+/** A hold's saved-work recovery that may still clear it: in flight within its own deadline,
+ * or, before its first failure sets one, within the recovery window from when it started.
+ * Files still owed by a hold that recovery has not adopted yet count from the hold's creation. */
+function holdRecoveryInFlight(action: { createdAt: Date; evidence: Record<string, unknown> }, now = Date.now()) {
+  const recovery = readSystemRecovery(action.evidence);
+  const activeAt = action.evidence.systemRecoveryActiveAt;
+  const startedAt = typeof activeAt === "number" ? activeAt : action.createdAt.getTime();
+  const withinWindow = now < startedAt + SYSTEM_RECOVERY_WINDOW_MS;
+  if (!recovery) return action.evidence.workspaceRestoreRecovery != null && withinWindow;
+  if (!["scheduled", "running", "awaiting_evidence"].includes(recovery.state)) return false;
+  return recovery.deadlineAt !== null ? now < recovery.deadlineAt : withinWindow;
+}
+
+/** A saved receipt a recovery hold refused keeps its Pause marks (deferred-execution-wait.ts).
+ * While that hold still blocks its task, admitting it again would only be refused again,
+ * so it waits for the hold to clear rather than being retried on every pass. */
+async function stillHeldByRecovery(db: Db, wake: { companyId: string; payload: Record<string, unknown> | null },
+  issueId: string) {
+  return Boolean(readNonEmptyString(parseObject(parseObject(wake.payload).executionWait).recoveryActionId)
+    && await getExecutionBlocker(db, wake.companyId, issueId));
 }
 
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
@@ -2392,6 +2415,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         eq(agentWakeupRequests.status, "deferred_issue_execution")));
       if (!current) continue;
       wake.payload = current.payload;
+      if (await stillHeldByRecovery(db, wake, issueKeyId)) continue;
       const context = parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]);
       const { executionWait: _wait, [DEFERRED_WAKE_CONTEXT_KEY]: _context, ...payload } = parseObject(wake.payload);
       await enqueueWakeup(wake.agentId, {
@@ -2446,6 +2470,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const key = `${hinted.companyId}:${issueId}:${hinted.agentId}`;
       if (resolvedPersonQueues.has(key)) continue;
       resolvedPersonQueues.add(key);
+      // An agent that cannot be invoked (paused again, for example) refuses every admission here,
+      // and each refusal rewrote the receipt's wait. Its saved messages wait for the Resume, which
+      // the pause-lifted pass owns; no Retry notice is posted while it is paused.
+      const [owner] = await db.select({ status: agents.status }).from(agents)
+        .where(and(eq(agents.companyId, hinted.companyId), eq(agents.id, hinted.agentId)));
+      if (!owner || ["paused", "terminated", "pending_approval"].includes(owner.status)) continue;
       // A later request hint is not permission to overtake an earlier person.
       const saved = await db.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, hinted.companyId), eq(agentWakeupRequests.agentId, hinted.agentId),
@@ -2487,6 +2517,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "resolved"))).for("update");
           if (!current || current.evidence.savedPersonWakeNoticeCommentId ||
               !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
+          // A message a Pause saved is sent once its hold clears. While this hold's saved-work
+          // recovery may still clear it, the person is not told to press Retry until it settles.
+          if (parseObject(wake.payload?.executionWait).savedAtPauseStop === true && holdRecoveryInFlight(current)) return;
           const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
@@ -5772,6 +5805,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // its context (especially forceFreshSession), never the new wake's.
             const wake = oldestPersonWake;
             try {
+              if (await stillHeldByRecovery(db, wake, issueId!)) return;
               if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
                 await resumeDeferredChatWake(db, { companyId: wake.companyId, issueId: issueId!,
                   requestId: wake.id, agentId: wake.agentId });
