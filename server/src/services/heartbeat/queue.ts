@@ -5698,8 +5698,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               reason: "issue_commented", status: "deferred_issue_execution",
               requestedAt: owedAt.find(row => row.id === id)?.createdAt ?? incomingRequestedAt,
               requestedByActorType: "user", requestedByActorId: opts.requestedByActorId!,
+              // Its run owes it as the first owed message's run does, so a Retry of that run still carries it.
               payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, mutation: "comment", ...mark,
-                [DEFERRED_WAKE_CONTEXT_KEY]: wakeContext }, [id]),
+                [DEFERRED_WAKE_CONTEXT_KEY]: { ...wakeContext, carriedQuestionCommentIds: [id],
+                  cutRunOwedOwnRun: { sourceRunId: cutSource.id } } }, [id]),
             });
             // The person's receipts keep their place, outbox key and payload: each is saved again as it was,
             // with only its unsent messages, before this run binds it; the bound copy gives up its key.

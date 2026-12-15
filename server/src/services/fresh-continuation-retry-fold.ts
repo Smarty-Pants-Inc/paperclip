@@ -31,12 +31,13 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
     // Failed runs keep their original test. A run the system cut (an agent termination or another lifecycle
-    // stop) also owes input; a person's Stop or cancel and a turn-only pause settle their own. Every cancel
+    // stop) also owes input; a person's Stop or cancel and a pause settle their own (a manual agent Pause also
+    // records a system lifecycle stop, but its pauseStop handback carries the run's input). Every cancel
     // records startupCancellation, so for a cancelled run only its own cancellation record decides.
     input.unstopped ? sql`(${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)
       or ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
         and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system'
-        and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false))` : undefined,
+        and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop', 'pauseStop'], false))` : undefined,
   )).limit(1);
   if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return null;
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");

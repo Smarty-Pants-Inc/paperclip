@@ -13,10 +13,12 @@ function committedDeliveryOwner() {
         and w.payload->>'issueId' = issues.id::text
         and w.status in ('queued', 'deferred_issue_execution')
         and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
-        -- A message held behind a cut turn's owed message waits for that message's run; once that run
-        -- ended without success, the held message promises nothing and the failure keeps its Retry.
-        and not exists (select 1 from heartbeat_runs held_for where held_for.company_id = w.company_id
-          and held_for.id::text = w.payload#>>'{cutRunOwedHeldFor,runId}' and held_for.status in ('failed', 'cancelled', 'timed_out'))
+        -- A message held behind a cut turn's owed messages waits for their runs; while the latest finished run
+        -- of this task ended without success, the held message promises nothing and that failure keeps its Retry.
+        and not (w.payload ? 'cutRunOwedHeldFor' and coalesce((select latest.status in ('failed', 'cancelled', 'timed_out')
+          from heartbeat_runs latest where latest.company_id = w.company_id and latest.agent_id = w.agent_id
+            and coalesce(latest.native_issue_id::text, latest.issue_id::text, latest.context_snapshot->>'issueId') = w.payload->>'issueId'
+            and latest.finished_at is not null order by latest.finished_at desc limit 1), false))
         -- A completion report carries no person input and its reply answers none (chat-completion-delivery.ts).
         and not (w.requested_by_actor_type = 'system' and coalesce(w.payload ? 'chatCompletionDeliveryIds', false)))
     or exists (select 1 from heartbeat_runs r
