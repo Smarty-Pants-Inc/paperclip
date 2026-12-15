@@ -2975,10 +2975,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const passedOver = (wake: (typeof people)[number]) => parseObject(wake.payload?.executionWait).reason === "source_unavailable"
       && !wake.idempotencyKey?.startsWith("chat-inbound:") && wake.reason !== "task_retry" && wake.payload?.queuedCommentInterrupt == null;
     if (!people.some(passedOver)) return false;
-    const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, companyId, issueId, agentId,
-      people.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
-    const owed = (wake: (typeof people)[number]) => !queuedCommentIdsFromWakePayload(wake.payload).length
-      || queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id));
     // Exactly the resolved-hold resumer's choice: its first hint for this owner and task, its pick, its Stop boundary.
     const [hint] = await resolvedHoldHints({ companyId, issueId, agentId }, cutoff);
     const pick = hint ? await resolvedHoldPersonPick(hint.wake, hint.action) : null;
@@ -2987,7 +2983,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const wait = parseObject(wake.payload?.executionWait);
       return wait.savedAtPauseStop === true && ["pause_lifted", "reconciler_backstop"].includes(String(wait.trigger));
     };
-    const barriers = people.filter(wake => passedOver(wake) && owed(wake) && (pauseOwned(wake) || wake.id === resumerPick?.id));
+    // Owed exactly as the resumer decides it: an undelivered message, or an answer not yet read (an answer about a note
+    // delivered earlier is still owed).
+    const barriers: typeof people = [];
+    for (const wake of people) {
+      if (passedOver(wake) && (pauseOwned(wake) || wake.id === resumerPick?.id)
+        && await savedPersonRequestOwed(db, { companyId, issueId, agentId, payload: wake.payload })) barriers.push(wake);
+    }
     if (!barriers.length) return false;
     const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
