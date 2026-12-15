@@ -51,6 +51,7 @@ import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifi
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
   retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+import { taskRetryOwnsPauseRelease } from "../task-retry-hold.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -4278,6 +4279,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             (isHumanAnnotationQuestionWake() && isConversation(issue) && issue.conversationUserId !== opts.requestedByActorId) ||
             (isWaitingConversation(issue) && !hasIndependentConversationWakeCause())
           ) {
+            return { kind: "skipped" as const };
+          }
+
+          // Only the optional, plain wake from the board's Resume. An interrupted
+          // run or saved message has its own durable resume key and delivery path.
+          if (source === "assignment" && reason === "issue_tree_resumed" && !opts.idempotencyKey &&
+              opts.contextSnapshot?.source === "issue.tree_resume" &&
+              typeof opts.contextSnapshot.holdId === "string" && isUuidLike(opts.contextSnapshot.holdId) &&
+              await taskRetryOwnsPauseRelease(tx, { companyId: issue.companyId, issueId, agentId,
+                holdId: opts.contextSnapshot.holdId })) {
             return { kind: "skipped" as const };
           }
 

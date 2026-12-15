@@ -1,5 +1,5 @@
-import { and, eq, inArray } from "drizzle-orm";
-import { agents, authUsers, issues, issueTreeHolds, type Db } from "@paperclipai/db";
+import { and, eq, exists, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, authUsers, heartbeatRuns, issues, issueTreeHolds, type Db } from "@paperclipai/db";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 
@@ -42,6 +42,31 @@ export function taskRetryHoldMessage(hold: TaskRetryHold): string {
 
 /** The wait reason of a Retry that dispatch parked behind a board hold. */
 export const TASK_RETRY_PARKED_REASON = "issue_tree_hold_active";
+
+/** Called under the issue admission lock. The plain Resume wake must neither
+ * overtake an accepted Retry nor start a second run if Retry won the lock.
+ * A binding from before this release belongs to an earlier turn. */
+export async function taskRetryOwnsPauseRelease(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; holdId: string;
+}) {
+  const wake = agentWakeupRequests;
+  const [owner] = await db.select({ id: wake.id }).from(wake)
+    .innerJoin(issueTreeHolds, and(eq(issueTreeHolds.companyId, wake.companyId), eq(issueTreeHolds.id, input.holdId),
+      eq(issueTreeHolds.mode, "pause"), eq(issueTreeHolds.status, "released")))
+    .where(and(eq(wake.companyId, input.companyId), eq(wake.agentId, input.agentId),
+      sql`${wake.payload}->>'issueId' = ${input.issueId}`,
+      eq(wake.reason, "task_retry"), eq(wake.requestedByActorType, "user"),
+      sql`${wake.payload} #>> '{taskRetry,schema}' = 'paperclip.task-retry.v1'`,
+      sql`${wake.payload} #>> '{taskRetry,generationId}' = ${wake.id}::text`,
+      sql`${wake.payload} #>> '{taskRetry,actorId}' = ${wake.requestedByActorId}`,
+      or(and(eq(wake.status, "deferred_issue_execution"), isNull(wake.runId)),
+        and(eq(wake.status, "coalesced"), gte(wake.finishedAt, issueTreeHolds.releasedAt),
+          exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, wake.companyId), eq(heartbeatRuns.agentId, wake.agentId), eq(heartbeatRuns.id, wake.runId),
+            sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${wake.id}::text`))))),
+    )).limit(1);
+  return Boolean(owner);
+}
 
 /** One sentence for an accepted Retry that waits on a board hold: which hold, and that the
  * Retry runs once the hold is released. A parent's hold is named only generically. */
