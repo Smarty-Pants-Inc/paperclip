@@ -8578,16 +8578,12 @@ export function createToolGatewayService(
       // run's redaction, so the run's excerpts, result, errors and reads hide them. A provider error is redacted with them.
       const protect = async (value: unknown) => {
         const secrets = (nativeProvider.secretValues?.(entry.toolName, value) ?? []).filter(item => secretOutputForms([item]).length > 0);
-        // Classified secrets (an item's notes) are masked at any length, also when shorter than the usual floor.
-        const exact = (nativeProvider.exactSecretValues?.(entry.toolName, value) ?? []).filter(item => item.trim().length > 0);
-        if ((secrets.length === 0 && exact.length === 0) || !session.runId) return;
+        if (secrets.length === 0 || !session.runId) return;
         try {
-          const registry = createRunSecretRedactionRegistry(db);
-          if (secrets.length) await registry.registerToolValues(session.companyId, session.runId, secrets);
-          if (exact.length) await registry.registerToolValues(session.companyId, session.runId, exact, true);
-          if (secrets.length) await createRunOutputSecretStore(db).registerAll(session.companyId, session.runId, secrets);
+          await createRunSecretRedactionRegistry(db).registerToolValues(session.companyId, session.runId, secrets);
+          await createRunOutputSecretStore(db).registerAll(session.companyId, session.runId, secrets);
           // The run's live output redactors in this process (events, results, log) mask them from now on.
-          registerRunProtectedText(session.runId, secretOutputForms(secrets), exact);
+          registerRunProtectedText(session.runId, secretOutputForms(secrets));
         } catch {
           // A failed write can carry its parameters: drop it and withhold the result.
           throw new ToolGatewayHttpError(500, "The result held secret values that could not be protected, so it was withheld.", "tool_secret_protection_failed");

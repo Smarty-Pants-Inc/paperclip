@@ -1,6 +1,6 @@
 import { DAYTONA_TOOLS, daytonaClient, daytonaRisk, executeDaytonaTool, isCurrentDaytonaCatalogEntry, isDaytonaConnection, isDaytonaToolName } from "./daytona.js";
 import type { NativeCatalogEntry, NativeRestRequest } from "./native-rest-client.js";
-import { ONEPASSWORD_TOOLS, isOnePasswordConnection, isOnePasswordToolName, onePasswordApprovalTarget, onePasswordRisk, isCurrentOnePasswordEntry, onePasswordNoteValues, onePasswordSecretValues } from "./connectors/onepassword/catalog.js";
+import { ONEPASSWORD_TOOLS, isOnePasswordConnection, isOnePasswordToolName, onePasswordApprovalTarget, onePasswordRisk, isCurrentOnePasswordEntry, onePasswordSecretValues } from "./connectors/onepassword/catalog.js";
 import { callOnePassword, executeOnePasswordTool } from "./connectors/onepassword/client.js";
 import { UNIKRAFT_DEFAULT_METRO, UNIKRAFT_TOOLS, executeUnikraftTool, isCurrentUnikraftCatalogEntry, isUnikraftConnection,
   isUnikraftToolName, unikraftClient, unikraftRisk } from "./connectors/unikraft/client.js";
@@ -26,8 +26,6 @@ export type NativeProviderCatalog = {
   execute(input: Parameters<typeof executeDaytonaTool>[0]): Promise<unknown>;
   /** Secret values an action's result hands to the agent. The gateway registers them for the run's redaction. */
   secretValues?(toolName: string, result: unknown): string[];
-  /** Of those, the values the run's live and resumed output masks at any length (classified secrets such as notes). */
-  exactSecretValues?(toolName: string, result: unknown): string[];
   /**
    * The operation and target an approval card names for this action, without values: a short `preview` and a full
    * `detail`. Null when the action needs none (a read); throws for arguments the action would refuse.
@@ -42,7 +40,6 @@ export const NATIVE_PROVIDER_CATALOGS: readonly NativeProviderCatalog[] = [
     probe: (_connection, headers) => callOnePassword(headers, "onepassword_list_vaults", {}, 15_000),
     execute: executeOnePasswordTool,
     secretValues: onePasswordSecretValues,
-    exactSecretValues: onePasswordNoteValues,
     approvalTarget: onePasswordApprovalTarget,
   },
   {

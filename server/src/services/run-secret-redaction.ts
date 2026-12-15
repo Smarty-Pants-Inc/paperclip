@@ -38,8 +38,6 @@ export function runSecretRedactionVersionSql() {
 type RegistryEntry = {
   fingerprintSha256: string;
   material: StoredSecretVersionMaterial;
-  /** Masked in the run's live and resumed output at any length (a provider's classified secret, such as item notes). */
-  exact?: true;
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -56,7 +54,7 @@ function registryEntries(contextSnapshot: unknown, key = REGISTRY_KEY): Registry
     const entry = asRecord(value);
     const material = asRecord(entry?.material);
     return typeof entry?.fingerprintSha256 === "string" && material
-      ? [{ fingerprintSha256: entry.fingerprintSha256, material, ...(entry.exact === true ? { exact: true as const } : {}) }]
+      ? [{ fingerprintSha256: entry.fingerprintSha256, material }]
       : [];
   });
 }
@@ -142,8 +140,7 @@ async function scrubRunTaskTitles(
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function registerEncryptedValues(db: Db, key: string, companyId: string, runId: string, values: readonly string[], scrubTitles = true,
-  exact = false) {
+async function registerEncryptedValues(db: Db, key: string, companyId: string, runId: string, values: readonly string[], scrubTitles = true) {
   const provider = getSecretProvider("local_encrypted");
   const fingerprints = new Map(values.filter(Boolean).map((value) =>
     [createHash("sha256").update(value).digest("hex"), value] as const));
@@ -162,24 +159,16 @@ async function registerEncryptedValues(db: Db, key: string, companyId: string, r
     for (const [fingerprintSha256, value] of fingerprints) {
       if (registered.has(fingerprintSha256)) continue;
       const prepared = await provider.createSecret({ value });
-      added.push({ fingerprintSha256, material: prepared.material, ...(exact ? { exact: true as const } : {}) });
+      added.push({ fingerprintSha256, material: prepared.material });
     }
+    if (added.length === 0) return;
     const contextSnapshot = asRecord(row.contextSnapshot) ?? {};
-    const currentEntries: unknown[] = Array.isArray(contextSnapshot[key])
+    const currentEntries = Array.isArray(contextSnapshot[key])
       ? contextSnapshot[key]
       : [];
-    // A value registered earlier without `exact` keeps its entry and gains the flag.
-    let upgraded = false;
-    const kept = currentEntries.map((value) => {
-      const entry = asRecord(value);
-      if (!exact || !entry || entry.exact === true || !fingerprints.has(String(entry.fingerprintSha256))) return value;
-      upgraded = true;
-      return { ...entry, exact: true };
-    });
-    if (added.length === 0 && !upgraded) return;
     await tx.update(heartbeatRuns)
       .set({
-        contextSnapshot: { ...contextSnapshot, [key]: [...kept, ...added] },
+        contextSnapshot: { ...contextSnapshot, [key]: [...currentEntries, ...added] },
         updatedAt: new Date(),
       })
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
@@ -344,17 +333,9 @@ export function createRunSecretRedactionRegistry(db: Db) {
     redactionValuesForIssue: (companyId: string, issueId: string) => valuesForIssue(companyId, issueId),
     register: (companyId: string, runId: string, value: string) =>
       registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, [value]),
-    /** A value a tool returned to the run: stored encrypted on the run only, never written into a task row. `exact`
-     * values are also masked in the run's live and resumed output at any length. */
-    registerToolValues: (companyId: string, runId: string, values: readonly string[], exact = false) =>
-      registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, values, false, exact),
-    /** The run's values registered as `exact`. */
-    exactRedactionValuesForRun: async (companyId: string, runId: string) => {
-      const rows = await db.select({ contextSnapshot: registrySnapshot }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-      return Promise.all(rows.flatMap((row) => registryEntries(row.contextSnapshot).filter((entry) => entry.exact))
-        .map((entry) => provider.resolveVersion({ material: entry.material, externalRef: null })));
-    },
+    /** A value a tool returned to the run: stored encrypted on the run only, never written into a task row. */
+    registerToolValues: (companyId: string, runId: string, values: readonly string[]) =>
+      registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, values, false),
     prepareRedactorForRuns,
     redactForRuns: async <T extends { id: string }>(
       companyId: string,

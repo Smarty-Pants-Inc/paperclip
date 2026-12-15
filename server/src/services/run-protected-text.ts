@@ -27,8 +27,7 @@ import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
  * that the run echoes itself counts as the run's own output.
  */
 
-/** `exact`: texts masked at any length (a provider's classified secret); a sink that has no floor may ignore it. */
-export type ProtectedTextSink = { addProtectedValues(texts: readonly string[], options?: { exact?: boolean }): void };
+export type ProtectedTextSink = { addProtectedValues(texts: readonly string[]): void };
 
 const MAX_ESCAPE_DEPTH = 3;
 const STORED_TEXT_READ_DEADLINE_MS = 30_000;
@@ -36,7 +35,7 @@ const STORED_TEXT_READ_DEADLINE_MS = 30_000;
  * Per run, in this process. `texts` is kept only while an owner of the run (its execution here) is open and the run
  * has not ended. Redactors are weak: an entry with no owner goes when its last redactor is collected.
  */
-type RunProtectedText = { owners: number; ended: boolean; texts: string[]; exactTexts: string[]; sinks: Set<WeakRef<ProtectedTextSink>> };
+type RunProtectedText = { owners: number; ended: boolean; texts: string[]; sinks: Set<WeakRef<ProtectedTextSink>> };
 const runs = new Map<string, RunProtectedText>();
 const forget = (runId: string, run: RunProtectedText) => {
   if (run.owners === 0 && run.sinks.size === 0 && runs.get(runId) === run) runs.delete(runId);
@@ -49,7 +48,7 @@ const collected = new FinalizationRegistry<{ runId: string; ref: WeakRef<Protect
 });
 const entry = (runId: string) => {
   let run = runs.get(runId);
-  if (!run) runs.set(runId, run = { owners: 0, ended: false, texts: [], exactTexts: [], sinks: new Set() });
+  if (!run) runs.set(runId, run = { owners: 0, ended: false, texts: [], sinks: new Set() });
   return run;
 };
 
@@ -71,19 +70,12 @@ export function protectedTextForms(texts: readonly string[]): string[] {
  * it. It is kept for the run's later redactors only while the run executes here (see holdRunProtectedText) and has
  * not ended; otherwise those redactors load the run's stored values (registerStoredRunProtectedText).
  */
-export function registerRunProtectedText(runId: string, texts: readonly string[], exactTexts: readonly string[] = []): void {
+export function registerRunProtectedText(runId: string, texts: readonly string[]): void {
   const added = protectedTextForms(texts.filter((text) => typeof text === "string" && text.length > 0));
-  const exact = protectedTextForms(exactTexts.filter((text) => typeof text === "string" && text.trim().length > 0));
   const run = runs.get(runId);
-  if ((added.length === 0 && exact.length === 0) || !run) return;
-  for (const sink of [...run.sinks].flatMap((ref) => ref.deref() ?? [])) {
-    if (added.length) sink.addProtectedValues(added);
-    if (exact.length) sink.addProtectedValues(exact, { exact: true });
-  }
-  if (run.owners > 0 && !run.ended) {
-    run.texts = [...new Set([...run.texts, ...added])];
-    run.exactTexts = [...new Set([...run.exactTexts, ...exact])];
-  }
+  if (added.length === 0 || !run) return;
+  for (const sink of [...run.sinks].flatMap((ref) => ref.deref() ?? [])) sink.addProtectedValues(added);
+  if (run.owners > 0 && !run.ended) run.texts = [...new Set([...run.texts, ...added])];
 }
 
 /** Attach one of the run's output redactors. Safe to call for every run: nothing is held once the redactor is gone. */
@@ -93,7 +85,6 @@ export function attachRunOutputRedactor<T extends ProtectedTextSink>(runId: stri
   run.sinks.add(ref);
   collected.register(redactor, { runId, ref });
   if (run.texts.length) redactor.addProtectedValues(run.texts);
-  if (run.exactTexts.length) redactor.addProtectedValues(run.exactTexts, { exact: true });
   return redactor;
 }
 
@@ -110,7 +101,7 @@ export function holdRunProtectedText(runId: string): () => void {
     if (!open) return;
     open = false;
     run.owners -= 1;
-    if (run.owners === 0) { run.texts = []; run.exactTexts = []; }
+    if (run.owners === 0) run.texts = [];
     forget(runId, run);
   };
 }
@@ -126,10 +117,8 @@ export async function registerStoredRunProtectedText(db: Db, companyId: string, 
     timer = setTimeout(() => reject(new Error("run_protected_text_read_timeout")), STORED_TEXT_READ_DEADLINE_MS);
   });
   try {
-    const registry = createRunSecretRedactionRegistry(db);
-    const [values, exact] = await Promise.race([Promise.all([registry.redactionValuesForRun(companyId, runId),
-      registry.exactRedactionValuesForRun(companyId, runId)]), deadline]);
-    registerRunProtectedText(runId, secretOutputForms(values), exact);
+    const values = await Promise.race([createRunSecretRedactionRegistry(db).redactionValuesForRun(companyId, runId), deadline]);
+    registerRunProtectedText(runId, secretOutputForms(values));
   } finally {
     clearTimeout(timer);
   }
@@ -143,7 +132,6 @@ export function releaseRunProtectedText(runId: string): void {
   const run = runs.get(runId);
   if (!run) return;
   run.texts = [];
-  run.exactTexts = [];
   run.ended = true;
   forget(runId, run);
 }

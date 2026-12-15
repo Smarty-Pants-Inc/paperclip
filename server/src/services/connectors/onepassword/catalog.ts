@@ -103,12 +103,6 @@ export function onePasswordSecretValues(tool: string, result: unknown): string[]
     SECRET_FIELD_TYPES.has(String(field?.fieldType)) && typeof field.value === "string" ? [field.value] : [])];
 }
 
-/** An item's notes (a result or the arguments): masked in the run's output at any length. */
-export function onePasswordNoteValues(_tool: string, value: unknown): string[] {
-  const record = value && typeof value === "object" ? value as Record<string, unknown> : {};
-  return typeof record.notes === "string" && record.notes.trim() ? [record.notes] : [];
-}
-
 export function onePasswordArguments(tool: string, parameters: unknown): Record<string, unknown> {
   const operation = operations.find(entry => entry.name === tool);
   const parsed = operation?.schema.safeParse(parameters);
