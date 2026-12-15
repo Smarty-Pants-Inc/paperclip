@@ -103,22 +103,48 @@ function redactSecretLikeConfigKeys(value: Record<string, unknown>): Record<stri
   return result;
 }
 
-const LEASE_METADATA_SECRET_KEY_PATTERN = /^(authorization|cookie|private[-_]?key|setup[-_]?script|env|env[-_]?vars)$/i;
+// A lease's metadata is the environment's stored config spread whole plus the provider's receipt, so it can hold a
+// secret id, an inline credential or a setup script. Admin and local reads get only these fields, each of the type and
+// shape named; anything else (unknown keys, nested maps, JSON text, URLs, headers) is dropped, not filtered.
+const LEASE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const LEASE_PATH = /^(?:\.|\/[A-Za-z0-9._/+-]{0,511})$/;
+const LEASE_IMAGE = /^[a-z0-9][a-z0-9._/:-]{0,254}(?:@sha256:[a-f0-9]{64})?$/i;
+const LEASE_SENTINEL_RESULT = new Set(["written", "matched", "missing", "mismatch", "skipped"]);
+const LEASE_METADATA_FIELDS: Record<string, (value: unknown) => boolean> = Object.fromEntries([
+  ...["provider", "driver", "driverKey", "pluginId", "pluginKey", "agentId", "environmentId", "executionWorkspaceId", "projectlessIssueId",
+    "executionWorkspaceMode", "adapterType", "purpose", "loginCommandKey", "sandboxId", "sandboxName", "sandboxState", "resumedFromState",
+    "snapshot", "target", "shellCommand", "runnerTaskPreviousLeaseId", "portableTaskPreviousLeaseId"]
+    .map(key => [key, (value: unknown) => typeof value === "string" && LEASE_ID.test(value)]),
+  ...["remoteCwd", "remoteWorkspacePath"].map(key => [key, (value: unknown) => typeof value === "string" && LEASE_PATH.test(value)]),
+  ["image", (value: unknown) => typeof value === "string" && LEASE_IMAGE.test(value)],
+  ...["reuseLease", "resumedLease", "archiveOnRelease", "sandboxProviderPlugin", "runnerTaskLease", "runnerTaskReused"]
+    .map(key => [key, (value: unknown) => typeof value === "boolean"]),
+  ...["timeoutMs", "ttlMinutes", "durationMs", "cpu", "memory", "disk", "gpu"]
+    .map(key => [key, (value: unknown) => typeof value === "number" && Number.isFinite(value)]),
+]);
 
-/** A lease's metadata with credential-shaped keys and script/env-map keys removed at every depth. */
-function redactLeaseMetadata(value: Record<string, unknown>): Record<string, unknown> {
+/** The workspace sentinel's ownership fingerprint is the provider's sha256 of non-secret ids and config shape, kept so
+ * readers can check a sandbox belongs to its lease. Only exactly 64 lowercase hex characters pass, so a raw token cannot. */
+function projectLeaseSentinel(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value)) return undefined;
   const result: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value)) {
-    if (SECRET_LIKE_CONFIG_KEY_PATTERN.test(key) || LEASE_METADATA_SECRET_KEY_PATTERN.test(key)) continue;
-    result[key] = redactLeaseMetadataValue(child);
+  if (typeof value.path === "string" && LEASE_PATH.test(value.path)) result.path = value.path;
+  if (typeof value.token === "string" && /^[0-9a-f]{64}$/.test(value.token)) result.token = value.token;
+  if (typeof value.result === "string" && LEASE_SENTINEL_RESULT.has(value.result)) result.result = value.result;
+  for (const key of ["runId", "providerLeaseId"]) {
+    if (typeof value[key] === "string" && LEASE_ID.test(value[key] as string)) result[key] = value[key];
   }
   return result;
 }
 
-function redactLeaseMetadataValue(value: unknown): unknown {
-  if (isPlainRecord(value)) return redactLeaseMetadata(value);
-  if (Array.isArray(value)) return value.map(redactLeaseMetadataValue);
-  return value;
+function projectLeaseMetadata(value: Record<string, unknown>): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, check] of Object.entries(LEASE_METADATA_FIELDS)) {
+    if (Object.hasOwn(value, key) && (value[key] === null || check(value[key]))) result[key] = value[key];
+  }
+  const sentinel = projectLeaseSentinel(value.workspaceSentinel);
+  if (sentinel) result.workspaceSentinel = sentinel;
+  return result;
 }
 
 /** Objects and arrays at any depth, including arrays nested in arrays. */
@@ -497,15 +523,20 @@ export function environmentRoutes(
   }
 
   /**
-   * A lease row's `metadata` is the environment's STORED config spread whole plus the provider's receipt (`sandboxConfigForLeaseMetadata`,
-   * the workspace sentinel, ...), so it can carry a secret id, an inline credential or a setup script. The lease routes serve it to board
-   * readers of the instance. Same posture as the environment's own restricted view: a reader without instance-admin access gets no
-   * `metadata`; an instance admin gets it with credential-shaped keys (SECRET_LIKE_CONFIG_KEY_PATTERN, at any depth) and the keys that
-   * carry whole scripts or env maps removed. The runtime reads the row through the service, not through these routes.
+   * The lease routes serve a lease to board readers of its company. Same posture as the environment's own restricted view: a reader
+   * without instance-admin access gets no `metadata`; an instance admin or local reader gets its typed safe fields
+   * (projectLeaseMetadata). The runtime reads the row through the service, not through these routes.
    */
   function presentLeaseForRead<T extends { metadata: Record<string, unknown> | null }>(req: Request, lease: T): T {
     if (!canReadFullInstanceEnvironment(req)) return { ...lease, metadata: null };
-    return { ...lease, metadata: lease.metadata ? redactLeaseMetadata(lease.metadata) : null };
+    return { ...lease, metadata: lease.metadata ? projectLeaseMetadata(lease.metadata) : null };
+  }
+
+  /** A sandbox probe's details carry the probe lease's metadata; it gets the same typed safe fields as a lease read. */
+  function presentProbeForRead<T extends { details?: unknown }>(probe: T): T {
+    const details = probe.details;
+    if (!isPlainRecord(details) || !isPlainRecord(details.metadata)) return probe;
+    return { ...probe, details: { ...details, metadata: projectLeaseMetadata(details.metadata) } };
   }
 
   async function assertCanReadSecretsForDraftProbe(req: Request, companyId: string) {
@@ -1572,7 +1603,7 @@ export function environmentRoutes(
         summary: probe.summary,
       },
     });
-    res.json(probe);
+    res.json(presentProbeForRead(probe));
   });
 
   router.post(
@@ -1630,7 +1661,7 @@ export function environmentRoutes(
           configTopLevelKeyCount: Object.keys(environment.config).length,
         },
       });
-      res.json(probe);
+      res.json(presentProbeForRead(probe));
     },
   );
 
