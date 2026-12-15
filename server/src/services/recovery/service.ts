@@ -7494,9 +7494,6 @@ export function recoveryService(
           if (runId && await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
             { companyId: issue.companyId, runId, issueId: issue.id })) return null;
         }
-        if (owner?.errorCode === "process_lost" || owner?.errorCode === "server_shutdown_interrupted") {
-          await notifyChatRunMilestones(tx, { companyId: issue.companyId, issueId: issue.id });
-        }
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
         await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
         const cleared = await tx
