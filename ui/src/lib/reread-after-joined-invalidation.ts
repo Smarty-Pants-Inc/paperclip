@@ -33,6 +33,22 @@ export function useRereadAfterJoinedInvalidation(
 
 const rereadAfterInFlight = new WeakSet<Query>();
 
+/** Read a query once more after its in-flight read settles, without restarting that read. */
+export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Query): void {
+  if (query.state.fetchStatus !== "fetching" || rereadAfterInFlight.has(query)) return;
+  rereadAfterInFlight.add(query);
+  const cache = queryClient.getQueryCache();
+  const unsubscribe = cache.subscribe((event) => {
+    if (event.query !== query) return;
+    const settled = event.type === "removed" ||
+      (event.type === "updated" && (event.action.type === "success" || event.action.type === "error"));
+    if (!settled) return;
+    unsubscribe();
+    rereadAfterInFlight.delete(query);
+    if (event.type !== "removed") void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+  });
+}
+
 /**
  * A live change can arrive while a read of the same key is already in flight and
  * already invalidated (for example by the first healthy socket open). That
@@ -41,19 +57,6 @@ const rereadAfterInFlight = new WeakSet<Query>();
  * after each such in-flight read settles.
  */
 export function invalidateAfterInFlightRead(queryClient: QueryClient, queryKey: QueryKey): Promise<void> {
-  const cache = queryClient.getQueryCache();
-  for (const query of cache.findAll({ queryKey })) {
-    if (query.state.fetchStatus !== "fetching" || rereadAfterInFlight.has(query)) continue;
-    rereadAfterInFlight.add(query);
-    const unsubscribe = cache.subscribe((event) => {
-      if (event.query !== query) return;
-      const settled = event.type === "removed" ||
-        (event.type === "updated" && (event.action.type === "success" || event.action.type === "error"));
-      if (!settled) return;
-      unsubscribe();
-      rereadAfterInFlight.delete(query);
-      if (event.type !== "removed") void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
-    });
-  }
+  for (const query of queryClient.getQueryCache().findAll({ queryKey })) readAgainAfterInFlightRead(queryClient, query);
   return queryClient.invalidateQueries({ queryKey });
 }

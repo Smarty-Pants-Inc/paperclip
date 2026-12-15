@@ -95,7 +95,7 @@ import { agentRouteRef } from "../lib/utils";
 import { markdownToPlainText } from "../lib/markdown-plain-text";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
-import { invalidateAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
+import { invalidateAfterInFlightRead, readAgainAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
 
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
 const TOAST_COOLDOWN_MAX = 3;
@@ -3018,10 +3018,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
           : isLiveReconciledQuery;
         // A card, queue or email read already in flight was sent before this subscription, and the reconcile
         // below joins it. When an invalidation started that read, joining it records no new invalidation, so
-        // nothing reads again after it settles: read once more then (#27070).
+        // nothing reads again after it settles: read once more then, and only then (#27070).
         for (const query of queryClient.getQueryCache().findAll({ type: "active", predicate: reconcile })) {
-          if (query.state.fetchStatus === "fetching" && READ_AGAIN_AFTER_OPEN.some(prefix => startsWithQueryKey(query.queryKey, prefix))) {
-            void invalidateAfterInFlightRead(queryClient, query.queryKey);
+          if (READ_AGAIN_AFTER_OPEN.some(prefix => startsWithQueryKey(query.queryKey, prefix))) {
+            readAgainAfterInFlightRead(queryClient, query);
           }
         }
         void queryClient.invalidateQueries({ type: "active", predicate: reconcile }, { cancelRefetch: false });
