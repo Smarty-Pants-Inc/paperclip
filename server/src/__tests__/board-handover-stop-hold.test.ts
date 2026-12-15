@@ -16,6 +16,7 @@ import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { credentialFingerprint } from "../services/chat-channels/credential-fingerprint.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+import { parseObject } from "../adapters/utils.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
@@ -613,6 +614,61 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       expect(live, "the new owner runs once").toHaveLength(1);
       expect(live[0]!.contextSnapshot?.wakeCommentIds ?? [live[0]!.contextSnapshot?.wakeCommentId],
         "with the person's chat message").toContain(f.commentId);
+    } finally { await service.shutdown(); }
+  }, 60_000);
+
+  it("a linked chat message parked behind a hold, on a task cancelled while the pass closes parked requests, never reopens it through its reauthorization", async () => {
+    const f = await seedHandover();
+    const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
+    try {
+      await inboundChatMessage(f, service);
+      const hold = await openFileHold(f);
+      for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+      const [parked] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+      expect(parked?.payload?.parkedBehindRecoveryHoldId, "the chat message is parked behind the hold").toBe(hold.id);
+      const refused = new Set((await receiverRuns(f)).map(run => run.id));
+      await saveFiles(f, hold);
+      // The pass's close-out waits on the task's lock, and the cancellation waits behind it: the close-out finds the task
+      // open, then the cancellation commits before the chat's own reauthorization reaches the task.
+      await lockQueue(f.issueId,
+        () => heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: parked!.id, onError: error => { throw error; } }),
+        () => issueService(db).updateForCompany(f.issueId, f.companyId, { status: "cancelled", actorUserId: f.userId }));
+      for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+      expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status, "the task stays cancelled").toBe("cancelled");
+      expect((await receiverRuns(f)).filter(run => !refused.has(run.id)), "no run").toEqual([]);
+      expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
+    } finally { await service.shutdown(); }
+  }, 60_000);
+
+  it.each([["saved before the cancellation", false], ["saved after the cancellation", true]])(
+    "a linked chat message without the parked marker, %s: withdrawn with the task, or it keeps the chat's reopen",
+    async (_when, afterCancel) => {
+    const f = await seedHandover();
+    const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
+    try {
+      await inboundChatMessage(f, service);
+      const hold = await openFileHold(f);
+      for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+      const [saved] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+      const { parkedBehindRecoveryHoldId: _marker, ...unmarked } = parseObject(saved!.payload);
+      await db.update(agentWakeupRequests).set({ payload: unmarked }).where(eq(agentWakeupRequests.id, saved!.id));
+      const refused = new Set((await receiverRuns(f)).map(run => run.id));
+      await issueService(db).updateForCompany(f.issueId, f.companyId, { status: "cancelled", actorUserId: f.userId });
+      // A message saved after the cancellation (its receipt is newer than the cancellation) is new input, not withdrawn.
+      if (afterCancel) await db.update(agentWakeupRequests).set({ createdAt: new Date(Date.now() + 1000) }).where(eq(agentWakeupRequests.id, saved!.id));
+      await saveFiles(f, hold);
+      for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+      const status = (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status;
+      const runs = (await receiverRuns(f)).filter(run => !refused.has(run.id) && ["queued", "running"].includes(run.status));
+      if (!afterCancel) {
+        expect(status, "the task stays cancelled").toBe("cancelled");
+        expect(runs, "no run").toEqual([]);
+        expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
+        return;
+      }
+      expect(status, "the task is reopened").toBe("todo");
+      expect(runs, "one run").toHaveLength(1);
+      expect(runs[0]!.contextSnapshot?.wakeCommentIds ?? [runs[0]!.contextSnapshot?.wakeCommentId], "with the message").toContain(f.commentId);
     } finally { await service.shutdown(); }
   }, 60_000);
 
