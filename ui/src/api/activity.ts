@@ -115,5 +115,12 @@ export const activityApi = {
       api.get<RunForIssue[]>(`/issues/${issueId}/runs?runIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`, { fresh: true }),
     )).then(pages => pages.flat());
   },
+  /** The task's runs that these comments started. */
+  runsByRequestCommentsForIssue: (issueId: string, commentIds: string[]) => {
+    const ids = [...new Set(commentIds)];
+    return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) =>
+      api.get<RunForIssue[]>(`/issues/${issueId}/runs?requestCommentIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`, { fresh: true }),
+    )).then(pages => pages.flat());
+  },
   issuesForRun: (runId: string) => api.get<IssueForRun[]>(`/heartbeat-runs/${runId}/issues`),
 };

@@ -1,5 +1,7 @@
 // test-budget:allow-standalone-db: fork-only real-Postgres case kept out of the upstream recovery suites so upstream syncs merge cleanly (#26258)
 import { randomUUID as id } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
@@ -11,6 +13,8 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { admitExplicitNativeContinuation } from "../services/explicit-native-continuation.js";
 import { settleCancelledLegacyPreparation } from "../services/legacy-execution-recovery.js";
 import { legacyControllerBootId } from "../services/legacy-controller-lease.js";
+import { errorHandler } from "../middleware/index.js";
+import { activityRoutes } from "../routes/activity.js";
 
 let database: EmbeddedPostgresTestDatabase;
 let db: Db;
@@ -154,5 +158,35 @@ describe("a message sent just after a startup Stop", () => {
   it("still says it can't confirm the stop once no controller owns the stopped run", async () => {
     const f = await seedStartupStop("gone");
     expect((await admitMessage(f)).reasons).toEqual(["previous_execution_unverified"]);
+  });
+});
+
+// After a reload, a chat reads the runs its person messages started, so a turn whose run wrote no comment
+// (a person-stopped turn, or one that only asked a question) is still drawn.
+describe("a task's runs read by the comments that started them", () => {
+  it("returns only the task's runs whose wake or context comment is listed", async () => {
+    const companyId = id(), agentId = id(), chatId = id(), otherId = id();
+    await db.insert(companies).values({ id: companyId, name: "Chat", issuePrefix: `C${companyId.slice(0, 5).toUpperCase()}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "process" });
+    await db.insert(issues).values([{ id: chatId, companyId, title: "Chat" }, { id: otherId, companyId, title: "Other" }]);
+    const [woken, commented, batched, later] = [id(), id(), id(), id()];
+    const run = (issueId: string, contextSnapshot: Record<string, unknown>, second: number) => ({
+      companyId, agentId, issueId, status: "succeeded", contextSnapshot, createdAt: new Date(Date.UTC(2020, 0, 1, 0, 0, second)),
+    });
+    const [byWake, byComment, byBatch] = await db.insert(runs).values([
+      run(chatId, { wakeCommentId: woken }, 1), run(chatId, { commentId: commented }, 2), run(chatId, { wakeCommentIds: [batched] }, 3),
+      run(chatId, { wakeCommentId: later }, 4), run(chatId, {}, 5), run(otherId, { wakeCommentId: woken }, 6),
+    ]).returning();
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", companyIds: [companyId], userId: "viewer" };
+      next();
+    });
+    app.use("/api", activityRoutes(db));
+    app.use(errorHandler);
+    const url = `/api/issues/${chatId}/runs`;
+    const response = await request(app).get(url).query({ requestCommentIds: [woken, commented, batched].join(",") }).expect(200);
+    expect(response.body.map((row: { runId: string }) => row.runId)).toEqual([byBatch!.id, byComment!.id, byWake!.id]);
+    await request(app).get(url).query({ requestCommentIds: "not-a-uuid" }).expect(400);
   });
 });

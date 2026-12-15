@@ -1,6 +1,7 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON, WAKE_DISPATCH_SLOT, isAutomaticSteeringWake,
   wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
@@ -958,6 +959,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         : await attempt();
       if (terminal) {
         const settled = terminal as typeof heartbeatRuns.$inferSelect;
+        // At dispatch the run was running and ended without writeRunStatus:
+        // wake its workspace-busy waiters now that the end has committed.
+        if (stage === "dispatch") await wakeWorkspaceWaitersAfterRunEnded(db, settled.id);
         publishLiveEvent({
           companyId: settled.companyId,
           type: "heartbeat.run.status",

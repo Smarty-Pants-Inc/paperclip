@@ -3,6 +3,7 @@ import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
+import { boardContinuationHold, ContinuationHoldNotice } from "../components/ContinuationHoldNotice";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hooks/useConversationHistoryPages";
@@ -36,7 +37,7 @@ import { isPreviousServerStopCause, WorkspaceExportRecovery } from "../component
 import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
-import type { ChatSendDelivery } from "@/lib/composer-draft";
+import { loadDraftSubmission, type ChatSendDelivery } from "@/lib/composer-draft";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
@@ -46,7 +47,7 @@ import { AgentChatDraftTasksPanel } from "@/components/chat/AgentWorkPanels";
 import { useOnboardingReplyDisplay } from "@/hooks/useOnboardingReplyDisplay";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
-import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused, isPersonStoppedRun } from "../components/ExecutionBlockerNotice";
+import { ExecutionBlockerNotice, isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused } from "../components/ExecutionBlockerNotice";
 import { WorkspaceReconstructionRecovery } from "../components/WorkspaceReconstructionRecovery";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
@@ -167,6 +168,7 @@ import {
   hasIssueReadBody,
   normalizeIssueQueuedCommentQueue,
   startingQueuedCommentIds,
+  messagesAfterStop,
   type QueuedStartRun,
 } from "../lib/issue-queued-comment-queue";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
@@ -1808,24 +1810,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [...queryKeys.issues.runs(issueQueryRef), "comment-window"], observedRunIds,
     ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
   );
-  // A person's Stop ends its own turn. When a retry later answers that request, the stopped run
-  // wrote no comment and no input fact names it, so neither read above takes it. The retry names
-  // it (retryOfRunId): read it as well, so a reload draws the stopped turn the open page drew.
-  const retryPredecessorRunIds = useMemo(() => {
-    if (!conversationMode || historyExpanded) return [];
-    const read = [...(Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []), ...commentRuns.data];
-    const known = new Set(read.map(run => run.runId));
-    return [...new Set(read.flatMap(run => run.retryOfRunId && !known.has(run.retryOfRunId) && isUuidLike(run.retryOfRunId)
-      ? [run.retryOfRunId] : []))].sort();
-  }, [conversationMode, historyExpanded, linkedRunHistory, commentRuns.data]);
-  const retryPredecessorRuns = useIssueIdBatches(
-    [...queryKeys.issues.runs(issueQueryRef), "retry-predecessors"], retryPredecessorRunIds,
-    ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
-  );
-  // Only a stopped attempt is its own turn; any other attempt belongs to its retry's turn.
-  const stoppedRetryPredecessorRuns = useMemo(
-    () => retryPredecessorRuns.data.filter(run => isPersonStoppedRun(run)),
-    [retryPredecessorRuns.data],
+  // A run that a person's message started but that wrote no comment (a person-stopped turn, or a turn
+  // that only asked a question card) is in neither read above. Read the runs that the person messages
+  // on the page started, so a reload draws every turn the open page drew.
+  const requestCommentIds = useMemo(() => conversationMode && !historyExpanded
+    ? [...new Set(comments.filter(comment => comment.authorType === "user" && !comment.deletedAt && isUuidLike(comment.id))
+      .map(comment => comment.id))].sort()
+    : [], [comments, conversationMode, historyExpanded]);
+  const requestRuns = useIssueIdBatches(
+    [...queryKeys.issues.runs(issueQueryRef), "request-window"], requestCommentIds,
+    ids => activityApi.runsByRequestCommentsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
   );
   // A compact task keeps only its newest run, but a steer on the page is drawn
   // inside the run it went into, so that run is fetched by ID as well. Input
@@ -1848,7 +1842,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const history = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
     const byId = new Map(history.map(run => [run.runId, run]));
     // The poll owns receipts, but a stale non-terminal row cannot undo completion.
-    for (const run of historyExpanded ? [] : conversationMode ? [...commentRuns.data, ...stoppedRetryPredecessorRuns] : steeredRunIds.length ? steeredRuns.data ?? [] : []) {
+    for (const run of historyExpanded ? [] : conversationMode ? [...commentRuns.data, ...requestRuns.data] : steeredRunIds.length ? steeredRuns.data ?? [] : []) {
       const polled = byId.get(run.runId);
       if (!polled) byId.set(run.runId, run);
       else if (isTerminalRunStatus(run.status) && !isTerminalRunStatus(polled.status)) {
@@ -1860,7 +1854,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     }
     return [...byId.values()];
-  }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data, stoppedRetryPredecessorRuns, steeredRunIds.length, steeredRuns.data]);
+  }, [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data, requestRuns.data, steeredRunIds.length, steeredRuns.data]);
   const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
   const earlierNativeFailedRunId = linkedRunsPlaceholder
     ? queryClient.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(issueQueryRef))?.earlierNativeFailedRunId
@@ -2548,6 +2542,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     locallyQueuedCommentRunIds,
     queuedCommentQueueEnabled,
   ]);
+  const deferredQueue = conversationMode && authoritativeQueuedCommentQueue?.state === "deferred"
+    ? authoritativeQueuedCommentQueue : null;
+  const deferredMessageId = deferredQueue?.targetRunId && !deferredQueue.executionWait &&
+    !resolvedLinkedRuns.some(run => run.runId === deferredQueue.targetRunId && run.resultJson?.personStop)
+    ? deferredQueue.entries.findLast(({ comment, source }) => !source && comment.authorType === "user" && !comment.chatDeliveryIntent)?.comment.id
+    : null;
+  useEffect(() => {
+    if (deferredMessageId) void invalidateAfterInFlightRead(queryClient, queryKeys.issues.runs(issueQueryRef));
+  }, [deferredMessageId, queryClient, issueQueryRef]);
   const [retainedSubmissionId, setRetainedSubmissionId] = useState<string | null>(null);
   // Retain committed rows independently of queue/history refresh order.
   const showPausedQueueInThread = Boolean(composerPause) && !classicTaskInterfaceEnabled;
@@ -2580,6 +2583,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (restoredStoppedCommentIds.has(`${issueId}:${comment.id}`)) returnedIds.add(comment.id);
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
+    const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
       (Boolean(comment.authorAgentId ?? comment.derivedAuthorAgentId) || comment.authorType === "agent")).map(entry => entry.comment.id));
@@ -2614,7 +2618,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId) ||
         (retriedIds.has(comment.id) && !returnedIds.has(comment.id)) ||
         steerReceipts.has(comment.id);
-      const inThread = sent || incomingIds.has(comment.id);
+      const inThread = sent || incomingIds.has(comment.id) || afterStopCommentIds.has(comment.id);
       const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment &&
         (comment.chatDeliveryPreview === "interrupt" ||
           (comment.chatDeliveryPreview === "steer" && queuedMessageAutoSteerDelayMs === 0));
@@ -2652,6 +2656,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       (!classicTaskInterfaceEnabled || !hiddenQueuedCommentIds.has(entry.comment.id));
     const visibleQueuedCommentQueue = effectiveQueuedCommentQueue ? {
       ...effectiveQueuedCommentQueue,
+      afterStopCommentIds,
       entries: effectiveQueuedCommentQueue.entries.filter(keepEntry),
       pendingQueue: effectiveQueuedCommentQueue.pendingQueue ? {
         ...effectiveQueuedCommentQueue.pendingQueue,
@@ -2662,7 +2667,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments, showPausedQueueInThread,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
     classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, queuedMessageAutoSteerDelayMs,
-    expectedSteerCommentRunIds, liveRunIds, authoritativeQueuedCommentQueue]);
+    expectedSteerCommentRunIds, liveRunIds, authoritativeQueuedCommentQueue, deferredQueue]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
@@ -3084,7 +3089,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityPending ||
               linkedRunsPending ||
               (conversationMode && observedRunIds.length > 0 && commentRuns.isPending) ||
-              (conversationMode && retryPredecessorRunIds.length > 0 && retryPredecessorRuns.isPending) ||
+              (conversationMode && requestCommentIds.length > 0 && requestRuns.isPending) ||
               (steeredRunIds.length > 0 && (steeredRuns.isPending || steeredRuns.isPlaceholderData)) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
@@ -3095,6 +3100,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               (!historyExpanded && inputFacts.isError) ||
               linkedRunsError ||
               (conversationMode && commentRuns.isError) ||
+              (conversationMode && requestCommentIds.length > 0 && requestRuns.isError) ||
               (steeredRunIds.length > 0 && steeredRuns.isError) ||
               liveRunsError ||
               (activeRunQueryEnabled && activeRunError)
@@ -3105,7 +3111,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               if (!historyExpanded && inputCommentIds.length) void inputFacts.refetch();
               void refetchLinkedRuns();
               if (conversationMode && observedRunIds.length) void commentRuns.refetch();
-              if (conversationMode && retryPredecessorRunIds.length) void retryPredecessorRuns.refetch();
+              if (conversationMode && requestCommentIds.length) void requestRuns.refetch();
               if (steeredRunIds.length) void steeredRuns.refetch();
               void refetchLiveRuns();
               if (activeRunQueryEnabled) void refetchActiveRun();
@@ -4049,7 +4055,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     ],
   );
   const {
-    data: interactions = [],
+    data: storedInteractions,
     isLoading: interactionsLoading,
     isError: interactionsError,
     refetch: refetchInteractions,
@@ -4062,6 +4068,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     ),
   });
   useRereadAfterJoinedInvalidation(queryClient, queryKeys.issues.interactions(issueId ?? "pending"), !!issueId);
+
+  // The next run can appear before the interaction refresh returns. Retire
+  // Submit on the answer receipt; only the normal read supplies the result.
+  const [answeredQuestions, setAnsweredQuestions] = useState<ReadonlySet<string>>(() => new Set());
+  useCompanyLiveEvent(({ type, companyId, payload }) => {
+    if (type !== "activity.logged" || companyId !== issue?.companyId || payload.entityId !== issue.id ||
+        payload.action !== "issue.thread_interaction_answered") return;
+    const id = payload.answeredQuestionId;
+    if (typeof id !== "string" || !isUuidLike(id)) return;
+    setAnsweredQuestions(previous => previous.has(id) ? previous : new Set(previous).add(id));
+  });
+  const interactions = useMemo(() => (storedInteractions ?? []).map(interaction =>
+    interaction.kind === "ask_user_questions" && interaction.status === "pending" && answeredQuestions.has(interaction.id)
+      ? { ...interaction, status: "answered" as const }
+      : interaction), [storedInteractions, answeredQuestions]);
 
   const {
     data: attachments,
@@ -5812,10 +5833,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
+  const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
+  const chatDraftKey = conversationAgent && issue ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : null;
   const addComment = useAccountBoundMutation({
     mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery }: {
       body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; chatDelivery?: ChatSendDelivery;
     }, { assertCurrentAccount }) => {
+      const draft = chatDraftKey && clientRequestId ? loadDraftSubmission(chatDraftKey) : null;
+      const resubmitted = draft && draft.attemptId === clientRequestId ? draft.stoppedCommentIds : undefined;
       if (issue?.conversationAgentId) clearLegacyChatMessageRequests(`${issue.companyId}:${currentUserId}:${issue.conversationAgentId}`);
       const writableIssueId = await resolveWritableIssueId();
       pendingCommentIssueIdRef.current = writableIssueId;
@@ -5844,7 +5869,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         : undefined;
       // The composer sends the person's exact text; the server must not decode a
       // literal `\n` in it (a single-line command or a Windows path).
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true);
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true, resubmitted);
     },
     onMutate: async ({ body, reopen, interrupt, clientRequestId, chatDelivery }) => {
       // Start cache cancellation immediately but do not put it in front of the
@@ -6679,7 +6704,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       );
       return { previousVotes };
     },
-    onSuccess: (_savedVote, variables) => {
+    onSuccess: (savedVote, variables) => {
       queryClient.invalidateQueries({
         queryKey: queryKeys.issues.feedbackVotes(issueId!),
       });
@@ -6688,8 +6713,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         queryKey: queryKeys.instance.generalSettings,
       });
       pushToast({
-        title:
-          variables.sharingPreferenceAtSubmit === "prompt"
+        // The instance can refuse sharing; the vote is then kept locally only.
+        title: variables.allowSharing && savedVote && !savedVote.sharedWithLabs
+          ? "Feedback saved. Sharing is off on this instance, so it stays local"
+          : variables.sharingPreferenceAtSubmit === "prompt"
             ? variables.allowSharing
               ? "Feedback saved. Future votes will share"
               : "Feedback saved. Future votes will stay local"
@@ -6863,7 +6890,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
-  const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
   const breadcrumbParent = issue?.ancestors?.[0];
   const breadcrumbParentRef = breadcrumbParent && !isLockedIssueStub(breadcrumbParent)
     ? breadcrumbParent.identifier ?? breadcrumbParent.id
@@ -9171,6 +9197,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ) : null;
 
   const activeRecoveryAction = issue.activeRecoveryAction;
+  const continuationHold = boardContinuationHold(issue);
   // The task's own title and description stay at the top of the chat-style
   // thread; an agent conversation has no task header to keep there.
   const taskChatPinnedHeader = taskChatShellEnabled && issueHeaderBlock ? (
@@ -9258,7 +9285,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               retryHeld={Boolean(issue.interruption?.retryRefusal)}
               action={issue.activeRecoveryAction ?? null} />
           )}
-          {resolvedDetailTab === "chat" && !(retryPlacementRunId && retryPlacementRunId === taskRetryControl?.runId ||
+          {resolvedDetailTab === "chat" && continuationHold ? (
+            <ContinuationHoldNotice hold={continuationHold} className={shellSectionClass}
+              canResolve={canBoardResolveRecoveryAction(issue.companyId, boardAccess) && chatViewer === "owner"}
+              onRecorded={() => { invalidateIssueDetail(); invalidateIssueCollections(); }} />
+          ) : resolvedDetailTab === "chat" && !(retryPlacementRunId && retryPlacementRunId === taskRetryControl?.runId ||
             failureNoticeRunId && failureNoticeRunId === interruptionRunId && (noticeExplainsFailure && verifiedRetry.state === "none"
             || issue.interruption?.state === "failed" && issue.interruption.failure &&
               isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson))) && (
@@ -9801,7 +9832,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   currentUserId={currentUserId}
                   userLabelMap={userLabelMap}
                   userProfileMap={userProfileMap}
-                  draftKey={conversationAgent ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : `paperclip:issue-comment-draft:${issue.id}`}
+                  draftKey={chatDraftKey ?? `paperclip:issue-comment-draft:${issue.id}`}
                   reassignOptions={commentReassignOptions}
                   currentAssigneeValue={actualAssigneeValue}
                   suggestedAssigneeValue={suggestedAssigneeValue}
