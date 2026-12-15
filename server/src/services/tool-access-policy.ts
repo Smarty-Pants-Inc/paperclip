@@ -53,6 +53,7 @@ import {
   profileIdsInBindingOrder,
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
 import {
   compilePolicySelector,
@@ -345,15 +346,20 @@ function auditOutcome(accessDecision: ToolAccessDecision): "pending" | "success"
   return "denied";
 }
 
-function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): RedactionResult {
+function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, display?: (text: string) => string): RedactionResult {
   const redactedFields: string[] = [];
+  let displayMasked = false;
+  // The hash and size come from the plain pass; the shown text from a pass that masks each string before it is cut.
+  let showing = false;
   const visit = (current: unknown, path: string): unknown => {
     if (typeof current === "string") {
       if (SECRET_VALUE_RE.test(current)) {
-        redactedFields.push(path || "$");
+        if (!showing) redactedFields.push(path || "$");
         return "[REDACTED]";
       }
-      return current.length > 500 ? `${current.slice(0, 500)}...[truncated]` : current;
+      const shown = showing && display ? display(current) : current;
+      if (shown !== current) displayMasked = true;
+      return shown.length > 500 ? `${shown.slice(0, 500)}...[truncated]` : shown;
     }
     if (Array.isArray(current)) return current.slice(0, 50).map((entry, index) => visit(entry, `${path}[${index}]`));
     if (!isRecord(current)) return current;
@@ -361,7 +367,7 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
     for (const [key, nested] of Object.entries(current)) {
       const nestedPath = path ? `${path}.${key}` : key;
       if (SENSITIVE_KEY_RE.test(normalizeSensitiveKeys ? key.replace(/([a-z0-9])([A-Z])/g, "$1_$2") : key)) {
-        redactedFields.push(nestedPath);
+        if (!showing) redactedFields.push(nestedPath);
         out[key] = "[REDACTED]";
       } else {
         out[key] = visit(nested, nestedPath);
@@ -369,8 +375,11 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
     }
     return out;
   };
-  const redacted = visit(value ?? {}, ""), masked = maskProviderSecrets(redacted);
-  if (masked !== redacted) redactedFields.push("provider_secret"); // never replayed as complete arguments
+  const redacted = visit(value ?? {}, "");
+  showing = true;
+  const shownValue = display ? visit(value ?? {}, "") : redacted, masked = maskProviderSecrets(shownValue);
+  if (masked !== shownValue) redactedFields.push("provider_secret"); // never replayed as complete arguments
+  if (displayMasked) redactedFields.push("run_secret");
   const plain = stableStringify(redacted), text = masked === redacted ? plain : stableStringify(masked);
   return {
     summary: {
@@ -384,6 +393,23 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
       redactedFields,
     },
   };
+}
+
+const RUN_ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for the run's secret values]";
+
+/** The argument summary as stored (invocations, call events, audit and activity rows): the run's registered values are
+ * masked in each string before it is cut, so a value passed back as a later call's argument is stored masked; hashes
+ * and sizes are unchanged. The summary is withheld when the values cannot be read. A masked summary is never replayed
+ * as complete arguments (its redactedFields say so). */
+async function runMaskedRedaction(db: Db, companyId: string, runId: string | null, args: unknown, decided: RedactionResult): Promise<RedactionResult> {
+  if (!runId) return decided;
+  try {
+    const redactRun = await createRunSecretRedactionRegistry(db).registeredValuesRedactorForRun(companyId, runId);
+    return summarizeAndRedact(args ?? {}, true, (text) => redactRun(text));
+  } catch {
+    const redactedFields = [...decided.redactionPlan.redactedFields, "run_secret"];
+    return { summary: { ...decided.summary, summary: RUN_ARGUMENTS_WITHHELD, redactedFields }, redactionPlan: { redactedFieldCount: redactedFields.length, redactedFields } };
+  }
 }
 
 function completeLegacyArguments(invocation: typeof toolInvocations.$inferSelect): { arguments: unknown } | null {
@@ -1458,7 +1484,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     };
   }
 
-  async function recordTrustRuleHit(policy: typeof toolPolicies.$inferSelect, ctx: ToolAccessContext, redaction: RedactionResult) {
+  async function recordTrustRuleHit(policy: typeof toolPolicies.$inferSelect, ctx: ToolAccessContext, decided: RedactionResult, args: unknown) {
+    const redaction = await runMaskedRedaction(db as Db, ctx.companyId, ctx.heartbeatRunId, args, decided);
     const now = new Date();
     const config = policyConfig(policy);
     const rule = trustRuleConfig(policy) ?? {};
@@ -1767,7 +1794,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           );
         }
         if (input.consumeRateLimit === true && !options.admittedInvocationId) {
-          await recordTrustRuleHit(policy, ctx, redaction);
+          await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
         }
         return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
@@ -1850,7 +1877,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     eventType: ToolAuditEventType = "policy_decision",
   ) {
     const loaded = await loadContext(input);
-    const redaction = loaded.redaction;
+    const redaction = await runMaskedRedaction(db as Db, input.companyId,
+      loaded.ok ? loaded.ctx.heartbeatRunId : input.runContext?.heartbeatRunId ?? null, input.request.arguments, loaded.redaction);
     const ctx = loaded.ok ? loaded.ctx : {
       companyId: input.companyId,
       actorType: input.actor.actorType,
@@ -1944,7 +1972,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ) {
     const loaded = await loadContext(input);
     if (!loaded.ok) throw new Error("Cannot record invocation for invalid tool access context");
-    const { ctx, redaction } = loaded;
+    const { ctx } = loaded;
+    const redaction = await runMaskedRedaction(db as Db, ctx.companyId, ctx.heartbeatRunId, input.request.arguments, loaded.redaction);
     const requestIdentityHash = input.request.sideEffecting || accessDecision.decision === "require_approval"
       ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
       : null;

@@ -577,6 +577,8 @@ function scrubbedErrorCopy(error: Error, message: string, stack: string | undefi
   return plain;
 }
 
+const ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for the run's secret values]";
+
 function failedCallEventError(error: unknown, reasonCode: string): { errorCode: string; errorMessage: string } {
   const toolCode = error instanceof ToolGatewayHttpError && typeof error.details.toolCode === "string" ? error.details.toolCode : undefined;
   return { errorCode: toolCode ?? reasonCode, errorMessage: error instanceof Error ? error.message : String(error) };
@@ -10491,6 +10493,20 @@ export function createToolGatewayService(
     return { message, error: scrubbedErrorCopy(error, message, stack) };
   }
 
+  /** The masking for an argument summary before it is stored (tool invocations, call events, audit and activity rows):
+   * the run's registered values, so a later call that passes one back as an argument stores it masked. It applies to
+   * the summary's text before it is cut; the arguments the tool receives, hashes and sizes are unchanged. When the
+   * run's values cannot be read, the summary is withheld. */
+  async function runValuesSummaryMask(session: { companyId: string; runId?: string | null }): Promise<((text: string) => string) | undefined> {
+    if (!session.runId) return undefined;
+    try {
+      const redactRun = await createRunSecretRedactionRegistry(db).registeredValuesRedactorForRun(session.companyId, session.runId);
+      return (text: string) => redactRun(text);
+    } catch {
+      return () => ARGUMENTS_WITHHELD;
+    }
+  }
+
   async function runTestToolInvocation(args: {
     session: ToolGatewaySession;
     tool: ToolGatewayDescriptor;
@@ -10830,7 +10846,7 @@ export function createToolGatewayService(
       if (!access.allowed && access.decision !== "require_approval") {
         throw new ToolGatewayHttpError(403, access.explanation, access.reasonCode);
       }
-      const argumentsSummary = (await validateToolContent({ value: signedPayload.arguments,
+      const argumentsSummary = (await validateToolContent({ maskSummary: await runValuesSummaryMask(session), value: signedPayload.arguments,
         direction: "arguments", sensitiveMode: "redact", promptInjectionMode: "ignore" })).summary;
       execution = { session, managementContext, tool, parameters: signedPayload.arguments, invocationId: invocation.id,
         companyId: invocation.companyId, agentId, userId, argumentsSummary, reasonCode: "approval_granted",
@@ -11365,7 +11381,7 @@ export function createToolGatewayService(
         });
       }
 
-      const argumentsSummary = (await validateToolContent({
+      const argumentsSummary = (await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
         value: parameters,
         direction: "arguments",
         sensitiveMode: "redact",
@@ -12840,7 +12856,7 @@ export function createToolGatewayService(
         tool,
         input.parameters ?? {},
       );
-      const argumentValidation = await validateToolContent({
+      const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
         value: requestedParameters,
         direction: "arguments",
         sensitiveMode: "redact",
@@ -13715,7 +13731,7 @@ export function createToolGatewayService(
         tool.name === "search_tools" &&
         tool.providerType === "paperclip_virtual"
       ) {
-        const argumentValidation = await validateToolContent({
+        const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
           value: requestedParameters,
           direction: "arguments",
           sensitiveMode: "redact",
@@ -13849,7 +13865,7 @@ export function createToolGatewayService(
         governedRemote = governed.remote;
       }
 
-      const argumentValidation = await validateToolContent({
+      const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
         value: requestedParameters,
         direction: "arguments",
         sensitiveMode: "redact",
@@ -14205,7 +14221,7 @@ export function createToolGatewayService(
           );
         }
         const storedParameters = signedPayload.arguments;
-        const storedArgumentValidation = await validateToolContent({
+        const storedArgumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
           value: storedParameters,
           direction: "arguments",
           sensitiveMode: "redact",
@@ -14893,7 +14909,7 @@ export function createToolGatewayService(
       }
 
       const requestedParameters = input.parameters ?? {};
-      const argumentValidation = await validateToolContent({
+      const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(sessionLike),
         value: requestedParameters,
         direction: "arguments",
         sensitiveMode: "redact",

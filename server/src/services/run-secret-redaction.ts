@@ -338,6 +338,15 @@ export function createRunSecretRedactionRegistry(db: Db) {
       const redact = await prepareRedactorForRuns(companyId, runs.map((run) => run.id), viewerUserId, options);
       return redact(runs);
     },
+    /** Masks the run's registered values only. It reads nothing of the run but its registry (no result or connection
+     * data), so it fits a write path that only needs the values (tool argument summaries). */
+    registeredValuesRedactorForRun: async (companyId: string, runId: string) => {
+      const rows = await db.select({ contextSnapshot: registrySnapshot })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+      const values = await valuesForRuns(rows);
+      return <T>(value: T): T => redactRegisteredSecretValues(value, values);
+    },
     redactorForRun: async (companyId: string, runId: string, viewerUserId: string | null = null) => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
       return <T>(value: T): T => redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName);

@@ -435,16 +435,18 @@ export function maskProviderSecrets(value: unknown): unknown {
   return Array.isArray(value) ? masked.map(([, item]) => item) : Object.fromEntries(masked);
 }
 
-export function summarizeToolValue(value: unknown) {
+/** `display` masks more in the stored text, before it is cut (a run's registered values); hashes and sizes keep the value's. */
+export function summarizeToolValue(value: unknown, display?: (text: string) => string) {
   const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
   const serialized = stableSerialize(redacted);
   const masked = maskProviderSecrets(redacted); // A masked summary is never complete arguments (redactedFields says so).
-  const redactedText = redactSensitiveText(masked === redacted ? serialized : stableSerialize(masked));
+  const sanitized = redactSensitiveText(masked === redacted ? serialized : stableSerialize(masked));
+  const redactedText = display ? display(sanitized) : sanitized;
   return {
     summary: redactedText.length > 4000 ? `${cutWholeCharacters(redactedText, 3997)}...` : redactedText,
     sizeBytes: Buffer.byteLength(serialized, "utf8"),
     sha256: createHash("sha256").update(serialized).digest("hex"),
-    redactedFields: redactedText.includes(REDACTED_EVENT_VALUE) || masked !== redacted ? ["sensitive_value"] : [],
+    redactedFields: redactedText.includes(REDACTED_EVENT_VALUE) || masked !== redacted || redactedText !== sanitized ? ["sensitive_value"] : [],
   };
 }
 
@@ -460,6 +462,8 @@ export async function validateToolContent(input: {
    * file-upload tool. Defaults to `false`.
    */
   preserveNotionUploadGrant?: boolean;
+  /** Masks more in the returned summary's text before it is cut (a run's registered values); findings are unchanged. */
+  maskSummary?: (text: string) => string;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
@@ -558,7 +562,7 @@ export async function validateToolContent(input: {
   return {
     value: liveValue,
     auditValue,
-    summary: redactedSummary,
+    summary: input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary,
     findings,
     detectorMetadata,
   };
