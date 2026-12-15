@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issues } from "@paperclipai/db";
-import { REDACTED_EVENT_VALUE } from "../redaction.js";
+import { REDACTED_EVENT_VALUE, redactNativeResultText } from "../redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
@@ -175,6 +175,21 @@ export type PreloadedRunRedactionRow = {
   credentialConnectionName?: string | null;
 };
 
+/**
+ * A run row's runner profile keeps the native session checkpoint as the runner sent it: it is the runner's recovery
+ * record, compared exactly on restart. Its result, terminal-turn fingerprints and wait result can repeat a command
+ * line, so every read that serves a run masks that checkpoint's text as the run's result_json copy is masked.
+ */
+export function withServedSessionCheckpoint<T>(value: T): T {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const profile = (value as { runnerProfileJson?: unknown }).runnerProfileJson;
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) return value;
+  const checkpoint = (profile as { sessionCheckpoint?: unknown }).sessionCheckpoint;
+  if (checkpoint === undefined || checkpoint === null) return value;
+  const masked = redactNativeResultText(checkpoint);
+  return masked === checkpoint ? value : { ...value, runnerProfileJson: { ...profile, sessionCheckpoint: masked } };
+}
+
 export function createRunSecretRedactionRegistry(db: Db) {
   const provider = getSecretProvider("local_encrypted");
 
@@ -282,7 +297,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
     })));
     return <T extends { id: string }>(runs: T[]): T[] => runs.map((run) => {
       const disclosure = valuesByRun.get(run.id);
-      return redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null);
+      return redactRegisteredSecretValues(withServedSessionCheckpoint(withoutSqlRunError(run)), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null);
     });
   }
 
@@ -308,11 +323,11 @@ export function createRunSecretRedactionRegistry(db: Db) {
     },
     redactorForRun: async (companyId: string, runId: string, viewerUserId: string | null = null) => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
-      return <T>(value: T): T => redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName);
+      return <T>(value: T): T => redactRegisteredSecretValues(withServedSessionCheckpoint(withoutSqlRunError(value)), disclosure.values, disclosure.credentialConnectionName);
     },
     redactForRun: async <T>(companyId: string, runId: string, value: T, viewerUserId: string | null = null): Promise<T> => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
-      return redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName);
+      return redactRegisteredSecretValues(withServedSessionCheckpoint(withoutSqlRunError(value)), disclosure.values, disclosure.credentialConnectionName);
     },
     redactForIssueNotification: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId)),

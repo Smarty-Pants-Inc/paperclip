@@ -45,7 +45,6 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { nativeSha256 } from "./canonical.js";
 import { redactRunnerApiEvent, redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
-import { redactNativeResultEvent, redactNativeResultText } from "../../redaction.js";
 import { createNativeControllerRecovery, NATIVE_CONTROLLER_RECOVERY_MAX_BYTES, type NativeControllerCompatibility } from "./native-controller-recovery.js";
 import { eligibleNativeTaskSessionPublication, publishNativeTaskSessionInTransaction, NATIVE_TASK_SESSION_PUBLICATION_KEY,
   type NativeTaskSessionPublicationContext, type NativeTaskSessionPublicationIssue } from "./native-task-session-publication.js";
@@ -343,9 +342,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   }
 
   normalizeReplayPayload(payload: PrpEvent["payload"]): PrpEvent["payload"] {
-    // Both sides of a replay comparison get the stored projection, so an event stored masked (or one stored raw before
-    // results were masked) equals the runner's own copy.
-    return redactNativeResultText(redactRunnerApiPayloads(this.#identityRedactor.redact(payload)));
+    return redactRunnerApiPayloads(this.#identityRedactor.redact(payload));
   }
 
   async checkpointSession(snapshot: PersistedNativeSession, options?: { signal: AbortSignal }): Promise<void> {
@@ -353,9 +350,6 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
     snapshot = redactRunnerApiPayloads(this.#identityRedactor.redact(snapshot, undefined, protectedCheckpointExemptions(snapshot)));
-    // The same projection completeRun stores and hashes, so a publication compares like with like.
-    if ("semanticResult" in snapshot) snapshot = { ...snapshot, semanticResult: redactNativeResultText(snapshot.semanticResult) };
-    if ("terminal" in snapshot) snapshot = { ...snapshot, terminal: redactNativeResultText(snapshot.terminal) };
     const identity = snapshot.identity;
     if (
       identity.companyId !== this.#binding.companyId
@@ -533,10 +527,6 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       }
     }
     event = redactRunnerApiEvent(event);
-    // The source digest stays over the unmasked event, so a resend matches a row stored before results were masked;
-    // the stored and observed copy carries the result's text masked, as completeRun stores it.
-    const sourceEvent = event;
-    event = redactNativeResultEvent(event);
     const observerKey = JSON.stringify([event.sourceInstanceId, event.sourceEventId]);
     const input: AppendHeartbeatRunEventInput = {
       companyId: this.#binding.companyId,
@@ -551,7 +541,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         sourceEventId: event.sourceEventId,
         sourceSeq: event.sourceSeq,
         protocolSchemaVersion: event.schemaVersion,
-        canonicalPayload: sourceEvent as unknown as Record<string, unknown>,
+        canonicalPayload: event as unknown as Record<string, unknown>,
       },
       assertWritable: () => this.#assertActive(options),
       // Across processes a remote run's events commit only while its coordinator still names this owner.
@@ -926,9 +916,6 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
     value = redactRunnerApiPayloads(this.#identityRedactor.redact(value, undefined, protectedResultExemptions(["result"], (value as { result?: unknown }).result)));
     if (!isCompleteInput(value)) throw new Error("native_structured_result_required");
-    // The result and terminal are stored and shown (result_json, verification checks, the continuation summary), so their
-    // text is masked as the run's events are.
-    value = { ...value, result: redactNativeResultText(value.result), terminal: redactNativeResultText(value.terminal) };
     // Capture compatibility diagnostics before canonical validation removes
     // legacy/non-actionable attention payloads. They are operator evidence,
     // not part of the authoritative semantic result.

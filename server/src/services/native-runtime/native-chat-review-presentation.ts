@@ -1,3 +1,4 @@
+import { redactNativeResultText } from "../../redaction.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import {
@@ -576,7 +577,8 @@ export async function restoreNativeChatReviewPresentationInTransaction(
   )
     return false;
   const projection = {
-    nativeResult: result.resultJson.result,
+    // The run's stored copy is read by people: masked as the run's events are (the proof above checks the raw row).
+    nativeResult: redactNativeResultText(result.resultJson.result),
     finalizationPhase: "committed",
     finalizationReasonCode: decision.reasonCode,
     finalizationPolicyVersion: decision.policyVersion,

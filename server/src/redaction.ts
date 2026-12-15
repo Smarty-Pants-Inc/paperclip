@@ -1090,10 +1090,11 @@ export function sanitizeRecord(
 }
 
 /**
- * A native run's structured result, with its text masked as run-event text is (sanitizeValue's string rule). Only
- * string leaves change; keys, numbers, booleans and every subtree without a masked string are returned as they were,
- * so an ordinary result is the same object. A masked string is never longer than the original (its tail is cut), so a
- * result that met the protocol's length limits (a 12,000-character summary, for one) still meets them.
+ * A copy of a native run's structured result (or its checkpoint) that people or models read, with its text masked as
+ * run-event text is (sanitizeValue's string rule). The stored result, events and checkpoint stay as received: their
+ * digests and replay comparisons are over those bytes. Only string leaves change; keys, numbers, booleans and every
+ * subtree without a masked string are returned as they were, so an ordinary result is the same object. A masked string
+ * is never longer than the original (its tail is cut), so a copy still fits the protocol's length limits.
  */
 export function redactNativeResultText<T>(value: T): T {
   if (typeof value === "string") {
@@ -1111,15 +1112,6 @@ export function redactNativeResultText<T>(value: T): T {
   const entries = Object.entries(value).map(([key, item]) => [key, item, redactNativeResultText(item)] as const);
   return (entries.some(([, item, masked]) => item !== masked)
     ? Object.fromEntries(entries.map(([key, , masked]) => [key, masked])) : value) as T;
-}
-
-const NATIVE_RESULT_EVENT_TYPES = new Set(["run.result.proposed", "run.result.accepted", "run.terminal"]);
-
-/** A native protocol event that carries the structured result or terminal, with that text masked as the stored result is. */
-export function redactNativeResultEvent<T extends { eventType: string; payload: unknown }>(event: T): T {
-  if (!NATIVE_RESULT_EVENT_TYPES.has(event.eventType)) return event;
-  const payload = redactNativeResultText(event.payload);
-  return payload === event.payload ? event : { ...event, payload };
 }
 
 export function redactEventPayload(

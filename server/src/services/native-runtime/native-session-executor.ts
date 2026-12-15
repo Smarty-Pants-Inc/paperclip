@@ -3823,15 +3823,11 @@ export function retainedNativeCleanupJournalMatches(input: {
   const event = submissions[0]!;
   const semantic = record(record(event.payload).semantic_tool);
   const correlation = record(semantic.correlation);
-  // boundRaw checks the raw receipt. A result accepted since results are masked is stored masked, so it is compared
-  // with the same masked projection; one accepted before is stored as received and still compared exactly.
   const result = validatePrpStructuredRunResult(semantic.input);
-  const maskedResult = validatePrpStructuredRunResult(redactNativeResultText(semantic.input));
   if (
     !boundRaw(event) ||
     !result.ok ||
-    (canonicalJson(result.result) !== canonicalJson(envelope.result)
-      && !(maskedResult.ok && canonicalJson(maskedResult.result) === canonicalJson(envelope.result))) ||
+    canonicalJson(result.result) !== canonicalJson(envelope.result) ||
     semantic.schema !== "paperclip.prp.semantic_tool.v1" ||
     semantic.schemaVersion !== 1 ||
     semantic.phase !== "input" ||
@@ -15390,8 +15386,7 @@ async function executePaperclipNativeSessionAttempt(
       nativeAccountingComplete = snapshot.complete && snapshot.turnId === native.turnId;
     } else nativeAccountingComplete = observedAccountingUsage !== null
       && observedAccountingTurn !== undefined && observedAccountingTurn === native.turnId;
-    // As the port stores it: the result and terminal text masked as the run's events are.
-    native = { ...native, usage: observedAccountingUsage, result: redactNativeResultText(native.result), terminal: redactNativeResultText(native.terminal) };
+    native = { ...native, usage: observedAccountingUsage };
     await persistAccountingUsage(native.usage, nativeAccountingComplete);
     postResultThrowSite = "completeManagedNativeCredentialTurn";
     try {
@@ -16707,9 +16702,11 @@ async function executePaperclipNativeSessionAttempt(
           ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error
           ?? `Native session ${terminal.runTerminalState}`,
     ...(providerFailure ? { errorCode: providerFailure.errorCode } : {}),
+    // result_json and the run summary are read by people and models: their copy of the result is masked as the run's
+    // events are. The accepted result, events and checkpoint stay as received for their digests and replay.
     resultJson: {
-      nativeResult: native.result as unknown as Record<string, unknown>,
-      nativeTerminal: terminal as unknown as Record<string, unknown>,
+      nativeResult: redactNativeResultText(native.result) as unknown as Record<string, unknown>,
+      nativeTerminal: redactNativeResultText(terminal) as unknown as Record<string, unknown>,
       ...((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") ? { providerAccounting: { usage: null, cost: null, externallyBilled: true }, externalStopConfirmed: false } : {}),
       ...(input.execution.provider.kind === "cursor_cloud" ? { providerAccounting: { usage: null, cost: null, externallyBilled: true } } : {}),
       ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
@@ -16720,7 +16717,7 @@ async function executePaperclipNativeSessionAttempt(
       ...(native.goalRolloverRequired ? { goalRolloverRequired: true } : {}),
       planSynchronizations,
     },
-    summary: native.result.summary,
+    summary: redactNativeResultText(native.result.summary),
     sessionId: native.normalizedSessionId,
     sessionDisplayId: native.providerSessionId ?? native.normalizedSessionId,
     ...resolveNativeBilling(input.execution.provider, input.runnerEnvironment, input.billingIdentity),

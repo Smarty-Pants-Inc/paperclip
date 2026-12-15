@@ -1,3 +1,4 @@
+import { redactNativeResultText } from "../../redaction.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
@@ -626,6 +627,18 @@ async function validateGovernanceGate(
   return approval.id;
 }
 
+/** An effect carries the result's words to a wake, a task or a person: masked as
+ * the run's events are. The decision keeps them as assessed, so a retry finds
+ * the same decision digest. */
+function maskedEffect(effect: NativeStatusEffect): NativeStatusEffect {
+  const fields = effect as Record<string, unknown>;
+  const masked = { ...fields };
+  for (const key of ["summary", "action", "prompt", "detailsMarkdown", "reason", "nextAction"]) {
+    if (typeof fields[key] === "string") masked[key] = redactNativeResultText(fields[key]);
+  }
+  return masked as NativeStatusEffect;
+}
+
 async function materializeDecisionEffect(input: {
   tx: Db;
   companyId: string;
@@ -641,7 +654,7 @@ async function materializeDecisionEffect(input: {
   /** Runs this effect took from running to terminal. The caller wakes their workspace-busy waiters after commit. */
   endedRunningRunIds?: string[];
 }): Promise<NativeMaterializedStatusEffect> {
-  const { effect } = input;
+  const effect = maskedEffect(input.effect);
   if (effect.kind === "create_interaction") {
     failAt("governance_materialization", input.failpoint);
     if (effect.gate) {
@@ -2638,7 +2651,10 @@ export async function commitNativeStatusDecision(input: {
           nativeFinalizingRunId: input.decision.toStatus === "done" ? input.runId : undefined,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,
-          unblockDescriptor: input.decision.unblockDescriptor,
+          // The task shows this to people: masked as the run's events are.
+          unblockDescriptor: input.decision.unblockDescriptor
+            ? { ...input.decision.unblockDescriptor, action: redactNativeResultText(input.decision.unblockDescriptor.action) }
+            : input.decision.unblockDescriptor,
           actorAgentId: originRun?.agentId ?? null,
           actorUserId: null,
         },
@@ -2728,9 +2744,10 @@ export async function commitNativeStatusDecision(input: {
         )
         .limit(1)
         .then((rows) => {
+          // The parent's wake carries this summary to a person or model: masked as the run's events are.
           const summary = record(record(rows[0]?.resultJson).result).summary;
           return typeof summary === "string" && summary.trim().length > 0
-            ? summary.trim()
+            ? redactNativeResultText(summary.trim())
             : null;
         });
       const parent = issue.parentId

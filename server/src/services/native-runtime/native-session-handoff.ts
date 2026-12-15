@@ -1,3 +1,4 @@
+import { redactNativeResultText } from "../../redaction.js";
 import { and, asc, desc, eq, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
@@ -136,8 +137,8 @@ export async function buildNativeSessionHandoff(input: {
     )).orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id)).limit(9),
     db.select({ id: sql<string>`${heartbeatRunEvents.id}::text`, runId: heartbeatRuns.id,
       executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
-      body: excerpt(sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}'`),
-      truncated: sql<boolean>`length(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}') > ${ENTRY_MAX_CHARS}`,
+      // The whole reply, masked before it is cut (below): the run's events keep the text as received.
+      body: sql<string>`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}'`,
     }).from(heartbeatRunEvents).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, heartbeatRunEvents.runId), eq(heartbeatRuns.companyId, companyId)))
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId), eq(heartbeatRuns.agentId, agentId),
         runIssueScope, eq(heartbeatRunEvents.eventType, "item.completed"),
@@ -161,8 +162,8 @@ export async function buildNativeSessionHandoff(input: {
       .orderBy(sql`case when ${issueDocuments.key} = 'plan' then 0 else 1 end`, desc(documents.updatedAt)).limit(4),
     db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
       executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
-      body: excerpt(runSummaryBody),
-      truncated: sql<boolean>`length(${runSummaryBody}) > ${ENTRY_MAX_CHARS}`,
+      // The whole summary, masked before it is cut (below): the checkpoint keeps the runner's copy as received.
+      body: sql<string>`${runSummaryBody}`,
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runIssueScope,
       lte(heartbeatRuns.finishedAt, input.before), afterBoundary(heartbeatRuns.createdAt),
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
@@ -187,7 +188,13 @@ export async function buildNativeSessionHandoff(input: {
   if (origin[0]) addComment(origin[0], "original_request");
   recent.slice(0, LIMIT).forEach(row => addComment(row, "message"));
   decisions.slice(0, 8).forEach(row => entries.push({ ...row, kind: "resolved_interaction", interactionKind: row.kind }));
-  for (const row of replies.slice(0, 4)) {
+  const maskedExcerpt = (body: string) => {
+    const masked = redactNativeResultText(body);
+    const truncated = masked.length > ENTRY_MAX_CHARS;
+    return { truncated, body: truncated ? `${masked.slice(0, 2900)}\n[content omitted]\n${masked.slice(-900)}` : masked };
+  };
+  for (const reply of replies.slice(0, 4)) {
+    const row = { ...reply, ...maskedExcerpt(String(reply.body ?? "")) };
     const { executionPolicy, ...entry } = row;
     const sourceTrust = historicalTrust(row.runId, executionPolicy);
     entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "agent_reply" });
@@ -196,8 +203,9 @@ export async function buildNativeSessionHandoff(input: {
     row.key === ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY ? { ...row, body: withoutLegacyRunLines(row.body) } : row), kind: "document",
     ...(row.key === "workflow" ? { readPath: `/api/issues/${issueId}/documents/workflow` } : {}),
   }));
-  for (const row of runSummaries.slice(0, 2)) {
-    if (!row.body) continue;
+  for (const summary of runSummaries.slice(0, 2)) {
+    if (!summary.body) continue;
+    const row = { ...summary, ...maskedExcerpt(String(summary.body)) };
     const { executionPolicy, ...entry } = row;
     const sourceTrust = historicalTrust(row.id, executionPolicy);
     entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "run_summary" });

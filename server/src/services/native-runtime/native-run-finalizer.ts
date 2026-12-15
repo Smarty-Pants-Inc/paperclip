@@ -138,6 +138,7 @@ import {
   nativeRunnerOwnershipNotHeldCondition,
 } from "./native-runner-ownership.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
+import { redactNativeResultText } from "../../redaction.js";
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -1247,7 +1248,8 @@ async function recoverCommittedNativeChatResponseInScope(
       // presentation contract, including selected attachments. Do not bypass it.
       if (record(decision.decisionJson).externalChatReviewPresentation)
         return false;
-      const monitorResult = { nativeResult: result, finalizationPhase: "committed", finalizationReasonCode: decision.reasonCode };
+      // The reply and stored run copy are read by people: the accepted result's text masked as the run's events are.
+      const monitorResult = { nativeResult: redactNativeResultText(result), finalizationPhase: "committed", finalizationReasonCode: decision.reasonCode };
       if (!input.steeredRepliesOnly && readAcceptedTaskContinuationSummary(monitorResult) && run.status === "succeeded" &&
           terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" &&
           terminal.reportedWorkDisposition === "yielded" && record(run.contextSnapshot).skipIssueComment !== true &&
@@ -1345,7 +1347,7 @@ async function recoverCommittedNativeChatResponseInScope(
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
         const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
         const responseInput = {
-          resultJson: { ...record(run.resultJson), nativeResult: result },
+          resultJson: { ...record(run.resultJson), nativeResult: redactNativeResultText(result) },
           nativeConversationFinalResponse: conversation,
           nativeFinalAnswer: true,
           runComments: comments,
@@ -1486,7 +1488,7 @@ async function recoverCommittedNativeChatResponseInScope(
         return false;
       const resolved = resolveHeartbeatRunResponse({
         resultJson: {
-          nativeResult: result,
+          nativeResult: redactNativeResultText(result),
           finalizationPhase: "committed",
           finalizationReasonCode: decision.reasonCode,
         },
@@ -2279,10 +2281,10 @@ export async function finalizeNativeRun(input: {
           : null,
         ...(record(committed.decision.decisionJson)
           .externalChatReviewPresentation
-          ? { nativeResult: result }
+          ? { nativeResult: redactNativeResultText(result) }
           : {}),
-        verificationCaveats: assessment.verificationCaveats,
-        ignoredAttentionRequests: assessment.ignoredAttentionRequests,
+        verificationCaveats: redactNativeResultText(assessment.verificationCaveats),
+        ignoredAttentionRequests: redactNativeResultText(assessment.ignoredAttentionRequests),
         issueStatusBefore: authoritativeIssue.status,
         issueStatusAfter: committed.issue.status,
         statusVersionBefore: Number(authoritativeIssue.statusVersion),
