@@ -367,6 +367,11 @@ describe.skipIf(!support.supported)("a Board Pause and Resume of a chat agent wh
     expect(source.filter(event => event.kind === "userMessage").map(event => event.item)).toEqual([`${turn}:input:opening`, `${turn}:input:opening`]);
     expect(await answersOf(f)).toEqual([]);
 
+    await carriedOnce(f);
+  }, 180_000);
+
+  /** Resume through the routes carries the opening into one restart that answers it; a second Pause and Resume adds nothing. */
+  async function carriedOnce(f: Chat) {
     await resume(f);
     await report("resumed through the routes:", f);
     // The Resume's restart carried the opening, and its wake was saved, not skipped.
@@ -395,7 +400,73 @@ describe.skipIf(!support.supported)("a Board Pause and Resume of a chat agent wh
     const again = await rest(f);
     expect(again.comments).toHaveLength(1);
     expect(again.finals).toHaveLength(1);
+  }
+
+  /**
+   * A recorded stopped run's presentation decision (a Pi turn the Pause stopped while the model was reasoning): the
+   * run's stop comment is presented as "reuse", not "create". Two presenters write it: the committed-response
+   * presenter (native-run-finalizer.ts) posts the stop item as this run's comment once the run has finished, and the
+   * live completion path (run-completion.ts) then finds that comment as the run's existing comment with the same text,
+   * so the resolver (heartbeat-run-summary.ts, native conversation final) records "reuse" of it over the "create".
+   * Which presenter wins is timing the test cannot order, so the stopped run is finalized for real and its decision is
+   * then set to the recorded one: same source, same stop item, commentAction "reuse", the recorded reason codes.
+   */
+  async function presentedAsReuse(f: Chat, commentId: string) {
+    const run = await runRow(f);
+    const shown = run.resultJson!.presentationDecision as Record<string, unknown>;
+    await db.update(heartbeatRuns).set({ resultJson: { ...run.resultJson, presentationDecision: { ...shown, commentAction: "reuse", commentId,
+      reasonCodes: ["latest_non_empty_completed_final_agent_message", "native_conversation_final_precedence"] } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+  }
+  const ownComments = async (f: Chat) => db.select().from(issueComments).where(and(eq(issueComments.companyId, f.companyId),
+    eq(issueComments.createdByRunId, f.runId)));
+
+  it("answers the opening exactly once when the stopped run presented its own stop comment as reuse (recorded decision)", async () => {
+    const f = await chat(thinking("identity"));
+    await pause(f);
+    await stoppedRunShape(f, "identity");
+    const own = await ownComments(f);
+    expect(own.map(comment => [comment.body, comment.authorAgentId])).toEqual([["Stopped.", f.agentId]]);
+    await presentedAsReuse(f, own[0]!.id);
+    expect((await runRow(f)).resultJson?.presentationDecision).toMatchObject({ commentAction: "reuse", commentId: own[0]!.id,
+      chosenSource: "final_agent_message" });
+    await carriedOnce(f);
   }, 180_000);
+
+  // Contrasts: "reuse" carries only this run's own stop comment.
+  it("does not carry the opening when the stopped run's reuse names a comment another, earlier run created", async () => {
+    const f = await chat(thinking("identity"));
+    await pause(f);
+    await stoppedRunShape(f, "identity");
+    const [earlier] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded",
+      createdAt: new Date(Date.now() - 3_600_000), finishedAt: new Date(Date.now() - 3_500_000) }).returning();
+    const [theirs] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+      authorAgentId: f.agentId, createdByRunId: earlier!.id, body: "Stopped.", createdAt: new Date(Date.now() - 3_500_000) }).returning();
+    await presentedAsReuse(f, theirs!.id);
+    await notCarriedAfterResume(f, "reuse of another run's comment");
+  }, 180_000);
+
+  it("does not carry the opening when the stopped run's reuse names its own comment that is not the stop item", async () => {
+    const f = await chat(thinking("identity"));
+    await pause(f);
+    await stoppedRunShape(f, "identity");
+    const [own] = await ownComments(f);
+    await db.update(issueComments).set({ body: "Looking at it." }).where(eq(issueComments.id, own!.id));
+    await presentedAsReuse(f, own!.id);
+    await notCarriedAfterResume(f, "reuse of its own comment that is not the stop item");
+  }, 180_000);
+
+  async function notCarriedAfterResume(f: Chat, shape: string) {
+    await resume(f);
+    await report(`resumed through the routes (${shape}):`, f);
+    expect((await runRow(f)).resultJson?.agentPauseResume as Record<string, unknown> | undefined)
+      .not.toMatchObject({ carriedCommentIds: expect.anything() });
+    for (const wake of await restartWakes(f)) {
+      expect(wake.payload as Record<string, unknown> | null).not.toMatchObject({ commentId: expect.anything() });
+      expect(queuedCommentIdsFromWakePayload(wake.payload)).not.toContain(f.openingId);
+    }
+    expect(await answersOf(f)).toEqual([]);
+  }
 
   // Contrast: a real earlier provider turn of the same run (its own turn.submitted, started and accepted) is work on the
   // input in another turn. Only the startup diagnostics before the first turn are set aside, so this still blocks the carry.
