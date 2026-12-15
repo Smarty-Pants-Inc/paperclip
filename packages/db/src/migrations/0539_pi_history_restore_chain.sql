@@ -73,7 +73,7 @@ backup_1 as (select * from backup where (select count(*) from backup) = 1),
 -- carries the restored backup's manifest (restored_from_manifest_sha256, written by code at save time): its content is
 -- that backup's. The restored backup may itself be such a save (a second failed start on the same conversation), so
 -- the chain of marked saves is followed back to the first unmarked backup: the succeeded run's, which is the owner.
--- Every failed run on the chain must be this conversation's and follow the owner.
+-- Every marked saver on the chain must be a failed run of this conversation that follows the owner and never submitted a turn.
 chain as (
   select b.id, b.run_id, b.issue_id, b.scope_digest, b.restored_from_manifest_sha256 as restored_from, 0 as depth
     from backup_1 b
@@ -112,7 +112,16 @@ owner as (
                 and s.native_session_id = o.native_session_id
                 and s.runner_instance_id = o.runner_instance_id
                 and s.started_at >= o.finished_at
-                and s.started_at < r.started_at))
+                and s.started_at < r.started_at)
+           -- No marked saver ever submitted or ran a turn: its provider never opened, in any attempt of the run.
+           and not exists (
+             select 1
+               from chain c
+               join public.heartbeat_run_events e on e.run_id = c.run_id and e.company_id = p_company
+              where c.restored_from is not null
+                and e.event_type in ('turn.submitted', 'turn.accepted', 'turn.started', 'tool.execution.started'))
+           -- One backup per hop: a manifest that two backups of the scope share is ambiguous.
+           and not exists (select 1 from chain group by depth having count(*) > 1))
      )
      and o.agent_id = r.agent_id
      and o.native_issue_id = r.native_issue_id
