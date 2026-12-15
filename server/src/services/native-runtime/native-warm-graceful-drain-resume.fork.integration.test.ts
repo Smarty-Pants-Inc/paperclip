@@ -22,7 +22,7 @@ import {
 import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { closeHttpListenerForShutdown } from "../../shutdown.js";
 import { setStartupRecoveryPhase } from "../../startup-recovery-state.js";
-import { currentControllerProcess } from "../controller-process-identity.js";
+import { currentControllerProcess, currentProcessStartedAtMs } from "../controller-process-identity.js";
 import { heartbeatService } from "../heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
@@ -644,7 +644,7 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
             }
           : null,
         recoveryState: "awaiting_runner_reattach",
-        // Do NOT seed restart_suspended on settled listener failure (matches real W1 DB history).
+        // Settled listener failures carry no restart_suspended entry in recoveryHistory.
         recoveryHistory: isSettledListenerFailure
           ? []
           : [{ at: past.toISOString(), restartKind: "graceful", disposition: "restart_suspended", reason: "SIGTERM" }],
@@ -818,5 +818,179 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
     const ownPidClaims = await claimNativeRestartRecoveries({ db: pred.db, restartKind: "hard", runIds: [runOwnPidId], now: new Date() });
     expect(ownPidClaims).toHaveLength(1);
     expect(ownPidClaims[0]!.kind).toBe("reattach_remote_runner");
+  }, 60_000);
+
+  it("OVERLAP LIVE-OWNER WAIT: defers B before claiming while A's warm controller is alive, then claims the same B once A releases", async () => {
+    const inheritedPid = 4242;
+    const inheritedStartedAt = new Date(Date.now() - 90_000);
+    const pred = await seedSettledWarmPredecessor({
+      label: "WARM-OVERLAP-LIVE-OWNER",
+      inheritedPid,
+      inheritedStartedAt,
+    });
+    const {
+      db,
+      issueId,
+      runAId,
+      normalizedSessionId,
+      runnerInstanceId,
+      providerSessionId,
+      environmentId,
+      providerLeaseId,
+      localCwd,
+      remoteCwd,
+      checkpointA,
+      hostHash,
+    } = pred;
+
+    // Make A's idle warm controller provably ALIVE on another boot ID (exact overlap shape).
+    const processStartedAtMs = await currentProcessStartedAtMs();
+    await db
+      .update(nativeRunFinalizations)
+      .set({
+        controllerBootId: randomUUID(),
+        controllerPid: process.pid,
+        controllerProcessStartedAt: new Date(processStartedAtMs ?? Date.now() - 30_000),
+        controllerHostHash: hostHash,
+        updatedAt: new Date(),
+      })
+      .where(eq(nativeRunFinalizations.runId, runAId));
+
+    // Seed B as a due listener-failure retry (unowned, retryable_failure, nextAttemptAt in the past).
+    const runBId = randomUUID();
+    const leaseBId = randomUUID();
+    const execB = await buildWarmExecution({
+      db,
+      issueId,
+      runId: runBId,
+      normalizedSessionId,
+      cwd: localCwd,
+      prompt: "Follow-up B due while A's idle controller is still alive.",
+    });
+    const past = new Date(Date.now() - 10_000);
+    await db.insert(heartbeatRuns).values({
+      id: runBId,
+      companyId,
+      agentId,
+      status: "failed",
+      runtimeMode: "native",
+      driverKind: "codex_app_server",
+      nativeIssueId: issueId,
+      nativeSessionId: normalizedSessionId,
+      runnerInstanceId,
+      sessionIdBefore: providerSessionId,
+      sessionIdAfter: null,
+      processPid: inheritedPid,
+      processGroupId: inheritedPid,
+      processStartedAt: inheritedStartedAt,
+      processHostHash: "remote",
+      errorCode: "local_runtime_api_listener_unavailable",
+      finishedAt: past,
+      contextSnapshot: { issueId, conversationSessionGeneration: 0 },
+      runnerProfileJson: {
+        nativeExecutionInput: execB,
+        sessionCheckpoint: { ...checkpointA, identity: { ...checkpointA.identity, runId: runBId } },
+        nativePreparationFencingVersion: 1,
+        nativeWorkspaceSync: {
+          ...remotePreparedWorkspace(),
+          workspaceId: runBId,
+          leaseId: leaseBId,
+          providerLeaseId,
+          remoteCwd,
+        },
+      },
+    });
+    await db
+      .update(issues)
+      .set({ status: "in_progress", executionRunId: runBId, assigneeAgentId: agentId })
+      .where(eq(issues.id, issueId));
+    await db.insert(environmentLeases).values({
+      id: leaseBId,
+      companyId,
+      environmentId,
+      heartbeatRunId: runBId,
+      issueId,
+      status: "active",
+      provider: "sandbox",
+      providerLeaseId,
+      leasePolicy: "reuse_by_environment",
+      metadata: { remoteCwd },
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: runBId,
+      companyId,
+      issueId,
+      phase: "retryable_failure",
+      attempt: 1,
+      controllerGeneration: 1,
+      controllerBootId: randomUUID(),
+      controllerPid: 2_000_000_001,
+      controllerProcessStartedAt: new Date(Date.now() - 120_000),
+      controllerHostHash: hostHash,
+      leaseOwner: null,
+      leaseExpiresAt: past,
+      nextAttemptAt: past,
+      failureCode: "local_runtime_api_listener_unavailable",
+      failureDetail: {
+        originalFailureCode: "local_runtime_api_listener_unavailable",
+        recoveryMode: "bootstrap_retry",
+        providerSessionEstablished: false,
+        providerEventsExist: false,
+        checkpointExists: true,
+        message: "local_runtime_api_listener_unavailable",
+      },
+      recoveryState: "awaiting_runner_reattach",
+      recoveryHistory: [],
+    });
+
+    // 1. While A's warm controller is alive, claimNativeRestartRecoveries MUST defer BEFORE claiming B
+    //    (no generation bump, no attempt bump, no terminal_failure or blocked).
+    const now1 = new Date();
+    const deferred = await claimNativeRestartRecoveries({
+      db,
+      restartKind: "hard",
+      runIds: [runBId],
+      now: now1,
+    });
+    expect(deferred).toHaveLength(1);
+    expect(deferred[0]).toMatchObject({
+      kind: "awaiting_evidence",
+      runId: runBId,
+      reason: "predecessor_warm_owner_still_alive",
+    });
+    const retryAt = deferred[0]!.kind === "awaiting_evidence" ? deferred[0]!.retryAt : undefined;
+    expect(retryAt).toBeInstanceOf(Date);
+    expect(retryAt!.getTime()).toBeGreaterThan(now1.getTime());
+
+    const [coordWhileWaiting] = await db
+      .select()
+      .from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runBId));
+    expect(coordWhileWaiting!.phase).toBe("retryable_failure");
+    expect(coordWhileWaiting!.attempt).toBe(1);
+    expect(coordWhileWaiting!.controllerGeneration).toBe(1);
+    expect(coordWhileWaiting!.leaseOwner).toBeNull();
+    expect(coordWhileWaiting!.nextAttemptAt!.getTime()).toBe(retryAt!.getTime());
+
+    // 2. Once A's idle controller exits/releases, claiming the EXACT SAME B succeeds cleanly as
+    //    bootstrap_incomplete with predecessorWarmFollowUp: true!
+    await db
+      .update(nativeRunFinalizations)
+      .set({ controllerPid: 2_000_000_001 })
+      .where(eq(nativeRunFinalizations.runId, runAId));
+
+    const claimed = await claimNativeRestartRecoveries({
+      db,
+      restartKind: "hard",
+      runIds: [runBId],
+      now: new Date(retryAt!.getTime() + 1_000),
+    });
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0]).toMatchObject({
+      kind: "bootstrap_incomplete",
+      runId: runBId,
+      predecessorWarmFollowUp: true,
+    });
+    expect(await lastRecoveryHistoryReason(db, runBId)).toBe("remote_follow_up_never_attached");
   }, 60_000);
 });

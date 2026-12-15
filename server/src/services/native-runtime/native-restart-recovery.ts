@@ -27,6 +27,7 @@ import {
   recordNativeLocalProcessStopInTransaction,
 } from "../native-local-process-stop.js";
 import { randomUUID } from "node:crypto";
+import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
@@ -154,6 +155,104 @@ export type NativeRestartRecoveryDisposition =
       retryAt?: Date;
       transitionUnchanged?: boolean;
     };
+
+export const WARM_OWNER_RECHECK_MS = 5_000;
+const WARM_OWNER_CLOSE_MARGIN_MS = 2 * 60_000;
+
+export async function liveWarmSessionOwnerRetryAt(input: {
+  owner: Pick<typeof nativeRunFinalizations.$inferSelect, "controllerBootId" | "controllerPid" | "controllerHostHash"
+    | "controllerProcessStartedAt" | "updatedAt">;
+  finishedAt: Date | null;
+  idleTimeoutMs: number | null;
+  now?: Date;
+}): Promise<Date | null> {
+  const { owner } = input;
+  const now = input.now ?? new Date();
+  if (!owner.controllerBootId || owner.controllerBootId === currentControllerBootId()) return null;
+  const releasedAt = (input.finishedAt ?? owner.updatedAt).getTime();
+  const closesBy = releasedAt + (input.idleTimeoutMs ?? PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS) + WARM_OWNER_CLOSE_MARGIN_MS;
+  if (closesBy <= now.getTime()) return null;
+  const proof = await proveOwnerGone({
+    kind: "local", scope: "native_warm_session", generation: null, host: null,
+    processSpace: owner.controllerHostHash, processSpaceUnrecorded: owner.controllerHostHash == null,
+    bootId: owner.controllerBootId, pid: owner.controllerPid,
+    processStartedAt: owner.controllerProcessStartedAt?.toISOString() ?? null,
+    touchedAt: owner.updatedAt.toISOString(),
+  }, { ...currentProcessProbe(), readOnly: true });
+  if (proof.verdict !== "alive") return null;
+  return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
+}
+
+/**
+ * Resolve whether a settled predecessor warm owner of this session still has a live controller
+ * lease or process during controller overlap. Deferring before claiming avoids bumping
+ * `controllerGeneration` into a state where `recordNativeControllerRecoveryWait` rejects deferral.
+ */
+async function predecessorWarmOwnerRetryAt(
+  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId">,
+  providerSessionId: unknown,
+  now: Date,
+): Promise<Date | null> {
+  if (!run.nativeIssueId || !run.nativeSessionId || typeof providerSessionId !== "string" || !providerSessionId) {
+    return null;
+  }
+  const [prior] = await tx
+    .select({
+      run: {
+        finishedAt: heartbeatRuns.finishedAt,
+        runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      },
+      owner: {
+        leaseOwner: nativeRunFinalizations.leaseOwner,
+        leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+        controllerBootId: nativeRunFinalizations.controllerBootId,
+        controllerPid: nativeRunFinalizations.controllerPid,
+        controllerHostHash: nativeRunFinalizations.controllerHostHash,
+        controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt,
+        updatedAt: nativeRunFinalizations.updatedAt,
+      },
+    })
+    .from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, run.companyId),
+        eq(heartbeatRuns.agentId, run.agentId),
+        eq(heartbeatRuns.nativeIssueId, run.nativeIssueId),
+        eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
+        eq(heartbeatRuns.runtimeMode, "native"),
+        eq(heartbeatRuns.status, "succeeded"),
+        eq(heartbeatRuns.sessionIdAfter, providerSessionId),
+        ne(heartbeatRuns.id, run.id),
+      ),
+    )
+    .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt))
+    .limit(1);
+  if (!prior) return null;
+  if (prior.owner.leaseOwner && prior.owner.leaseExpiresAt && prior.owner.leaseExpiresAt > now) {
+    return prior.owner.leaseExpiresAt;
+  }
+  const priorProfile = prior.run.runnerProfileJson && typeof prior.run.runnerProfileJson === "object"
+    ? prior.run.runnerProfileJson as Record<string, unknown>
+    : null;
+  const priorInput = priorProfile?.nativeExecutionInput && typeof priorProfile.nativeExecutionInput === "object"
+    ? priorProfile.nativeExecutionInput as Record<string, unknown>
+    : null;
+  const priorSession = priorInput?.session && typeof priorInput.session === "object"
+    ? priorInput.session as Record<string, unknown>
+    : null;
+  const priorPolicy = priorSession?.lifecyclePolicy && typeof priorSession.lifecyclePolicy === "object"
+    ? priorSession.lifecyclePolicy as Record<string, unknown>
+    : null;
+  const priorIdleTimeoutMs = typeof priorPolicy?.idleTimeoutMs === "number" ? priorPolicy.idleTimeoutMs : null;
+  return liveWarmSessionOwnerRetryAt({
+    owner: prior.owner,
+    finishedAt: prior.run.finishedAt,
+    idleTimeoutMs: priorIdleTimeoutMs,
+    now,
+  });
+}
 
 export function nextNativeProviderAttempt(
   currentAttempt: number,
@@ -2189,6 +2288,62 @@ export async function claimNativeRestartRecoveries(input: {
         return { kind: "blocked", runId: row.run.id, reason } as const;
       }
 
+      const predecessorWarmFollowUp =
+        claimKind === "bootstrap_incomplete"
+        && !portablePreparation
+        && !pluginTask
+        && !durableAuthority
+        && stagedAttachment === null
+        && continuedSessionOnly
+        && inheritedCheckpointOnly
+        && !row.run.sessionIdAfter
+        && providerEvents.length === 0
+        && (
+          remoteFollowUpNeverAttached
+          || remoteRunnerNeverReceivedCommands
+          || remoteRunnerNeverLaunched
+          || (unclaimedBootstrap && unclaimedContinuedSessionCandidate)
+        )
+        && await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
+
+      // Defer BEFORE claiming when the settled predecessor's warm owner controller is still alive
+      // during overlap: claiming would bump controllerGeneration and cause recordNativeControllerRecoveryWait
+      // to reject deferral with native_controller_recovery_wait_authority_changed.
+      if (predecessorWarmFollowUp) {
+        const warmOwnerRetryAt = await predecessorWarmOwnerRetryAt(
+          tx,
+          row.run,
+          checkpointRecord.providerSessionId,
+          now,
+        );
+        if (warmOwnerRetryAt) {
+          if (row.coordinator.phase === "retryable_failure") {
+            await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
+            await tx
+              .update(nativeRunFinalizations)
+              .set({
+                nextAttemptAt: warmOwnerRetryAt,
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(nativeRunFinalizations.runId, row.run.id),
+                  eq(nativeRunFinalizations.companyId, row.run.companyId),
+                  eq(nativeRunFinalizations.attempt, row.coordinator.attempt),
+                  eq(nativeRunFinalizations.phase, row.coordinator.phase),
+                  isNull(nativeRunFinalizations.resultId),
+                ),
+              );
+          }
+          return {
+            kind: "awaiting_evidence",
+            runId: row.run.id,
+            reason: "predecessor_warm_owner_still_alive",
+            retryAt: warmOwnerRetryAt,
+          } as const;
+        }
+      }
+
       const providerAttempt = failedRemoteRetry
         ? nextNativeProviderAttempt(row.coordinator.attempt)
         : row.coordinator.attempt;
@@ -2361,23 +2516,6 @@ export async function claimNativeRestartRecoveries(input: {
           },
         } satisfies NativeRestartRecoveryClaim;
       }
-      const predecessorWarmFollowUp =
-        claimKind === "bootstrap_incomplete"
-        && !portablePreparation
-        && !pluginTask
-        && !durableAuthority
-        && stagedAttachment === null
-        && continuedSessionOnly
-        && inheritedCheckpointOnly
-        && !row.run.sessionIdAfter
-        && providerEvents.length === 0
-        && (
-          remoteFollowUpNeverAttached
-          || remoteRunnerNeverReceivedCommands
-          || remoteRunnerNeverLaunched
-          || (unclaimedBootstrap && unclaimedContinuedSessionCandidate)
-        )
-        && await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
       return {
         kind: claimKind,
         ...common,
