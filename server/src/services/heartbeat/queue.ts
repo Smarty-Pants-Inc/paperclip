@@ -1457,16 +1457,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         run.companyId,
         issueId,
       );
+      const pauseHoldInteraction = (contextSnapshot: Record<string, unknown>) => isVerifiedIssueTreeControlInteractionWake(db, {
+        companyId: run.companyId,
+        issueId,
+        agentId: run.agentId,
+        runId: run.id,
+        wakeupRequestId: run.wakeupRequestId,
+        contextSnapshot,
+      });
+      // As at the dependency gate below: a person's comment that joined a
+      // stage run is answered as a reply while the task is paused.
+      const pauseReply = activePauseHold ? joinedCommentReplyContext(context) : null;
       const treeHoldInteractionWake =
         activePauseHold &&
-        (await isVerifiedIssueTreeControlInteractionWake(db, {
-          companyId: run.companyId,
-          issueId,
-          agentId: run.agentId,
-          runId: run.id,
-          wakeupRequestId: run.wakeupRequestId,
-          contextSnapshot: context,
-        }));
+        (await pauseHoldInteraction(context)
+          || Boolean(pauseReply && await pauseHoldInteraction(pauseReply) && await runAsJoinedCommentReply(run, context, pauseReply)));
       if (activePauseHold && !treeHoldInteractionWake) {
         const refuse = async () => {
           // Record the covering hold so its release re-dispatches this work once.
@@ -2277,7 +2282,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   /**
    * Runs a queued stage run as the reply of the person's comment that joined
-   * it, when the task's open blockers hold the stage but admit the comment.
+   * it, when the task's open blockers or pause hold the stage but admit the
+   * comment.
    */
   async function runAsJoinedCommentReply(
     run: typeof heartbeatRuns.$inferSelect,
