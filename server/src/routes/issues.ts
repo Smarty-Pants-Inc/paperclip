@@ -19442,7 +19442,8 @@ export function issueRoutes(
       const { queue, turnId, duplicate, pending } = await runQueuedCommentMutation(() =>
         queuedCommentQueue.steerQueuedComment({
           issue, actor, commentId, queueId: req.body.queueId, revision: req.body.revision, targetRunId: req.body.targetRunId,
-          ...(!crossProcess && req.body.automatic === true ? { automatic: true as const } : {}),
+          // An automatic send stays automatic on every hop, so the chat fence applies to it.
+          ...(req.body.automatic === true ? { automatic: true as const } : {}),
         }, { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId }),
       );
       if (!crossProcess) await logActivity(db, {
