@@ -15,7 +15,10 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 // (first-turn receipt with no comments, 57 s after the run was created). KIWI was then steered into the turn 2 s
 // after it started, the turn's one reply answered only KIWI, and that reply was recorded as satisfying the run
 // ALPHA woke; the chat's owed-input read looks only at the newest message (KIWI, answered), so ALPHA got no reply
-// and no further wake. The same holds for any message steered in before the run's first reply.
+// and no further wake. The same holds for any message steered in before the run's first reply. Holding every
+// follow-up until the first reply closed that, but it made every follow-up sent during the first reply wait for a
+// second run, which breaks steering a follow-up into the answer being written. That hold is switched off
+// (HOLD_UNTIL_FIRST_REPLY in queued-comment-board-postgres.ts); these cases pin the steering it restores.
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a chat message sent before the run's first reply", () => {
   let db: ReturnType<typeof createDb>;
@@ -71,25 +74,30 @@ const support = await getEmbeddedPostgresTestSupport();
   }
   const head = (f: Awaited<ReturnType<typeof seed>>) => findAutomaticSteeringHead(db, f.issue, f.run, false);
 
-  // Held: it runs on its own after this run. The recorded timing first (17 s; the opening sealed at 57 s), then a
-  // message between the seal and the turn's start, then one during the turn before any reply.
-  it.each([17_000, 57_500, 70_000])("holds a chat message sent %i ms after the run was created, before its first reply",
+  // The hold until the first reply is switched off: a follow-up sent while the run is starting or writing its
+  // first reply is steered into that run again, as before the hold. The recorded timing first (17 s; the opening
+  // sealed at 57 s), then a message between the seal and the turn's start, then one during the turn.
+  it.each([17_000, 57_500, 70_000])("steers a chat follow-up sent %i ms after the run was created, before its first reply",
     async kiwiAfterMs => {
       const f = await seed({ kiwiAfterMs });
       const found = await head(f);
       console.info("chat steer head before the first reply:", kiwiAfterMs, JSON.stringify(found));
-      expect(found).toBeNull();
+      expect(found).toMatchObject({ commentId: f.kiwiId });
     }, 60_000);
 
-  // What must still work: once the run has replied, a later message keeps its steer; a chat run no message woke
-  // keeps today's line (the run's creation); a task's message keeps today's handling.
   it("still steers a chat message sent after the run's first reply", async () => {
     const f = await seed({ kiwiAfterMs: 90_000, replyAfterMs: 80_000 });
     expect(await head(f)).toMatchObject({ commentId: f.kiwiId });
   }, 60_000);
 
-  it("keeps a message sent before the first reply held after the reply", async () => {
+  it("steers a follow-up sent before the first reply that is still queued after it", async () => {
     const f = await seed({ kiwiAfterMs: 70_000, replyAfterMs: 80_000 });
+    expect(await head(f)).toMatchObject({ commentId: f.kiwiId });
+  }, 60_000);
+
+  // What still holds: a chat message saved before the run was created (the line at the run's creation).
+  it("still holds a chat message saved before the run was created", async () => {
+    const f = await seed({ kiwiAfterMs: -100 });
     expect(await head(f)).toBeNull();
   }, 60_000);
 
@@ -98,10 +106,10 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await head(f)).toMatchObject({ commentId: f.kiwiId });
   }, 60_000);
 
-  // A person's own Steer of the held message is theirs to make: only automatic delivery waits for the first reply.
-  // The board mutation is driven as the Steer route drives it (requireQueueHead). No live provider session exists
-  // here, so a Steer that passes the queue checks is then refused by delivery; what matters is which check refuses it.
-  it("lets a person Steer a chat message the fence holds, and still refuses it automatically", async () => {
+  // The board mutation driven as the Steer route drives it (requireQueueHead), for a person's Steer, an automatic
+  // send and the background worker's own request. No live provider session exists here, so a request that passes
+  // every queue check is then refused by delivery: each one reaches delivery.
+  it("lets every Steer of a follow-up during the first reply pass the queue checks", async () => {
     const f = await seed({ kiwiAfterMs: 70_000 });
     const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
     const board = await readBoardQueuedComments({ executor: db, issue: f.issue, activeRun: f.run, actor });
@@ -112,65 +120,35 @@ const support = await getEmbeddedPostgresTestSupport();
     const manual = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })(input).then(() => "accepted", code);
     const automatic = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })({ ...input, automatic: true })
       .then(() => "accepted", code);
-    // The background worker's own request (automatic-comment-steering.ts), with the options it sends, is refused at
-    // the locked recheck too: it is automatic on every hop.
     const worker = await createBoardQueuedCommentSteering(db, { requireQueueHead: true, includeAnswersInQueueHead: true })(
       automaticSteeringInput(input)).then(() => "accepted", code);
-    process.stdout.write(`STEER_HELD ${JSON.stringify({ manual, automatic, worker })}\n`);
-    expect(worker).toBe("queued_comment_order_mismatch");
-    // The person's Steer clears every queue check and reaches delivery, which only the missing live session refuses.
-    expect(manual).toBe("steering_temporarily_unavailable");
-    expect(automatic).toBe("queued_comment_order_mismatch");
+    process.stdout.write(`STEER_OFF ${JSON.stringify({ manual, automatic, worker })}\n`);
+    expect({ manual, automatic, worker }).toEqual({ manual: "steering_temporarily_unavailable",
+      automatic: "steering_temporarily_unavailable", worker: "steering_temporarily_unavailable" });
   }, 60_000);
 
-  // The board read says so: a held message is not shown as joining this reply (a plain Send's optimistic
-  // "Sending into this reply"), and a message after the first reply is not marked.
-  it("marks the held message on the board read, and only that one", async () => {
+  // The board shows no hold: a follow-up during the first reply, one behind it, and an edit's answer carry no mark.
+  it("marks nothing held on the board read or an edit's answer", async () => {
     const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
-    const held = await seed({ kiwiAfterMs: 70_000 });
-    const heldBoard = await readBoardQueuedComments({ executor: db, issue: held.issue, activeRun: held.run, actor });
-    process.stdout.write(`BOARD_HELD ${JSON.stringify(heldBoard.entries.map(entry => ({ id: entry.comment.id === held.kiwiId
-      ? "KIWI" : entry.comment.id, automaticHold: entry.automaticHold ?? null })))}\n`);
-    expect(heldBoard.entries.find(entry => entry.comment.id === held.kiwiId)).toMatchObject({ automaticHold: "next_run" });
-    const after = await seed({ kiwiAfterMs: 90_000, replyAfterMs: 80_000 });
-    const afterBoard = await readBoardQueuedComments({ executor: db, issue: after.issue, activeRun: after.run, actor });
-    expect(afterBoard.entries.find(entry => entry.comment.id === after.kiwiId)?.automaticHold).toBeUndefined();
-    // After the reply, a message queued behind the held one is not sent into the reply either: nothing overtakes
-    // the held message. The board says so for both.
+    const during = await seed({ kiwiAfterMs: 70_000 });
+    const duringBoard = await readBoardQueuedComments({ executor: db, issue: during.issue, activeRun: during.run, actor });
     const backlog = await seed({ kiwiAfterMs: 70_000, replyAfterMs: 80_000, laterAfterMs: 90_000 });
-    expect(await findAutomaticSteeringHead(db, backlog.issue, backlog.run, false)).toBeNull();
     const backlogBoard = await readBoardQueuedComments({ executor: db, issue: backlog.issue, activeRun: backlog.run, actor });
-    process.stdout.write(`BOARD_BACKLOG ${JSON.stringify(backlogBoard.entries.map(entry => ({ id: entry.comment.id === backlog.kiwiId
-      ? "KIWI" : entry.comment.id === backlog.laterId ? "LATER" : entry.comment.id, automaticHold: entry.automaticHold ?? null })))}\n`);
-    expect(backlogBoard.entries.find(entry => entry.comment.id === backlog.kiwiId)).toMatchObject({ automaticHold: "next_run" });
-    expect(backlogBoard.entries.find(entry => entry.comment.id === backlog.laterId)).toMatchObject({ automaticHold: "behind_held" });
-    // Parked input left out of the opening keeps its steer, so the board does not call it held either.
-    const parked = await seed({ kiwiAfterMs: 70_000 });
-    await db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} || '{"preDispatchInputOnly": true}'::jsonb` })
-      .where(eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${parked.kiwiId}`));
-    const parkedBoard = await readBoardQueuedComments({ executor: db, issue: parked.issue, activeRun: parked.run, actor });
-    expect(parkedBoard.entries.find(entry => entry.comment.id === parked.kiwiId)?.automaticHold).toBeUndefined();
-    expect(await findAutomaticSteeringHead(db, parked.issue, parked.run, false)).toMatchObject({ commentId: parked.kiwiId });
-  }, 60_000);
-
-  // An edit of the held message answers with the queue the chat then shows. The route passes only the issue's four
-  // queue fields, so the answer must still carry the hold (else the row says it joins this turn).
-  it("keeps the hold on the queue an edit of the held message returns", async () => {
-    const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
-    const f = await seed({ kiwiAfterMs: 70_000 });
     const queues = createQueuedCommentQueue(db, {
       syncCommentReferences: (commentId, tx) => issueReferenceService(db).syncComment(commentId, tx),
       deleteCommentReferenceSource: (commentId, tx) => issueReferenceService(db).deleteCommentSource(commentId, tx),
       syncCommentExternalObjectsSafely: (commentId, tx) => externalObjectService(db, { enabled: false }).syncCommentSafely(commentId, tx),
     });
-    const board = await readBoardQueuedComments({ executor: db, issue: f.issue, activeRun: f.run, actor });
-    const { queue } = await queues.editQueuedComment({ issue: { id: f.issue.id, companyId: f.issue.companyId,
-      assigneeAgentId: f.issue.assigneeAgentId, executionRunId: f.issue.executionRunId ?? null }, actor,
-      commentId: f.kiwiId, queueId: board.queueId!, revision: board.revision, body: "reply with KIWI, edited", now: new Date() });
-    process.stdout.write(`EDIT_HELD ${JSON.stringify({ revision: board.revision, entries: queue.entries.map(entry => ({ id: entry.comment.id ===
-      f.kiwiId ? "KIWI" : entry.comment.id, body: entry.comment.body, automaticHold: entry.automaticHold ?? null })) })}\n`);
-    expect(queue.entries.find(entry => entry.comment.id === f.kiwiId)).toMatchObject({
-      comment: { body: "reply with KIWI, edited" }, automaticHold: "next_run" });
+    const { queue: edited } = await queues.editQueuedComment({ issue: { id: during.issue.id, companyId: during.issue.companyId,
+      assigneeAgentId: during.issue.assigneeAgentId, executionRunId: during.issue.executionRunId ?? null }, actor,
+      commentId: during.kiwiId, queueId: duringBoard.queueId!, revision: duringBoard.revision, body: "reply with KIWI, edited",
+      now: new Date() });
+    const marks = [...duringBoard.entries, ...backlogBoard.entries, ...edited.entries].map(entry => entry.automaticHold ?? null);
+    process.stdout.write(`BOARD_OFF ${JSON.stringify(marks)}\n`);
+    expect(backlogBoard.entries.map(entry => entry.comment.id)).toEqual([backlog.kiwiId, backlog.laterId]);
+    expect(edited.entries.find(entry => entry.comment.id === during.kiwiId)?.comment.body).toBe("reply with KIWI, edited");
+    expect(marks.every(mark => mark === null)).toBe(true);
+    expect(await findAutomaticSteeringHead(db, backlog.issue, backlog.run, false)).toMatchObject({ commentId: backlog.kiwiId });
   }, 60_000);
 
   it("still steers a task's message sent while its run was starting", async () => {
