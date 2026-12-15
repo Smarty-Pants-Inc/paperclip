@@ -10,7 +10,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { PrpStructuredRunResult, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
-import { redactNativeResultText } from "../../redaction.js";
+import { redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { nativeSha256 } from "./canonical.js";
@@ -439,9 +439,15 @@ suite("governed review response from a masked native result", () => {
 
   it("posts the whole masked summary once, while the run's copy stays within the protocol limit", async () => {
     const ending = "Do not ship.";
-    const summary = `Set TOKEN=ab and ${REGISTERED} before sending. ${"Prepared the photo. ".repeat(700)}`
+    // Six short assignments grow by 12 characters each once masked; the registered value shrinks by 22 when the port
+    // accepts the result. The accepted summary then exceeds the protocol's 12,000 characters only once masked, so a
+    // reply cut to that limit would lose its last sentence.
+    const assignments = [1, 2, 3, 4, 5, 6].map(n => `TOKEN=a${n}`).join(" ");
+    const summary = `Set ${assignments} and ${REGISTERED} before sending. ${"Prepared the photo. ".repeat(700)}`
       .slice(0, 12_000 - ending.length - 1) + ` ${ending}`;
     expect(summary.length).toBe(12_000);
+    const maskedAccepted = redactNativeReplyText(summary.split(REGISTERED).join("***REDACTED***"));
+    expect(maskedAccepted.length).toBeGreaterThan(12_000 + 20);
     const fixture = await seedWaitTurn(summary);
     await seedPriorCompletionReview(fixture);
     await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: false });
@@ -460,14 +466,20 @@ suite("governed review response from a masked native result", () => {
     // What the chat receives: no copy of either secret, and the summary's end.
     const reviewText = String((reviewPublications[0]!.payload as { text?: unknown }).text);
     expect(reviewText.split(REGISTERED)).toHaveLength(1);
-    expect(reviewText.split("TOKEN=ab")).toHaveLength(1);
+    expect(reviewText).not.toMatch(/TOKEN=a\d/);
     expect(reviewText.endsWith(ending)).toBe(true);
+    // The reply is the whole masked summary: nothing left out.
+    expect(comments[0]!.body.length).toBe(maskedAccepted.length);
+    expect(comments[0]!.body).not.toContain("[content omitted]");
     expect(comments[0]!.body.endsWith(ending)).toBe(true);
-    expect(comments[0]!.body).not.toContain("TOKEN=ab");
+    expect(comments[0]!.body).not.toMatch(/TOKEN=a\d/);
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
     const stored = String((run!.resultJson as { nativeResult?: { summary?: string } }).nativeResult?.summary);
     expect(Array.from(stored).length).toBeLessThanOrEqual(12_000);
-    expect(stored).not.toContain("TOKEN=ab");
+    expect(stored).not.toMatch(/TOKEN=a\d/);
+    // The run's copy is bounded: it keeps its end and marks what it left out of the middle.
+    expect(stored).toContain("[content omitted]");
+    expect(stored.endsWith(ending)).toBe(true);
   }, 120_000);
 
   // A chat-bound task's continuation summary reaches the chat once. The agent may already have posted a note with
