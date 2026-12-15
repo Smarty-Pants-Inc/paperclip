@@ -1,4 +1,4 @@
-import { redactNativeReplyText } from "../../redaction.js";
+import { boundMaskedText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
@@ -10,6 +10,8 @@ import { planNotProducedDecision } from "./plan-mode-status.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS } from "./native-agent-blocker.js";
 
+/** A review request card's prompt limit (requestConfirmationPayloadSchema). */
+export const REVIEW_PROMPT_MAX_CHARS = 1_000;
 export const NATIVE_STATUS_ARBITER_POLICY_VERSION = "phase6-v14";
 
 /** The automatic continuation after a failed turn is used once per chain. */
@@ -662,8 +664,9 @@ export function arbitrateNativeStatus(input: {
       effects: input.assessment.attentionRequests.map((request, index) => ({
         kind: "bind_reviewer",
         requestKey: `attention-${index}`,
-        // Masked before the cut: a cut through a secret would leave a prefix too short for the masker to know.
-        prompt: redactNativeReplyText(request.summary).slice(0, 1_000),
+        // Masked, then bounded to the card's 1,000 characters (boundMaskedText): a cut through a secret would leave a
+        // prefix too short for the masker to know, and a cut through a marker would grow again when masked.
+        prompt: boundMaskedText(request.summary, REVIEW_PROMPT_MAX_CHARS),
         detailsMarkdown: input.assessment.summary,
         ownerUserId: request.ownerClass === "agent" ? null : (input.reviewOwnerUserId ?? null),
         ownerAgentId: request.ownerClass === "agent" ? request.targetAgentId : null,

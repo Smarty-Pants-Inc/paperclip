@@ -1,4 +1,4 @@
-import { redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
+import { redactNativeReplyText } from "../../redaction.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
@@ -181,7 +181,7 @@ export async function readNativeBoardResponseWaitSource(
   db: Db,
   binding: Binding,
   locked = false,
-): Promise<{ source: NativeBoardResponseWaitSource; summary: string; replyText: string } | null> {
+): Promise<{ source: NativeBoardResponseWaitSource; summary: string; replyText: string; sourceReplyText: string } | null> {
   const runQuery = db
     .select()
     .from(heartbeatRuns)
@@ -385,6 +385,10 @@ export async function readNativeBoardResponseWaitSource(
       return candidate && !candidate.bounded ? [candidate] : [];
     }),
   });
+  // The final carries the answer; a question asked only in the summary must not be lost. The reply is posted masked
+  // as the run's events are (replyText); it is compared with the run's comments as written (sourceReplyText).
+  const sourceReplyText = !finalAgentMessage ? result.summary.trim() : flat(finalAgentMessage.text).includes(flat(result.summary))
+    ? finalAgentMessage.text : `${finalAgentMessage.text}\n\n${result.summary.trim()}`;
   return {
     source: {
       schema: "paperclip.native_board_response_wait.v1",
@@ -406,10 +410,8 @@ export async function readNativeBoardResponseWaitSource(
       contractSha256: accepted.contract.canonicalSha256,
     },
     summary: result.summary.trim(),
-    // The final carries the answer; a question asked only in the summary must not be lost.
-    // The reply is a comment: masked as the run's events are.
-    replyText: !finalAgentMessage ? redactNativeResultText(result.summary.trim()) : flat(finalAgentMessage.text).includes(flat(result.summary))
-      ? redactNativeReplyText(finalAgentMessage.text) : `${redactNativeReplyText(finalAgentMessage.text)}\n\n${redactNativeResultText(result.summary.trim())}`,
+    replyText: redactNativeReplyText(sourceReplyText),
+    sourceReplyText,
   };
 }
 

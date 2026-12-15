@@ -1097,7 +1097,35 @@ export function redactNativeReplyText(text: string): string {
   return looksLikeCredentialJwt(text) && !isPublicExecutorToolSelector(text) ? REDACTED_EVENT_VALUE : redactSensitiveText(text);
 }
 
-/** The run-result protocol's limit for a result `summary`; it has no limit on other text fields. */
+/**
+ * Masked text bounded to a field's limit: `utf16` counts UTF-16 units (a string's length, as the request validators
+ * do), `codePoint` counts code points (as the run-result protocol's JSON schema does). The cut is never inside a code
+ * point or a masked marker, and the bounded text masks to itself, so masking it again (a replay, a second copy) gives
+ * the same text within the same limit.
+ */
+export function boundMaskedText(text: string, maxLength: number, unit: "utf16" | "codePoint" = "utf16"): string {
+  const masked = redactNativeReplyText(text);
+  const size = (value: string) => unit === "utf16" ? value.length : Array.from(value).length;
+  if (size(masked) <= maxLength) return masked;
+  const points = Array.from(masked);
+  let end = 0;
+  for (let used = 0; end < points.length; end++) {
+    used += unit === "utf16" ? points[end]!.length : 1;
+    if (used > maxLength) break;
+  }
+  // A marker that the cut would split is left out whole.
+  const kept = points.slice(0, end).join("");
+  const marker = masked.lastIndexOf(REDACTED_EVENT_VALUE, kept.length - 1);
+  if (marker !== -1 && marker + REDACTED_EVENT_VALUE.length > kept.length) end = Array.from(masked.slice(0, marker)).length;
+  // The kept prefix must mask to itself; a cut can leave text the masker reads differently. Step back until it does.
+  for (let step = 0; end > 0; end -= step < 64 ? 1 : 64, step++) {
+    const candidate = points.slice(0, end).join("");
+    if (redactNativeReplyText(candidate) === candidate) return candidate;
+  }
+  return "";
+}
+
+/** The run-result protocol's limit for the result's own `summary` (result.schema.json); nested summaries have none. */
 const NATIVE_RESULT_SUMMARY_MAX_CHARS = 12_000;
 
 /**
@@ -1105,23 +1133,29 @@ const NATIVE_RESULT_SUMMARY_MAX_CHARS = 12_000;
  * run-event text is (sanitizeValue's string rule). The stored result, events and checkpoint stay as received: their
  * digests and replay comparisons are over those bytes. Only string leaves change; keys, numbers, booleans and every
  * subtree without a masked string are returned as they were, so an ordinary result is the same object. A masked string
- * keeps its whole text; only a `summary` that masking takes past the protocol's 12,000-character limit is cut there,
- * on a code-point boundary.
+ * keeps its whole text; only the result's own `summary` (a run result at the top of the value) that masking takes past
+ * the protocol's 12,000-character limit is bounded there (boundMaskedText).
  */
-export function redactNativeResultText<T>(value: T, maxChars?: number): T {
-  if (typeof value === "string") {
-    const masked = redactNativeReplyText(value);
-    if (masked === value || maxChars === undefined || masked.length <= maxChars) return masked as T;
-    const points = Array.from(masked);
-    return (points.length > maxChars ? points.slice(0, maxChars).join("") : masked) as T;
+export function redactNativeResultText<T>(value: T): T {
+  // A run result: it reports a work disposition beside its own summary.
+  if (isPlainObject(value) && typeof value.reportedWorkDisposition === "string" && typeof value.summary === "string") {
+    const masked = maskNativeResultValue(value) as Record<string, unknown>;
+    const summary = masked.summary as string;
+    return (summary !== value.summary && Array.from(summary).length > NATIVE_RESULT_SUMMARY_MAX_CHARS
+      ? { ...masked, summary: boundMaskedText(value.summary, NATIVE_RESULT_SUMMARY_MAX_CHARS, "codePoint") }
+      : masked) as T;
   }
+  return maskNativeResultValue(value);
+}
+
+function maskNativeResultValue<T>(value: T): T {
+  if (typeof value === "string") return redactNativeReplyText(value) as T;
   if (Array.isArray(value)) {
-    const items = value.map((item) => redactNativeResultText(item));
+    const items = value.map((item) => maskNativeResultValue(item));
     return (items.some((item, index) => item !== value[index]) ? items : value) as T;
   }
   if (!isPlainObject(value)) return value;
-  const entries = Object.entries(value).map(([key, item]) =>
-    [key, item, redactNativeResultText(item, key === "summary" ? NATIVE_RESULT_SUMMARY_MAX_CHARS : undefined)] as const);
+  const entries = Object.entries(value).map(([key, item]) => [key, item, maskNativeResultValue(item)] as const);
   return (entries.some(([, item, masked]) => item !== masked)
     ? Object.fromEntries(entries.map(([key, , masked]) => [key, masked])) : value) as T;
 }

@@ -1248,8 +1248,8 @@ async function recoverCommittedNativeChatResponseInScope(
       // presentation contract, including selected attachments. Do not bypass it.
       if (record(decision.decisionJson).externalChatReviewPresentation)
         return false;
-      // The reply and stored run copy are read by people: the accepted result's text masked as the run's events are.
-      const monitorResult = { nativeResult: redactNativeResultText(result), finalizationPhase: "committed", finalizationReasonCode: decision.reasonCode };
+      // The response is chosen from the accepted result as written; resolveHeartbeatRunResponse masks the text it posts.
+      const monitorResult = { nativeResult: result, finalizationPhase: "committed", finalizationReasonCode: decision.reasonCode };
       if (!input.steeredRepliesOnly && readAcceptedTaskContinuationSummary(monitorResult) && run.status === "succeeded" &&
           terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" &&
           terminal.reportedWorkDisposition === "yielded" && record(run.contextSnapshot).skipIssueComment !== true &&
@@ -1347,7 +1347,8 @@ async function recoverCommittedNativeChatResponseInScope(
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
         const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
         const responseInput = {
-          resultJson: { ...record(run.resultJson), nativeResult: redactNativeResultText(result) },
+          // Chosen from the accepted result as written; the resolver masks the text it posts.
+          resultJson: { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
           nativeFinalAnswer: true,
           runComments: comments,
@@ -1488,8 +1489,9 @@ async function recoverCommittedNativeChatResponseInScope(
       )
         return false;
       const resolved = resolveHeartbeatRunResponse({
+        // Chosen from the accepted result as written; the resolver masks the text it posts.
         resultJson: {
-          nativeResult: redactNativeResultText(result),
+          nativeResult: result,
           finalizationPhase: "committed",
           finalizationReasonCode: decision.reasonCode,
         },

@@ -1,4 +1,4 @@
-import { redactNativeResultText } from "../../redaction.js";
+import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
@@ -39,7 +39,7 @@ import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
 import { isConversation } from "../agent-conversations.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
-import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import type { CreateIssueThreadInteraction } from "@paperclipai/shared";
@@ -51,6 +51,7 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -64,6 +65,7 @@ import {
 import {
   heldByAnotherRun,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
+  REVIEW_PROMPT_MAX_CHARS,
   type NativeGovernanceGate,
   type NativeStatusDecision,
   type NativeStatusEffect,
@@ -634,10 +636,18 @@ function maskedEffect(effect: NativeStatusEffect): NativeStatusEffect {
   const fields = effect as Record<string, unknown>;
   const masked = { ...fields };
   for (const key of ["summary", "action", "prompt", "detailsMarkdown", "reason", "nextAction"]) {
-    if (typeof fields[key] === "string") masked[key] = redactNativeResultText(fields[key]);
+    const value = fields[key];
+    if (typeof value !== "string") continue;
+    // A review card's prompt and details have request limits; bounded text masks to itself, so a replay is unchanged.
+    masked[key] = key === "prompt" ? boundMaskedText(value, REVIEW_PROMPT_MAX_CHARS)
+      : key === "detailsMarkdown" ? boundMaskedText(value, REVIEW_DETAILS_MAX_CHARS)
+        : redactNativeReplyText(value);
   }
   return masked as NativeStatusEffect;
 }
+
+/** A review request card's details limit (requestConfirmationPayloadSchema.detailsMarkdown). */
+const REVIEW_DETAILS_MAX_CHARS = 20_000;
 
 async function materializeDecisionEffect(input: {
   tx: Db;
@@ -2549,9 +2559,17 @@ export async function commitNativeStatusDecision(input: {
       );
     }
     if (boardResponseWait && reasonCode === "board_response_waiting") {
+      // The answer is posted masked. The agent may already have posted the same answer itself, as written: that
+      // comment is the answer (addComment reuses only an identical body, and the masked body differs).
+      const [postedAsWritten] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+        eq(issueComments.createdByRunId, input.runId), eq(issueComments.authorType, "agent"),
+        eq(issueComments.authorAgentId, boardResponseWait.source.agentId),
+        eq(issueComments.body, boardResponseWait.sourceReplyText), isNull(issueComments.deletedAt),
+      )).limit(1);
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
-      await issueService(tx as unknown as Db).addComment(
+      if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
         input.issueId,
         boardResponseWait.replyText,
         { agentId: boardResponseWait.source.agentId, runId: input.runId },
