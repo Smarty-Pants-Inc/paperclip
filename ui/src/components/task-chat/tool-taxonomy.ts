@@ -97,7 +97,20 @@ export function subjectRowLabel(label: string, settledCommand: boolean): string 
 }
 
 export function sentenceRowLabel(label: string): string {
-  return label.includes(" · ") ? label : "";
+  return label.includes(" · ") || label.startsWith("Stopped ") ? label : "";
+}
+
+/**
+ * The command a terminal row shows. A model often starts a command by changing
+ * into the run's own workspace; that prefix says nothing about what ran, so the
+ * row shows the command after it (`sleep 45 && echo waited`).
+ */
+export function shownCommand(command: string): string {
+  const prefix = /^cd\s+(?:"([^"]*)"|'([^']*)'|(\S+))\s*&&\s*/.exec(command);
+  const path = prefix ? prefix[1] ?? prefix[2] ?? prefix[3] ?? "" : "";
+  return prefix && /(^|\/)\.paperclip-workspaces\//.test(path) && command.length > prefix[0].length
+    ? command.slice(prefix[0].length)
+    : command;
 }
 
 /** "Read · failed" → "Read · retried", for a failure a later call of the same tool recovered. */
@@ -439,7 +452,8 @@ export function toolActivityPresentation(input: ToolActivityPresentationInput): 
     runningLabel: copy.running,
     completedLabel: copy.completed,
     failedLabel: `${copy.completed} · failed`,
-    interruptedLabel: `${copy.running} · stopped`,
+    // A stopped tool reads "Stopped", never "Running": "Stopped running a command".
+    interruptedLabel: action === "stop" ? `${copy.running} · stopped` : `Stopped ${copy.running.charAt(0).toLowerCase()}${copy.running.slice(1)}`,
     displayName,
     sourceLabel,
     technicalName: rawName || undefined,

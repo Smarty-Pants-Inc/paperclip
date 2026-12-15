@@ -31,6 +31,7 @@ import {
   isGenericToolName,
   retriedLabel,
   sentenceRowLabel,
+  shownCommand,
   SUBJECT_FAMILIES,
   subjectRowLabel,
   toolActivityPresentation,
@@ -161,7 +162,7 @@ export function providerActivityPresentation(item: TaskChatProviderActivityItem)
           completedLabel: subjectRowLabel(settled.completedLabel, terminal),
           failedLabel: subjectRowLabel(settled.failedLabel, false),
           interruptedLabel: subjectRowLabel(settled.interruptedLabel, false),
-          detail: [terminal ? `$ ${boundedActivity}` : boundedActivity, source].filter(Boolean).join(" · "),
+          detail: [terminal ? `$ ${shownCommand(boundedActivity!)}` : boundedActivity, source].filter(Boolean).join(" · "),
         };
       }
       return {
