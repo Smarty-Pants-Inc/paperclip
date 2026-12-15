@@ -2748,7 +2748,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const [owner] = holdRunId && isUuidLike(holdRunId) && wake.agentId && !released.has(key) && !personQueues.has(key)
           ? await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents)
             .where(and(eq(agents.companyId, wake.companyId), eq(agents.id, wake.agentId))) : [];
-        if (owner && isHeartbeatWakeOnDemandEnabled(owner)) {
+        if (holdRunId && owner && isHeartbeatWakeOnDemandEnabled(owner)) {
           released.add(key);
           // Each pass visits the least recently tried saved wake first, as the stranded-queue drain does.
           await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id),
