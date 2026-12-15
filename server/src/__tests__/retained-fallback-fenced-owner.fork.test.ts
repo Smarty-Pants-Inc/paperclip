@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
+  agentWakeupRequests, agents, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -31,7 +31,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     await database?.cleanup();
   });
 
-  async function seed(ownerBoot: "fenced" | "live") {
+  async function seed(ownerBoot: "fenced" | "live", source: "superseded_review" | "failed" = "superseded_review") {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), earlierRunId = randomUUID();
     const workspaceId = randomUUID(), leaseId = randomUUID(), snapshotId = randomUUID(), actionId = randomUUID();
     const providerLeaseId = `bx_${runId.slice(0, 8)}`, bootId = `boot-${randomUUID()}`;
@@ -60,8 +60,10 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
       key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
     // The source run: native, cancelled, its remote workspace still `prepared`. Its finalization owner was a
     // controller boot in a container that is gone.
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, status: "cancelled",
-      errorCode: "github_review_superseded", runtimeMode: "native", contextSnapshot: { issueId },
+    const sourceStatus = source === "superseded_review" ? { status: "cancelled" as const, errorCode: "github_review_superseded" }
+      : { status: "failed" as const, errorCode: "native_provider_overloaded" };
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, ...sourceStatus,
+      runtimeMode: "native", contextSnapshot: { issueId },
       createdAt: new Date(finishedAt.getTime() - 600_000), startedAt: new Date(finishedAt.getTime() - 590_000), finishedAt,
       runnerProfileJson: { mode: "native", remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId,
         providerLeaseId, remoteCwd, epoch: 3, state: "prepared", snapshotId },
@@ -84,7 +86,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     await db.insert(issueRecoveryActions).values({ id: actionId, companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${runId}`, status: "resolved", outcome: "blocked",
       ownerType: "system", nextAction: "Recovering saved work…", resolvedAt: finishedAt, createdAt: finishedAt,
-      evidence: { runId, originalFailureCode: "github_review_superseded", workspaceRestoreFailure: "restore_failed",
+      evidence: { runId, originalFailureCode: sourceStatus.errorCode, workspaceRestoreFailure: "restore_failed",
         workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] },
         automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown",
           recordedAt: finishedAt.toISOString() },
@@ -101,7 +103,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
   };
 
   it("continues from the last save when the owner's controller boot is fenced", async () => {
-    const f = await seed("fenced");
+    const f = await seed("fenced", "failed");
     const settled = await settle(f);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
@@ -112,6 +114,25 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect(settled, "the hold is settled").toBe(true);
     expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
     expect(task!.status, "the task continues from the last save").toBe("todo");
+  }, 60_000);
+
+  // A GitHub review the system stopped as superseded is never continued automatically, with or without its
+  // replacement: a continuation could carry the old review's GitHub delivery. The hold is settled with no continuation,
+  // and the task keeps its block; a person's message continues it.
+  it.each(["no replacement", "replacement waiting"])("settles a superseded review's hold without a continuation: %s", async variant => {
+    const f = await seed("fenced");
+    if (variant === "replacement waiting") {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: run!.agentId, source: "automation",
+        triggerDetail: "system", reason: "github_review_requested", status: "deferred_issue_execution",
+        requestedByActorType: "system", payload: { issueId: f.issueId, replacesSupersededReviewRunId: f.runId } });
+    }
+    expect(await settle(f), "the hold is settled").toBe(true);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(hold!.evidence.continuationDelivery, "the stopped review is not continued").toBe("not_requested");
+    expect(task!.status, "the task keeps its block").toBe("blocked");
   }, 60_000);
 
   it("guard: an owner boot whose lease is still live keeps the hold waiting", async () => {
