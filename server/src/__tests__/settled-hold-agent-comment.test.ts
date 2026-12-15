@@ -126,14 +126,14 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
     .cancelStaleQueuedRun({ runId, companyId: f.companyId, now: new Date(), expectedStatus: "queued" });
 
   /** Another agent's comment to the new owner, saved behind the hold: a live task's leftover wake, field for field. */
-  async function savedAgentComment(f: Handover) {
+  async function savedAgentComment(f: Handover, reason = "issue_commented") {
     const commentId = randomUUID();
     await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId, authorType: "agent",
       authorAgentId: f.senderId, body: "Status from the sender.", createdAt: new Date() });
-    await heartbeat.wakeup(f.receiverId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+    await heartbeat.wakeup(f.receiverId, { source: "automation", triggerDetail: "system", reason,
       payload: { issueId: f.issueId, commentId, mutation: "comment", interruptedRunId: f.senderRunId },
       requestedByActorType: "agent", requestedByActorId: f.senderId,
-      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: reason,
         commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] } });
     for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
     const saved = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution" && wake.requestedByActorType === "agent");
@@ -168,6 +168,33 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
     expect(runs[0]!.contextSnapshot?.wakeCommentIds ?? [runs[0]!.contextSnapshot?.wakeCommentId]).toContain(commentId);
     await settleAndPass(f);
     expect((await receiverRuns(f)).filter(run => run.status === "queued"), "and only one").toHaveLength(1);
+  }, 60_000);
+
+  it("while the new owner's on-demand wakes are off, the release starts nothing; once they are on again, the comment runs once", async () => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const { commentId, wakeId } = await savedAgentComment(f);
+    const setWakeOnDemand = (on: boolean) => db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: on, maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, f.receiverId));
+    // The comment was admitted; on-demand wakes are then turned off before the save completes.
+    await setWakeOnDemand(false);
+    const before = (await receiverRuns(f)).length;
+    await saveFiles(f, hold);
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, f.leaseId));
+    await settleUnrecoverableExecutions(db);
+    // The worker's passes for the saved request, then the general passes.
+    for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: wakeId });
+    await settleAndPass(f);
+    expect((await receiverRuns(f)).length, "no run, as ordinary admission would refuse it").toBe(before);
+    const [waiting] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(waiting, "the comment stays saved").toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await setWakeOnDemand(true);
+    for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: wakeId });
+    await settleAndPass(f);
+    const runs = (await receiverRuns(f)).slice(before);
+    expect(runs, "it runs once").toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.wakeCommentIds ?? [runs[0]!.contextSnapshot?.wakeCommentId]).toContain(commentId);
   }, 60_000);
 
   it("a person's earlier saved message is never promoted by the release for the agent's comment behind it", async () => {
@@ -290,11 +317,46 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
     await saveFiles(f, hold);
     await db.update(issues).set({ status: closed }).where(eq(issues.id, f.issueId));
     await settleAndPass(f);
+    if (closed === "done") {
+      // On a done task the drain decides, and it waits for the sender's box to be cleaned up.
+      const [waiting] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect(waiting, "kept for the drain while the cleanup is pending").toMatchObject({ status: "deferred_issue_execution", runId: null });
+      await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+        .where(eq(environmentLeases.id, f.leaseId));
+      await settleAndPass(f);
+    }
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
     expect(wake, "recorded as closed out").toMatchObject({ status: "cancelled", runId: null,
       error: "Deferred execution wake no longer applies to a terminal task" });
     expect(wake!.finishedAt).not.toBeNull();
     expect((await receiverRuns(f)).length, "no run").toBe(before);
+  }, 60_000);
+
+  it.each([["a comment that reopens the task", "reopen"], ["a done onboarding task", "onboarding"]] as const)(
+    "on %s, a saved wake the drain may still deliver is not closed out while the drain cannot see it yet", async (_what, kind) => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const { commentId, wakeId } = await savedAgentComment(f, kind === "reopen" ? "issue_reopened_via_comment" : "issue_commented");
+    const before = (await receiverRuns(f)).length;
+    await saveFiles(f, hold);
+    await db.update(issues).set({ status: "done", completedAt: new Date(),
+      ...(kind === "onboarding" ? { originKind: "onboarding_first_task" } : {}) }).where(eq(issues.id, f.issueId));
+    // The files are saved, so nothing holds the task; the sender's box is still being cleaned up, so the drain waits.
+    await settleAndPass(f);
+    const [waiting] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(waiting, "not closed out before the drain has judged it").toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect((await receiverRuns(f)).length, "nothing runs yet").toBe(before);
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, f.leaseId));
+    await settleAndPass(f);
+    const [decided] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(decided!.status, "the drain has decided it").not.toBe("deferred_issue_execution");
+    if (kind === "reopen") {
+      expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status, "the drain reopens the task").not.toBe("done");
+      const runs = (await receiverRuns(f)).slice(before);
+      expect(runs, "the comment runs once").toHaveLength(1);
+      expect(runs[0]!.contextSnapshot?.wakeCommentIds ?? [runs[0]!.contextSnapshot?.wakeCommentId]).toContain(commentId);
+    }
   }, 60_000);
 
 });
