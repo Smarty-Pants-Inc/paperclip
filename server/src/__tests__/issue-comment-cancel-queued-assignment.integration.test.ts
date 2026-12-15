@@ -9,15 +9,20 @@ import { createIssueQueuedCommentsHarness, type QueuedCommentsDb } from "./helpe
 const support = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 
-// A task's assignment run waits behind the agent's only slot. A person writes on the task and
-// discards the message as soon as its save answers, as the board does for a message discarded
-// while its save is in flight.
+const assignment = { wakeReason: "issue_assigned", source: "issue.create", wakeSource: "assignment", wakeTriggerDetail: "system" };
+
+// A task's assignment run waits behind the agent's only slot, held by another task's run.
 describeEmbeddedPostgres("cancel a message written while the task's assignment run is queued", () => {
   const h = createIssueQueuedCommentsHarness("paperclip-cancel-queued-assignment-");
 
-  async function seed(db: QueuedCommentsDb) {
+  async function seed(db: QueuedCommentsDb, options: {
+    wakeStatus?: "queued" | "claimed";
+    wakeContext?: Record<string, unknown>;
+    runContext?: Record<string, unknown>;
+    note?: string;
+  } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), holderId = randomUUID(), taskId = randomUUID();
-    const holderRunId = randomUUID(), runId = randomUUID(), wakeId = randomUUID();
+    const holderRunId = randomUUID(), runId = randomUUID(), wakeId = randomUUID(), noteId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Cancel Test Company", issuePrefix: "CAN",
       requireBoardApprovalForNewAgents: false });
     await db.insert(agents).values({ id: agentId, companyId, name: "Pilot", role: "engineer", status: "running",
@@ -25,41 +30,85 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
       runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "queue-owner",
       status: "active", membershipRole: "operator" });
-    // The agent's only slot: a running run on another task.
     await db.insert(heartbeatRuns).values({ id: holderRunId, companyId, agentId, invocationSource: "assignment",
       status: "running", runtimeMode: "native", startedAt: new Date(), contextSnapshot: { issueId: holderId } });
     await db.insert(issues).values({ id: holderId, companyId, identifier: "CAN-1", title: "Holder", status: "in_progress",
       priority: "medium", assigneeAgentId: agentId, executionRunId: holderRunId });
-    // The task's assignment wake and its queued run, as task creation leaves them behind a busy slot.
-    const context = { issueId: taskId, taskId, wakeReason: "issue_assigned", source: "issue.create",
-      wakeSource: "assignment", wakeTriggerDetail: "system" };
+    const ids = (context: Record<string, unknown> | undefined) => JSON.parse(JSON.stringify(context ?? {}).replaceAll("NOTE", noteId));
+    const wakeContext = { issueId: taskId, taskId, ...assignment, ...ids(options.wakeContext) };
+    const runContext = { issueId: taskId, taskId, ...assignment, ...ids(options.runContext ?? options.wakeContext) };
     await db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, source: "assignment",
-      triggerDetail: "system", reason: "issue_assigned", status: "queued", runId,
+      triggerDetail: "system", reason: "issue_assigned", status: options.wakeStatus ?? "queued", runId,
       requestedByActorType: "user", requestedByActorId: "queue-owner",
-      payload: { issueId: taskId, mutation: "create", _paperclipWakeContext: context } });
+      payload: { issueId: taskId, mutation: "create", _paperclipWakeContext: wakeContext } });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "assignment",
-      triggerDetail: "system", status: "queued", wakeupRequestId: wakeId, contextSnapshot: context });
+      triggerDetail: "system", status: "queued", wakeupRequestId: wakeId, contextSnapshot: runContext });
     await db.insert(issues).values({ id: taskId, companyId, identifier: "CAN-2", title: "Task", status: "todo",
       priority: "medium", assigneeAgentId: agentId, executionRunId: runId, executionLockedAt: new Date() });
-    return { companyId, taskId, runId, wakeId };
+    if (options.note) await db.insert(issueComments).values({ id: noteId, companyId, issueId: taskId, authorType: "user",
+      authorUserId: "queue-owner", body: options.note });
+    return { companyId, agentId, taskId, runId, wakeId, noteId, app: h.app(companyId) };
   }
 
+  const read = async (f: Awaited<ReturnType<typeof seed>>) => ({
+    run: (await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!,
+    wake: (await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId)))[0]!,
+  });
+
+  // The board cancels a message discarded while its save is in flight as soon as the save answers.
   it("cancels the message at once and still runs the assignment without it", async () => {
     const f = await seed(h.db);
-    const app = h.app(f.companyId);
-    const saved = await request(app).post(`/api/issues/${f.taskId}/comments`)
+    const saved = await request(f.app).post(`/api/issues/${f.taskId}/comments`)
       .send({ body: "TEST discarded note", clientRequestId: randomUUID() });
     expect(saved.status).toBe(201);
-    const cancel = await request(app).delete(`/api/issues/${f.taskId}/comments/${saved.body.id}?mode=cancel`);
+    const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${saved.body.id}?mode=cancel`);
     expect({ status: cancel.status, body: cancel.body }).toMatchObject({ status: 200, body: { id: saved.body.id } });
 
     expect(await h.db.select().from(issueComments).where(eq(issueComments.id, saved.body.id))).toEqual([]);
-    const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-    expect(run).toMatchObject({ status: "queued",
-      contextSnapshot: expect.objectContaining({ wakeReason: "issue_assigned", source: "issue.create" }) });
-    expect(JSON.stringify(run!.contextSnapshot)).not.toContain(saved.body.id);
-    const [wake] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));
+    const { run, wake } = await read(f);
+    expect(run).toMatchObject({ status: "queued", contextSnapshot: expect.objectContaining(assignment) });
+    expect(JSON.stringify(run.contextSnapshot)).not.toContain(saved.body.id);
     expect(wake).toMatchObject({ status: "queued", runId: f.runId });
-    expect(JSON.stringify(wake!.payload)).not.toContain(saved.body.id);
+    expect(JSON.stringify(wake.payload)).not.toContain(saved.body.id);
+  });
+
+  // A message merged into a deferred assignment keeps the assignment only in wakeReasons.
+  it("keeps the assignment when the last message of a merged assignment wake is discarded", async () => {
+    const merged = { wakeReason: "issue_commented", wakeReasons: ["issue_assigned", "issue_commented"], source: "issue.comment",
+      wakeCommentId: "NOTE", commentId: "NOTE", wakeCommentIds: ["NOTE"] };
+    const f = await seed(h.db, { wakeContext: merged, note: "TEST merged note" });
+    const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${f.noteId}?mode=cancel`);
+    expect(cancel.status).toBe(200);
+    const { run, wake } = await read(f);
+    expect(run).toMatchObject({ status: "queued", contextSnapshot: expect.objectContaining({ wakeReason: "issue_assigned" }) });
+    expect(JSON.stringify(run.contextSnapshot)).not.toContain(f.noteId);
+    expect(wake.status).toBe("queued");
+  });
+
+  // Written before this change: the message is on the queued run, but the assignment's wake does not list it.
+  it("cancels a message its queued assignment run holds but its wake does not list", async () => {
+    const f = await seed(h.db, { runContext: { wakeCommentId: "NOTE", commentId: "NOTE", wakeCommentIds: ["NOTE"],
+      wakeReason: "issue_commented" }, note: "TEST earlier note" });
+    const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${f.noteId}?mode=cancel`);
+    expect(cancel.status).toBe(200);
+    const { run, wake } = await read(f);
+    expect(run).toMatchObject({ status: "queued", contextSnapshot: expect.objectContaining(assignment) });
+    expect(JSON.stringify(run.contextSnapshot)).not.toContain(f.noteId);
+    expect(wake.status).toBe("queued");
+  });
+
+  // A requeued run whose wake is still claimed: its wake's list is what the run takes when it is claimed again.
+  it("keeps a message out of a requeued run whose claimed wake cannot list it", async () => {
+    const listed = { wakeCommentId: "NOTE", commentId: "NOTE", wakeCommentIds: ["NOTE"] };
+    const f = await seed(h.db, { wakeStatus: "claimed", wakeContext: listed, note: "TEST first note" });
+    const saved = await request(f.app).post(`/api/issues/${f.taskId}/comments`)
+      .send({ body: "TEST second note", clientRequestId: randomUUID() });
+    expect(saved.status).toBe(201);
+    const { run, wake } = await read(f);
+    expect(run.contextSnapshot).toMatchObject({ wakeCommentIds: [f.noteId] });
+    expect(wake.payload).toMatchObject({ _paperclipWakeContext: { wakeCommentIds: [f.noteId] } });
+    const waiting = (await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId)))
+      .filter((row) => row.id !== f.wakeId && JSON.stringify(row.payload).includes(saved.body.id));
+    expect(waiting.map((row) => row.status)).toEqual(["deferred_issue_execution"]);
   });
 });

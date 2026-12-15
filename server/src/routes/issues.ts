@@ -493,6 +493,7 @@ import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
 } from "../services/issue-queued-comment-queue.js";
+import { ownWorkRunContextFromWakePayload } from "../lib/queued-comment-context.js";
 
 import { readLimitFromEnv } from "../services/env-limits.js";
 import { INTERRUPT_DENIAL, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
@@ -20764,7 +20765,7 @@ export function issueRoutes(
         : comment.authorUserId === actor.actorId;
     const deleteMode = req.query.mode === "cancel" ? "cancel" : "delete";
 
-    const authoritativeQueueWake = issue.assigneeAgentId
+    const assigneeWakes = issue.assigneeAgentId
       ? await db
           .select()
           .from(agentWakeupRequests)
@@ -20782,17 +20783,19 @@ export function issueRoutes(
             ),
           )
           .orderBy(desc(agentWakeupRequests.requestedAt))
-          .then(
-            (rows) =>
-              rows.find(
-                (wake) =>
-                  readObject(wake.payload).issueId === issue.id &&
-                  queuedCommentIdsFromWakePayload(wake.payload).includes(
-                    commentId,
-                  ),
-              ) ?? null,
-          )
-      : null;
+      : [];
+    const listedQueueWake = assigneeWakes.find(
+      (wake) =>
+        readObject(wake.payload).issueId === issue.id &&
+        queuedCommentIdsFromWakePayload(wake.payload).includes(commentId),
+    ) ?? null;
+    // A queued assignment whose wake does not list its folded messages yet is found through its run; the queue lock repairs it.
+    const holdingRunIds = listedQueueWake || !issue.assigneeAgentId ? [] : (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, issue.assigneeAgentId),
+        eq(heartbeatRuns.status, "queued"), sql`${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds' ? ${commentId}`))).map((run) => run.id);
+    const authoritativeQueueWake = listedQueueWake ?? assigneeWakes.find((wake) => wake.status === "queued" && wake.runId
+      && holdingRunIds.includes(wake.runId) && readObject(wake.payload).issueId === issue.id
+      && ownWorkRunContextFromWakePayload(wake.payload)) ?? null;
     const activeRun = await resolveActiveIssueRun(issue);
     const pendingQueueWake =
       authoritativeQueueWake &&

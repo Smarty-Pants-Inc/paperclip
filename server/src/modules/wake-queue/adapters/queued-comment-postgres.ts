@@ -23,6 +23,7 @@ import {
   withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
+import { ownWorkRunContextFromWakePayload, queuedCommentIdsFromRunContext } from "../../../lib/queued-comment-context.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
 import { decideQueuedCommentReorder, decideQueuedCommentWakeLookup } from "../domain/policy.js";
 import { WAKE_DISPATCH_SLOT } from "../dispatch-order.js";
@@ -327,7 +328,7 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
           binding = locked ?? input.issue;
         } else if (!chat) await tx.select({ id: issues.id }).from(issues).where(issueScope).for("update");
 
-        const wakeRow = member?.wake ?? await tx
+        let wakeRow = member?.wake ?? await tx
           .select()
           .from(agentWakeupRequests)
           .where(
@@ -341,6 +342,17 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
           .limit(1)
           .then((rows) => rows[0] ?? null);
 
+        // An assignment queued before its wake listed folded messages lists them now, under the wake and run locks.
+        if (!member && wakeRow?.status === "queued" && wakeRow.runId && !queuedCommentIdsFromWakePayload(wakeRow.payload).length
+          && ownWorkRunContextFromWakePayload(wakeRow.payload)) {
+          const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, wakeRow.runId),
+            eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.wakeupRequestId, wakeRow.id), eq(heartbeatRuns.status, "queued")))
+            .for("update").limit(1);
+          const ids = queuedCommentIdsFromRunContext(run?.contextSnapshot);
+          if (ids.length) wakeRow = (await tx.update(agentWakeupRequests).set({ updatedAt: new Date(),
+            payload: withQueuedCommentIdsInWakePayload(wakeRow.payload, ids, { preserveSource: true }) })
+            .where(eq(agentWakeupRequests.id, wakeRow.id)).returning())[0] ?? wakeRow;
+        }
         const wakePayload = parseObject(wakeRow?.payload);
         const lookup = decideQueuedCommentWakeLookup({
           wakePresent: wakeRow !== null,
