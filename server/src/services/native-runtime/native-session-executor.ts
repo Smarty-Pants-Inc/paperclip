@@ -1212,7 +1212,8 @@ function runAfterIdleClose(entry: WarmNativeSession): void {
 function forgetWarmNativeSession(scope: string, entry: WarmNativeSession) {
   if (warmNativeSessions.get(scope) !== entry) return;
   warmNativeSessions.delete(scope);
-  runnerConnectionListeners.delete(scope);
+  // A run still attached keeps its entry; its own end releases it.
+  if (!runnerConnectionListeners.get(scope)?.sink) runnerConnectionListeners.delete(scope);
   entry.onReleased();
   releaseIdleSessionToolAuthority(scope);
 }
@@ -10103,8 +10104,9 @@ export type RunnerConnectionEpisode = { authenticated: boolean; degraded: boolea
 
 /** Per session scope: the runner connection's episode and the run attached now (see onTransportState). An attempt
  * detaches its sink when it ends; the entry lives only while a kept warm runner of the scope does. */
-const runnerConnectionListeners = new Map<string, { episode: RunnerConnectionEpisode;
-  sink: ((event: AdapterRuntimeEvent) => Promise<void>) | undefined; emitted: Promise<void> }>();
+type RunnerConnectionListener = { episode: RunnerConnectionEpisode;
+  sink: ((event: AdapterRuntimeEvent) => Promise<void>) | undefined; emitted: Promise<void> };
+const runnerConnectionListeners = new Map<string, RunnerConnectionListener>();
 
 export function nativeRunnerConnectionEvent(state: "authenticated" | "reconnecting" | "failed", failureCode: string | undefined,
   episode: RunnerConnectionEpisode): AdapterRuntimeEvent | null {
@@ -13530,6 +13532,8 @@ async function executePaperclipNativeSessionAttempt(
     `native-warm-session:${input.execution.binding.runId}`,
   );
   let existingWarmSession: NativeSession | undefined;
+  // This attempt's runner-connection entry (see onTransportState); released in the attempt's common finally.
+  let ownRunnerConnection: RunnerConnectionListener | undefined;
   let reusingReleasedRunner = false;
   let relaunchReleased: { owner?: ReturnType<typeof createPluginRunnerTaskOwner>; source: DurableRecoveryIdentity;
     runner: { version: string; digest: string }; published?: true } | undefined;
@@ -14498,12 +14502,14 @@ async function executePaperclipNativeSessionAttempt(
     const keptConnection = existingWarmSession ? runnerConnectionListeners.get(runnerConnectionScope) : undefined;
     // Only a kept warm runner carries its episode into this run; anything else starts fresh, so an earlier run's
     // state can never make this run's first startup redial look like a lost connection.
-    const runnerConnection = { episode: keptConnection?.episode ?? { authenticated: false, degraded: false },
+    const runnerConnection: RunnerConnectionListener = { episode: keptConnection?.episode ?? { authenticated: false, degraded: false },
       sink: input.onEvent, emitted: keptConnection?.emitted ?? Promise.resolve() };
     runnerConnectionListeners.set(runnerConnectionScope, runnerConnection);
+    ownRunnerConnection = runnerConnection;
     const onTransportState = (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => {
       const current = runnerConnectionListeners.get(runnerConnectionScope);
-      if (!current?.sink) return;
+      // A retired wire's late callback never reaches an unrelated episode: only the same (kept warm) episode counts.
+      if (!current?.sink || current.episode !== runnerConnection.episode) return;
       const event = nativeRunnerConnectionEvent(state, failureCode, current.episode);
       const sink = current.sink;
       // In order: a 'reconnecting' is written before the 'lost' that may follow it at once.
@@ -16438,6 +16444,15 @@ async function executePaperclipNativeSessionAttempt(
       if (protocolIntegrityFailure !== null) throw protocolIntegrityFailure;
     }
   } finally {
+    // This run's connection events end with it, whether the turn succeeded or threw: detach its own sink, and drop
+    // the entry unless a kept warm runner of the scope remains. A newer run's entry is never touched.
+    {
+      const scope = nativeSessionScopeKey(input.execution);
+      if (ownRunnerConnection && runnerConnectionListeners.get(scope) === ownRunnerConnection) {
+        ownRunnerConnection.sink = undefined;
+        if (!warmNativeSessions.has(scope)) runnerConnectionListeners.delete(scope);
+      }
+    }
     // A kept session never reports null to onSession, so its goal controller
     // stayed registered after the turn and held the session. The broker is used
     // only while a run is active: release it here, with the held observer.
@@ -16601,13 +16616,6 @@ async function executePaperclipNativeSessionAttempt(
     postExecutionCleanupFailed = !(error instanceof NativeControllerDetachedForRestartError);
     throw error;
   } finally {
-    {
-      // This run's connection events end with it: detach its sink; drop the scope unless a kept warm runner remains.
-      const scope = nativeSessionScopeKey(input.execution);
-      const connection = runnerConnectionListeners.get(scope);
-      if (connection && connection.sink === input.onEvent) connection.sink = undefined;
-      if (connection && !warmNativeSessions.has(scope)) runnerConnectionListeners.delete(scope);
-    }
     let renewalStopFailed = false;
     try {
       try {
