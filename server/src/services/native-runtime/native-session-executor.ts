@@ -20954,8 +20954,23 @@ async function createRunnerdBackendWithinSessionClaim(
     const current = resolve(harnessBackupRoot(root), "current");
     const signal = input.executionContext?.signal ?? new AbortController().signal;
 
-    // stageWarmCustodyBackup changes only lifecycle, serializing the Runner with JSON.stringify.
-    const savedRunner = JSON.stringify({ ...runner, lifecycle: "suspended" });
+    // stageWarmCustodyBackup changes only lifecycle. A later disconnect can append a diagnostic
+    // and increment reconnectCount without any work (durable/runner.rs). Allow only that accounting
+    // difference against the older copy. Every live check still hashes the entire unmodified journal.
+    const matchesSavedRunner = (bytes: string) => {
+      const suspended = { ...runner, lifecycle: "suspended" };
+      if (bytes === JSON.stringify(suspended)) return true;
+      const saved = record(JSON.parse(bytes));
+      const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+      const diagnostics = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 32 &&
+        value.every(line => typeof line === "string");
+      const prior = saved.diagnostics, live = runner.diagnostics;
+      if (!count(saved.reconnectCount) || !count(runner.reconnectCount) || runner.reconnectCount <= saved.reconnectCount ||
+          !diagnostics(prior) || !diagnostics(live)) return false;
+      // DurableState::record_diagnostic drops the oldest line when the 32-entry buffer fills.
+      if (live.length < 32 && !prior.every((line, index) => live[index] === line)) return false;
+      return bytes === JSON.stringify({ ...suspended, reconnectCount: saved.reconnectCount, diagnostics: prior });
+    };
     const runnerPath = resolve(current, "runner", "runner-state.json");
     const providerPath = resolve(current, "runner", runnerProviderStateFilename(input.execution));
     const historyInput = { normalizedSessionId: identity.normalizedSessionId, providerSessionId, signal };
@@ -20980,7 +20995,7 @@ async function createRunnerdBackendWithinSessionClaim(
       if (control.ackedSourceSeq !== runner.ackedSourceSeq ||
           !isSettledRemoteWarmControlState(withoutOwedRunnerClose(control), identity, conversation)) return refuse("idle_save_controller_mismatch");
       if (nativeHarnessBackupManifestSha256(readFileSync(resolve(current, "manifest.json"))) !== stamp.manifestSha256 ||
-          readBoundedNativeFile(runnerPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8") !== savedRunner ||
+          !matchesSavedRunner(readBoundedNativeFile(runnerPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")) ||
           readBoundedNativeFile(providerPath, REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") !== before.providerBytes) {
         return refuse("idle_save_journal_mismatch");
       }

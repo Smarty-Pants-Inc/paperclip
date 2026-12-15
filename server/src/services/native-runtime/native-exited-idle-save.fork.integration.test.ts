@@ -44,7 +44,7 @@ suite("published idle turn after a failed transfer", () => {
 
   it.each(["exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
     "changed transcript", "truncated transcript", "foreign header", "one turn behind", "local setup error",
-    "generation changed after admission"])(
+    "generation changed after admission", "reconnected", "reconnected with other work", "reconnect count regressed"])(
     "admits only the matching predecessor: %s", async fault => {
       const { companyId, agentId, runtimeRoot } = environment.current;
       const { db, issueId, runId: priorId, native } = await environment.seedRun(randomUUID());
@@ -112,8 +112,10 @@ suite("published idle turn after a failed transfer", () => {
       await put(join(stateDir, "runner-process.identity"), [randomUUID(), child.pid, finishedAt.toISOString(), runnerInstanceId,
         `linux:${boot}:${child.started}`, ""].join("\n"));
       await put(join(stateDir, "process-lineage", `writer-${child.pid}.json`), { schema: "paperclip.runner.process-lineage-writer.v1", writer: child });
-      await put(join(stateDir, "runner-state.json"), { ...identity, schema: "paperclip.runner.durable.state.v1", lifecycle: "ready",
-        nextSourceSeq: 2, ackedSourceSeq: 1, outbox: [], processedCommands: {}, pendingTerminalDelivery: null, pendingProviderCleanup: null });
+      const idle = { ...identity, schema: "paperclip.runner.durable.state.v1", lifecycle: "ready",
+        reconnectCount: 1, diagnostics: ["earlier"], nextSourceSeq: 2, ackedSourceSeq: 1, outbox: [],
+        processedCommands: {}, pendingTerminalDelivery: null, pendingProviderCleanup: null };
+      await put(join(stateDir, "runner-state.json"), idle);
       const providerState = { schema: "paperclip.runner.codex-provider-state.v1", config: { provider: "pi_rpc", driver: "pi_rpc" },
         threadId: thread, lifecycle: "session_open", pendingEvents: [], queuedEvents: [], activeProviderTurnId: null,
         completedProviderTurnId: randomUUID(), toolBridge: { pending: {}, turnClosed: true } };
@@ -139,6 +141,11 @@ suite("published idle turn after a failed transfer", () => {
         sessionScopeId: canonicalNativeJson({ schema: "paperclip.native-session-scope.v2", companyId, agentId,
           workspace: nativeSessionWorkspaceScope(prior), provider: { driverKind: "pi_rpc", identity: { kind: "pi_rpc" } }, normalizedSessionId }),
         authorizedProviderLeaseId: providerLeaseId, normalizedSessionId, runnerInstanceId, completedAt: manifest.completedAt });
+      if (fault.startsWith("reconnect")) {
+        await put(join(stateDir, "runner-state.json"), { ...idle, reconnectCount: fault === "reconnect count regressed" ? 0 : 2,
+          diagnostics: [...idle.diagnostics, "connection closed"],
+          ...(fault === "reconnected with other work" ? { processedCommands: { next: { status: "completed" } } } : {}) });
+      }
       if (fault === "stamp") stamp.manifestSha256 = `sha256:${hash("other generation")}`;
       await db.insert(environments).values({ id: environmentId, name: `Warm ${environmentId}`, driver: "sandbox" });
       await db.insert(environmentLeases).values([
@@ -236,12 +243,12 @@ suite("published idle turn after a failed transfer", () => {
         expect(result.recovered).toBe(false);
         expect(String(result.cause)).toContain("native_runner_checkpoint_owner_lost");
         expect(launches).toBe(0);
-      } else if (fault === "exact") await expect(prepare).resolves.toHaveProperty("recoverSession");
+      } else if (fault === "exact" || fault === "reconnected") await expect(prepare).resolves.toHaveProperty("recoverSession");
       else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
       expect(verifiedExit).toBe(true);
       expect(transfers).toBe(1);
       expect(transferError).toBe(fault === "local setup error" ? "ENOTDIR" : "Boat sync command failed (exit 2, timedOut false)");
-      expect(admissions).toBe(fault === "exact" || fault === "generation changed after admission" ? 1 : 0);
+      expect(admissions).toBe(fault === "exact" || fault === "reconnected" || fault === "generation changed after admission" ? 1 : 0);
       expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe(fault === "one turn behind" ? previousHistory : history);
       expect(await readFile(join(stateDir, transcript), "utf8")).toBe(liveHistory);
     }, 30_000);
