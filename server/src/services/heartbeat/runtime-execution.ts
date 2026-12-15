@@ -267,7 +267,7 @@ export class NativeWorkspaceFinalizeScheduledError extends Error {
     readonly original: unknown,
     readonly terminalFailure: boolean,
     readonly reasonCode:
-      "workspace_sync_out_failed" | "workspace_sync_out_unrecoverable",
+      "workspace_sync_out_failed" | "workspace_sync_out_unrecoverable" | "run_secret_protection_failed",
   ) {
     super("Native workspace finalization recovery has been scheduled.");
     this.name = "NativeWorkspaceFinalizeScheduledError";
@@ -1339,7 +1339,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     }
     // Settle only when the workspace finalization record itself succeeded. A
     // failed branch or plugin workspace check keeps the failure path.
-    if (adapterFinalizeOutcome !== "succeeded") { settleAcceptedResult = false; acceptedResult = null; }
+    if (adapterFinalizeOutcome !== "succeeded" || runOutputWithheld.has(identityRedactor)) { settleAcceptedResult = false; acceptedResult = null; }
     if (nativeRuntimeResolution.kind === "native") {
       const proposedResult = await db
         .select({ resultId: nativeRunFinalizations.resultId })
@@ -1347,6 +1347,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         .where(eq(nativeRunFinalizations.runId, run.id))
         .limit(1)
         .then((rows) => rows[0]?.resultId ?? null);
+      if (proposedResult && runOutputWithheld.has(identityRedactor)) {
+        // The run's secrets could not be read: fail its result for good, so recovery never publishes it.
+        const failure = await recordNativeFinalizationFailure({ db, runId: run.id,
+          error: new Error("native_run_secret_protection_failed"), projectRunStatus: true, permanent: true });
+        input.effects.onNativeWorkspaceFinalizeScheduled();
+        throw new NativeWorkspaceFinalizeScheduledError(adapterErr, failure.phase === "terminal_failure", "run_secret_protection_failed");
+      }
       if (proposedResult && (nativeWorkspaceSync || remoteWorkspaceAuthority || pluginWorkspacePlacementFailed ||
           (pluginWorkspaceFinalizationPlan?.kind === "finalize" && pluginWorkspaceFinalizationPlan.taskLease))) {
         const workspaceFailureMessage =

@@ -99,6 +99,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { secretOutputForms } from "./agent-identity-redaction.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { registerRunProtectedText } from "./run-protected-text.js";
 import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
 import { connectionSourceSlug, pluginAppSlug } from "@paperclipai/shared";
 import { pluginAppCatalogFor } from "./plugin-app-catalog.js";
@@ -8530,6 +8531,8 @@ export function createToolGatewayService(
         try {
           await createRunSecretRedactionRegistry(db).registerToolValues(session.companyId, session.runId, secrets);
           await createRunOutputSecretStore(db).registerAll(session.companyId, session.runId, secrets);
+          // The run's live output redactors in this process (events, results, log) mask them from now on.
+          registerRunProtectedText(session.runId, secretOutputForms(secrets));
         } catch {
           // A failed write can carry its parameters: drop it and withhold the result.
           throw new ToolGatewayHttpError(500, "The result held secret values that could not be protected, so it was withheld.", "tool_secret_protection_failed");

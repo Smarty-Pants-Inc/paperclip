@@ -4280,7 +4280,9 @@ export function heartbeatService(
             eventType: "lifecycle",
             stream: "system",
             level: err.terminalFailure ? "error" : "warn",
-            message: err.terminalFailure
+            message: err.reasonCode === "run_secret_protection_failed"
+              ? "native result withheld: the run's registered secrets could not be read"
+              : err.terminalFailure
               ? err.reasonCode === "workspace_sync_out_failed"
                   ? "native result is durable; automatic workspace copy-back retries stopped and saved work is retained for export repair"
                   : "native result is durable, but the sandbox containing unexported workspace changes is unrecoverable"
