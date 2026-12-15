@@ -256,7 +256,15 @@ describe("search tool", () => {
     expect(literals.length).toBeGreaterThan(500);
     const changed = literals.filter(text => real(text) !== text);
     expect(changed.length).toBeGreaterThan(50);
-    expect(changed.filter(text => credentialMatches(text).length === 0)).toEqual([]);
+    // The SERVED path refuses every one of them: search_traces withholds a hit whose stored text the product's own
+    // redaction would change (server trace-search-redaction.ts, called in trace-search-tool.ts before a hit is shown),
+    // so there is no mirror to fall behind the product's rules. It agrees with the real function on every literal.
+    const servedModule = fileURLToPath(new URL("../../../server/src/services/native-runtime/trace-search-redaction.ts", import.meta.url));
+    const { productWouldRedact } = await import(/* @vite-ignore */ servedModule) as { productWouldRedact: (text: string) => boolean };
+    expect(changed.filter(text => !productWouldRedact(text))).toEqual([]);
+    expect(literals.filter(text => productWouldRedact(text) !== (real(text) !== text))).toEqual([]);
+    const tool = readFileSync(new URL("../../../server/src/services/native-runtime/trace-search-tool.ts", import.meta.url), "utf8");
+    expect(tool).toContain("if (productWouldRedact(hit.text) || !search.hitIsShowable(final)) { withheld++; return; }");
     // At least one case per mirrored rule, each changed by the real function and named by the mirror.
     const alnum = (n: number) => "Ab1".repeat(Math.ceil(n / 3)).slice(0, n);
     const perRule: Array<[string, string]> = [

@@ -8,6 +8,7 @@ import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { redactCurrentUserValue } from "../../log-redaction.js";
 import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
+import { productWouldRedact } from "./trace-search-redaction.js";
 
 type TraceSearch = typeof TraceSearchPackage;
 
@@ -204,7 +205,8 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         // The resolved fields (redacted text, run link, agent name) are screened again:
         // a hit with a credential in any of them is withheld whole, with no marker.
         if (results.length >= args.limit) return;
-        if (!search.hitIsShowable(final)) { withheld++; return; }
+        // A hit whose stored text the product's own redaction would change is withheld whole too.
+        if (productWouldRedact(hit.text) || !search.hitIsShowable(final)) { withheld++; return; }
         results.push({ text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
           role: hit.role, ts: hit.ts, entry_id: hit.key });
       });
