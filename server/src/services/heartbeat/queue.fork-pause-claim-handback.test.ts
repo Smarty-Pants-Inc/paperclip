@@ -19,7 +19,7 @@ import { issueTreeControlRoutes } from "../../routes/issue-tree-control.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { companyService } from "../companies.js";
 
-// An Agent Chat (tracker #26858, tracker #26930): the person sends ORIGINAL, whose run is queued, and pauses
+// An Agent Chat: the person sends ORIGINAL, whose run is queued, and pauses
 // the agent before that run starts. A dispatch pass that had already found the agent invokable reads the
 // agent again in claimQueuedRun, finds it paused and cancels the run itself ("Cancelled because the agent
 // is not invokable: paused"), before the Pause route's own stop. Nothing handed ORIGINAL back, so after
@@ -229,7 +229,7 @@ describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cance
     expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
   }, 60_000);
 
-  // The other order: the Pause route's own stop reaches the queued run first (tracker #26858's first fix), and the
+  // The other order: the Pause route's own stop reaches the queued run first, and the
   // same transient_failure_retry of the stopped run is scheduled at Resume.
   it("answers ORIGINAL exactly once when the Pause route's own stop came first and a retry is also scheduled", async () => {
     const f = await seed();
