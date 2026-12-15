@@ -1271,10 +1271,10 @@ export function issueTreeControlService(db: Db) {
     }
 
     const [updated] = await db.transaction(async tx => {
-      await promoteDeferredWorkIntents(tx, { companyId, trigger: "tree_hold_released" });
       // A Retry joined to an automatic run keeps that scheduled row, even
       // without Wake agents. Reconsider its deadline when the pause clears.
       if (existing.mode === "pause") await notifyDeliveryWork(tx, DELIVERY_QUEUES.scheduledRetryDispatch);
+      await promoteDeferredWorkIntents(tx, { companyId, trigger: "tree_hold_released" });
       return tx
       .update(issueTreeHolds)
       .set({
