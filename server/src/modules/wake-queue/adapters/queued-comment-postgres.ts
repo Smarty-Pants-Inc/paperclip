@@ -53,10 +53,17 @@ function toWakeRow(row: WakeRow): QueuedCommentWakeRow {
 }
 
 function toRunRow(row: Pick<RunRow, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">
-  & Partial<Pick<RunRow, "startedAt">>): QueuedCommentRunRow {
-  return { id: row.id, status: row.status, startedAt: row.startedAt ?? null, runtimeMode: row.runtimeMode,
+  & Partial<Pick<RunRow, "activeIdentityContextId">>): QueuedCommentRunRow {
+  return { id: row.id, status: row.status, runtimeMode: row.runtimeMode,
     runtimeModeResolvedAt: row.runtimeModeResolvedAt, runnerProfileJson: row.runnerProfileJson,
-    contextSnapshot: parseObject(row.contextSnapshot) };
+    contextSnapshot: parseObject(row.contextSnapshot), activeIdentityContextId: row.activeIdentityContextId ?? null };
+}
+
+function withoutCommentId(value: unknown, commentId: string): Record<string, unknown> {
+  const next = { ...parseObject(value) };
+  if (Array.isArray(next.wakeCommentIds)) next.wakeCommentIds = next.wakeCommentIds.filter((id) => id !== commentId);
+  for (const key of ["wakeCommentId", "commentId"]) if (next[key] === commentId) delete next[key];
+  return next;
 }
 
 export type QueuedCommentQueuePostgresAdapterDeps = {
@@ -129,6 +136,19 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         .returning()
         .then((rows) => rows[0] ?? null);
       return row ? toRunRow(row) : null;
+    },
+
+    async removeCommentFromRunReceipts({ queueRunId, commentId, updatedAt }) {
+      const receipts = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.runId, queueRunId), eq(agentWakeupRequests.status, "coalesced"))).for("update");
+      for (const receipt of receipts) {
+        const payload = parseObject(receipt.payload);
+        const next = withoutCommentId(payload, commentId);
+        if ("_paperclipWakeContext" in payload) next._paperclipWakeContext = withoutCommentId(payload._paperclipWakeContext, commentId);
+        if (JSON.stringify(next) === JSON.stringify(payload)) continue;
+        await tx.update(agentWakeupRequests).set({ payload: next, updatedAt })
+          .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, companyId)));
+      }
     },
 
     async deleteComment({ issueId, commentId }) {

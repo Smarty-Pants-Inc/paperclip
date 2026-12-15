@@ -3,6 +3,7 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, companies, companyMemberships, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { recheckQueuedRunInteractions } from "../services/agent-interaction-delivery.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { createIssueQueuedCommentsHarness, type QueuedCommentsDb } from "./helpers/issue-queued-comments-harness.js";
 
@@ -20,6 +21,7 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     wakeContext?: Record<string, unknown>;
     runContext?: Record<string, unknown>;
     runResponsibleUserId?: string;
+    liveRunContext?: Record<string, unknown>;
     note?: string;
     noteCreatedAt?: Date;
   } = {}) {
@@ -47,7 +49,7 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     // A deferred wake waits behind a live run of the task itself; a queued or claimed one owns a queued run.
     await db.insert(heartbeatRuns).values(options.wakeStatus === "deferred_issue_execution"
       ? { id: runId, companyId, agentId, invocationSource: "on_demand", status: "running", runtimeMode: "native",
-        startedAt: new Date(), contextSnapshot: { issueId: taskId } }
+        startedAt: new Date(), contextSnapshot: { issueId: taskId, ...ids(options.liveRunContext) } }
       : { id: runId, companyId, agentId, invocationSource: "assignment", triggerDetail: "system", status: "queued",
         wakeupRequestId: wakeId, contextSnapshot: runContext, responsibleUserId: options.runResponsibleUserId ?? null });
     await db.insert(issues).values({ id: taskId, companyId, identifier: "CAN-2", title: "Task", status: "todo",
@@ -108,16 +110,56 @@ describeEmbeddedPostgres("cancel a message written while the task's assignment r
     expect(JSON.stringify(wake.payload)).not.toContain(f.noteId);
   });
 
-  // A message written before the task's live run started was in that run's prompt: Discard says it is too late.
+  // A claim activated the run's identity with the message on it, then the run went back to the queue before launch.
+  it("keeps a message on a requeued assignment run whose identity a claim already activated", async () => {
+    const listed = { wakeCommentIds: ["NOTE"] };
+    const f = await seed(h.db, { wakeContext: listed, note: "TEST claimed note" });
+    await h.db.update(heartbeatRuns).set({ activeIdentityContextId: randomUUID() }).where(eq(heartbeatRuns.id, f.runId));
+    const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${f.noteId}?mode=cancel`);
+    expect(cancel.status).toBe(409);
+    expect(await h.db.select().from(issueComments).where(eq(issueComments.id, f.noteId))).toHaveLength(1);
+    expect((await read(f)).run).toMatchObject({ status: "queued" });
+  });
+
+  // The message's save also left a coalesced receipt on the run. An agent that refuses messages of unknown origin
+  // must not have its assignment cancelled for a message that was discarded.
+  it("removes a discarded message from the run's coalesced receipts", async () => {
+    const listed = { wakeCommentIds: ["NOTE"] };
+    const f = await seed(h.db, { wakeContext: listed, note: "TEST receipt note" });
+    await h.db.update(agents).set({ permissions: { interactions: { canReceiveCommentsFromAgents: false } } })
+      .where(eq(agents.id, f.agentId));
+    await h.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      reason: "issue_execution_same_name", status: "coalesced", runId: f.runId, finishedAt: new Date(),
+      payload: { issueId: f.taskId, commentId: f.noteId,
+        _paperclipWakeContext: { issueId: f.taskId, wakeReason: "issue_commented", wakeCommentId: f.noteId, wakeCommentIds: [f.noteId] } } });
+    const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${f.noteId}?mode=cancel`);
+    expect(cancel.status).toBe(200);
+    const recheck = await recheckQueuedRunInteractions(h.db, (await read(f)).run);
+    expect(recheck.denied).toBe(false);
+    expect((await read(f)).run).toMatchObject({ status: "queued" });
+  });
+
+  // A message the task's live run lists is in that run's prompt: Discard says it is too late and keeps it.
   it("refuses to discard a waiting message the live run already received", async () => {
     const waiting = { wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: "NOTE", commentId: "NOTE",
       wakeCommentIds: ["NOTE"] };
-    const f = await seed(h.db, { wakeStatus: "deferred_issue_execution", wakeContext: waiting, note: "TEST early note",
-      noteCreatedAt: new Date(Date.now() - 60_000) });
+    const f = await seed(h.db, { wakeStatus: "deferred_issue_execution", wakeContext: waiting, note: "TEST received note",
+      liveRunContext: { wakeReason: "issue_assigned", wakeCommentIds: ["NOTE"] } });
     const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${f.noteId}?mode=cancel`);
     expect(cancel.status).toBe(409);
     expect(await h.db.select().from(issueComments).where(eq(issueComments.id, f.noteId))).toHaveLength(1);
     expect((await read(f)).wake.status).toBe("deferred_issue_execution");
+  });
+
+  // A message older than the live run that the run does not list waits for the next run: it can still be discarded.
+  it("discards a waiting message older than the live run when that run does not list it", async () => {
+    const waiting = { wakeReason: "issue_commented", source: "issue.comment", wakeCommentId: "NOTE", commentId: "NOTE",
+      wakeCommentIds: ["NOTE"] };
+    const f = await seed(h.db, { wakeStatus: "deferred_issue_execution", wakeContext: waiting, note: "TEST waiting note",
+      noteCreatedAt: new Date(Date.now() - 60_000), liveRunContext: { wakeReason: "issue_assigned" } });
+    const cancel = await request(f.app).delete(`/api/issues/${f.taskId}/comments/${f.noteId}?mode=cancel`);
+    expect(cancel.status).toBe(200);
+    expect(await h.db.select().from(issueComments).where(eq(issueComments.id, f.noteId))).toEqual([]);
   });
 
   // Written before this change: the message is on the queued run, but the assignment's wake does not list it.

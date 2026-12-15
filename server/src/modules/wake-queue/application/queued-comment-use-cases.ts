@@ -4,7 +4,7 @@ import {
   decideQueuedCommentReorder,
 } from "../domain/policy.js";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../domain/values.js";
-import { DEFERRED_WAKE_CONTEXT_KEY, ownWorkRunContextFromWakePayload } from "../../../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, ownWorkRunContextFromWakePayload, queuedCommentIdsFromRunContext } from "../../../lib/queued-comment-context.js";
 import type {
   QueuedCommentActivityPublication,
   QueuedCommentActor,
@@ -362,10 +362,19 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         if (!owns && !(input.actor.actorType === "user" && entry.canDiscard)) {
           throw new QueuedCommentMutationForbiddenError("Only the queued message author can discard it");
         }
-        // A message older than the live run's start was in that run's prompt: it is too late to discard it.
-        const liveSince = locked.state === "deferred" && !savedResponse ? locked.activeRun?.startedAt : null;
-        if (liveSince && new Date(entry.comment.createdAt).getTime() <= new Date(liveSince).getTime()) {
+        // A message the live run lists is in that run's prompt: it is too late to discard it.
+        const liveRunIds = locked.state === "deferred" && !savedResponse && locked.activeRun
+          ? queuedCommentIdsFromRunContext(locked.activeRun.contextSnapshot) : [];
+        if (liveRunIds.includes(entry.comment.id)) {
           throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The agent already received this message");
+        }
+        // A claim already activated the kept run's identity with this message on it, and a requeued run keeps that
+        // identity: the message stays rather than leave the run with the identity of a message that is gone.
+        const keepsRun = locked.queue.entries.some((candidate) => candidate.comment.id !== input.commentId)
+          || ownWorkRunContextFromWakePayload(locked.wake.payload) !== null;
+        if (keepsRun && locked.queueRun?.activeIdentityContextId
+          && queuedCommentIdsFromRunContext(locked.queueRun.contextSnapshot).includes(input.commentId)) {
+          throw new QueuedCommentMutationError("queued_comment_already_dispatching", "The run already started with this message");
         }
 
         let deleted: IssueComment;
@@ -436,6 +445,9 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
             // resolves its identity again at claim, as if the message never came.
             resetResponsibleUser: Boolean(ownWork),
           });
+          if (locked.queueRun) {
+            await tx.removeCommentFromRunReceipts?.({ queueRunId: locked.queueRun.id, commentId: input.commentId, updatedAt: input.now });
+          }
           await tx.touchIssueUpdatedAt({ issueId: input.issue.id, updatedAt: input.now });
         }
 
