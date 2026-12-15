@@ -83,12 +83,17 @@ suite("superseded GitHub review recovery", () => {
     expect(task!.status).toBe("in_progress");
   }, 60_000);
 
-  it("continues a superseded review from saved work when its replacement no longer exists", async () => {
+  it("never continues a superseded review from saved work, even when its replacement no longer exists", async () => {
     const f = await cancelledReviewRun("github_review_superseded");
     await settleUnrecoverableExecutions(db);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
-    expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
-    expect(await freshContinuations(f.issueId)).toHaveLength(1);
+    expect(hold, "settled under the no-replay policy, without a continuation").toMatchObject({ status: "resolved", outcome: "cancelled" });
+    expect(hold!.evidence.automaticRecovery).toMatchObject({ replay: "blocked" });
+    expect(await freshContinuations(f.issueId)).toEqual([]);
+    const heartbeat = heartbeatService(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, sql`${heartbeatRuns.id} <> ${f.runId}`)), "no run").toEqual([]);
   }, 60_000);
 
   it("still continues an ordinary cancelled native run from saved work (control)", async () => {
