@@ -418,6 +418,10 @@ function isWithheldProviderItem(record: Record<string, unknown>) {
 }
 
 function containsWithheldProviderItem(value: unknown): boolean {
+  if (typeof value === "string") {
+    if (!/^\s*[[{]/.test(value)) return false;
+    try { return containsWithheldProviderItem(JSON.parse(value)); } catch { return false; }
+  }
   if (!value || typeof value !== "object") return false;
   return (!Array.isArray(value) && isWithheldProviderItem(value as Record<string, unknown>))
     || Object.values(value as Record<string, unknown>).some(containsWithheldProviderItem);
@@ -460,17 +464,21 @@ export function maskProviderSecrets(value: unknown): unknown {
   return Array.isArray(value) ? masked.map(([, item]) => item) : Object.fromEntries(masked);
 }
 
-/** `display` masks more in the stored text, before it is cut (a run's registered values); hashes and sizes keep the value's. */
+/** `display` masks more in the stored text, before it is cut (a run's registered values); hashes and sizes keep the value's, except
+ * for a withheld 1Password item, whose hash and size describe its withheld shape. */
 export function summarizeToolValue(value: unknown, display?: (text: string) => string) {
   const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
   const serialized = stableSerialize(redacted);
   const masked = maskProviderSecrets(redacted); // A masked summary is never complete arguments (redactedFields says so).
   const sanitized = redactSensitiveText(masked === redacted ? serialized : stableSerialize(masked));
   const redactedText = display ? display(sanitized) : sanitized;
+  // A withheld 1Password item's hash and size describe its withheld shape: a hash or length of its content would let a
+  // reader test guesses of a short note offline.
+  const described = containsWithheldProviderItem(redacted) ? stableSerialize(masked) : serialized;
   return {
     summary: redactedText.length > 4000 ? `${cutWholeCharacters(redactedText, 3997)}...` : redactedText,
-    sizeBytes: Buffer.byteLength(serialized, "utf8"),
-    sha256: createHash("sha256").update(serialized).digest("hex"),
+    sizeBytes: Buffer.byteLength(described, "utf8"),
+    sha256: createHash("sha256").update(described).digest("hex"),
     redactedFields: redactedText.includes(REDACTED_EVENT_VALUE) || masked !== redacted || redactedText !== sanitized ? ["sensitive_value"] : [],
   };
 }
