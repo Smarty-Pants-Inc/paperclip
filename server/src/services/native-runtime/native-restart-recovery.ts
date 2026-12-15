@@ -183,18 +183,41 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
 }
 
+function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs: number | null } | null {
+  const p = profile && typeof profile === "object" ? profile as Record<string, unknown> : null;
+  const execInput = p?.nativeExecutionInput && typeof p.nativeExecutionInput === "object"
+    ? p.nativeExecutionInput as Record<string, unknown>
+    : null;
+  const session = execInput?.session && typeof execInput.session === "object"
+    ? execInput.session as Record<string, unknown>
+    : null;
+  const policy = session?.lifecyclePolicy && typeof session.lifecyclePolicy === "object"
+    ? session.lifecyclePolicy as Record<string, unknown>
+    : null;
+  if (policy?.mode !== "warm") return null;
+  return { idleTimeoutMs: typeof policy.idleTimeoutMs === "number" ? policy.idleTimeoutMs : null };
+}
+
 /**
  * Resolve whether a settled predecessor warm owner of this session still has a live controller
  * lease or process during controller overlap. Deferring before claiming avoids bumping
  * `controllerGeneration` into a state where `recordNativeControllerRecoveryWait` rejects deferral.
+ * Process-liveness deferral applies ONLY when both B and settled predecessor A have persisted
+ * `warm` lifecycle policies (a released `per_turn` predecessor has no warm owner).
  */
 async function predecessorWarmOwnerRetryAt(
   tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "createdAt" | "runnerProfileJson">,
   providerSessionId: unknown,
   now: Date,
 ): Promise<Date | null> {
-  if (!run.nativeIssueId || !run.nativeSessionId || typeof providerSessionId !== "string" || !providerSessionId) {
+  if (
+    !run.nativeIssueId
+    || !run.nativeSessionId
+    || typeof providerSessionId !== "string"
+    || !providerSessionId
+    || !persistedWarmLifecyclePolicy(run.runnerProfileJson)
+  ) {
     return null;
   }
   const [prior] = await tx
@@ -223,8 +246,10 @@ async function predecessorWarmOwnerRetryAt(
         eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
         eq(heartbeatRuns.runtimeMode, "native"),
         eq(heartbeatRuns.status, "succeeded"),
-        eq(heartbeatRuns.sessionIdAfter, providerSessionId),
         ne(heartbeatRuns.id, run.id),
+        lt(heartbeatRuns.createdAt, run.createdAt),
+        isNotNull(heartbeatRuns.finishedAt),
+        sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
       ),
     )
     .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt))
@@ -233,23 +258,12 @@ async function predecessorWarmOwnerRetryAt(
   if (prior.owner.leaseOwner && prior.owner.leaseExpiresAt && prior.owner.leaseExpiresAt > now) {
     return prior.owner.leaseExpiresAt;
   }
-  const priorProfile = prior.run.runnerProfileJson && typeof prior.run.runnerProfileJson === "object"
-    ? prior.run.runnerProfileJson as Record<string, unknown>
-    : null;
-  const priorInput = priorProfile?.nativeExecutionInput && typeof priorProfile.nativeExecutionInput === "object"
-    ? priorProfile.nativeExecutionInput as Record<string, unknown>
-    : null;
-  const priorSession = priorInput?.session && typeof priorInput.session === "object"
-    ? priorInput.session as Record<string, unknown>
-    : null;
-  const priorPolicy = priorSession?.lifecyclePolicy && typeof priorSession.lifecyclePolicy === "object"
-    ? priorSession.lifecyclePolicy as Record<string, unknown>
-    : null;
-  const priorIdleTimeoutMs = typeof priorPolicy?.idleTimeoutMs === "number" ? priorPolicy.idleTimeoutMs : null;
+  const priorWarm = persistedWarmLifecyclePolicy(prior.run.runnerProfileJson);
+  if (!priorWarm) return null;
   return liveWarmSessionOwnerRetryAt({
     owner: prior.owner,
     finishedAt: prior.run.finishedAt,
-    idleTimeoutMs: priorIdleTimeoutMs,
+    idleTimeoutMs: priorWarm.idleTimeoutMs,
     now,
   });
 }
@@ -2290,6 +2304,7 @@ export async function claimNativeRestartRecoveries(input: {
 
       const predecessorWarmFollowUp =
         claimKind === "bootstrap_incomplete"
+        && persistedWarmLifecyclePolicy(row.run.runnerProfileJson) !== null
         && !portablePreparation
         && !pluginTask
         && !durableAuthority
