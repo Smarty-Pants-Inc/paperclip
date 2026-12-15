@@ -6504,6 +6504,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         }
         return;
       }
+      // A saved message leaves the queue only into a box that can take it back
+      // (the classic composer cannot): otherwise the cancel would lose it.
+      if (!commentComposerRef.current.restoreStoppedMessages) {
+        pushToast({ title: "Message kept", body: "This message box cannot take it back; it is still queued.", tone: "error" });
+        return;
+      }
 
       void cancelQueuedComment.mutateAsync({ commentId });
     },
