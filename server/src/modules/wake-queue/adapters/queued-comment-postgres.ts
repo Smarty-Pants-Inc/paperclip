@@ -31,6 +31,8 @@ import { readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
+import { isExecutionStageWakeContext } from "../domain/context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import { QueuedCommentMutationError, type ReorderQueuedCommentsInput, type ReorderQueuedCommentsResult } from "../application/queued-comment-use-cases.js";
 import type {
   LockedQueuedCommentState,
@@ -48,7 +50,9 @@ type WakeRow = typeof agentWakeupRequests.$inferSelect;
 type RunRow = typeof heartbeatRuns.$inferSelect;
 
 function toWakeRow(row: WakeRow): QueuedCommentWakeRow {
-  return { id: row.id, agentId: row.agentId, status: row.status, runId: row.runId, payload: parseObject(row.payload) };
+  const payload = parseObject(row.payload);
+  return { id: row.id, agentId: row.agentId, status: row.status, runId: row.runId, payload,
+    carriesOwnRequest: isExecutionStageWakeContext(payload[DEFERRED_WAKE_CONTEXT_KEY]) };
 }
 
 function toRunRow(row: Pick<RunRow, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">): QueuedCommentRunRow {
