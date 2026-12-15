@@ -72,7 +72,6 @@ function ReviewRun({ issueId, actionId, runId, onRecorded }: {
   const [evidence, setEvidence] = useState("");
   const ready = stopped && outcome !== "" && evidence.trim().length >= 20;
   const submit = useMutation({
-    retry: false,
     mutationFn: () => {
       if (!ready || !outcome) throw new Error("Check the run and record its outcome first.");
       return issuesApi.resolveRecoveryAction(issueId, {
