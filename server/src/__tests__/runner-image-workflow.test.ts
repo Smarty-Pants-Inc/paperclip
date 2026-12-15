@@ -70,7 +70,11 @@ describe("Runner image workflow", () => {
     expect(workflow).toMatch(/^ {2}schedule:\n {4}- cron: /m);
     expect(canonical).toContain("github.event_name == 'push'");
     expect(jobs.build).toContain(`KEEP_IMAGE: \${{ ${canonical} }}`);
-    expect(jobCondition(jobs.identity)).toBe(`(github.event_name != 'push' && github.event_name != 'schedule') || (${repository})`);
+    expect(jobCondition(jobs.identity)).toBe(
+      `((github.event_name != 'push' && github.event_name != 'schedule') || (${repository})) && ` +
+        `(github.event_name != 'pull_request' || !github.event.pull_request.draft || ` +
+        `startsWith(github.event.pull_request.head.ref, 'ci-base/') || startsWith(github.event.pull_request.head.ref, 'ci-tip/'))`,
+    );
   });
 
   const imageBuild = scripts.find((script) => script.includes('--target "$target"'))!;
