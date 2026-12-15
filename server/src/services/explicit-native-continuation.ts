@@ -137,6 +137,19 @@ export async function undeliveredLegacyUserCommentIds(
         and pause_handback.idempotency_key = 'continuous-unanswered:' || heartbeat_runs.id::text
         and pause_handback.status = 'deferred_issue_execution'
         and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)`,
+    // A repeated Pause: the first handback went into a run that a second Pause stopped before provider work.
+    // Follow the chain to an unpaid handback (bounded at three Pauses); the stopped run's input is still owed.
+    sql`not exists (select 1 from ${agentWakeupRequests} first_handback
+      join ${agentWakeupRequests} next_handback on next_handback.company_id = first_handback.company_id
+        and next_handback.idempotency_key = 'continuous-unanswered:' || first_handback.run_id::text
+      left join ${agentWakeupRequests} third_handback on third_handback.company_id = next_handback.company_id
+        and next_handback.status = 'coalesced' and next_handback.run_id is not null
+        and third_handback.idempotency_key = 'continuous-unanswered:' || next_handback.run_id::text
+      where first_handback.company_id = heartbeat_runs.company_id
+        and first_handback.idempotency_key = 'continuous-unanswered:' || heartbeat_runs.id::text
+        and first_handback.status = 'coalesced' and first_handback.run_id is not null
+        and (next_handback.status = 'deferred_issue_execution' or third_handback.status = 'deferred_issue_execution')
+        and coalesce(first_handback.payload#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb, false))`,
     or(...commentIds.map(id => or(
       sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id}`,
       sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' @> ${JSON.stringify([id])}::jsonb`,
