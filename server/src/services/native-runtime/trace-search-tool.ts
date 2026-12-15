@@ -68,8 +68,8 @@ export function agentNameResolver(db: Db, companyId: string) {
 /**
  * Runs search_traces for the company bound to the calling run. The agent's
  * arguments cannot name a company. Argument and search-service errors come
- * back as a failed tool outcome; the search service's own message is logged
- * on the server only.
+ * back as a failed tool outcome; the search service's error (its name and
+ * message) is logged on the server only.
  */
 export async function callSearchTraces(db: Db, binding: { companyId: string; runId: string }, input: unknown) {
   try {
@@ -81,8 +81,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     if (/^(search_traces|trace_search)_/.test(message)) {
       return { outcome: "failed", code: message.split(":")[0], message };
     }
-    const name = error instanceof Error ? error.name : "Error";
     logger.warn({ err: error, runId: binding.runId }, "search_traces failed");
-    return { outcome: "failed", code: "search_traces_unavailable", message: `Trace search failed (${name}). Try again later.` };
+    return { outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." };
   }
 }
