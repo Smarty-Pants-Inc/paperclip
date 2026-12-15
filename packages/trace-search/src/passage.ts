@@ -34,6 +34,8 @@ export type Passage = {
   part?: unknown;
   sealed?: boolean | null;
   client?: unknown;
+  /** The reader marks every passage false; anything else is refused (secret-tools.ts). */
+  secret_tool?: unknown;
 };
 
 export type PassageParse =

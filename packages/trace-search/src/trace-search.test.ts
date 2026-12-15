@@ -21,7 +21,7 @@ const passage = (seq: number, text: string, extra: Record<string, unknown> = {})
   agent_id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", agent_name: "A1", seq, entry_type: "message",
   ts: new Date(Date.UTC(2026, 11, 14, 21, 29, seq % 60)).toISOString(), role: "assistant", tool: null, text,
   link: `/TST/agents/a1/runs/${RUN}`, source: `s3://bucket/prefix/${RUN}/receipt.json#${seq * 100}-${seq * 100 + 99}`,
-  sealed: true, ...extra,
+  sealed: true, secret_tool: false, ...extra,
 } as Passage);
 const line = (value: unknown) => JSON.stringify(value);
 
@@ -174,12 +174,16 @@ describe("ingest guards", () => {
       // Prose that only mentions the product, or a term outside a tool call, is not a 1Password tool.
       line(passage(6, "Connect 1Password with a service account", { role: "assistant" })),
       line(passage(8, "the list_items helper returned three rows", { role: "assistant" })),
+      // Every reader passage carries "secret_tool": false; missing or anything else is refused.
+      line(passage(9, "clean", { secret_tool: true })),
+      line({ ...passage(10, "clean"), secret_tool: undefined }),
     ], { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => puts.push(put), onRefused: notice => notices.push(notice) });
     expect(puts.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#1`, `${RUN}#6`, `${RUN}#8`]);
-    expect(report).toMatchObject({ refusedSecret: 5, vectors: 3, secretPatterns: { mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 } });
+    expect(report).toMatchObject({ refusedSecret: 7, vectors: 3, secretPatterns: { mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 } });
     expect(notices.map(notice => notice.reason)).toEqual([
-      "secret_tool:secret_tool_name", "secret_tool:secret_tool_name+onepassword_app_tool",
-      "secret_tool:secret_tool_call+onepassword_tool_in_text", "secret_tool:onepassword_cli", "secret_tool:secret_tool_call"]);
+      "secret_tool:secret_tool_name", "secret_tool:secret_tool_name",
+      "secret_tool:secret_tool_call+onepassword_tool_in_text", "secret_tool:onepassword_cli", "secret_tool:secret_tool_call",
+      "secret_tool:secret_tool_field", "secret_tool:secret_tool_field"]);
     expect(JSON.stringify({ notices, report })).not.toContain(vault);
   });
 
