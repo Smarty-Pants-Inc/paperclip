@@ -467,13 +467,23 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
 /**
  * Fork: windows proven strictly ascending by sourceSeq, with the length, first and last entries each had when it
  * was proven. Only CommittedEventWindowIndex proves a window, from a full pass or from an append to a proven one.
- * A window edited in place no longer matches its proof, and any unproven window is searched linearly as before.
+ * A window whose length, first or last entry changed no longer matches its proof, and any unproven window is
+ * searched linearly as before.
+ *
+ * A proof cannot see an in-place edit that keeps the length and both ends (an interior swap or id edit). Such a
+ * writer must then save() or commit() the store before any read, as the in-place writers do today: the store drops
+ * its index on those writes and revokes the window's proof, and a rebuild that finds the window unordered revokes
+ * it too. A proof therefore never outlives the index pass that made it.
  */
 const ascendingWindowProofs = new WeakMap<readonly DurableRecoveryCommittedEvent[], {
   length: number; first: DurableRecoveryCommittedEvent | undefined; last: DurableRecoveryCommittedEvent | undefined }>();
 
 function proveAscendingWindow(events: readonly DurableRecoveryCommittedEvent[]): void {
   ascendingWindowProofs.set(events, { length: events.length, first: events[0], last: events[events.length - 1] });
+}
+
+function revokeAscendingWindowProof(events: readonly DurableRecoveryCommittedEvent[]): void {
+  ascendingWindowProofs.delete(events);
 }
 
 function isProvenAscendingWindow(events: readonly DurableRecoveryCommittedEvent[]): boolean {
@@ -2416,9 +2426,11 @@ export function atomicPrivateWrite(path: string, contents: string): void {
 /**
  * Fork: what the controller asks of one committed-event window on every event, answered without walking it.
  * It is bound to one array object and to the length, first and last entries that array had when the index was
- * built or moved. Any other array, or the same array edited in place, is rebuilt from scratch at the next read,
- * so writers that replace or edit the window without a delta (load, compaction, rotation, warm transition,
- * clones, tests) need no hook.
+ * built or moved. Any other array, or the same array with another length, first or last entry, is rebuilt from
+ * scratch at the next read, so writers that replace the window or change its ends without a delta (load,
+ * compaction, rotation, warm transition, clones, tests) need no hook. An in-place edit that keeps the length and
+ * both ends (an interior id edit or swap) must be followed by save() or commit() before any read: those writes drop
+ * the index and revoke its order proof (see ascendingWindowProofs), as command-journal compaction does today.
  *
  * `#ids` counts the retained sourceEventIds. It may count more than the window holds, never fewer: a hit still
  * runs the exact scan, so a replayed id and a reused id are judged exactly as before.
@@ -2449,7 +2461,14 @@ class CommittedEventWindowIndex {
       if (!(event.sourceSeq > previousSeq)) this.#ascending = false;
       previousSeq = event.sourceSeq;
     }
+    // A negative rebuild withdraws any proof an earlier pass left on this array (edited in place since).
     if (this.#ascending) proveAscendingWindow(events);
+    else revokeAscendingWindowProof(events);
+  }
+
+  /** Withdraw the order proof of the window this index is bound to (the store dropped the index). */
+  revokeProof(): void {
+    revokeAscendingWindowProof(this.#events);
   }
 
   /** The latest sequence of each eviction anchor type, or null when the window is not proven ascending. */
@@ -2502,6 +2521,7 @@ class CommittedEventWindowIndex {
     this.#first = next[0];
     this.#last = next[next.length - 1];
     if (this.#ascending) proveAscendingWindow(next);
+    else revokeAscendingWindowProof(next);
     return true;
   }
 }
@@ -2573,8 +2593,18 @@ class DurableCoreStore {
   /** Fork: carry the index across one event commit; drop it when the commit is not the delta it describes. */
   #advanceEventIndex(previous: readonly DurableRecoveryCommittedEvent[], next: readonly DurableRecoveryCommittedEvent[], delta: StoreEventDelta): void {
     if (this.#eventIndex !== null && (!this.#eventIndex.isBoundTo(previous) || !this.#eventIndex.advance(next, delta))) {
-      this.#eventIndex = null;
+      this.#dropEventIndex();
     }
+  }
+
+  /**
+   * Fork: forget the index and revoke the order proofs it may have left: on the window it was bound to and on the
+   * current window (the same array, possibly edited in place). The next read rebuilds both from a full pass.
+   */
+  #dropEventIndex(): void {
+    this.#eventIndex?.revokeProof();
+    revokeAscendingWindowProof(this.#state.committedEvents);
+    this.#eventIndex = null;
   }
 
   #recordEventDelta(delta: StoreEventDelta): void {
@@ -2660,8 +2690,8 @@ class DurableCoreStore {
       } else if (!options?.eventsUnchanged) {
         this.#eventsFullRebuild = true;
         this.#eventDeltas = [];
-        // Fork: a save that may follow an in-place edit of the window drops its index.
-        this.#eventIndex = null;
+        // Fork: a save that may follow an in-place edit of the window drops its index and its order proof.
+        this.#dropEventIndex();
       }
       this.revision += 1;
       this.onChange?.();
@@ -2739,7 +2769,7 @@ class DurableCoreStore {
         this.#advanceEventIndex(previous.committedEvents, candidate.committedEvents, eventDelta);
       } else {
         // Fork: the same state object committed again may carry an in-place edit of its window.
-        if (candidate === previous) this.#eventIndex = null;
+        if (candidate === previous) this.#dropEventIndex();
         if (candidate === previous || !sameHeaderMetadata(previous, candidate)) this.#headerDirty = true;
         if (candidate === previous || candidate.commands !== previous.commands) this.#commandsDirty = true;
         if (candidate === previous) {

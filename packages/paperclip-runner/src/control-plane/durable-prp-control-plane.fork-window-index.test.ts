@@ -164,7 +164,7 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function controller(options: { onCommittedEvent?: () => Promise<void>; onProtocolIntegrityError?: (error: Error) => void } = {}) {
+function controller(options: { onCommittedEvent?: (event: unknown) => Promise<void>; onProtocolIntegrityError?: (error: Error) => void } = {}) {
   const root = mkdtempSync(resolve(tmpdir(), "paperclip-fork-window-index-"));
   roots.push(root);
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
@@ -417,6 +417,63 @@ it("keeps the eviction choice and the order proof exact while a full window take
   expect(forkWindowIndexInternals.evictionCandidate(evictionState(next), index)).toBe(linearEviction(next));
 });
 
+it("withdraws an order proof when the index is rebuilt on, or dropped from, a window edited in place", async () => {
+  const make = (seq: number): DurableRecoveryCommittedEvent => ({ sourceSeq: seq, sourceEventId: `stale-${seq}`,
+    eventType: "item.completed", priority: 1, envelope: {}, deliveryCount: 1, logicalEffectCount: 1 });
+  const answers = (events: readonly DurableRecoveryCommittedEvent[]) => {
+    for (let cursor = 0; cursor <= 5; cursor += 1) {
+      expect(forkWindowIndexInternals.firstCommittedEventIndexAfter(events, cursor)).toBe(linearFirstAfter(events, cursor));
+      expect(firstCommittedEventAfter(events, cursor)).toBe(events[linearFirstAfter(events, cursor)]);
+      expect(forkWindowIndexInternals.publicationBarrier(events, cursor)).toBe(linearBarrier(events, cursor));
+    }
+  };
+  // A fresh unordered window is never proven.
+  const fresh = [1, 3, 2, 4].map(seq => make(seq));
+  forkWindowIndexInternals.windowIndex(fresh);
+  expect(forkWindowIndexInternals.isProvenAscendingWindow(fresh)).toBe(false);
+  answers(fresh);
+  // A proven window, its interior swapped in place (same length and ends), then the index rebuilt: the stale proof
+  // goes, and cursor 2 finds seq 3 (index 1) as the scan does, not seq 4.
+  const swapped = [1, 2, 3, 4].map(seq => make(seq));
+  forkWindowIndexInternals.windowIndex(swapped);
+  expect(forkWindowIndexInternals.isProvenAscendingWindow(swapped)).toBe(true);
+  [swapped[1], swapped[2]] = [swapped[2]!, swapped[1]!];
+  forkWindowIndexInternals.windowIndex(swapped);
+  expect(forkWindowIndexInternals.isProvenAscendingWindow(swapped)).toBe(false);
+  expect(forkWindowIndexInternals.firstCommittedEventIndexAfter(swapped, 2)).toBe(1);
+  answers(swapped);
+
+  // Through the store: an interior swap followed by an unhinted save(), or by a commit() of the same state object,
+  // drops the index and revokes the proof at once, before any rebuild; the rebuild then finds the window unordered.
+  const core = controller();
+  await core.start();
+  const store = core.store as unknown as IndexedStore & {
+    commit(candidate: unknown, checkpointRequired?: boolean, delta?: unknown): void; save(options?: unknown): void };
+  for (const write of ["save", "commit"] as const) {
+    let state = store.state as never as { committedEvents: DurableRecoveryCommittedEvent[]; ackedSourceSeq: number };
+    const base = state.ackedSourceSeq;
+    store.commit({ ...state, committedEvents: [], ackedSourceSeq: base });
+    for (let seq = base + 1; seq <= base + 4; seq += 1) {
+      state = store.state as never as typeof state;
+      const added = make(seq);
+      store.commit({ ...state, committedEvents: [...state.committedEvents, added], ackedSourceSeq: seq }, true, { kind: "append", added });
+    }
+    const events = store.state.committedEvents;
+    expect(store.eventIndexFor(events)).not.toBeNull();
+    expect(forkWindowIndexInternals.isProvenAscendingWindow(events)).toBe(true);
+    [events[1], events[2]] = [events[2]!, events[1]!];
+    if (write === "save") store.save();
+    else store.commit(store.state);
+    expect(store.state.committedEvents).toBe(events);
+    expect(forkWindowIndexInternals.isProvenAscendingWindow(events)).toBe(false);
+    expect(forkWindowIndexInternals.firstCommittedEventIndexAfter(events, base + 2)).toBe(1);
+    expect(store.eventIndexFor(events)).not.toBeNull(); // rebuilt from a full pass
+    expect(forkWindowIndexInternals.isProvenAscendingWindow(events)).toBe(false);
+    expect(forkWindowIndexInternals.firstCommittedEventIndexAfter(events, base + 2)).toBe(1);
+    expect(firstCommittedEventAfter(events, base + 2)).toBe(events.find(event => event.sourceSeq > base + 2));
+  }
+}, 30_000);
+
 it("reads O(log n) events per search on a proven window of 4,000 and every event on an unproven one", () => {
   const reads = { count: 0 };
   const events = countedWindow(4_000, reads, ["sourceSeq", "sourceEventId", "eventType"]);
@@ -439,40 +496,74 @@ it("reads O(log n) events per search on a proven window of 4,000 and every event
 });
 
 it("hands readers a proven window over the real wire, in file and external persistence, with a checkpoint write held", async () => {
-  for (const persistence of ["file", "external"] as const) {
+  const typeOf = (seq: number) => seq % 7 === 0 ? "item.delta" : "item.completed"; // item.delta at priority 2 streams
+  const seqs = (events: readonly DurableRecoveryCommittedEvent[]) => events.map(event => event.sourceSeq);
+  const through = (last: number) => Array.from({ length: last }, (_, index) => index + 1);
+  const pumpAgrees = (events: readonly DurableRecoveryCommittedEvent[]) => {
+    expect(forkWindowIndexInternals.isProvenAscendingWindow(events)).toBe(true);
+    // The pump's search on what it reads gives the scan's answer at every cursor.
+    for (let cursor = 0; cursor <= 301; cursor += 1) expect(firstCommittedEventAfter(events, cursor)).toBe(events.find(event => event.sourceSeq > cursor));
+  };
+  const send = (runner: Runner, seq: number) => {
+    const frame = eventFrame(seq, undefined, "x", typeOf(seq));
+    ((frame.payload as Frame).priority as number) = typeOf(seq) === "item.delta" ? 2 : 1;
+    runner.send(frame);
+  };
+
+  // File persistence: every event is durable when committed, so readers see the whole window.
+  {
     const core = controller();
-    let release: (() => void) | null = null;
-    let hold = false;
-    if (persistence === "external") {
-      core.setCheckpointPersistence(async () => { if (hold) await new Promise<void>(done => { release = done; }); });
-    }
     await core.start();
     const runner = await connectRunner(core, core.issueBootstrapTicket(60_000));
-    const mirror: Array<{ sourceSeq: number; eventType: string; priority: number }> = [];
-    for (let seq = 1; seq <= 300; seq += 1) {
-      const eventType = seq % 7 === 0 ? "item.delta" : "item.completed";
-      if (persistence === "external" && seq === 250) hold = true;
-      const frame = eventFrame(seq, undefined, "x", eventType);
-      ((frame.payload as Frame).priority as number) = eventType === "item.delta" ? 2 : 1;
-      runner.send(frame);
-      mirror.push({ sourceSeq: seq, eventType, priority: eventType === "item.delta" ? 2 : 1 });
-      if (!hold) expect(await ackOrClose(runner, seq)).not.toBeNull();
-    }
-    await new Promise(done => setTimeout(done, 50));
-    const visible = core.store.state.committedEvents;
-    expect(forkWindowIndexInternals.isProvenAscendingWindow(visible)).toBe(true);
-    // The pump's search on what it reads gives the scan's answer at every cursor.
-    for (let cursor = 0; cursor <= 301; cursor += 7) expect(firstCommittedEventAfter(visible, cursor)).toBe(visible.find(event => event.sourceSeq > cursor));
-    if (persistence === "external") {
-      // While the write is held, readers see the window up to the first durable event after the published cursor.
-      expect(visible.length).toBeLessThan(300);
-      expect(visible.at(-1)!.sourceSeq).toBeLessThan(300);
-      (release as (() => void) | null)?.();
-      hold = false;
-    }
+    for (let seq = 1; seq <= 300; seq += 1) { send(runner, seq); expect(await ackOrClose(runner, seq)).not.toBeNull(); }
+    expect(seqs(core.store.state.committedEvents)).toEqual(through(300));
+    pumpAgrees(core.store.state.committedEvents);
     runner.close();
     await core.stop();
   }
+
+  // External persistence with the checkpoint write after seq 249 held open. A signal, not a wait: the persistence
+  // callback says when it has entered the held write. That write starts from an acknowledgement after seq 250 or later
+  // was committed (the controller acknowledges a burst once its inbound queue drains, then waits for the write
+  // before reading on), so at entry the working window holds 250 and more, and readers must not see past 249.
+  let hold = false;
+  let entered!: () => void;
+  const enteredHeld = new Promise<void>(done => { entered = done; });
+  let release: (() => void) | null = null;
+  let highestCommitted = 0;
+  const core = controller({ onCommittedEvent: async event => {
+    highestCommitted = Math.max(highestCommitted, Number((event as { sourceSeq?: number }).sourceSeq)); } });
+  core.setCheckpointPersistence(async () => {
+    if (!hold) return;
+    await new Promise<void>(done => { release = done; entered(); });
+  });
+  await core.start();
+  const runner = await connectRunner(core, core.issueBootstrapTicket(60_000));
+  try {
+    for (let seq = 1; seq <= 249; seq += 1) { send(runner, seq); expect(await ackOrClose(runner, seq)).not.toBeNull(); }
+    expect(core.store.state.ackedSourceSeq).toBe(249);
+    hold = true;
+    for (let seq = 250; seq <= 300; seq += 1) send(runner, seq);
+    await enteredHeld;
+    expect(highestCommitted).toBeGreaterThanOrEqual(250);
+    // Seq 250 is the first durable (non-streaming) event above the published cursor 249: readers see exactly 1..249
+    // and cursor 249 while the working window behind them already holds 250 and more.
+    expect(typeOf(250)).toBe("item.completed");
+    const visible = core.store.state.committedEvents;
+    expect(seqs(visible)).toEqual(through(249));
+    expect(core.store.state.ackedSourceSeq).toBe(249);
+    pumpAgrees(visible);
+  } finally {
+    hold = false;
+    (release as (() => void) | null)?.();
+  }
+  // Released: the waiting checkpoint carries the rest, and readers see the window through 300.
+  expect(await ackOrClose(runner, 300)).not.toBeNull();
+  expect(seqs(core.store.state.committedEvents)).toEqual(through(300));
+  expect(core.store.state.ackedSourceSeq).toBe(300);
+  pumpAgrees(core.store.state.committedEvents);
+  runner.close();
+  await core.stop();
 }, 60_000);
 
 it("evicts the same events as the linear scan once a run's window is full, over the real wire", async () => {
