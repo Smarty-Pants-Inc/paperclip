@@ -20413,7 +20413,7 @@ describe("runnerd provider runtime wiring", () => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const db = leaseDb(followUp, { phase: "committed", resultId: "prior-result", controllerBootId: "outgoing-server-boot",
       controllerPid: 61422, controllerHostHash: "outgoing-host", controllerProcessStartedAt: new Date(), updatedAt: new Date(),
-    } as Partial<LeaseCoordinator>, {}, updates);
+    } as Partial<LeaseCoordinator>, {}, updates, { nativeExecutionInput: { session: { lifecyclePolicy: prior.session.lifecyclePolicy } } });
     state.createBackend.mockClear();
     state.createTransport.mockClear();
     await expect(executePaperclipNativeSession({ db, execution: followUp, runnerInstanceId: "incoming-controller",
