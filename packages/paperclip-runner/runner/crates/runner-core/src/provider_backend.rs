@@ -2008,10 +2008,14 @@ impl CodexProviderState {
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
                 .map(|text| text.chars().take(1_000_000).collect());
-            let turn_id = params.get("turnId").and_then(Value::as_str);
+            let turn_id = params
+                .get("turnId")
+                .and_then(Value::as_str)
+                .or(self.active_provider_turn_id.as_deref())
+                .map(str::to_owned);
             if let ("pi_rpc", Some(turn_id)) = (self.config.provider.as_str(), turn_id) {
                 if item.get("id").and_then(Value::as_str) == Some(&format!("{turn_id}:stopped")) {
-                    self.stopped_provider_turn_id = Some(turn_id.to_owned());
+                    self.stopped_provider_turn_id = Some(turn_id);
                 }
             }
         }
@@ -8693,16 +8697,26 @@ done
     /// finish the work, so its fallback result must not claim it did.
     #[test]
     fn pi_turn_ended_by_its_stopped_marker_is_not_reported_done() {
-        let pi_turn = |item_id: &str, text: &str| {
+        // The recorded order of a paused turn: a foreground command is running
+        // when the Pause's interrupt lands, the command fails, then Pi's own
+        // stopped message completes and the turn completes.
+        let pi_turn_with = |final_item: Value, names_turn: bool| {
             let mut state = opencode_result_state();
             state.config.provider = "pi_rpc".to_owned();
             state.config.driver = "pi_rpc".to_owned();
             state.config.provider_version = "pi-rpc-v1".to_owned();
-            state.observe_completed_item(&json!({
-                "threadId": "thread-1",
-                "turnId": "turn-1",
-                "item": {"id": item_id, "type": "agentMessage", "text": text},
-            }));
+            for item in [
+                json!({"id": "turn-1:m8:b0", "type": "reasoning", "summary": ["Starting foreground wait"]}),
+                json!({"id": "command-1", "type": "commandExecution", "command": "sleep 90",
+                    "status": "failed", "aggregatedOutput": ""}),
+                final_item,
+            ] {
+                let mut params = json!({"threadId": "thread-1", "item": item});
+                if names_turn {
+                    params["turnId"] = json!("turn-1");
+                }
+                state.observe_completed_item(&params);
+            }
             // What the poll loop records when Pi reports turn/completed.
             state.active_provider_turn_id = None;
             state.completed_turn_authoritative = true;
@@ -8711,27 +8725,35 @@ done
             state.lifecycle = "session_open".to_owned();
             state
         };
+        let message = |item_id: &str, text: &str| {
+            json!({"id": item_id, "type": "agentMessage", "text": text,
+                "phase": "final_answer", "status": "completed", "channel": "final"})
+        };
+        let pi_turn = |item_id: &str, text: &str| pi_turn_with(message(item_id, text), true);
 
-        let stopped = pi_turn("turn-1:stopped", "Stopped.");
-        // A runner restart between the marker and the terminal keeps the mark.
-        let stopped: CodexProviderState =
-            serde_json::from_value(serde_json::to_value(&stopped).unwrap()).unwrap();
-        let events = terminal_events(&stopped, "turn.completed", None);
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].event_type, "run.result.proposed");
-        let claim = &events[0].payload["completionClaim"];
-        assert_eq!(claim["objectiveSatisfied"], false);
-        assert_eq!(claim["remainingWork"][0]["blocksCompletion"], true);
-        assert_ne!(events[0].payload["reportedWorkDisposition"], "done");
-        assert_eq!(events[0].payload["summary"], "Stopped.");
-        assert_eq!(events[1].event_type, "run.terminal");
-        assert_eq!(events[1].payload["runTerminalState"], "succeeded");
-        assert_eq!(events[1].payload["turnTerminalState"], "completed");
-        assert_eq!(
-            events[1].payload["reportedWorkDisposition"],
-            events[0].payload["reportedWorkDisposition"]
-        );
-        assert!(stopped.validate().is_ok());
+        // The marker's notification may name its turn or leave it to the active one.
+        for names_turn in [true, false] {
+            let stopped = pi_turn_with(message("turn-1:stopped", "Stopped."), names_turn);
+            // A runner restart between the marker and the terminal keeps the mark.
+            let stopped: CodexProviderState =
+                serde_json::from_value(serde_json::to_value(&stopped).unwrap()).unwrap();
+            let events = terminal_events(&stopped, "turn.completed", None);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].event_type, "run.result.proposed");
+            let claim = &events[0].payload["completionClaim"];
+            assert_eq!(claim["objectiveSatisfied"], false);
+            assert_eq!(claim["remainingWork"][0]["blocksCompletion"], true);
+            assert_ne!(events[0].payload["reportedWorkDisposition"], "done");
+            assert_eq!(events[0].payload["summary"], "Stopped.");
+            assert_eq!(events[1].event_type, "run.terminal");
+            assert_eq!(events[1].payload["runTerminalState"], "succeeded");
+            assert_eq!(events[1].payload["turnTerminalState"], "completed");
+            assert_eq!(
+                events[1].payload["reportedWorkDisposition"],
+                events[0].payload["reportedWorkDisposition"]
+            );
+            assert!(stopped.validate().is_ok());
+        }
 
         // An ordinary final answer, and a marker that names another turn, keep
         // the completed fallback.
