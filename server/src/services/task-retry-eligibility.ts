@@ -29,6 +29,18 @@ export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.s
     or coalesce(${run.errorCode}, '') = ${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}))`;
 }
 
+/** The original board Retry receipt, not a joined click or a wake with a
+ * caller-chosen reason. Missing fields are false even in exclusion filters. */
+export function canonicalTaskRetryReceipt() {
+  const wake = agentWakeupRequests;
+  return sql<boolean>`(
+    ${wake.reason} = 'task_retry' and ${wake.requestedByActorType} = 'user'
+    and ${wake.payload} #>> '{taskRetry,schema}' = 'paperclip.task-retry.v1'
+    and ${wake.payload} #>> '{taskRetry,generationId}' = ${wake.id}::text
+    and ${wake.payload} #>> '{taskRetry,actorId}' = ${wake.requestedByActorId}
+  ) is true`;
+}
+
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {
   return sql`${heartbeatRuns.status} in ('queued', 'running') and ${heartbeatRuns.id} = (select ${issues.executionRunId} from ${issues}
     where ${issues.companyId} = ${companyId} and ${issues.id} = ${issueId})`;

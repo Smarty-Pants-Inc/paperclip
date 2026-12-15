@@ -1372,20 +1372,16 @@ export function issueTreeControlService(db: Db) {
     const treeIssues = await listTreeIssues(companyId, rootIssueId);
     const issueIds = treeIssues.map((issue) => issue.id);
     if (issueIds.length === 0) return [];
+    // The route distinguishes Pause from Cancel by this reason. Another pause
+    // must not revoke an accepted Retry: dispatch checks every remaining hold.
+    const preserveRetry = reason === "Cancelled because an active subtree pause hold was created"
+      ? (await import("./task-retry-eligibility.js")).canonicalTaskRetryReceipt() : null;
     const now = new Date();
     return db.transaction(async tx => {
       const unclaimed = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
-        // The route distinguishes Pause from Cancel by this reason. A second pause
-        // must not revoke an accepted Retry: dispatch checks every remaining hold.
-        // A caller-supplied wake reason alone is not a Retry receipt.
-        reason === "Cancelled because an active subtree pause hold was created" ? sql`(
-          ${agentWakeupRequests.reason} = 'task_retry' and ${agentWakeupRequests.requestedByActorType} = 'user'
-          and ${agentWakeupRequests.payload} #>> '{taskRetry,schema}' = 'paperclip.task-retry.v1'
-          and ${agentWakeupRequests.payload} #>> '{taskRetry,generationId}' = ${agentWakeupRequests.id}::text
-          and ${agentWakeupRequests.payload} #>> '{taskRetry,actorId}' = ${agentWakeupRequests.requestedByActorId}
-        ) is not true` : undefined,
+        preserveRetry ? sql`not (${preserveRetry})` : undefined,
       );
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
       // starts to match during the cancel is treated as one that arrived just after it.

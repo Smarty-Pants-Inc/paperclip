@@ -179,13 +179,11 @@ export type DeferredWakePauseHoldFacts = {
 export type DeferredWakeOutcomeFacts = {
   agent: DeferredWakeAgentFacts;
   pauseHold: DeferredWakePauseHoldFacts;
-  taskRetry?: { waitingOnPauseHold: boolean };
 };
 
 export type DeferredWakeOutcomeDecision =
   | { kind: "fail_not_invokable" }
   | { kind: "defer_agent_pause" }
-  | { kind: "defer_task_retry" }
   | { kind: "cancel_pause_hold" }
   | { kind: "promote" };
 
@@ -213,13 +211,6 @@ export function decideWakeOutcome(facts: DeferredWakeOutcomeFacts): DeferredWake
 
   if (!agent.agentFound || (!agent.invokable && !agent.paused)) {
     return { kind: "fail_not_invokable" };
-  }
-
-  // A failed run can drain the queue before Retry records its wait, or after
-  // the hold lifts. Leave the receipt for Retry dispatch in either order:
-  // generic promotion would lose the request id and skip Retry admission.
-  if (facts.taskRetry && (pauseHold.activePauseHold || facts.taskRetry.waitingOnPauseHold)) {
-    return { kind: "defer_task_retry" };
   }
 
   if (pauseHold.activePauseHold && !pauseHold.treeHoldInteractionWake) {
