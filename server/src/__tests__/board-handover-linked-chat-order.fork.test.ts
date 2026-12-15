@@ -1,11 +1,13 @@
 // test-budget:allow-standalone-db: fork-only caught RED: a linked chat message overtook a hand-over parked behind a hold
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals,
   chatIdentityLinks, chatMessageLinks, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases,
-  environments, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, toolApplications, toolConnections,
+  environments, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, toolApplications, toolConnections,
   workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -19,7 +21,9 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../s
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { PARKED_BEHIND_RECOVERY_HOLD_KEY } from "../services/deferred-execution-notifications.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
-import { issueService } from "../services/issues.js";
+import { TERMINAL_TASK_DEFERRED_WAKE_REASON } from "../modules/wake-queue/index.js";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
 
 // A Board hand-over's note is refused at the dispatch gate behind the sender's file hold and parked for the new
 // owner. The files are saved. Before the parked note is admitted again, the person sends another message on the
@@ -52,7 +56,9 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
     for (const [id, name] of [[senderId, "Sender"], [receiverId, "Receiver"]] as const)
       await db.insert(agents).values({ id, companyId, name, role: "engineer", status: "idle",
-        adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" },
+        // A configured Pi model, so a run that starts gets past model selection to the task's continuation.
+        adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol", piRpcThinkingLevel: "medium",
+          sessionContinuity: "continuous" },
         runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
     const startedAt = new Date(Date.now() - 90_000), stoppedAt = new Date(Date.now() - 20_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Build count.md in five verified append steps",
@@ -250,7 +256,19 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
   const liveRuns = async (f: Handover, refusedId: string) => (await receiverRuns(f))
     .filter(run => run.id !== refusedId && ["queued", "running", "scheduled_retry"].includes(run.status));
   const taskStatus = async (f: Handover) => (await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId)))[0]!.status;
-  const cancelTask = (f: Handover) => issueService(db).updateForCompany(f.issueId, f.companyId, { status: "cancelled", actorUserId: f.userId });
+  /** The person cancels the task on the board: the real issue update route, which also stops the task's runs. */
+  const cancelTask = async (f: Handover) => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as any).actor = { type: "board", source: "local_implicit", userId: f.userId, companyIds: [f.companyId] };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    const res = await request(app).patch(`/api/issues/${f.issueId}`).send({ status: "cancelled" });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+  };
 
   it.each([["the per-request worker on the linked follower", "follower"], ["the general pass", "general"]] as const)(
     "a Cancel after an unmarked linked follower is saved behind the parked hand-over withdraws both; %s does not reopen the task",
@@ -267,20 +285,55 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
       expect(Boolean(parked.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY]), "the parked hand-over carries the marker").toBe(true);
       // The person cancels the task before either request is delivered.
       await cancelTask(f);
+      // A run admitted before the Cancel (the follower's arrival re-admits the parked hand-over) is not stopped by the
+      // board's Cancel (base: a run still waiting in line is not the task's active run). Let the real dispatcher take it:
+      // its preparation must refuse the Cancelled task without provider work, and its release must close the follower.
+      const queuedBefore = (await liveRuns(f, refused.id)).filter(run => run.status === "queued").map(run => run.id);
+      resetProcessRunAdmissionForTests();
+      try {
+        await heartbeat.resumeQueuedRuns();
+        await expect.poll(async () => (await liveRuns(f, refused.id)).filter(run => queuedBefore.includes(run.id)).length,
+          { timeout: 30_000, interval: 250 }).toBe(0);
+      } finally { closeProcessRunAdmission(); }
       for (let i = 0; i < 3; i++) {
         if (worker === "follower") await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: follower.receipt!.id });
         else await pass();
         await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
       }
+      const ended = (await receiverRuns(f)).filter(run => queuedBefore.includes(run.id));
       const waiting = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
       const live = await liveRuns(f, refused.id);
       const label = (id: string) => id === f.commentId ? "hand-over" : id === follower.commentId ? "follower" : "other";
-      expect({ task: await taskStatus(f), runs: live.length, waiting: waiting.length },
-        `the Cancel stands and withdraws both saved requests; observed ${JSON.stringify({
-          waiting: waiting.map(wake => [wake.id === parked.id ? "hand-over" : wake.id === follower.receipt!.id ? "follower" : "other",
-            Boolean(wake.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY])]),
-          runs: live.map(run => [run.status, carried(run).map(label)]) })}`)
+      const [followerAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, follower.receipt!.id));
+      const observed = {
+        task: await taskStatus(f), runs: live.length, waiting: waiting.length,
+        ended: ended.map(run => [run.status, run.errorCode, carried(run).map(label), run.processPid ?? null]),
+        follower: [followerAfter!.status, followerAfter!.error],
+        stillWaiting: waiting.map(wake => [wake.id === parked.id ? "hand-over" : wake.id === follower.receipt!.id ? "follower" : "other",
+          Boolean(wake.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY])]),
+        live: live.map(run => [run.status, carried(run).map(label)]),
+      };
+      expect({ task: observed.task, runs: observed.runs, waiting: observed.waiting },
+        `the Cancel stands and withdraws both saved requests; observed ${JSON.stringify(observed)}`)
         .toEqual({ task: "cancelled", runs: 0, waiting: 0 });
+      // The run admitted before the Cancel ends without provider work: its preparation reaches the task's continuation,
+      // which refuses the Cancelled task before any environment, runner or provider step.
+      const turns = queuedBefore.length ? await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+        .where(and(inArray(heartbeatRunEvents.runId, queuedBefore), sql`${heartbeatRunEvents.eventType} like 'turn.%'`)) : [];
+      const leases = queuedBefore.length ? await db.select({ id: environmentLeases.id }).from(environmentLeases)
+        .where(inArray(environmentLeases.heartbeatRunId, queuedBefore)) : [];
+      expect({ ended: ended.map(run => ({ status: run.status, errorCode: run.errorCode, pid: run.processPid ?? null,
+        processStartedAt: run.processStartedAt ?? null, nativeSession: run.nativeSessionId ?? null, runner: run.runnerInstanceId ?? null,
+        providerWorkStarted: (run.resultJson?.executionRecovery as Record<string, unknown> | undefined)?.providerWorkStarted })),
+        turns: turns.length, leases: leases.length },
+        `the early run is refused at the continuation; observed ${JSON.stringify(observed)}`)
+        .toEqual({ ended: queuedBefore.map(() => ({ status: "cancelled", errorCode: "continuation_task_ownership_changed", pid: null,
+          processStartedAt: null, nativeSession: null, runner: null, providerWorkStarted: false })), turns: 0, leases: 0 });
+      // The follower is closed out, never run and not left saved: either the release closes it as terminal-task input, or
+      // the chat owner withdraws it as a closed task's source, whichever reaches it first.
+      expect([{ status: "cancelled", error: TERMINAL_TASK_DEFERRED_WAKE_REASON }, { status: "skipped", error: "task_closed" }],
+        `the follower is closed out; observed ${JSON.stringify(observed)}`)
+        .toContainEqual({ status: followerAfter!.status, error: followerAfter!.error });
     } finally { await service.shutdown(); }
   }, 60_000);
 
