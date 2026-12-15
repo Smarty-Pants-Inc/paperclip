@@ -24,8 +24,11 @@ export const SEARCH_TRACES = "search_traces";
 const OVERFETCH = 5;
 /**
  * The index has no offset, so a later round reaches further candidates by
- * excluding the runs found unreadable so far. Rounds stop at the limit of
- * readable hits, when the index runs dry, or after this many.
+ * excluding the runs found unreadable so far, and by asking for a bigger page
+ * (twice the last one, at most the index's maximum) when hits of a full page
+ * were withheld. Rounds stop at the limit of readable hits, when the index
+ * runs dry (a page shorter than asked, counting the package's withheld hits),
+ * when no further candidate can be reached, or after this many.
  */
 const ROUNDS = 3;
 /** At most this many unreadable runs are excluded in one round. */
@@ -210,17 +213,17 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
   try {
     const args = search.parseSearchTracesArgs(input);
     const deps = search.defaultSearchTracesDeps();
-    const topK = Math.min(args.limit * OVERFETCH, search.LIMITS.maxTopK);
+    let topK = Math.min(args.limit * OVERFETCH, search.LIMITS.maxTopK);
     const runs = new Map<string, { link: string | null; agent: string }>();
     const denied = new Set<string>();
     const seen = new Set<string>();
-    let withheld = 0;
+    let withheld = 0, packageWithheld = 0;
     let registered: string[] | null = null;
     const results: Array<{ text: string; link: string | null; run_id: string | null; agent: string; role: string | null; ts: string | null; entry_id: string }> = [];
     for (let round = 0; round < ROUNDS && results.length < args.limit; round++) {
-      let hits: Awaited<ReturnType<TraceSearch["searchTraces"]>>;
+      let page: Awaited<ReturnType<TraceSearch["searchTracesCounted"]>>;
       try {
-        hits = await search.searchTraces({
+        page = await search.searchTracesCounted({
           companyId: binding.companyId, query: args.query, mode: args.mode, topK,
           since: args.since, until: args.until, runId: args.run_id, agentId: args.agent_id, role: args.role,
           ...(denied.size ? { excludeRunIds: [...denied].slice(0, MAX_EXCLUDED_RUNS) } : {}),
@@ -231,6 +234,9 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         }
         throw error;
       }
+      const hits = page.hits;
+      packageWithheld += page.withheld;
+      let roundWithheld = page.withheld;
       const fresh = hits.filter(hit => !seen.has(hit.key));
       for (const hit of fresh) seen.add(hit.key);
       const unclassified = [...new Set(fresh.map(hit => hit.run_id).filter((id): id is string =>
@@ -254,14 +260,23 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         if (results.length >= args.limit) return;
         // A hit whose stored text the product's own redaction would change is withheld whole too.
         // So is a hit whose stored fields hold a secret value registered for any run of the company.
-        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; return; }
+        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; roundWithheld++; return; }
         results.push({ text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
           role: hit.role, ts: hit.ts, entry_id: hit.key });
       });
-      if (hits.length < topK || newlyDenied === 0 || denied.size > MAX_EXCLUDED_RUNS) break;
+      // The index answered a FULL page when its returned hits plus the ones the package withheld fill topK, so there
+      // may be more candidates behind them. A short page means the index has no more. A full page whose hits were
+      // withheld (by the package or by the screens above) or already seen is followed by a bigger page; denied runs
+      // are also excluded. A short or empty result is therefore never taken from a full page.
+      const full = hits.length + page.withheld >= topK;
+      if (!full || results.length >= args.limit || denied.size > MAX_EXCLUDED_RUNS) break;
+      if (roundWithheld > 0 || fresh.length < hits.length) {
+        if (topK >= search.LIMITS.maxTopK && newlyDenied === 0) break;
+        topK = Math.min(topK * 2, search.LIMITS.maxTopK);
+      } else if (newlyDenied === 0) break;
     }
-    // The count goes to the server log only; the agent's result never mentions it.
-    if (withheld) logger.warn({ runId: binding.runId, withheld }, "search_traces withheld hits whose resolved fields carry a credential");
+    // The counts go to the server log only; the agent's result never mentions them.
+    if (withheld || packageWithheld) logger.warn({ runId: binding.runId, withheld, packageWithheld }, "search_traces withheld hits whose resolved fields carry a credential");
     return { mode: args.mode, results };
   } catch (error) {
     const code = (error instanceof Error ? error.message : "").split(":")[0]!;

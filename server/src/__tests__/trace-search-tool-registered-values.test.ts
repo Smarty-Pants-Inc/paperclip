@@ -37,8 +37,8 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     key: `${run}#${seq}`,
     metadata: { run_id: run, agent_id: agentId, role: "tool_result", ts_start: Date.UTC(2026, 11, 15, 12), text },
   });
-  const search = async () => callSearchTraces(db, { companyId, runId: runs.caller },
-    actor, { query: "harbor compass notes", mode: "bm25", limit: 10 }) as {
+  const search = async (limit = 10) => callSearchTraces(db, { companyId, runId: runs.caller },
+    actor, { query: "harbor compass notes", mode: "bm25", limit }) as {
     results?: Array<{ entry_id: string; text: string }>; outcome?: string; code?: string;
   };
 
@@ -58,8 +58,9 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     if (!pkg) throw new Error("the trace-search package did not load");
     // The client edge only: the real package builds its real S3 Vectors client; its send() answers from `vectors`.
     const deps = pkg.defaultSearchTracesDeps();
-    vi.spyOn(deps.client, "send").mockImplementation((async (command: { input?: { indexName?: string } }) => ({
-      vectors: command.input?.indexName === pkg.traceIndexName(companyId) ? vectors : [],
+    // Like the index, it answers at most topK vectors, in rank order.
+    vi.spyOn(deps.client, "send").mockImplementation((async (command: { input?: { indexName?: string; topK?: number } }) => ({
+      vectors: command.input?.indexName === pkg.traceIndexName(companyId) ? vectors.slice(0, command.input.topK ?? 10) : [],
     })) as never);
 
     const [company] = await db.insert(schema.companies).values({ name: "TraceSearchCo", issuePrefix: "TSC" }).returning();
@@ -118,6 +119,24 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     const shown = result.results?.find(hit => hit.entry_id === `${runs.quoting}#5`);
     expect(shown?.text).toContain(REDACTED_EVENT_VALUE);
     expect(JSON.stringify(result)).not.toContain(SHORT_VALUE);
+  });
+
+  it("reads past a FULL page of withheld hits and returns the next clean passage, with nothing of the withheld ones", async () => {
+    // limit 1 asks for a page of 5. All 5 are withheld: 3 hold the registered value (the tool withholds them) and 2
+    // carry a credential shape (the package withholds them before the tool sees them). The 6th, clean, is behind them.
+    const fake = `AKIA${"ABCDEFGHIJKLMNOP"}`;
+    vectors = [
+      ...[11, 12, 13].map(seq => passage(runs.quoting, String(seq), `[seq ${seq} · tool_result · 2026-12-15T12:01:00.000Z]\nharbor note ${OUTPUT_VALUE} ${seq}`)),
+      ...[14, 15].map(seq => passage(runs.quoting, String(seq), `[seq ${seq} · tool_result · 2026-12-15T12:01:00.000Z]\nharbor key ${fake} ${seq}`)),
+      passage(runs.quoting, "16", "[seq 16 · assistant · 2026-12-15T12:01:00.000Z]\nthe clean harbor compass passage behind them"),
+    ];
+    const result = await search(1);
+    expect(Object.keys(result).sort()).toEqual(["mode", "results"]);
+    expect(result.results?.map(hit => hit.entry_id)).toEqual([`${runs.quoting}#16`]);
+    const served = JSON.stringify(result);
+    for (const seq of [11, 12, 13, 14, 15]) expect(served).not.toContain(`${runs.quoting}#${seq}`);
+    expect(served).not.toContain(OUTPUT_VALUE);
+    expect(served).not.toContain(fake);
   });
 
   const breakRegistry = (registries: ReturnType<typeof sql>) => db.update(schema.heartbeatRuns)

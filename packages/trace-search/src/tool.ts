@@ -15,7 +15,8 @@ export const SEARCH_TRACES_DEFINITION = {
   description: "Search this company's past agent session traces. mode 'hybrid' (default) matches both meaning (a "
     + "paraphrase) and exact words; 'bm25' matches only whole words and identifiers (error strings, box ids, file "
     + "names, full commit hashes); a prefix of an identifier does not match. Each result is a passage with its run_id "
-    + "and a link to the run.",
+    + "and a link to the run. Passages that carry a credential or a registered secret value are never shown, and an "
+    + "empty or short result is not proof that nothing matching exists.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
