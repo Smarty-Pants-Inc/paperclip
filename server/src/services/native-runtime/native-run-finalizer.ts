@@ -385,6 +385,9 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
   if (failureCode === NATIVE_FINALIZATION_SUPERSEDED) {
     return "A newer run already decided this task, so this run's result was kept for reference and not applied.";
   }
+  if (failureCode === "native_run_secret_protection_failed") {
+    return "The run's output was withheld: secrets it was handed could not be read, so its result was not applied.";
+  }
   return failureScope === "workspace"
     ? `Native workspace finalization failed (${failureCode}).`
     : `Native run finalization failed (${failureCode}).`;
@@ -715,7 +718,9 @@ async function recordRetryableFailure(input: {
     if (projectsTerminalStatus) await notifyInstructionCollection(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyCancelledWorkspacePreservation(tx, { companyId: input.run.companyId, runId: input.run.id });
     if (projectsTerminalStatus) await notifyUnsafeWorkspaceExportRunChange(tx, input.run);
-    const terminalRunStatus = input.failureScope === "workspace" ? "failed" : exhaustedRunStatus;
+    // A withheld result never reads as done: the run fails and the task stays blocked for a person.
+    const withheld = failureCode === "native_run_secret_protection_failed";
+    const terminalRunStatus = input.failureScope === "workspace" || withheld ? "failed" : exhaustedRunStatus;
     const [updatedRun] = await tx
       .update(heartbeatRuns)
       .set({
@@ -769,7 +774,7 @@ async function recordRetryableFailure(input: {
         input.coordinator.issueId,
         {
           status:
-            input.failureScope === "workspace"
+            input.failureScope === "workspace" || withheld
               ? "blocked"
               : "in_review",
         },
