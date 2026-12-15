@@ -372,6 +372,39 @@ function headerSessionId(head: Buffer): string {
   return header.id;
 }
 
+/** Read the same Pi member as export, without writing it anywhere. A successor must still contain
+ * the complete saved prefix, even if the provider appended entries when it suspended. */
+export async function savedPiHistory(input: {
+  root: string; normalizedSessionId: string; providerSessionId: string; signal: AbortSignal;
+  prefix?: { bytes: number; sha256: string };
+}) {
+  const member = join(input.root, "runner", "pi-sessions", createHash("sha256").update(input.normalizedSessionId).digest("hex"), "session.jsonl");
+  if (await realpath(member) !== member) return refuse("export_archive_invalid");
+  const file = await open(member, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await file.stat();
+    if (!before.isFile() || !before.size || before.size > NATIVE_HARNESS_SESSION_EXPORT_MAX_SESSION_BYTES) return refuse("export_archive_invalid");
+    const observer = sessionObserver();
+    const prefix = createHash("sha256");
+    let remaining = input.prefix?.bytes ?? 0;
+    await pipeline(file.createReadStream({ autoClose: false }), observer.transform, new Writable({ write(chunk, _encoding, done) {
+      if (remaining > 0) {
+        const part = chunk.subarray(0, remaining);
+        prefix.update(part);
+        remaining -= part.length;
+      }
+      done();
+    } }), { signal: input.signal });
+    const after = await file.stat();
+    const { head, bytes, sha256, entries } = observer.result();
+    if (bytes !== before.size || before.size !== after.size || before.ctimeMs !== after.ctimeMs || entries < 2 ||
+        headerSessionId(head) !== input.providerSessionId || remaining || (input.prefix && prefix.digest("hex") !== input.prefix.sha256)) {
+      return refuse("export_session_identity_conflict");
+    }
+    return { bytes, sha256 };
+  } finally { await file.close(); }
+}
+
 async function lastEntryAt(file: string, last: { start: number; end: number } | null): Promise<string | null> {
   if (!last) return null;
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);

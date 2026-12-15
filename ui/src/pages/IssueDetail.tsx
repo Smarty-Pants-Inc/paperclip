@@ -16,7 +16,7 @@ import { TaskDecisionRecord } from "@/components/TaskDecisionRecord";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type { ExecutionBlocker, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useCompanyLiveEvent, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import { useRetryDrawn, useVerifiedTaskRetry } from "../hooks/useVerifiedTaskRetry";
@@ -168,7 +168,7 @@ import {
   hasIssueReadBody,
   normalizeIssueQueuedCommentQueue,
   queuedCommentHeldFromLiveReply,
-  queuedCommentSteerConfirmed,
+  queuedCommentSteerUnderway,
   startingQueuedCommentIds,
   messagesAfterStop,
   type QueuedStartRun,
@@ -2641,11 +2641,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const expectedSteerRunId = expectedSteerCommentRunIds.get(comment.id);
       const expectedSteer = Boolean(expectedSteerRunId && liveRunIds.has(expectedSteerRunId) &&
         !queuedCommentHeldFromLiveReply(authoritativeQueuedCommentQueue, comment.id));
-      // A plain Send is called "Sending into this reply" only once the server's queue lists it for the live
-      // reply. Before that (the optimistic echo, or a receipt ahead of the queue read) the reply may not take it:
-      // before its first reply the run holds it for its own run. The copy stays neutral until then.
+      // "Sending into this reply" only while a steer is under way: the person's own Steer, or one the server's
+      // queue records for this message. A queue that merely could take a steer is no promise that the reply
+      // will (it can end first), so a plain Send says "Message on its way", as every other screen does, until
+      // the steer lands ("Sent into this reply").
       const steering = localSteeringPlacements.has(comment.id) ||
-        (expectedSteer && queuedCommentSteerConfirmed(authoritativeQueuedCommentQueue, comment.id));
+        (expectedSteer && queuedCommentSteerUnderway(authoritativeQueuedCommentQueue, comment.id));
       const pendingPlacement = stagedSend || expectedSteer || localSteeringPlacements.has(comment.id);
       if (inThread) sentCommentIds.add(comment.id);
       const heldForResume = showPausedQueueInThread && comment.authorType === "user" && !comment.deletedAt && queuedIds.has(comment.id);
@@ -3685,6 +3686,26 @@ function IssueDetailActivityTab({
   );
 }
 
+/**
+ * Where a held task's saved-work recovery facts are shown. The retained-file panel owns the recovery when it reports
+ * its own control (a verified source): it then shows the recovery's retry window, and the task notice gets no blocker.
+ * Otherwise the task notice gets the blocker and shows the window. The window is shown in exactly one place.
+ */
+export function retainedRecoveryDisplay(executionBlocker: ExecutionBlocker | null | undefined, panelOwnsRetry: boolean) {
+  const recovery = executionBlocker?.workspaceRecovery;
+  return {
+    noticeBlocker: panelOwnsRetry ? null : executionBlocker ?? null,
+    // The window as the server gives it: a time still ahead, or overdue (expired); neither while no deadline is known.
+    // It is bound to the recovery action, run and generation it belongs to, so the panel shows it only for that one.
+    panelRecoveryWindow: panelOwnsRetry && recovery && (recovery.waitUntil || recovery.overdue)
+      ? { ...(recovery.waitUntil ? { waitUntil: recovery.waitUntil } : {}), ...(recovery.overdue ? { overdue: true as const } : {}),
+        ...(executionBlocker!.recoveryActionId ? { recoveryActionId: executionBlocker!.recoveryActionId } : {}),
+        ...(executionBlocker!.runId ? { runId: executionBlocker!.runId } : {}),
+        ...(recovery.generationId ? { generationId: recovery.generationId } : {}) }
+      : undefined,
+  };
+}
+
 export function IssueDetail({ tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"] }) { return <TaskDetailSurface tasksTab={tasksTab} />; }
 
 /** One controller and surface for both task URLs and agent conversations. */
@@ -4399,6 +4420,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // Retained-file recovery reports whether it offers its own control. The task's
   // Retry stays visible whenever it does not, so a retryable hold never dead-ends.
   const [retainedRecoveryOwnsRetry, setRetainedRecoveryOwnsRetry] = useState(true);
+  const recoveryDisplay = retainedRecoveryDisplay(issue?.executionBlocker, retainedRecoveryOwnsRetry);
   // One Retry for a failed attempt, drawn not enabled until a fresh read confirms the run the task names.
   const verifiedRetry = useVerifiedTaskRetry(queryClient, chatViewer === "owner" ? issue ?? undefined : undefined, issueId,
     !classicTaskInterfaceEnabled && Boolean(issue?.conversationAgentId));
@@ -9299,6 +9321,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               showStatus={!issue.interruption && !issue.executionBlocker?.workspaceRecovery}
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               retryHeld={Boolean(issue.interruption?.retryRefusal)}
+              recoveryWindow={recoveryDisplay.panelRecoveryWindow}
               action={issue.activeRecoveryAction ?? null} />
           )}
           {resolvedDetailTab === "chat" && continuationHold ? (
@@ -9316,7 +9339,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               observedRunPending={observedRunPending}
               observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
               observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
-              blocker={retainedRecoveryOwnsRetry ? null : issue.executionBlocker}
+              blocker={recoveryDisplay.noticeBlocker}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name} projectName={issue.project?.name}
               canRetry={pageCanRetry && chatViewer === "owner" && verifiedRetry.state !== "removed"}
               onRetry={verifiedRetry.runId ? () => taskRetry.retryRun(verifiedRetry.runId!) : taskRetry.retry} retryWaiting={verifiedRetry.state === "waiting"}
@@ -9762,7 +9785,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   initialMetadataPending={
                     interactionsLoading ||
                     attachmentsLoading ||
-                    workProductsLoading
+                    workProductsLoading ||
+                    // Whether the task is paused decides between the composer and "Task is paused."; the
+                    // first frame waits for that answer (or its error) instead of drawing the composer first.
+                    (!!issueId && treeControlState === undefined && !treeControlStateError)
                   }
                   initialHistoryError={
                     (historyExpanded ? commentsError : recentComments.isError || linkedComment.isError) ||
