@@ -580,6 +580,8 @@ export function TaskChatComposer({
       const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
       if (!restored) return [];
       bodyRef.current = restored.body;
+      // Into the editor now: a keystroke before React renders must edit this text, not replace it.
+      editorRef.current?.setValue?.(restored.body);
       setBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;
