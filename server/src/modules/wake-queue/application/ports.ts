@@ -283,7 +283,7 @@ export interface WakeQueueTransaction {
  */
 export interface IssueLockWriter {
   withIssueExecutionLock(
-    input: { companyId: string; runId: string; now: Date; resumeStrandedQueue?: boolean },
+    input: { companyId: string; runId: string; now: Date; resumeStrandedQueue?: boolean; settledRecoveryHoldId?: string },
     fn: (
       locked: LockedIssueExecution,
       ports: { host: WakeQueueHost; transaction: WakeQueueTransaction },
