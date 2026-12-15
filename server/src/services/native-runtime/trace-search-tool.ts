@@ -15,11 +15,19 @@ type TraceSearch = typeof TraceSearchPackage;
 export const SEARCH_TRACES = "search_traces";
 
 /**
- * Each search asks the index for up to this many times the requested results,
- * so hits from runs the caller cannot read can be dropped and the caller still
- * gets up to its limit.
+ * Each search round asks the index for up to this many times the requested
+ * results (at most the index's own maximum), so hits from runs the caller
+ * cannot read can be dropped and the caller still gets up to its limit.
  */
 const OVERFETCH = 5;
+/**
+ * The index has no offset, so a later round reaches further candidates by
+ * excluding the runs found unreadable so far. Rounds stop at the limit of
+ * readable hits, when the index runs dry, or after this many.
+ */
+const ROUNDS = 3;
+/** At most this many unreadable runs are excluded in one round. */
+const MAX_EXCLUDED_RUNS = 100;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -140,7 +148,9 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
  * Runs search_traces for the company bound to the calling run, as the run's
  * own actor (its agent and the person it acts for). The agent's arguments
  * cannot name a company. Hits from runs the actor cannot read are dropped
- * before the agent sees anything; only the count can be smaller. Each kept
+ * before the agent sees anything; only the count can be smaller. Ranking and
+ * the limit apply to the readable hits: up to ROUNDS searches, each excluding
+ * the runs found unreadable so far, fill the limit in the index's order. Each kept
  * hit's text is redacted as that run's events are. Every failure is a failed
  * tool outcome with a fixed message: an argument the agent can fix gets its
  * own fixed message; anything else, including the search service's error
@@ -152,21 +162,42 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
   if (!search) return UNAVAILABLE;
   try {
     const args = search.parseSearchTracesArgs(input);
-    let hits: Awaited<ReturnType<TraceSearch["searchTraces"]>>;
-    try {
-      hits = await search.searchTraces({
-        companyId: binding.companyId, query: args.query, mode: args.mode,
-        topK: Math.min(args.limit * OVERFETCH, search.LIMITS.maxTopK),
-        since: args.since, until: args.until, runId: args.run_id, agentId: args.agent_id, role: args.role,
-      }, search.defaultSearchTracesDeps());
-    } catch (error) {
-      if ((error as { name?: string } | null)?.name === "NotFoundException") {
-        return { mode: args.mode, results: [], note: "This company's traces are not indexed yet." };
+    const deps = search.defaultSearchTracesDeps();
+    const topK = Math.min(args.limit * OVERFETCH, search.LIMITS.maxTopK);
+    const runs = new Map<string, { link: string | null; agent: string }>();
+    const denied = new Set<string>();
+    const seen = new Set<string>();
+    const kept: Awaited<ReturnType<TraceSearch["searchTraces"]>> = [];
+    for (let round = 0; round < ROUNDS && kept.length < args.limit; round++) {
+      let hits: Awaited<ReturnType<TraceSearch["searchTraces"]>>;
+      try {
+        hits = await search.searchTraces({
+          companyId: binding.companyId, query: args.query, mode: args.mode, topK,
+          since: args.since, until: args.until, runId: args.run_id, agentId: args.agent_id, role: args.role,
+          ...(denied.size ? { excludeRunIds: [...denied].slice(0, MAX_EXCLUDED_RUNS) } : {}),
+        }, deps);
+      } catch (error) {
+        if (round === 0 && (error as { name?: string } | null)?.name === "NotFoundException") {
+          return { mode: args.mode, results: [], note: "This company's traces are not indexed yet." };
+        }
+        throw error;
       }
-      throw error;
+      const fresh = hits.filter(hit => !seen.has(hit.key));
+      for (const hit of fresh) seen.add(hit.key);
+      const unclassified = [...new Set(fresh.map(hit => hit.run_id).filter((id): id is string =>
+        id !== null && !runs.has(id) && !denied.has(id)))];
+      const readable = await readableRuns(db, actor, binding.companyId, unclassified);
+      let newlyDenied = 0;
+      for (const id of unclassified) {
+        const run = readable.get(id);
+        if (run) runs.set(id, run);
+        else if (UUID.test(id)) { denied.add(id); newlyDenied++; }
+      }
+      // Later rounds exclude denied runs, so their new hits rank below the ones already kept.
+      for (const hit of fresh) if (hit.run_id !== null && runs.has(hit.run_id)) kept.push(hit);
+      if (hits.length < topK || newlyDenied === 0 || denied.size > MAX_EXCLUDED_RUNS) break;
     }
-    const runs = await readableRuns(db, actor, binding.companyId, hits.map(hit => hit.run_id));
-    const kept = hits.filter(hit => hit.run_id !== null && runs.has(hit.run_id)).slice(0, args.limit);
+    kept.splice(args.limit);
     const texts = await redactHitTexts(db, binding.companyId, kept.map(hit => ({ runId: hit.run_id!, text: hit.text })));
     const results = kept.map((hit, index) => {
       const run = runs.get(hit.run_id!)!;
