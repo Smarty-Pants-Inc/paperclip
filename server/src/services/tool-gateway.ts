@@ -111,6 +111,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { redactSensitiveText } from "../redaction.js";
 import { collectSensitiveStringValues } from "../middleware/redact-sensitive.js";
 import { mcpErrorMessage, mcpErrorRequestSecrets } from "./mcp-error-message.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -579,6 +580,11 @@ function scrubbedErrorCopy(error: Error, message: string, stack: string | undefi
 }
 
 const ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for the run's secret values]";
+/** The secret values a native provider's call handed over, for the call being executed: its stored result summary masks them even when the
+ *  session has no run to register them for (an operator's test call). Filled by the native-provider branch, read where the summary is made. */
+const secretsHandedOver = new AsyncLocalStorage<string[]>();
+const REDACTED_RESULT_VALUE = "***REDACTED***";
+const RESULT_SUMMARY_WITHHELD = "[result summary withheld: it could not be checked for the run's secret values]";
 
 function failedCallEventError(error: unknown, reasonCode: string): { errorCode: string; errorMessage: string } {
   const toolCode = error instanceof ToolGatewayHttpError && typeof error.details.toolCode === "string" ? error.details.toolCode : undefined;
@@ -8578,7 +8584,11 @@ export function createToolGatewayService(
       // Secret values handed over (in the arguments, before the call; in the result, before the agent sees it) join the
       // run's redaction, so the run's excerpts, result, errors and reads hide them. A provider error is redacted with them.
       const protect = async (value: unknown) => {
-        const secrets = (nativeProvider.secretValues?.(entry.toolName, value) ?? []).filter(item => secretOutputForms([item]).length > 0);
+        const handed = nativeProvider.secretValues?.(entry.toolName, value) ?? [];
+        // Noted as handed over whatever its length: the run's registration below drops a value too short to mask inside other text, but
+        // this call's stored result summary still masks it where it stands whole.
+        secretsHandedOver.getStore()?.push(...handed);
+        const secrets = handed.filter(item => secretOutputForms([item]).length > 0);
         if (secrets.length === 0 || !session.runId) return;
         try {
           await createRunSecretRedactionRegistry(db).registerToolValues(session.companyId, session.runId, secrets);
@@ -8601,7 +8611,8 @@ export function createToolGatewayService(
         throw (await scrubToolError(session, parameters, error)).error;
       });
       await protect(data);
-      return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
+      // The value is protected above, before any form of the result leaves, so a bare value in `content` is masked like its JSON form was.
+      return { result: { content: nativeProvider.resultText?.(entry.toolName, data) ?? JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     if (isBrowserUseConnection(connection)) {
       const data = await browserUseService(db, options.remoteHttpRequest).execute(session, grant, invocationId!, entry.toolName, parameters);
@@ -10530,14 +10541,39 @@ export function createToolGatewayService(
     return (text: string) => { const sanitized = redactSensitiveText(text); return runMask ? runMask(sanitized) : sanitized; };
   }
 
-  async function runValuesSummaryMask(session: { companyId: string; runId?: string | null }): Promise<((text: string) => string) | undefined> {
+  async function runValuesSummaryMask(session: { companyId: string; runId?: string | null }, withheld = ARGUMENTS_WITHHELD): Promise<((text: string) => string) | undefined> {
     if (!session.runId) return undefined;
     try {
       const redactRun = await createRunSecretRedactionRegistry(db).registeredValuesRedactorForRun(session.companyId, session.runId);
       return (text: string) => redactRun(text);
     } catch {
-      return () => ARGUMENTS_WITHHELD;
+      return () => withheld;
     }
+  }
+
+  /** The mask for a stored RESULT summary: the run's registered values (one registry read; a failed read withholds the summary) and the
+   *  values this very call handed over (noted by the native-provider branch), so a session with no run masks them too. */
+  async function resultSummaryMask(session: { companyId: string; runId?: string | null }, handedOver: readonly string[]): Promise<((text: string) => string) | undefined> {
+    const runMask = await runValuesSummaryMask(session, RESULT_SUMMARY_WITHHELD), handedForms = secretOutputForms(handedOver);
+    // A value that stands whole as a string in the result (a bare `content`, a short PIN) is masked whole, whatever its length.
+    const wholeStrings = [...new Set(handedOver.filter(value => value.length > 0).map(value => JSON.stringify(value)))];
+    if (!runMask && handedForms.length === 0 && wholeStrings.length === 0) return undefined;
+    return (text: string) => {
+      let masked = redactRegisteredSecretValues(runMask ? runMask(text) : text, handedForms);
+      for (const whole of wholeStrings) masked = masked.split(whole).join(JSON.stringify(REDACTED_RESULT_VALUE));
+      return masked;
+    };
+  }
+  /** One scope per executed call: the native-provider branch notes the values it hands over inside `run`, and `mask` is the stored
+   *  result summary's mask (the run's registered values plus those). Used at every site that stores a result summary. */
+  function handedOverScope() {
+    const values: string[] = [];
+    return {
+      run: <T,>(call: () => Promise<T>) => secretsHandedOver.run(values, call),
+      mask: (session: { companyId: string; runId?: string | null }) => resultSummaryMask(session, values),
+      /** The call handed a secret over: its stored result hash and size are a shape digest. */
+      handedAny: () => values.length > 0,
+    };
   }
 
   async function runTestToolInvocation(args: {
@@ -10590,6 +10626,8 @@ export function createToolGatewayService(
     const startedAt = Date.now();
     let connectedMcpExecution: Awaited<ReturnType<typeof executeRemoteHttpTool>> | Awaited<ReturnType<typeof executeLocalStdioTool>> | null;
     let resultValidation: Awaited<ReturnType<typeof validateToolContent>>;
+    // Secret values a native provider hands over in this call (an operator's test call has no run to register them for).
+    const handed = handedOverScope();
     try {
       await args.managementContext?.reauthorize();
       if (args.managementContext?.actor.type === "agent") {
@@ -10603,7 +10641,7 @@ export function createToolGatewayService(
       const executionTimeoutMs = timeoutMs(args.timeoutMs, args.tool);
       connectedMcpExecution =
         (args.tool.providerType === "mcp_remote_http" || args.tool.providerType === "provider_rest")
-          ? await executeRemoteHttpTool(
+          ? await handed.run(() => executeRemoteHttpTool(
               args.session,
               args.tool,
               args.parameters,
@@ -10611,7 +10649,7 @@ export function createToolGatewayService(
               args.invocationId,
               undefined,
               args.timeoutMs === undefined,
-            )
+            ))
           : args.tool.providerType === "mcp_local_stdio"
             ? await executeLocalStdioTool(
                 args.session,
@@ -10637,6 +10675,7 @@ export function createToolGatewayService(
       }
       const result = connectedMcpExecution.result;
       resultValidation = await validateToolContent({
+        maskSummary: await handed.mask(args.session), withholdShapeDigest: handed.handedAny(),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -11495,15 +11534,16 @@ export function createToolGatewayService(
     try {
       await assertCurrentGatewayIssuer(session, tool, parameters, invocation.id, true);
       const executionTimeoutMs = timeoutMs(APPROVED_EXECUTION_TIMEOUT_MS);
+      const handed = handedOverScope();
       const connectedMcpExecution =
         (tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest")
-          ? await executeRemoteHttpTool(
+          ? await handed.run(() => executeRemoteHttpTool(
               session,
               tool,
               parameters,
               executionTimeoutMs,
               invocation.id,
-            )
+            ))
           : tool.providerType === "mcp_local_stdio"
             ? await executeLocalStdioTool(
                 session,
@@ -11531,6 +11571,7 @@ export function createToolGatewayService(
               );
             })();
       const resultValidation = await validateToolContent({
+        maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -14592,9 +14633,10 @@ export function createToolGatewayService(
             "agent_context_required",
           );
         }
+        const handed = handedOverScope();
         const connectedMcpExecution =
           (tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest")
-            ? await executeRemoteHttpTool(
+            ? await handed.run(() => executeRemoteHttpTool(
                 session,
                 tool,
                 effectiveParameters,
@@ -14609,7 +14651,7 @@ export function createToolGatewayService(
                   caller: input.signal,
                   attachToTaskRecordId: retryingMcpTaskRecordId,
                 },
-              )
+              ))
             : tool.providerType === "mcp_local_stdio"
               ? await executeLocalStdioTool(
                   session,
@@ -14644,6 +14686,9 @@ export function createToolGatewayService(
               ));
 
         const resultValidation = await validateToolContent({
+          // A value a native provider handed over (1Password) is registered for this run (when the session has one) before its result gets here,
+          // and noted for this call either way: the stored summary masks it, whatever shape the result gives it (a bare text, not only a JSON member).
+          maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
           value: result,
           direction: "result",
           sensitiveMode: "redact",

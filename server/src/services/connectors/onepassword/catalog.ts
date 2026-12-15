@@ -103,6 +103,13 @@ export function onePasswordSecretValues(tool: string, result: unknown): string[]
     SECRET_FIELD_TYPES.has(String(field?.fieldType)) && typeof field.value === "string" ? [field.value] : [])];
 }
 
+/** The text a result reaches the agent as. A resolved reference is the bare field value (the structured result stays `{ value }`), so a
+ * script that only needs the value, or its length, takes it from one read of `content` without parsing JSON. Others keep the JSON text. */
+export function onePasswordResultText(tool: string, result: unknown): string | undefined {
+  const record = result && typeof result === "object" ? result as Record<string, unknown> : {};
+  return tool === "onepassword_resolve_secret" && typeof record.value === "string" ? record.value : undefined;
+}
+
 export function onePasswordArguments(tool: string, parameters: unknown): Record<string, unknown> {
   const operation = operations.find(entry => entry.name === tool);
   const parsed = operation?.schema.safeParse(parameters);

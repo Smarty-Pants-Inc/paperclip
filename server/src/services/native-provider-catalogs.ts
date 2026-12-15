@@ -1,6 +1,6 @@
 import { DAYTONA_TOOLS, daytonaClient, daytonaRisk, executeDaytonaTool, isCurrentDaytonaCatalogEntry, isDaytonaConnection, isDaytonaToolName } from "./daytona.js";
 import type { NativeCatalogEntry, NativeRestRequest } from "./native-rest-client.js";
-import { ONEPASSWORD_TOOLS, isOnePasswordConnection, isOnePasswordToolName, onePasswordApprovalTarget, onePasswordRisk, isCurrentOnePasswordEntry, onePasswordSecretValues } from "./connectors/onepassword/catalog.js";
+import { ONEPASSWORD_TOOLS, isOnePasswordConnection, isOnePasswordToolName, onePasswordApprovalTarget, onePasswordRisk, isCurrentOnePasswordEntry, onePasswordResultText, onePasswordSecretValues } from "./connectors/onepassword/catalog.js";
 import { callOnePassword, executeOnePasswordTool } from "./connectors/onepassword/client.js";
 import { UNIKRAFT_DEFAULT_METRO, UNIKRAFT_TOOLS, executeUnikraftTool, isCurrentUnikraftCatalogEntry, isUnikraftConnection,
   isUnikraftToolName, unikraftClient, unikraftRisk } from "./connectors/unikraft/client.js";
@@ -31,6 +31,8 @@ export type NativeProviderCatalog = {
    * `detail`. Null when the action needs none (a read); throws for arguments the action would refuse.
    */
   approvalTarget?(toolName: string, parameters: unknown, maskText?: (text: string) => string): NativeApprovalTarget | null;
+  /** The text a result reaches the agent as, when it is not the result's JSON (the structured result is unchanged). */
+  resultText?(toolName: string, result: unknown): string | undefined;
 };
 
 export const NATIVE_PROVIDER_CATALOGS: readonly NativeProviderCatalog[] = [
@@ -41,6 +43,7 @@ export const NATIVE_PROVIDER_CATALOGS: readonly NativeProviderCatalog[] = [
     execute: executeOnePasswordTool,
     secretValues: onePasswordSecretValues,
     approvalTarget: onePasswordApprovalTarget,
+    resultText: onePasswordResultText,
   },
   {
     slug: "daytona", name: "Daytona", tools: DAYTONA_TOOLS,
