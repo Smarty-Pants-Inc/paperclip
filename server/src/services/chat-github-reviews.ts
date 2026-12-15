@@ -1,5 +1,6 @@
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
+import { canRetryGitHubReview } from "./chat-channels/github/review-check-state.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { githubRunReplyState } from "./chat-run-publications.js";
 import { stageReceiptReactionRemovals } from "./chat-receipt-reactions.js";
@@ -666,8 +667,9 @@ export function githubChatReviewService(
           revision: number;
         }
       | undefined;
-    // A run-key fallback copies the event and therefore reuses its check. Look up this input,
-    // not just the newest request for the head, and prefer its original delivery receipt.
+    // A run-key fallback copies the event and therefore reuses its check. Take
+    // the latest receipt for this input: an earlier posted failure must not
+    // hide an assessment or settlement on a subsequent run key.
     const original = eq(chatGitHubReviews.deliveryId, source.delivery.id);
     const eventId = automatic?.context.deliveryId ?? source.delivery.id;
     const [prior] = await db
@@ -682,14 +684,15 @@ export function githubChatReviewService(
           or(original, sql`${chatGitHubReviews.event}->>'deliveryId' = ${eventId}`),
         ),
       )
-      .orderBy(desc(original), desc(chatGitHubReviews.createdAt))
+      .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id))
       .limit(1);
-    if (prior && prior.runId === source.run.id) return prior;
-    if (prior && (prior.assessment || !["queued", "running"].includes(prior.state))) {
+    if (prior?.assessment && prior.runId === source.run.id) return prior;
+    if (prior && !(await canRetryGitHubReview(db, prior))) {
       throw conflict("This review has ended. Request a new review to start another.", {
         code: "github_review_already_settled", retryable: false,
       });
     }
+    if (prior && prior.runId === source.run.id) return prior;
     if (prior && !prior.runId && prior.deliveryId === source.delivery.id) {
       const [claimed] = await db.transaction(async tx => {
         await notifyGitHubReviewProjection(tx, { companyId: source.endpoint.companyId, endpointId: source.endpoint.id });
@@ -697,7 +700,7 @@ export function githubChatReviewService(
           repositoryId: source.repositoryId, number: source.number });
         return tx
           .update(chatGitHubReviews)
-          .set({ runId: source.run.id, state: "running", updatedAt: new Date() })
+          .set({ runId: source.run.id, state: "running", conclusion: null, updatedAt: new Date() })
           .where(
             and(
               eq(chatGitHubReviews.id, prior.id),

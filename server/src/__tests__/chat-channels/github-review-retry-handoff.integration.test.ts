@@ -10,6 +10,7 @@ import { AGENT_FILES_CONTRACT } from "../../services/agent-file-store.js";
 import { agentInstructionWorkingCopyService } from "../../services/agent-instruction-working-copies.js";
 import { prepareWithAgentDirectoryDeferral } from "../../services/heartbeat/agent-directory-busy.js";
 import { chatChannelService } from "../../services/chat-channels.js";
+import { canRetryGitHubReview } from "../../services/chat-channels/github/review-check-state.js";
 import { recoverGitHubSteeredWake } from "../../services/chat-channels/github/inbound-steering.js";
 import { registerGitHubReviewProjectionWork } from "../../services/chat-channels/github/review-projection-work.js";
 import { settleEndedGitHubReview } from "../../services/chat-channels/github/review-run-settlement.js";
@@ -281,8 +282,12 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     const [check] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, review.endpointId),
       eq(chatActions.providerActionId, `github-check:${id}`)));
     expect(check.status).toBe("received");
+    // Native replay has a separate admission fence. Exercise the review guard on
+    // the recovered row, without bypassing that fence to fabricate a retry.
+    expect(await canRetryGitHubReview(db, await read())).toBe(true);
     for (let i = 0; i < 8; i++) await worker.dispatch(check.id);
     expect((await h.readChatActionsById(check.id))[0]).toMatchObject({ status: "failed", result: { retryable: false } });
+    expect(await canRetryGitHubReview(db, await read())).toBe(false);
   }, 60_000);
 
   it.each(["before scheduling", "scheduled", "no poll", "later retry"])("a healthy check leaves retry eligible: %s", async order => {

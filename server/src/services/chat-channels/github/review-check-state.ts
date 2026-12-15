@@ -5,6 +5,26 @@ import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import { quietTask } from "./review-run-settlement.js";
 
+/** An attempt ending is not necessarily settlement of its input. Of the writers
+ * of unassessed error/incomplete, the check worker records checkId + conclusion
+ * together; review-run-settlement only changes state after the check ends.
+ * Inbound steering recovery can also record the ended run without a conclusion:
+ * allow that snapshot only while its check is demonstrably pending. Otherwise
+ * it is indistinguishable from settlement. Supersession is always final. */
+export async function canRetryGitHubReview(db: Db, review: typeof chatGitHubReviews.$inferSelect) {
+  if (review.assessment) return false;
+  if (review.state === "queued" || review.state === "running") return true;
+  if (review.state !== "error" && review.state !== "incomplete") return false;
+  if (review.checkId && review.conclusion) return true;
+  const [pending] = await db.select({ id: chatActions.id }).from(chatActions).where(and(
+    eq(chatActions.companyId, review.companyId), eq(chatActions.endpointId, review.endpointId),
+    eq(chatActions.kind, "github_review_check"), eq(chatActions.providerActionId, `github-check:${review.event.deliveryId}`),
+    sql`${chatActions.payload}->'event'->>'deliveryId' = ${review.event.deliveryId}`,
+    sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
+  )).limit(1);
+  return !!pending;
+}
+
 export async function githubReviewCheckState(db: Db, action: typeof chatActions.$inferSelect) {
   const event = action.payload.event as GitHubReviewEventContext;
   const [source] = await db
