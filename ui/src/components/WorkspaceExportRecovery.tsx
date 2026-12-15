@@ -139,6 +139,8 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
     </p></>;
 }
 
+const SETTING_UP = "Paperclip is still setting up file recovery. Check its status again in a moment.";
+
 function isRetainedExport(action: IssueRecoveryAction, issueId: string, companyId: string) {
   return action.companyId === companyId && action.sourceIssueId === issueId
     && action.kind === "active_run_watchdog" && ["active", "escalated"].includes(action.status)
@@ -301,6 +303,12 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       && state.runId === runId && state.schema === "paperclip.workspace-recovery.v1"
       && inspected?.actionId === action.id && inspected.runId === runId ? current : null;
   }
+  // The same action before the system adopts it: no recovery record yet. Not a replacement.
+  function settingUp(data: typeof source.data) {
+    const same = data?.actions.find(item => item.id === action.id);
+    return Boolean(same && isRetainedExport(same, issueId, companyId) && same.evidence.runId === runId
+      && asObject(same.evidence.workspaceRecovery).schema === undefined);
+  }
   const sourceVerified = (data: typeof source.data) => Boolean(boundAction(data)) && data?.sourceInspection?.status === "verified";
   const current = sourceReady ? boundAction(source.data) : null;
   const verified = sourceReady && sourceVerified(source.data);
@@ -377,6 +385,8 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       // The task's current recovery replaced this record. Reload the task so it
       // shows that recovery, instead of asking for a refresh that changes nothing.
       invalidate();
+      // Still being set up: the panel's status line says so; nothing failed.
+      if (settingUp(observed.data)) return;
       throw new Error("This file recovery was replaced. Showing the task’s current recovery.");
     }
     const state = asObject(fresh.evidence.workspaceRecovery);
@@ -439,7 +449,8 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       {unverified ? <p role="status" className="text-muted-foreground">
         {unverifiedSourceText(source.data?.sourceInspection)} Paperclip does not apply files it can’t verify.
       </p> : null}
-      {sourceReady && !current ? <p role="alert">This file recovery was replaced. Check its status to show the task’s current recovery.</p> : null}
+      {sourceReady && !current ? settingUp(source.data) ? <p role="status">{SETTING_UP}</p>
+        : <p role="alert">This file recovery was replaced. Check its status to show the task’s current recovery.</p> : null}
     </> : accessView.kind === "error" ? <p role="alert" className="text-sm text-destructive">Task access could not be checked. Refresh before requesting file recovery.</p>
       : accessView.kind === "loading" || accessView.kind === "reconnecting" || !owner ? <p role="status" className="text-xs text-muted-foreground">Checking file recovery access…</p>
         : <p className="text-xs text-muted-foreground">A user with task access can request file recovery.</p>}
