@@ -8,15 +8,22 @@ import { createHash } from "node:crypto";
  * something, so the index never stores text less masked than the product shows. The
  * product's regular expressions below are copied verbatim from those two files; the
  * product's authorization and standalone bearer parsers are written as patterns that
- * match wherever those parsers would redact (they may match more, never less).
+ * match wherever those parsers would redact (they may match more, never less). The
+ * product's command-text redaction (redactCommandText) and diagnostic redaction run for
+ * real in credential-check.ts, so they cannot lag. redaction.ts redactCredentialShapes
+ * (a secret word anywhere in an assignment's name, another Authorization scheme, a URL
+ * password, an Authorization continuation line, a JSON argv secret flag, a nested secret
+ * value) is copied below: each pattern flags every match, without the product's exceptions
+ * that keep some values (they may match more, never less), except the assignment's
+ * $-reference and digit-only values, which the product also always keeps.
  *
  * MIRRORED_PRODUCT_SOURCES_SHA256 pins the three source files mirrored here (sha256 of each,
  * in that order, joined by a newline). PRODUCT_PATTERNS_SHA256 covers the sources below;
  * the module refuses to load if they change without it.
  */
 export const MIRRORED_PRODUCT_SOURCES_SHA256 = createHash("sha256").update([
-  "31dc5730cfb93796e5562c11309236fa1d770124fd5168671e36733122305eec", // server/src/redaction.ts
-  "26777c9db0db7529d06be517bac99c5a0bdb58314eeac645e97c4659e9b39c1b", // packages/adapter-utils/src/command-redaction.ts
+  "a3096c85da154021d8dc4b6e8b91f0498f3acc602712adfe51ed7539954dcbd6", // server/src/redaction.ts
+  "500b2162cbf5f42c56ecd1dc8299d31170ff22ce59f1df7ca8312cd8ade4033c", // packages/adapter-utils/src/command-redaction.ts
   "df3c95d253f4e2c1f437cdf151e609e7ff8b350528cecfdd7db64b6c01602aec", // server/src/middleware/invitation-token-redaction.ts
 ].join("\n")).digest("hex");
 
@@ -60,6 +67,18 @@ const PRODUCT_ALTERNATIVES: Array<[string, string, string]> = [
   ["product_invitation_token", String.raw`pcp_invite_[A-Za-z0-9_-]+`, ""],
   // redaction.ts redactStandaloneBearerCredentials: a Bearer word, inline whitespace, then anything on the line.
   ["product_standalone_bearer", String.raw`\bBearer\b[ \t]+[^\r\n]`, "i"],
+  // redaction.ts redactCredentialShapes, in its order. redactSecretAssignments: ENV_SECRET_ASSIGNMENT_RE verbatim, with
+  // the product's publicValue $-reference and digit-only values excluded (the product keeps those).
+  ["product_secret_assignment_anywhere", String.raw`(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?!\$|[0-9]+(?:[\s"'` + "`" + String.raw`;&|)]|$))(?:(\\+)(["'])|("[^"\r\n]*"|'[^'\r\n]*'|"[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|'[^"'\s{}[\],:][^"'\r\n]*(?=[\r\n]|$)|(?:[^\s"'` + "`" + String.raw`;&|)\\]|\\+(?![\\"']))+))`, ""],
+  // AUTHORIZATION_OTHER_SCHEME_RE verbatim: the product keeps only a plain word after a non-scheme word, so this flags
+  // a value that is not a plain word, and any value after one of AUTH_SCHEME_RE's schemes.
+  ["product_authorization_other_scheme", String.raw`((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?[A-Za-z][A-Za-z0-9_-]{0,32}[ \t]+)(?![A-Za-z]+[.!?,:;]?(?![^\s"'` + "`" + String.raw`,;]))([^\s"'` + "`" + String.raw`,;]{6,})`, "i"],
+  ["product_authorization_known_scheme", String.raw`((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?(?:basic|bearer|digest|token|negotiate|ntlm|hoba|mutual|vapid|scram-sha-\d+|aws4-hmac-sha256|api-?key|key|ssws|oauth|mac|hawk|signature|genie-?key|splunk|sso-key|sharedkey|dsn)[ \t]+)([^\s"'` + "`" + String.raw`,;]{6,})`, "i"],
+  // URL_PASSWORD_RE, AUTHORIZATION_CONTINUATION_RE, JSON_ARGV_SECRET_FLAG_RE and NESTED_SECRET_VALUE_RE verbatim.
+  ["product_url_password", String.raw`((?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/@:'"]{1,256}:)([^\s@/'"]{1,512})(@)`, "i"],
+  ["product_authorization_continuation", String.raw`((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?\*\*\*REDACTED\*\*\*)(\r?\n[ \t]*)([^\s"'` + "`" + String.raw`,;]{8,})(?=["']?[ \t]*(?:\r?\n|$))`, "i"],
+  ["product_json_argv_secret_flag", String.raw`("--?(?!-|no[-_])${SECRET_FIELD_NAME_PATTERN}"\s*,\s*")((?!-)(?:[^"\\\r\n]|\\.)+)(")`, "i"],
+  ["product_nested_secret_value", String.raw`((?:"|')${SECRET_FIELD_NAME_PATTERN}(?:"|')\s*:\s*\{\s*(?:"|')(?:value|secret|token|key|password|plain)(?:"|')\s*:\s*(?:"|'))([^"'\r\n]+)((?:"|'))`, "i"],
 ];
 const PRODUCT_LINE = PRODUCT_ALTERNATIVES.map(([name, source, flags]) => ({ name, pattern: new RegExp(source, flags) }));
 // command-redaction.ts: COMMAND_JWT_RE, redacted only where looksLikeCredentialJwt holds.
@@ -82,7 +101,7 @@ function looksLikeCredentialJwt(value: string): boolean {
   }
 }
 
-export const PRODUCT_PATTERNS_SHA256 = "d93b0d10a05025cdf810dadabe629db8925a4fec7bb6b292a381f0edf0e8b6c1";
+export const PRODUCT_PATTERNS_SHA256 = "6e7f58caf5dc7112c910b0b71a69f4ffff125ccf970712f0aee122f4d860ce20";
 const productSources = [...PRODUCT_ALTERNATIVES.map(([, source, flags]) => `${flags}:${source}`), JWT_CANDIDATE.source].join("\n");
 if (createHash("sha256").update(productSources).digest("hex") !== PRODUCT_PATTERNS_SHA256) {
   throw new Error("trace_search_product_patterns_changed: update PRODUCT_PATTERNS_SHA256 with the list");

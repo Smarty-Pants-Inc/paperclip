@@ -93,7 +93,10 @@ COPY server/src/services/copilot-connection-probe.ts server/src/services/
 
 # CI owns repository lock updates. Resolve manifest changes in the image's
 # private build tree, then install from that exact generated lock.
-RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm install --frozen-lockfile
+# ONNXRUNTIME_NODE_INSTALL=skip keeps onnxruntime-node to the CPU runtime its
+# package ships; without it, its postinstall downloads the CUDA providers
+# (about 270 MB) that the CPU-only embedder never loads (script/install.js).
+RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && ONNXRUNTIME_NODE_INSTALL=skip pnpm install --frozen-lockfile
 
 # Runner image (`--target runner-artifacts`).
 #

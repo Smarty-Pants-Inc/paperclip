@@ -133,6 +133,9 @@ export async function executeSearchTraces(binding: { companyId: string }, input:
 
 let defaultDeps: Omit<SearchTracesDeps, "resolveLink"> | null = null;
 
+/** The STS session name under which the server assumes the query role. */
+export const QUERY_SESSION_NAME = "pi-trace-query-server";
+
 /**
  * The server's search dependencies: the query role's credentials come from the
  * default AWS chain (the host role); the embedder loads on the first vector or
@@ -141,10 +144,12 @@ let defaultDeps: Omit<SearchTracesDeps, "resolveLink"> | null = null;
 export function defaultSearchTracesDeps(): Omit<SearchTracesDeps, "resolveLink"> {
   const region = process.env.PAPERCLIP_TRACE_SEARCH_REGION || TRACE_SEARCH_REGION;
   // The query role is assumed from the host's own role (the role trusts it); without one, the default chain is used.
+  // The session name starts with "pi-trace-query-": the role's trust policy admits the host role only under that
+  // prefix (sts:RoleSessionName), so another name is denied.
   const roleArn = process.env.PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN;
   return defaultDeps ??= {
     client: new S3VectorsClient({ region,
-      ...(roleArn ? { credentials: assumeRoleCredentials(roleArn, "paperclip-trace-search", region) } : {}) }),
+      ...(roleArn ? { credentials: assumeRoleCredentials(roleArn, QUERY_SESSION_NAME, region) } : {}) }),
     embedder: createLocalEmbedder({ threads: 1, cacheDir: process.env.PAPERCLIP_TRACE_SEARCH_MODEL_CACHE || undefined }),
     bucket: traceSearchBucket(),
   };
