@@ -54,11 +54,15 @@ export function failureCauseFromAdapterResult(
  * (`exit_code_N`, see `failureCauseFromAdapterResult`). Nothing is left in
  * flight, and running it again by itself fails the same way, so it settles as
  * failed with the person's Retry: no recovery hold and no automatic attempt.
- * A conversation turn keeps the stock bounded conversation retry.
+ * A conversation turn keeps the stock bounded conversation retry, and a
+ * process that never started (a failed spawn, recorded as bootstrap before
+ * provider work) keeps its setup retry.
  */
 export function isUnclassifiedExitFailure(run: { status: string; errorCode: string | null; resultJson?: unknown }): boolean {
   const result = run.resultJson && typeof run.resultJson === "object" && !Array.isArray(run.resultJson)
     ? run.resultJson as Record<string, unknown> : null;
+  const recovery = result?.executionRecovery as Record<string, unknown> | undefined;
+  if (recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false) return false;
   return run.status === "failed" && run.errorCode === "adapter_failed" && !hasConversationContinuationPolicy(result)
     && /^exit_code_\d+$/.test(readRunFailureCause(result) ?? "");
 }
