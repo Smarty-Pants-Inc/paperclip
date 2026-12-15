@@ -246,6 +246,8 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
     port: number;
     path: string;
   }) => Promise<RunnerIngressEndpoint>;
+  /** Host-only: the provider's current state of this lease's box (undefined when it cannot say). */
+  inspectRunnerSandbox?: () => Promise<"active" | "stopped" | "destroyed" | "unknown" | undefined>;
   /**
    * Sandbox-backed adapter runs stream the agent CLI's stdout/stderr
    * incrementally via a log-tail loop beside the callback bridge instead of

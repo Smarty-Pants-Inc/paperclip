@@ -10092,6 +10092,33 @@ function loadWarmNativeCheckpoint(
   return resumed;
 }
 
+/**
+ * The typed run event for the runner connection's state (R0d): a person never watches an endless 'Working' while the
+ * computer is unreachable. Reconnecting, restored (only after a reconnect) and failed; a deleted or stopped box is
+ * 'lost'. The chat surface reads eventType native.runner_connection and payload.state.
+ */
+/** The runner transport's typed 'box deleted or stopped' failure, however wrapped. */
+export function findRunnerSandboxLost(error: unknown, depth = 0): boolean {
+  if (!error || typeof error !== "object" || depth > 5) return false;
+  const value = error as { code?: unknown; message?: unknown; cause?: unknown; errors?: unknown };
+  if (value.code === "runner_sandbox_lost" || (typeof value.message === "string" && /^runner_sandbox_lost: /.test(value.message))) return true;
+  return findRunnerSandboxLost(value.cause, depth + 1)
+    || (Array.isArray(value.errors) && value.errors.slice(0, 3).some(item => findRunnerSandboxLost(item, depth + 1)));
+}
+
+export function nativeRunnerConnectionEvent(state: "authenticated" | "reconnecting" | "failed", failureCode: string | undefined,
+  wasDegraded: boolean): AdapterRuntimeEvent | null {
+  if (state === "authenticated") return wasDegraded ? { eventType: "native.runner_connection", stream: "system", level: "info",
+    message: "Reconnected to this conversation's computer.", payload: { state: "restored" } } : null;
+  if (state === "reconnecting") return wasDegraded ? null : { eventType: "native.runner_connection", stream: "system",
+    level: "warn", message: "Lost connection to this conversation's computer; reconnecting.",
+    payload: { state: "reconnecting", ...(failureCode ? { code: failureCode } : {}) } };
+  const lost = failureCode === "runner_sandbox_lost";
+  return { eventType: "native.runner_connection", stream: "system", level: "error",
+    message: lost ? "The computer running this conversation was lost." : "Could not reconnect to this conversation's computer.",
+    payload: { state: lost ? "lost" : "failed", ...(failureCode ? { code: failureCode } : {}) } };
+}
+
 export function providerSessionReplaceableAfterStateLoss(
   checkpoint: Pick<PersistedNativeSession, "goal">,
   execution: Pick<NativeExecutionInput, "provider">,
@@ -10523,6 +10550,7 @@ function classifyNativeSessionFailure(
   | "runner_ingress_access_rejected"
   | "runner_ingress_acquisition_failed"
   | "runner_ingress_startup_failed"
+  | "runner_sandbox_lost"
   | "local_runtime_api_listener_unavailable"
   | typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
   | typeof NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE
@@ -10596,6 +10624,9 @@ function classifyNativeSessionFailure(
     return error.failure.httpStatus === 401 || error.failure.httpStatus === 403
       ? "runner_ingress_access_rejected" : "runner_ingress_acquisition_failed";
   }
+  // R0d: the box running this turn was deleted or stopped (its provider said so). Typed, and recoverable: the same run
+  // resumes from the last saved turn on a new box (a Pi conversation that cannot be resumed exactly is held, typed).
+  if (findRunnerSandboxLost(error)) return "runner_sandbox_lost";
   if (runnerClosedTurnStartSession(error)) return NATIVE_PROVIDER_SESSION_CLOSED;
   const message = error instanceof Error ? error.message : String(error);
   if (message.startsWith("native_provider_output_without_result:")) return "native_provider_output_without_result";
@@ -14452,8 +14483,15 @@ async function executePaperclipNativeSessionAttempt(
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
     };
+    let runnerConnectionDegraded = false;
+    const onTransportState = (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => {
+      const event = nativeRunnerConnectionEvent(state, failureCode, runnerConnectionDegraded);
+      runnerConnectionDegraded = state === "reconnecting";
+      if (event) void input.onEvent?.(event).catch(() => undefined);
+    };
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
+      onTransportState,
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
@@ -14584,6 +14622,7 @@ async function executePaperclipNativeSessionAttempt(
         persistedWarmSession = loadWarmNativeCheckpoint(input.execution, verifiedConfigDigest, "remote");
         runnerdBackend = await createRunnerdBackend({
           ...input,
+          onTransportState,
           pluginTaskDescription: undefined,
           onDiagnosticLease: ownDiagnosticLease,
           providerPackAdmissionSource,
@@ -19204,6 +19243,8 @@ export async function createRunnerdBackend(input: {
   runnerRemoteProviderPackPath?: string | null;
   trace?: NativeRunTrace;
   toolTrace?: NativeToolTrace;
+  /** The runner connection's state for the person (see nativeRunnerConnectionEvent). */
+  onTransportState?: (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => void;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onDiagnosticLease?: (lease: NativeDiagnosticLease) => void;
   stopTaskForReassignment?: (target: { companyId: string; issueId: string; agentId: string; runId: string | null }) => Promise<void>;
@@ -19388,7 +19429,7 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     return handle;
   };
   const executionDriver = createNativeRunnerExecutionDriver({
-    target, binding: input.execution.binding,
+    target, binding: input.execution.binding, onTransportState: input.onTransportState,
     controllerPersistence: input.controllerPersistence ? nativeRunnerCheckpointPersistence(
       input.db, input.controllerPersistence.bootId, input.execution.binding.runId, detachNativeSessionsForRestart) : undefined,
     onRunnerStopRefused: input.controllerPersistence?.onOwnerLost,

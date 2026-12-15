@@ -41,6 +41,9 @@ export interface NativeRunnerExecutionDriverInput {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   /** The run's owner was refused a Runner stop: this controller lost the run. */
   onRunnerStopRefused?: () => void;
+  /** The runner connection's state as the person should learn it: reconnecting, restored, or failed with its code
+   * (runner_sandbox_lost when the box was deleted or stopped). */
+  onTransportState?: (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => void;
 }
 
 // A held Runner outlives the run that constructed its driver. Pass the calling
@@ -316,11 +319,13 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                   outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: transport.ingress,
+                    sandboxState: input.target.kind === "remote" && "inspectRunnerSandbox" in input.target ? input.target.inspectRunnerSandbox : undefined,
                     onStateChange: (state, failureCode) => {
                       void input.onLog?.(
                         "stderr",
                         `[paperclip-runner] transport mode=provider_ingress state=${state}${failureCode ? ` failure=${failureCode}` : ""}\n`,
                       );
+                      if (state === "authenticated" || state === "reconnecting" || state === "failed") input.onTransportState?.(state, failureCode);
                     },
                   });
                 },
