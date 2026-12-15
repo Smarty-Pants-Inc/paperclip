@@ -1080,13 +1080,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     for (const scheduled of scheduledNativeRetries) {
       if (scheduled.nextAttemptAt) {
-        scheduleNativeSessionResumeDispatch(
-          scheduled.runId,
-          scheduled.nextAttemptAt,
-          parseObject(scheduled.failureDetail).restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING
-            ? "restart"
-            : undefined,
-        );
+        if (parseObject(scheduled.failureDetail).restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING) {
+          scheduleNativeSessionResumeDispatch(scheduled.runId, scheduled.nextAttemptAt, "restart");
+        } else {
+          scheduleNativeSessionResumeDispatch(scheduled.runId, scheduled.nextAttemptAt);
+        }
       }
     }
     const preparationRenewals = new Map<string, NativeExecutionLeaseRenewal>();
