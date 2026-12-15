@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 
@@ -39,6 +39,17 @@ export function canonicalTaskRetryReceipt() {
     and ${wake.payload} #>> '{taskRetry,generationId}' = ${wake.id}::text
     and ${wake.payload} #>> '{taskRetry,actorId}' = ${wake.requestedByActorId}
   ) is true`;
+}
+
+/** A coalesced click alone is not a claim. The bound run must also name
+ * this receipt, on the same task and agent. */
+export function boundTaskRetryReceipt(db: Pick<Db, "select">) {
+  const wake = agentWakeupRequests;
+  return and(eq(wake.status, "coalesced"), canonicalTaskRetryReceipt(),
+    exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, wake.companyId), eq(heartbeatRuns.agentId, wake.agentId), eq(heartbeatRuns.id, wake.runId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${wake.payload}->>'issueId'`,
+      sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${wake.id}::text`))));
 }
 
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {

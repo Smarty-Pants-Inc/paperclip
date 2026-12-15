@@ -1,7 +1,7 @@
-import { and, eq, exists, gte, inArray, isNull, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, authUsers, heartbeatRuns, issues, issueTreeHolds, type Db } from "@paperclipai/db";
+import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, authUsers, issues, issueTreeHolds, type Db } from "@paperclipai/db";
 import { readSystemRecovery } from "./system-recovery-state.js";
-import { canonicalTaskRetryReceipt } from "./task-retry-eligibility.js";
+import { boundTaskRetryReceipt, canonicalTaskRetryReceipt } from "./task-retry-eligibility.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 
 /** Why Retry is refused on a held task. The API's 409 and the page carry the same words. */
@@ -56,12 +56,8 @@ export async function taskRetryOwnsPauseRelease(db: Pick<Db, "select">, input: {
       eq(issueTreeHolds.mode, "pause"), eq(issueTreeHolds.status, "released")))
     .where(and(eq(wake.companyId, input.companyId), eq(wake.agentId, input.agentId),
       sql`${wake.payload}->>'issueId' = ${input.issueId}`,
-      canonicalTaskRetryReceipt(),
-      or(and(eq(wake.status, "deferred_issue_execution"), isNull(wake.runId)),
-        and(eq(wake.status, "coalesced"), gte(wake.finishedAt, issueTreeHolds.releasedAt),
-          exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-            eq(heartbeatRuns.companyId, wake.companyId), eq(heartbeatRuns.agentId, wake.agentId), eq(heartbeatRuns.id, wake.runId),
-            sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${wake.id}::text`))))),
+      or(and(eq(wake.status, "deferred_issue_execution"), isNull(wake.runId), canonicalTaskRetryReceipt()),
+        and(gte(wake.finishedAt, issueTreeHolds.releasedAt), boundTaskRetryReceipt(db))),
     )).limit(1);
   return Boolean(owner);
 }

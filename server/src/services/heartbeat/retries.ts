@@ -75,6 +75,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
+import { boundTaskRetryReceipt } from "../task-retry-eligibility.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
   MAX_TURN_CONTINUATION_RETRY_REASON,
@@ -990,10 +991,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                 and(
                   eq(agentWakeupRequests.companyId, run.companyId),
                   eq(agentWakeupRequests.reason, "task_retry"),
-                  inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
-                  isNull(agentWakeupRequests.runId),
                   sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
                   sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${run.id}`,
+                  // The sweep may have read the failure before dispatch bound the
+                  // receipt. A manual successor uses previousRunId, not retryOfRunId.
+                  // A click joining this run itself is not its successor.
+                  or(
+                    and(inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
+                      isNull(agentWakeupRequests.runId)),
+                    and(ne(agentWakeupRequests.runId, run.id), boundTaskRetryReceipt(tx)),
+                  ),
                 ),
               )
               .limit(1);
