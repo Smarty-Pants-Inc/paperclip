@@ -56,17 +56,22 @@ const SECRET_FIELD_TYPES = new Set(["Concealed", "Totp", "CreditCardNumber", "Ss
 /**
  * What an approval card for a 1Password write names: its operation and its target (vault id, item id, the title it
  * sets), never a field value, the notes or the tags. `preview` shortens a long title and adds its length and a hash,
- * so two titles never read the same; `detail` keeps the whole title. Null for a read. Arguments the action would
- * refuse throw its own error, so no card is made for them.
+ * so two titles never read the same; `detail` keeps the whole title. `maskText` (the run's and credential redaction)
+ * runs over the whole title first. Null for a read. Arguments the action would refuse throw its own error, so no card
+ * is made for them.
  */
-export function onePasswordApprovalTarget(tool: string, parameters: unknown): { preview: string; detail: string } | null {
+export function onePasswordApprovalTarget(tool: string, parameters: unknown, maskText: (text: string) => string = text => text):
+  { preview: string; detail: string } | null {
   if (onePasswordRisk(tool) === "read") return null;
   const args = onePasswordArguments(tool, parameters) as {
     vaultId: string; itemId?: string; title?: string; category?: string; fields?: unknown[]; notes?: string; tags?: string[];
   };
   const text = (full: boolean) => {
-    const title = (value: string) => full || value.length <= 80 ? JSON.stringify(value)
-      : `${JSON.stringify(`${value.slice(0, 77)}...`)} (title of ${value.length} characters, sha256 ${createHash("sha256").update(value).digest("hex").slice(0, 12)})`;
+    const title = (raw: string) => {
+      const value = maskText(raw);
+      return full || value.length <= 80 ? JSON.stringify(value)
+        : `${JSON.stringify(`${value.slice(0, 77)}...`)} (title of ${value.length} characters, sha256 ${createHash("sha256").update(value).digest("hex").slice(0, 12)})`;
+    };
     const item = `1Password item ${args.itemId} in vault ${args.vaultId}`;
     switch (tool) {
       case "onepassword_create_item":

@@ -30,7 +30,7 @@ export type NativeProviderCatalog = {
    * The operation and target an approval card names for this action, without values: a short `preview` and a full
    * `detail`. Null when the action needs none (a read); throws for arguments the action would refuse.
    */
-  approvalTarget?(toolName: string, parameters: unknown): NativeApprovalTarget | null;
+  approvalTarget?(toolName: string, parameters: unknown, maskText?: (text: string) => string): NativeApprovalTarget | null;
 };
 
 export const NATIVE_PROVIDER_CATALOGS: readonly NativeProviderCatalog[] = [
@@ -61,10 +61,11 @@ export const NATIVE_PROVIDER_SLUGS: readonly string[] = NATIVE_PROVIDER_CATALOGS
 export type NativeApprovalTarget = { preview: string; detail: string };
 
 /** The operation and target an approval card names for a native provider action, or null. Throws for refused arguments. */
-export function nativeProviderApprovalTarget(toolName: string | null | undefined, parameters: unknown): NativeApprovalTarget | null {
+export function nativeProviderApprovalTarget(toolName: string | null | undefined, parameters: unknown,
+  maskText?: (text: string) => string): NativeApprovalTarget | null {
   if (!toolName) return null;
   const provider = NATIVE_PROVIDER_CATALOGS.find(entry => entry.isToolName(toolName));
-  return provider?.approvalTarget?.(toolName, parameters) ?? null;
+  return provider?.approvalTarget?.(toolName, parameters, maskText) ?? null;
 }
 
 export function nativeProviderCatalogFor(connection: ConnectionShape): NativeProviderCatalog | null {

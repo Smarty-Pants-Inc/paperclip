@@ -3170,10 +3170,11 @@ export function createToolGatewayService(
    * checks this before anything is recorded, so a refused call leaves no pending request, invocation or key behind,
    * and a repeat is refused the same way.
    */
-  function reviewableApprovalTarget(tool: ToolGatewayDescriptor, parameters: unknown): NativeApprovalTarget | null {
+  function reviewableApprovalTarget(tool: ToolGatewayDescriptor, parameters: unknown,
+    maskText?: (text: string) => string): NativeApprovalTarget | null {
     if (tool.providerType !== "provider_rest") return null; // A native provider's actions run as REST calls.
     try {
-      return nativeProviderApprovalTarget(tool.upstreamToolName, parameters);
+      return nativeProviderApprovalTarget(tool.upstreamToolName, parameters, maskText);
     } catch (error) {
       const message = error instanceof Error ? error.message : "The action's arguments are invalid";
       throw new ToolGatewayHttpError(400, message, "approval_target_invalid", { tool: tool.name });
@@ -3262,7 +3263,8 @@ export function createToolGatewayService(
       );
     }
     const actionRequest = input.actionRequest;
-    const approvalTarget = reviewableApprovalTarget(input.tool, input.parameters); // checked before recording
+    // Checked before recording. The card text it projects (a title) is masked like the argument summary it replaces.
+    const approvalTarget = reviewableApprovalTarget(input.tool, input.parameters, await approvalTextMask(input.session));
     // Human review has no implicit token/session deadline. Explicit action
     // deadlines, task closure and current authorization still gate execution.
     const expiresAt = actionRequest.expiresAt;
@@ -10521,6 +10523,12 @@ export function createToolGatewayService(
    * the run's registered values, so a later call that passes one back as an argument stores it masked. It applies to
    * the summary's text before it is cut; the arguments the tool receives, hashes and sizes are unchanged. When the
    * run's values cannot be read, the summary is withheld. */
+  /** The masks an argument summary gets (credential shapes, then the run's registered values), for card text. */
+  async function approvalTextMask(session: { companyId: string; runId?: string | null }) {
+    const runMask = await runValuesSummaryMask(session);
+    return (text: string) => { const sanitized = redactSensitiveText(text); return runMask ? runMask(sanitized) : sanitized; };
+  }
+
   async function runValuesSummaryMask(session: { companyId: string; runId?: string | null }): Promise<((text: string) => string) | undefined> {
     if (!session.runId) return undefined;
     try {
@@ -12954,7 +12962,7 @@ export function createToolGatewayService(
           );
         }
         const pendingActionRequest = recorded.actionRequest;
-        const approvalTarget = reviewableApprovalTarget(tool, requestedParameters); // checked before recording
+        const approvalTarget = reviewableApprovalTarget(tool, requestedParameters, await approvalTextMask(session)); // checked before recording
         const canonicalArguments = canonicalToolArguments(requestedParameters);
         const canonicalArgumentsHash = toolRequestIdentityHash(requestedParameters, options.toolActionSigningSecret);
         const approvalSnapshot = await connectedRemoteApprovalSnapshot(
