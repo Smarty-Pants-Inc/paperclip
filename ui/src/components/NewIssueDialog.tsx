@@ -495,6 +495,20 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const { isMobile } = useSidebar();
   const [composerSettings, setComposerSettings] = useState<ComposerRunSettings | null>(null);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The debounced draft write that has not run yet.
+  const pendingDraftSave = useRef<(() => void) | null>(null);
+  // Drop a pending draft write: the draft was sent, replaced or restored.
+  const cancelDraftSave = useCallback(() => {
+    if (draftTimer.current) clearTimeout(draftTimer.current);
+    draftTimer.current = null;
+    pendingDraftSave.current = null;
+  }, []);
+  // Write a pending draft now: the dialog closed or the page is going away.
+  const flushDraftSave = useCallback(() => {
+    const save = pendingDraftSave.current;
+    cancelDraftSave();
+    save?.();
+  }, [cancelDraftSave]);
   const executionWorkspaceDefaultProjectId = useRef<string | null>(null);
   const initializationKeyRef = useRef<string | null>(null);
   const defaultAssigneePendingRef = useRef(false);
@@ -744,7 +758,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       return;
     }
     if (pending.payload.draft) {
-      if (draftTimer.current) clearTimeout(draftTimer.current);
+      cancelDraftSave();
       visibleRequestKey.current = pending.idempotencyKey;
       setRecoveredCreate(pending);
       recoveryDefaultsRef.current = newIssueDefaults;
@@ -800,7 +814,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     },
     onSent: (_result, pending) => {
       if (visibleRequestKey.current !== pending.idempotencyKey) return;
-      if (draftTimer.current) clearTimeout(draftTimer.current);
+      cancelDraftSave();
       clearDraft(draftOwner);
       reset();
       closeNewIssue();
@@ -855,14 +869,22 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const scheduleSave = useCallback((draft: IssueDraft) => {
     if (draftOwner === undefined && (unboundFormDraft.current || draft.title.trim() || draft.description.trim())) unboundFormDraft.current = draft;
     if (draftTimer.current) clearTimeout(draftTimer.current);
-    draftTimer.current = setTimeout(() => {
+    const save = () => {
       const owner = readOwner();
       if (owner !== undefined && (draftOwner === undefined || owner === draftOwner)) {
         if (draft.title.trim() || draft.description.trim()) saveDraft(owner, draft);
         else clearDraft(owner);
       }
-    }, DEBOUNCE_MS);
-  }, [draftOwner, readOwner]);
+    };
+    pendingDraftSave.current = save;
+    draftTimer.current = setTimeout(flushDraftSave, DEBOUNCE_MS);
+  }, [draftOwner, readOwner, flushDraftSave]);
+
+  // A reload or navigation inside the debounce window must not drop the draft.
+  useEffect(() => {
+    window.addEventListener("pagehide", flushDraftSave);
+    return () => window.removeEventListener("pagehide", flushDraftSave);
+  }, [flushDraftSave]);
 
   const setIssueText = useCallback((nextTitle: string, nextDescription: string) => {
     setHasTitle(Boolean(nextTitle));
@@ -1020,6 +1042,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   // Restore draft or apply defaults when dialog opens
   useEffect(() => {
     if (!newIssueOpen) {
+      // Closing keeps what was typed: write the pending draft now.
+      flushDraftSave();
       initializationKeyRef.current = null;
       defaultAssigneePendingRef.current = false;
       defaultProjectPendingRef.current = false;
@@ -1028,10 +1052,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     const initializationKey = `${draftOwner ?? "unknown"}:${effectiveCompanyId ?? ""}:${JSON.stringify(newIssueDefaults)}:${recoveredCreate?.idempotencyKey ?? ""}`;
     if (initializationKeyRef.current === initializationKey) return;
     initializationKeyRef.current = initializationKey;
-    if (draftTimer.current) {
-      clearTimeout(draftTimer.current);
-      draftTimer.current = null;
-    }
+    cancelDraftSave();
 
     executionWorkspaceDefaultProjectId.current = null;
     // A later explicit launch starts its own draft. A plain reopen restores
@@ -1140,14 +1161,12 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
           ? defaultProjectId || null
           : null;
     }
-  }, [newIssueOpen, newIssueDefaults, orderedProjects, effectiveCompanyId, setIssueText, draftOwner, recoveredCreate]);
+  }, [newIssueOpen, newIssueDefaults, orderedProjects, effectiveCompanyId, setIssueText, draftOwner, recoveredCreate, cancelDraftSave, flushDraftSave]);
 
   // Cleanup timer on unmount
   useEffect(() => {
-    return () => {
-      if (draftTimer.current) clearTimeout(draftTimer.current);
-    };
-  }, []);
+    return cancelDraftSave;
+  }, [cancelDraftSave]);
 
   function reset() {
     unboundFormDraft.current = null;
@@ -1314,7 +1333,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         writeStagedIssueFiles(stagedFilesStorageKey(idempotencyKey, createPayload.data.companyId), createFiles, []).catch(() => {}));
     }
     durableCreate.enqueue(createPayload, idempotencyKey);
-    if (draftTimer.current) clearTimeout(draftTimer.current);
+    cancelDraftSave();
     clearDraft(draftOwner);
     reset();
     closeNewIssue();
