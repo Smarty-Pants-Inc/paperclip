@@ -1843,10 +1843,14 @@ async function startServerWithDatabaseTeardown(
         logger.info(result, "git restore point retention");
       }
     });
-    registerRemoteWorkspaceSnapshotRetentionWork(deliveryWork,
-      remoteWorkspaceSnapshotRetentionService(db as any, { storage: storageService }), result => {
-        if (result.deleted || result.failed) logger.info(result, "remote workspace snapshot retention");
-      });
+    const snapshotRetention = config.remoteWorkspaceSnapshotRetention;
+    logger.info(snapshotRetention, "remote workspace snapshot retention configured");
+    if (snapshotRetention.mode !== "off") {
+      registerRemoteWorkspaceSnapshotRetentionWork(deliveryWork,
+        remoteWorkspaceSnapshotRetentionService(db, { storage: storageService, ...snapshotRetention }), result => {
+          if (result.deleted || result.failed) logger.info(result, "remote workspace snapshot retention");
+        });
+    }
     // Opt-in (PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE=created-seed): the known first version of a new empty folder.
     startStandardInitialSeed();
     if (config.nativeWorkspaceSyncRetentionEnabled) {

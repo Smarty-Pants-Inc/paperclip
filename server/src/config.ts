@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { config as loadDotenv } from "dotenv";
+import { z } from "zod";
 import { resolvePaperclipEnvPath } from "./paths.js";
 import { maybeRepairLegacyWorktreeConfigAndEnvFiles } from "./worktree-config.js";
 import { shouldLoadWorkingDirectoryEnv } from "./env-file-policy.js";
@@ -100,6 +101,7 @@ export interface Config extends StorageConfig {
   nativeHarnessBackupExpirationDryRun: boolean;
   nativeHarnessBackupExpirationDays: number;
   nativeRunnerEvidenceRetentionDays: number;
+  remoteWorkspaceSnapshotRetention: RemoteWorkspaceSnapshotRetentionConfig;
   nativeWorkspaceSyncRetentionEnabled: boolean;
   nativeWorkspaceSyncRetentionDryRun: boolean;
   nativeWorkspaceSyncRetentionDays: number;
@@ -153,6 +155,24 @@ function runTailscaleAddressCommand(): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+export interface RemoteWorkspaceSnapshotRetentionConfig {
+  mode: "on" | "dry-run" | "off";
+  excludedCompanyIds: string[];
+}
+
+function loadRemoteWorkspaceSnapshotRetention(): RemoteWorkspaceSnapshotRetentionConfig {
+  const mode = process.env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION?.trim() ?? "on";
+  if (mode !== "on" && mode !== "dry-run" && mode !== "off") {
+    throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION must be on, dry-run, or off");
+  }
+  const list = process.env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES?.trim();
+  const excludedCompanyIds = list ? [...new Set(list.split(",").map(id => id.trim().toLowerCase()))] : [];
+  if (excludedCompanyIds.some(id => !z.guid().safeParse(id).success)) {
+    throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES must be comma-separated company UUIDs");
+  }
+  return { mode, excludedCompanyIds };
 }
 
 export function loadConfig(override?: PaperclipConfig | null): Config {
@@ -430,6 +450,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nativeHarnessBackupExpirationDryRun: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN === "true",
     nativeHarnessBackupExpirationDays,
     nativeRunnerEvidenceRetentionDays,
+    remoteWorkspaceSnapshotRetention: loadRemoteWorkspaceSnapshotRetention(),
     nativeWorkspaceSyncRetentionEnabled: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_ENABLED !== "false",
     nativeWorkspaceSyncRetentionDryRun: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DRY_RUN === "true",
     nativeWorkspaceSyncRetentionDays,
