@@ -15,6 +15,7 @@ import { githubBotConnectionIdsForRun } from "../chat-github-tools.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { isBrowserUseConnection } from "../browser-use-client.js";
 import { restConnectorFor } from "../connectors/rest-registry.js";
+import { nativeProviderCatalogFor } from "../native-provider-catalogs.js";
 import { explicitOperatorRunIdentity } from "../run-identity.js";
 import {
   type DurableChatWakeupRequest,
@@ -959,7 +960,7 @@ async function resolveRuntimeMcpAssignment(input: { db: Db; agent: RuntimeMcpAge
     .filter(
       (connection) =>
         (connection.transport === "mcp_remote" ||
-          connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection)) &&
+          connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection)) &&
         !allInstalledConnectionIds.has(connection.id),
     )
     .map(({ id, name }) => ({ id, name }))
@@ -981,7 +982,7 @@ async function resolveRuntimeMcpAssignment(input: { db: Db; agent: RuntimeMcpAge
     // Keep this transport list equal to the native runtime assignment
     // digest in native-runtime/runtime-context.ts.
     (connection.transport === "mcp_remote" ||
-      connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id));
+      connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection) || nativeProviderCatalogFor(connection) || githubBotConnectionIds.has(connection.id) || spekoConnectionIds.has(connection.id));
   const keptThroughAttention = (connection: (typeof resolvedInstalledConnections)[number]) =>
     (Boolean(runIdentity?.activeIdentityContextId) &&
       (connection.config?.sourceTemplateKey === "github" ||
