@@ -6,6 +6,7 @@ import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
+import { secretOutputForms } from "./agent-identity-redaction.js";
 import { readRunFailureCause, withoutSqlStatementText } from "@paperclipai/shared";
 
 /**
@@ -58,8 +59,17 @@ function registryEntries(contextSnapshot: unknown, key = REGISTRY_KEY): Registry
   });
 }
 
+// A value is stored JSON-string-escaped in NDJSON logs and events, and a multi-line value (an SSH key) can be
+// read line by line: redact those forms too (secretOutputForms: escaped, and lines of 8+ characters), longest first.
+const valueForms = new WeakMap<string[], string[]>();
+function redactionForms(values: string[]) {
+  let forms = valueForms.get(values);
+  if (!forms) valueForms.set(values, forms = [...new Set([...values, ...secretOutputForms(values)])].sort((a, b) => b.length - a.length));
+  return forms;
+}
+
 function redactText(input: string, values: string[]) {
-  return values.reduce(
+  return redactionForms(values).reduce(
     (result, value) => value.length > 0 ? result.split(value).join(REDACTED_EVENT_VALUE) : result,
     input,
   );
