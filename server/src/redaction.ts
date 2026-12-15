@@ -1153,6 +1153,55 @@ export function redactAgentAdapterConfig(
   return { ...(redactEventPayload(rest) ?? {}), env: redactedEnv };
 }
 
+// Every name part is bounded (64), and each pattern can start only where its first class does not continue a run, so
+// long runs are scanned in linear time. Credential shapes the rules above leave in clear: a secret-named assignment, the value after any other
+// Authorization scheme, a URL password, a token-like line that continues a masked Authorization value, the value
+// after a secret flag in a JSON argv, and a secret field's nested {"value": ...}.
+const ENV_SECRET_ASSIGNMENT_RE =
+  /(?<![A-Za-z0-9_])([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)("[^"]*"|'[^']*'|[^\s"'`;&|)]+)/g;
+const AUTHORIZATION_OTHER_SCHEME_RE =
+  /((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?[A-Za-z][A-Za-z0-9_-]{0,32}[ \t]+)([^\s"'`,;]{6,})/gi;
+// A scheme starts only where no scheme character precedes it, and every part is bounded, so a long run of scheme
+// characters is scanned once (linear time).
+const URL_PASSWORD_RE = /((?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/@:'"]{1,256}:)([^\s@/'"]{1,512})(@)/gi;
+const AUTHORIZATION_CONTINUATION_RE = new RegExp(
+  String.raw`((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?\*\*\*REDACTED\*\*\*)(\r?\n[ \t]*)([^\s"'` + "`" + String.raw`,;]{8,})(?=["']?[ \t]*(?:\r?\n|$))`,
+  "gi",
+);
+const JSON_ARGV_SECRET_FLAG_RE = new RegExp(
+  String.raw`("-{1,2}${SECRET_FIELD_NAME_PATTERN}"\s*,\s*")((?:[^"\\\r\n]|\\.)+)(")`,
+  "gi",
+);
+const NESTED_SECRET_VALUE_RE = new RegExp(
+  String.raw`((?:"|')${SECRET_FIELD_NAME_PATTERN}(?:"|')\s*:\s*\{\s*(?:"|')(?:value|secret|token|key|password|plain)(?:"|')\s*:\s*(?:"|'))([^"'\r\n]+)((?:"|'))`,
+  "gi",
+);
+
+function characterClasses(text: string): number {
+  return [/[a-z]/, /[A-Z]/, /[0-9]/, /[-_.+/=~]/].filter((re) => re.test(text)).length;
+}
+
+function redactCredentialShapes(input: string): string {
+  const masked = (value: string) => value.includes(REDACTED_EVENT_VALUE);
+  return input
+    .replace(ENV_SECRET_ASSIGNMENT_RE, (whole, name: string, value: string) => {
+      const bare = value.replace(/^["']|["']$/g, "");
+      if (masked(value) || bare.length === 0 || bare.startsWith("$") || /^[0-9]+$/.test(bare)) return whole;
+      const quote = /^["']/.test(value) ? value[0] : "";
+      return `${name}${quote}${REDACTED_EVENT_VALUE}${quote}`;
+    })
+    .replace(AUTHORIZATION_OTHER_SCHEME_RE, (whole, head: string, value: string) =>
+      masked(value) ? whole : `${head}${REDACTED_EVENT_VALUE}`)
+    .replace(URL_PASSWORD_RE, (whole, head: string, password: string, at: string) =>
+      masked(password) ? whole : `${head}${REDACTED_EVENT_VALUE}${at}`)
+    .replace(AUTHORIZATION_CONTINUATION_RE, (whole, head: string, gap: string, value: string) =>
+      masked(value) || characterClasses(value) < 3 ? whole : `${head}${gap}${REDACTED_EVENT_VALUE}`)
+    .replace(JSON_ARGV_SECRET_FLAG_RE, (whole, head: string, value: string, tail: string) =>
+      masked(value) ? whole : `${head}${REDACTED_EVENT_VALUE}${tail}`)
+    .replace(NESTED_SECRET_VALUE_RE, (whole, head: string, value: string, tail: string) =>
+      masked(value) ? whole : `${head}${REDACTED_EVENT_VALUE}${tail}`);
+}
+
 export function redactSensitiveText(
   input: string,
   options?: RedactionOptions,
@@ -1161,7 +1210,7 @@ export function redactSensitiveText(
   const preserveTransferCapabilities =
     options?.preserveTransferCapabilities === true;
   if (!preserveTransferCapabilities) {
-    return redactCommandText(
+    return redactCredentialShapes(redactCommandText(
       redactStandaloneBearerCredentials(redactAuthorizationCredentials(input))
         .replace(JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`)
         .replace(
@@ -1170,7 +1219,7 @@ export function redactSensitiveText(
         ),
       REDACTED_EVENT_VALUE,
       { preserveTransferCapabilities: false },
-    );
+    ));
   }
   const structured = protectStructuredTransferCapabilitiesInText(
     input,
@@ -1191,7 +1240,7 @@ export function redactSensitiveText(
     REDACTED_EVENT_VALUE,
     { preserveTransferCapabilities: false },
   );
-  return structured.restore(urls.restore(redacted));
+  return structured.restore(urls.restore(redactCredentialShapes(redacted)));
 }
 
 /**
