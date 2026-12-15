@@ -1,6 +1,5 @@
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
-import { canRetryGitHubReview } from "./chat-channels/github/review-check-state.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { githubRunReplyState } from "./chat-run-publications.js";
 import { stageReceiptReactionRemovals } from "./chat-receipt-reactions.js";
@@ -660,18 +659,6 @@ export function githubChatReviewService(
     source: Awaited<ReturnType<typeof scope>>,
     pull: Pull,
   ) {
-    const automatic = source.delivery.normalizedEvent.githubAutomatic as
-      | {
-          context: GitHubReviewEventContext;
-          policy: GitHubReviewPolicy;
-          revision: number;
-        }
-      | undefined;
-    // A run-key fallback copies the event and therefore reuses its check. Take
-    // the latest receipt for this input: an earlier posted failure must not
-    // hide an assessment or settlement on a subsequent run key.
-    const original = eq(chatGitHubReviews.deliveryId, source.delivery.id);
-    const eventId = automatic?.context.deliveryId ?? source.delivery.id;
     const [prior] = await db
       .select()
       .from(chatGitHubReviews)
@@ -681,17 +668,10 @@ export function githubChatReviewService(
           eq(chatGitHubReviews.endpointId, source.endpoint.id),
           eq(chatGitHubReviews.issueId, source.issue.id),
           eq(chatGitHubReviews.headSha, pull.head.sha),
-          or(original, sql`${chatGitHubReviews.event}->>'deliveryId' = ${eventId}`),
         ),
       )
-      .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id))
+      .orderBy(desc(chatGitHubReviews.createdAt))
       .limit(1);
-    if (prior?.assessment && prior.runId === source.run.id) return prior;
-    if (prior && !(await canRetryGitHubReview(db, prior))) {
-      throw conflict("This review has ended. Request a new review to start another.", {
-        code: "github_review_already_settled", retryable: false,
-      });
-    }
     if (prior && prior.runId === source.run.id) return prior;
     if (prior && !prior.runId && prior.deliveryId === source.delivery.id) {
       const [claimed] = await db.transaction(async tx => {
@@ -700,12 +680,10 @@ export function githubChatReviewService(
           repositoryId: source.repositoryId, number: source.number });
         return tx
           .update(chatGitHubReviews)
-          .set({ runId: source.run.id, state: "running", conclusion: null, updatedAt: new Date() })
+          .set({ runId: source.run.id, state: "running", updatedAt: new Date() })
           .where(
             and(
               eq(chatGitHubReviews.id, prior.id),
-              eq(chatGitHubReviews.state, prior.state),
-              isNull(chatGitHubReviews.assessment),
               isNull(chatGitHubReviews.runId),
             ),
           )
@@ -719,6 +697,13 @@ export function githubChatReviewService(
           policy: GitHubReviewPolicy;
           revision: number;
           event: "mention" | "comment";
+        }
+      | undefined;
+    const automatic = source.delivery.normalizedEvent.githubAutomatic as
+      | {
+          context: GitHubReviewEventContext;
+          policy: GitHubReviewPolicy;
+          revision: number;
         }
       | undefined;
     const context: GitHubReviewEventContext = {
