@@ -948,7 +948,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   }, []);
 
   useImperativeHandle(forwardedRef, () => ({
-    setValue: (next: string, above?: string) => { if (!richEditorError) applyExternalValue(prepareMarkdownForEditor(next), above); },
+    setValue: (next: string, above?: string) => {
+      if (!richEditorError) return applyExternalValue(prepareMarkdownForEditor(next), above);
+      // The raw fallback shows the stored markdown: give it the text now too.
+      if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = next;
+    },
     focus: () => {
       if (richEditorError) {
         fallbackTextareaRef.current?.focus();
