@@ -12282,15 +12282,23 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       let firstTurnAdmitted!: () => void, freshTurn!: (reserved: boolean) => void;
       const afterFirstInput = new Promise<void>(resolve => { firstTurnAdmitted = resolve; });
       const newTurn = new Promise<boolean>(resolve => { freshTurn = resolve; });
-      const afterFirstTurnAdmitted = (reserved: boolean) => { freshTurn(reserved); firstTurnAdmitted(); };
+      // How long the first input waited on the Pages line once everything else was ready (0 when it was already there).
+      let lineWaited!: (ms: number | null) => void;
+      const lineWaitMs = new Promise<number | null>(resolve => { lineWaited = resolve; });
+      const afterFirstTurnAdmitted = (reserved: boolean) => { freshTurn(reserved); firstTurnAdmitted(); lineWaited(null); };
       const pagesLine = Promise.resolve().then(() => prepareHindsightPagesTurnInput({
         db: input.db, gateway: () => getAssignedMcpGateway(input.db), providerKind: input.execution.provider.kind,
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
-        afterFirstInput, newTurn,
+        afterFirstInput, newTurn, lineWaitMs,
       })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
-      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
+      const prepareAttachmentPrompt = async () => {
+        const wake = await prepareWakeAttachmentPrompt();
+        const waitStarted = Date.now(), line = await pagesLine;
+        lineWaited(Date.now() - waitStarted); // the first call wins; a later resolve is a no-op
+        return [wake, line].filter(Boolean).join("\n\n");
+      };
       const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({

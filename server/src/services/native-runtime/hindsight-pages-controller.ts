@@ -56,6 +56,8 @@ export type PagesReceipt = {
   refresh_stamps?: Record<string, string>; stale_pages?: string[]; replaced?: string; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
   /** guard_ms in parts: waiting for an earlier guard on this box, the record read, and calls into the box. */
   guard_wait_ms?: number; guard_read_ms?: number; guard_box_ms?: number;
+  /** How long the run's first input waited on the Pages line after the rest of it was ready (null: not measured). */
+  line_wait_ms?: number | null;
 };
 
 export type PagesRunStart = { receipt: PagesReceipt; background: Promise<unknown> };
@@ -604,6 +606,8 @@ export async function prepareHindsightPagesTurnInput(input: {
   /** True once this run builds a new first input; false when it does not (a reattach that adopts its turn). Publication,
    * which can switch generations, waits for it; the guard does not. */
   newTurn?: Promise<boolean>;
+  /** The executor's measure of the first input's wait on the line; settles by the first-turn admission. */
+  lineWaitMs?: Promise<number | null>;
 }): Promise<string | null> {
   const skip = (skipped: string, detail: Record<string, unknown> = {}) => // Every return without Pages says why, in one controller line (no token, no page data).
     (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
@@ -668,7 +672,9 @@ export async function prepareHindsightPagesTurnInput(input: {
     void start.background.then(result => input.log.info({ hindsightPages: { runId: input.binding.runId, box, background: result } }, "hindsight_pages.background"),
       error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.background_failed"));
     await (input.afterFirstInput ?? Promise.resolve()).catch(() => undefined);
-    await report({ ...start.receipt, guard_ms: guardMs, guard_wait_ms: timing.wait_ms, guard_read_ms: timing.read_ms, guard_box_ms: timing.box_ms });
+    const lineWait = await (input.lineWaitMs ?? Promise.resolve(null)).catch(() => null);
+    await report({ ...start.receipt, guard_ms: guardMs, guard_wait_ms: timing.wait_ms, guard_read_ms: timing.read_ms, guard_box_ms: timing.box_ms,
+      line_wait_ms: lineWait });
   }).catch(error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.report_failed"));
   return refused ? (input.log.warn({ hindsightPages: { runId: input.binding.runId, box, refused } }, "hindsight_pages.guard_refused"), null) : HINDSIGHT_PAGES_LINE;
 }
