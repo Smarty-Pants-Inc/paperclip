@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 
@@ -27,6 +27,45 @@ export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.s
   return sql`not (${run.status} = 'cancelled' and ((${run.startedAt} is null
     and coalesce(${run.errorCode}, '') in (${sql.join(UNSTARTED_SUPERSEDED_RUN_CODES.map(code => sql`${code}`), sql`, `)}))
     or coalesce(${run.errorCode}, '') = ${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}))`;
+}
+
+/** The original board Retry receipt, not a joined click or a wake with a
+ * caller-chosen reason. Missing fields are false even in exclusion filters. */
+export function canonicalTaskRetryReceipt() {
+  const wake = agentWakeupRequests;
+  return sql<boolean>`(
+    ${wake.reason} = 'task_retry' and ${wake.requestedByActorType} = 'user'
+    and ${wake.payload} #>> '{taskRetry,schema}' = 'paperclip.task-retry.v1'
+    and ${wake.payload} #>> '{taskRetry,generationId}' = ${wake.id}::text
+    and ${wake.payload} #>> '{taskRetry,actorId}' = ${wake.requestedByActorId}
+  ) is true`;
+}
+
+/** A coalesced click alone is not a claim. The bound run must also name
+ * this receipt, on the same task and agent. */
+export function boundTaskRetryReceipt(db: Pick<Db, "select">) {
+  const wake = agentWakeupRequests;
+  return and(eq(wake.status, "coalesced"), canonicalTaskRetryReceipt(),
+    exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, wake.companyId), eq(heartbeatRuns.agentId, wake.agentId), eq(heartbeatRuns.id, wake.runId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${wake.payload}->>'issueId'`,
+      sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${wake.id}::text`))));
+}
+
+/** A person's claim on the automatic successor itself. A copied request ID
+ * from its predecessor is not authority for this run. Both tables must be in scope. */
+export function scheduledTaskRetryBinding() {
+  const wake = agentWakeupRequests;
+  const run = heartbeatRuns;
+  return and(eq(wake.status, "coalesced"), canonicalTaskRetryReceipt(),
+    eq(wake.companyId, run.companyId), eq(wake.agentId, run.agentId), eq(wake.runId, run.id),
+    sql`${run.retryOfRunId} is not null`,
+    sql`${wake.payload}->>'issueId' = ${run.issueId}::text`,
+    sql`${run.contextSnapshot}->>'issueId' = ${run.issueId}::text`,
+    sql`${run.contextSnapshot}->>'taskRetryRequestId' = ${wake.id}::text`,
+    sql`${wake.payload}#>>'{taskRetry,sourceRunId}' = ${run.id}::text`,
+    sql`${wake.payload}#>>'{taskRetry,canonicalIntentId}' is null`,
+    sql`${wake.payload}#>>'{taskRetry,initiatedBy}' is null`);
 }
 
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {

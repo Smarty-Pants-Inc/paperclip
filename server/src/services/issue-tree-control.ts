@@ -1018,6 +1018,11 @@ export function issueTreeControlService(db: Db) {
         );
         if (updatedIssue) rows.push(updatedIssue);
       }
+      if (rows.length) {
+        const { fenceCancelledTaskRetryJoins } = await import("./heartbeat/run-control.js");
+        await fenceCancelledTaskRetryJoins(tx, { companyId, issueIds: rows.map(row => row.id),
+          actorType: hold.createdByActorType, userId: hold.createdByUserId, holdId: hold.id });
+      }
       return rows;
     });
     await executeIssuePostCommitActions(db, postCommitIssueActions);
@@ -1266,6 +1271,9 @@ export function issueTreeControlService(db: Db) {
     }
 
     const [updated] = await db.transaction(async tx => {
+      // A Retry joined to an automatic run keeps that scheduled row, even
+      // without Wake agents. Reconsider its deadline when the pause clears.
+      if (existing.mode === "pause") await notifyDeliveryWork(tx, DELIVERY_QUEUES.scheduledRetryDispatch);
       await promoteDeferredWorkIntents(tx, { companyId, trigger: "tree_hold_released" });
       return tx
       .update(issueTreeHolds)
@@ -1372,11 +1380,16 @@ export function issueTreeControlService(db: Db) {
     const treeIssues = await listTreeIssues(companyId, rootIssueId);
     const issueIds = treeIssues.map((issue) => issue.id);
     if (issueIds.length === 0) return [];
+    // The route distinguishes Pause from Cancel by this reason. Another pause
+    // must not revoke an accepted Retry: dispatch checks every remaining hold.
+    const preserveRetry = reason === "Cancelled because an active subtree pause hold was created"
+      ? (await import("./task-retry-eligibility.js")).canonicalTaskRetryReceipt() : null;
     const now = new Date();
     return db.transaction(async tx => {
       const unclaimed = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
+        preserveRetry ? sql`not (${preserveRetry})` : undefined,
       );
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
       // starts to match during the cancel is treated as one that arrived just after it.

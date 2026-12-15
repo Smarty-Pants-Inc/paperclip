@@ -9,8 +9,8 @@ import { userStopBoundaryAt } from "./run-cancellation.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { and, desc, eq, gte, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, issueTreeHoldMembers, issueTreeHolds, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
@@ -24,7 +24,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeupCondition } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
-import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
+import { canonicalTaskRetryReceipt, liveExecutionOwnerCondition, scheduledTaskRetryBinding, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
@@ -221,17 +221,60 @@ async function readBoardMessageRetrySource(db: Db, input: {
 export async function retireSupersededTaskRetry(db: Db, input: {
   companyId: string; issueId: string; requestId: string; sourceRunId: string;
 }) {
-  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId),
+  const attempt = and(eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
-  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition());
+  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(attempt)
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
-  const [wake] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
+  const [wake] = await db.select({ agentId: agentWakeupRequests.agentId, requestedAt: agentWakeupRequests.requestedAt,
+    canonical: sql<boolean>`${canonicalTaskRetryReceipt()} and ${agentWakeupRequests.runId} is null
+      and ${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}
+      and ${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${input.sourceRunId}`,
+    parked: sql<boolean>`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'issue_tree_hold_active'`,
+    manual: sql<boolean>`${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}' is null
+      and ${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}' is null
+      and ${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is null
+      and ${agentWakeupRequests.payload}#>>'{taskRetry,queuedChatRequestId}' is null`,
+  }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
     inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
   )).for("update");
   if (!wake) return false;
+  if (wake.canonical && (wake.parked || wake.manual)) {
+    // A pause interaction or an earlier board comment promoted by the drain
+    // answers that comment, not the Retry. Verify the original wake, not just
+    // the turn's creation time. Any other intervening attempt still supersedes.
+    const run = heartbeatRuns;
+    const context = run.contextSnapshot;
+    const interaction = db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .innerJoin(issueComments, and(eq(issueComments.companyId, agentWakeupRequests.companyId),
+        eq(issueComments.issueId, input.issueId),
+        or(and(eq(agentWakeupRequests.requestedByActorType, "user"),
+          eq(issueComments.authorUserId, agentWakeupRequests.requestedByActorId)),
+          and(eq(agentWakeupRequests.requestedByActorType, "agent"),
+            sql`${issueComments.authorAgentId}::text = ${agentWakeupRequests.requestedByActorId}`)),
+        sql`${issueComments.id}::text = ${agentWakeupRequests.payload}->>'commentId'`))
+      .leftJoin(issueTreeHolds, and(eq(issueTreeHolds.companyId, agentWakeupRequests.companyId),
+        eq(issueTreeHolds.mode, "pause"), sql`${issueTreeHolds.id}::text = ${context}#>>'{activeTreeHold,holdId}'`))
+      .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
+        eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+        eq(run.agentId, wake.agentId), isNull(run.retryOfRunId), gte(run.createdAt, wake.requestedAt),
+        sql`${context}->>'source' = 'issue.comment' and ${context}->>'wakeCommentId' = ${issueComments.id}::text`,
+        or(
+          wake.parked ? and(eq(agentWakeupRequests.reason, "issue_commented"),
+            sql`${context}->'treeHoldInteraction' = 'true'::jsonb`, lte(issueTreeHolds.createdAt, run.createdAt),
+            or(isNull(issueTreeHolds.releasedAt), gte(issueTreeHolds.releasedAt, run.createdAt))) : undefined,
+          // Do not let the oldest wake vouch for later input in a mixed batch.
+          wake.manual ? and(eq(agentWakeupRequests.reason, "issue_execution_promoted"),
+            eq(agentWakeupRequests.requestedByActorType, "user"), lt(agentWakeupRequests.requestedAt, wake.requestedAt),
+            sql`${context}->>'wakeReason' = 'issue_commented'
+              and ${context}->'wakeCommentIds' = jsonb_build_array(${issueComments.id}::text)`) : undefined,
+        )));
+    const [owner] = await db.select({ id: run.id }).from(run).where(and(attempt, notExists(interaction)))
+      .orderBy(desc(run.createdAt), desc(run.id)).limit(1);
+    if (owner?.id === input.sourceRunId) return false;
+  }
   await notifyStrandedAgentStatus(db, { companyId: input.companyId, agentId: wake.agentId });
   await notifyExternalConversationSettlement(db, input);
   const retired = await db.update(agentWakeupRequests).set({ status: "skipped", error: "task_retry_superseded",
@@ -322,8 +365,9 @@ function isTaskRetryContention(error: unknown) {
 }
 
 /** A task under a board hold (a paused subtree on it or an ancestor, such as a custody hold)
- * refuses every Retry by code, a click or an automatic one, and names the hold: Retry never
- * touches work the hold keeps stopped. The page shows the same words (task-interruption-presentation). */
+ * refuses by code, and names the hold, every Retry that would start saved-work recovery
+ * (heldRetryStartsSavedWork), a click or an automatic one: Retry never touches work the hold
+ * keeps stopped. The page shows the same words (task-interruption-presentation). */
 export async function assertTaskNotHeld(db: Db, issue: { id: string; companyId: string }) {
   const { readTaskRetryHold, taskRetryHoldMessage, TASK_RETRY_HELD_CODE, visibleTaskRetryHold } = await import("./task-retry-hold.js");
   const hold = await readTaskRetryHold(db, issue);
@@ -354,7 +398,6 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId))).for("update");
     if (!issue) throw notFound("Task not found");
-    await assertTaskNotHeld(db, issue);
     // R53: a refused Git-state Retry already restored the last saved files; a turn
     // with no new message would repeat the last request. The person's message continues.
     const [restored] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
@@ -387,10 +430,38 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
         and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
         desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-    if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
-        latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
+    // The server can queue its own retry of the run this person saw just before the
+    // click commits (the stranded-task check when a hold ends, for example). A Retry
+    // of that run joins the retry that has not started and starts it now; it is not stale.
+    const successor = latest && input.observedRunId && latest.retryOfRunId === input.observedRunId;
+    // Lock in dispatch order (issue, then run). A previous generation's ID
+    // can be inherited through retry context; only a binding to this exact
+    // successor wins. Contending clicks must return that same receipt.
+    const [claim] = successor && ["scheduled_retry", "queued", "running"].includes(latest.status)
+      ? await tx.select({ status: heartbeatRuns.status, owner: agentWakeupRequests,
+          // A committed Stop fence: promotion honours it, so this run never starts.
+          stopping: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ?| array['startupCancellation', 'cancellation', 'executionCancellation'], false)` })
+          .from(heartbeatRuns)
+          .leftJoin(agentWakeupRequests, scheduledTaskRetryBinding())
+          .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latest.id),
+            eq(heartbeatRuns.agentId, latest.agentId), eq(heartbeatRuns.retryOfRunId, input.observedRunId!)))
+          .for("update", { of: heartbeatRuns })
+      : [];
+    const observedRunRetryPending = !claim?.stopping && (claim?.status === "scheduled_retry" ||
+      Boolean(claim?.owner && ["queued", "running"].includes(claim.status)));
+    // A click on the scheduled run itself coalesces into it. Stop commits its fence before it settles the run.
+    const stoppingScheduled = latest?.status === "scheduled_retry" && ["startupCancellation", "cancellation", "executionCancellation"]
+      .some(key => Object.hasOwn(latest.resultJson ?? {}, key));
+    if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
+        latest.agentId !== issue.assigneeAgentId || (input.observedRunId !== latest.id && !observedRunRetryPending)) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
+    // An ordinary Retry under a board hold is accepted; dispatch parks it until the hold is released.
+    const { heldRetryStartsSavedWork } = await import("./task-retry-hold.js");
+    if (heldRetryStartsSavedWork(latest, (await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+        inArray(issueRecoveryActions.status, ["active", "escalated"])))).map(action => action.evidence)))
+      await assertTaskNotHeld(db, issue);
     const provider = parseObject(parseObject(latest.runnerProfileJson?.nativeExecutionInput).provider);
     const startupModelRefused = issue.conversationAgentId === latest.agentId && latest.nativeIssueId === issue.id &&
       isPiChatStartupModelRejection(latest, typeof provider.kind === "string" ? provider.kind : null,
@@ -424,7 +495,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
     if (input.retryAction === "move_forward" && !["queued", "running"].includes(latest.status) &&
         !(await undeliveredContinuation(tx, { companyId: issue.companyId, issueId: issue.id })))
       return { requestId: null, accepted: false, stale: false, alreadyMovedOn: true, observedRunId: latest.id, chatActionId: undefined };
-    let active = (await tx.select().from(agentWakeupRequests).where(and(
+    let active = claim?.owner ?? (await tx.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
       sql`${agentWakeupRequests.payload}->'taskRetry'->>'schema' = 'paperclip.task-retry.v1'`,
@@ -592,12 +663,29 @@ function admitTaskRetry(input: TaskRetryRequest) {
       throw conflict("This saved message can't be repeated exactly as it was sent. Retry continues the task from its saved work instead.",
         { code: "chat_failed_run_retry_not_authorized", reason: "saved_board_message_not_replayable" });
     }
+    // A Cancel hold's members key-lock this task, so a click that misses the
+    // hold committed first and its wake sweep revokes it. A later click names
+    // the hold; the task cancellation then revokes it under the same lock.
+    const [cancelHold] = await tx.select({ id: issueTreeHolds.id }).from(issueTreeHoldMembers)
+      .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId)).where(and(
+        eq(issueTreeHoldMembers.companyId, issue.companyId), eq(issueTreeHoldMembers.issueId, issue.id),
+        eq(issueTreeHoldMembers.skipped, false), eq(issueTreeHolds.mode, "cancel"), eq(issueTreeHolds.status, "active"))).limit(1);
+    const retryPayload = { issueId: issue.id, ...(cancelHold ? { cancelHoldId: cancelHold.id } : {}) };
     await tx.insert(agentWakeupRequests).values({ id, companyId: issue.companyId, agentId: issue.assigneeAgentId,
       source: "on_demand", triggerDetail: "manual", reason: "task_retry", idempotencyKey: key,
       requestedByActorType: "user", requestedByActorId: input.actorId,
       status: active || busy ? "coalesced" : "deferred_issue_execution",
       runId: active?.runId ?? (busy ? latest.id : null),
-      payload: { issueId: issue.id, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
+      payload: { ...retryPayload, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
+    // The not-yet-started server retry this Retry joined becomes the Retry's run, as a run the
+    // Retry started would be: it carries the Retry's request id.
+    if (observedRunRetryPending && !active) {
+      const [bound] = await tx.update(heartbeatRuns).set({ contextSnapshot:
+        sql`jsonb_set(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb), '{taskRetryRequestId}', to_jsonb(${id}::text))` })
+        .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latest.id),
+          eq(heartbeatRuns.status, "scheduled_retry"))).returning({ id: heartbeatRuns.id });
+      if (!bound) throw conflict("The scheduled retry changed before this request could join it.");
+    }
     if (chat && !boardMessageOrigin && !intent.queuedChatRequestId && !active && !busy && !savedBoardTurn) {
       if (!input.prepareChatRetry && input.initiatedBy) throw conflict("Retry is unavailable for this connected conversation.");
       const prepareChatRetry = input.prepareChatRetry ?? (() => { throw conflict("Retry is unavailable for this connected conversation.",
@@ -612,7 +700,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
         });
       if (prepared) {
         intent.chatActionId = prepared.actionId;
-        await tx.update(agentWakeupRequests).set({ payload: { issueId: issue.id, taskRetry: intent } })
+        await tx.update(agentWakeupRequests).set({ payload: { ...retryPayload, taskRetry: intent } })
           .where(eq(agentWakeupRequests.id, id));
       }
     }

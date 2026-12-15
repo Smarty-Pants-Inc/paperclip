@@ -65,6 +65,7 @@ import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } fr
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
+import { canonicalTaskRetryReceipt } from "../../../services/task-retry-eligibility.js";
 import { issueService, resolveChatOriginPublicationBindings } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
@@ -297,6 +298,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             and(
               eq(agentWakeupRequests.companyId, companyId),
               eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+              // Failure is visible before this drain. Only Retry dispatch may
+              // consume its receipt: a generic wake would cancel it under a
+              // pause or promote it without the Retry identity and checks.
+              sql`not (${agentWakeupRequests.runId} is null and ${canonicalTaskRetryReceipt()})`,
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
@@ -721,7 +726,23 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         )
         .limit(1)
         .then((rows) => rows[0] ?? null);
-      return row !== null;
+      if (row) return true;
+
+      // The drain reserves unbound Retry receipts for dispatch. Until one
+      // binds, recovery must neither race it with a new run nor block the task.
+      // Immediate recovery applies only to the finishing agent as assignee.
+      const [retry] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.agentId, agentId ?? run.agentId),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+        sql`${agentWakeupRequests.payload} #>> '{taskRetry,sourceRunId}' = ${excludeRunId}`,
+        eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+        isNull(agentWakeupRequests.runId),
+        canonicalTaskRetryReceipt(),
+      )).limit(1);
+      if (!retry) return false;
+      await notifyDeferredExecutionWork(tx, { companyId, requestId: retry.id });
+      return true;
     },
 
     async hasPendingWakeInteraction({ companyId, issueId }) {

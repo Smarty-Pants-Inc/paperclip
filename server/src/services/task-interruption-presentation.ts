@@ -6,7 +6,7 @@ import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavai
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
 import { and, desc, eq, gte, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
+import { heldRetryStartsSavedWork, SUBTREE_CANCEL_WAKE_ERROR, TASK_RETRY_HELD_CODE, TASK_RETRY_PARKED_REASON, taskRetryHoldMessage, taskRetryParkedMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
@@ -23,7 +23,7 @@ import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
-import { taskAttemptCondition } from "./task-retry-eligibility.js";
+import { canonicalTaskRetryReceipt, scheduledTaskRetryBinding, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
@@ -160,8 +160,10 @@ type ProjectionState = {
   project?: Pick<typeof projects.$inferSelect, "pausedAt" | "pauseReason">;
   company?: Pick<typeof companies.$inferSelect, "status" | "pauseReason">;
   paused: boolean;
-  /** The paused subtree's hold on this task, named for a Retry refusal. */
+  /** The paused subtree's hold on this task, named for a Retry refusal or a parked Retry. */
   treeHold?: TaskRetryHold;
+  /** The hold refuses this task's Retry (it would start saved-work recovery); otherwise a Retry is parked. */
+  treeHoldRefusesRetry?: boolean;
   approval: boolean;
   question?: boolean;
   /** A board-owned workspace-owner fence on this run that no automatic proof has released. */
@@ -362,10 +364,15 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     if (failed) presentation = { ...presentation, failure: classifiedRunFailure(failed),
       ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
   }
-  // A board hold refuses Retry by code (task-retry): never offer it, and say why in the 409's words.
+  // A board hold refuses a saved-work Retry by code (task-retry): never offer it, and say why in the 409's words.
   const hold: TaskRetryHold | null = input.treeHold ?? null;
-  if (hold && presentation && presentation.state !== "resolved")
+  const heldRetryWait = input.retryWait ?? input.wait;
+  if (hold && input.treeHoldRefusesRetry && presentation && presentation.state !== "resolved")
     presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
+  // An accepted ordinary Retry waits on the hold: name the hold and say that release runs it.
+  else if (hold && presentation && input.run && heldRetryWait?.sourceRunId === input.run.id
+      && heldRetryWait.executionWaitReason === TASK_RETRY_PARKED_REASON && !["done", "cancelled"].includes(issue.status))
+    presentation = { ...presentation, canRetry: false, retryWait: { reason: TASK_RETRY_PARKED_REASON, message: taskRetryParkedMessage(hold) } };
   return presentation;
 }
 
@@ -1075,6 +1082,20 @@ export async function taskInterruptionPresentations(
   const { issueTreeControlService } = await import("./issue-tree-control.js");
   const holdGates = [...(await issueTreeControlService(db).listActivePauseHoldGates(companyId, ids)).entries()]
     .map(([issueId, gate]) => ({ issueId, ...gate }));
+  // A scheduled join is already coalesced, not a second deferred receipt.
+  // Read just these held runs by ID, preserving the active-wake index above.
+  const heldSchedules = holdGates.flatMap(({ issueId }) => {
+    const run = runMap.get(issueId);
+    return run?.status === "scheduled_retry" ? [run.id] : [];
+  });
+  const joinedWaits = heldSchedules.length ? await db.select({
+    id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt, sourceRunId: heartbeatRuns.id,
+    executionWaitReason: sql<string>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
+  }).from(heartbeatRuns).innerJoin(agentWakeupRequests, scheduledTaskRetryBinding())
+    .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, heldSchedules),
+      eq(heartbeatRuns.status, "scheduled_retry"),
+      sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${TASK_RETRY_PARKED_REASON}`)) : [];
+  const joinedByRun = new Map(joinedWaits.map(wait => [wait.sourceRunId, wait]));
   const holdPlacers = await treeHoldPlacers(db, companyId, [...new Set(holdGates.map(row => row.holdId))]);
   const holdRootIds = [...new Set(holdGates.map(row => row.rootIssueId))];
   const holdRoots = holdRootIds.length ? new Map((await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
@@ -1120,7 +1141,7 @@ export async function taskInterruptionPresentations(
     const required = requirements.get(issue.id);
     const denied = required?.projectIds.filter(projectId => currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
     const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
-      retryWait: retryWaitMap.get(issue.id) };
+      retryWait: retryWaitMap.get(issue.id) ?? joinedByRun.get(runMap.get(issue.id)?.id ?? "") };
     const presentation = projectTaskInterruption(issue, { ...facts,
       owedInput: owedInputs.get(issue.id), modelRetryOwed: modelRetryOwed.has(issue.id), failureRun: owedInputs.has(issue.id) ? failureRunMap.get(issue.id) ?? null : undefined,
       claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),
@@ -1134,7 +1155,10 @@ export async function taskInterruptionPresentations(
       projectAccessProjectId: denied?.includes(issue.projectId ?? "") ? issue.projectId : null,
       workspaceSelectionAvailable: required?.available ?? false,
       ...pauseInputs(agentMap.get(issue.assigneeAgentId ?? ""), companyRows[0], pauses.has(issue.id), options?.liftPause === true),
+      // Only a Retry that would start saved-work recovery is refused under a hold (task-retry);
+      // an ordinary Retry is parked behind it.
       treeHold: treeHoldByIssue.get(issue.id),
+      treeHoldRefusesRetry: heldRetryStartsSavedWork(facts.run, facts.action ? [facts.action.evidence] : []),
       project: projectMap.get(issue.projectId ?? ""), approval: approvalsSet.has(issue.id), question: questions.has(issue.id),
       ownerStopRequired: ownerStopRequired.has(`${issue.id}:${facts.run?.id}`),
       unidentifiedLaunchConfirmable: confirmableLaunches.has(issue.id),
@@ -1194,6 +1218,24 @@ export async function taskInterruptionPresentations(
       },
       { "paperclip.issue_list.issue_count": offered.length },
     );
+  }
+  // Only explain a revoked click on the very attempt the task now offers
+  // to retry. A newer attempt or an actual execution wait takes precedence.
+  const retryable = [...result].flatMap(([id, view]) => view?.state === "failed" && view.canRetry &&
+    !view.retryWait && !view.retryRefusal && !view.retryAction && !view.canRetryWithModel && view.observedRunId
+    ? [{ id, runId: view.observedRunId }] : []);
+  if (retryable.length) {
+    const source = sql<string>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`;
+    const revoked = await db.selectDistinct({ issueId: wakeIssue, runId: source }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, retryable.map(item => item.id)),
+      inArray(source, retryable.map(item => item.runId)),
+      eq(agentWakeupRequests.status, "cancelled"), eq(agentWakeupRequests.error, SUBTREE_CANCEL_WAKE_ERROR),
+      canonicalTaskRetryReceipt(), sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${TASK_RETRY_PARKED_REASON}`));
+    for (const row of revoked) {
+      const view = result.get(row.issueId);
+      if (view && view.observedRunId === row.runId) view.retryWait = { reason: "board_cancelled_retry",
+        message: "The board cancelled this task and its saved Retry. Press Retry to run it again." };
+    }
   }
   // Redact each explanation with the registry of the run that recorded it: the
   // workspace failure is the observed run's, while a scheduled retry's provider

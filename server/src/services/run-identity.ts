@@ -1,4 +1,5 @@
-import { readTaskRetryIntent, readTaskRetryBoardMessageOrigin } from "./task-retry.js";
+import { readTaskRetryIntent, readTaskRetryBoardMessageOrigin, taskRetryMutationAllowed } from "./task-retry.js";
+import { canonicalTaskRetryReceipt } from "./task-retry-eligibility.js";
 import { and, asc, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
@@ -20,7 +21,7 @@ import { queuedInteractionId } from "./queued-interaction-response.js";
 /** Resolve an explicit click from persisted receipts, never caller context or message authors. */
 export async function explicitOperatorRunIdentity(
   executor: Pick<Db, "select">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "issueId" | "retryOfRunId" | "contextSnapshot" | "wakeupRequestId">,
 ) {
   const [request] = run.wakeupRequestId ? await executor.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
@@ -31,6 +32,26 @@ export async function explicitOperatorRunIdentity(
       throw forbidden("Manual wake requires an authenticated user");
     }
     return { actorId: request.requestedByActorId, cause: "manual_user_wake" };
+  }
+  // A person can join a scheduled retry before it starts. Its original wake
+  // is still automatic; only a click bound to this exact run can change the
+  // operator. An inherited request ID on a later retry is not that click.
+  const retryId = run.contextSnapshot?.taskRetryRequestId;
+  if (typeof retryId === "string" && isUuidLike(retryId) && run.issueId && run.retryOfRunId &&
+      request?.source === "automation" && request.payload?.retryOfRunId === run.retryOfRunId &&
+      request.payload.issueId === run.issueId && run.contextSnapshot?.issueId === run.issueId) {
+    const [joined] = await executor.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+      eq(agentWakeupRequests.id, retryId), eq(agentWakeupRequests.runId, run.id),
+      eq(agentWakeupRequests.status, "coalesced"), canonicalTaskRetryReceipt(),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${run.issueId}`,
+    ));
+    const retry = readTaskRetryIntent(joined?.payload);
+    if (retry && retry.sourceRunId === run.id && !retry.initiatedBy && !retry.canonicalIntentId) {
+      if (!await taskRetryMutationAllowed(executor as Db, { companyId: run.companyId, issueId: run.issueId,
+        actorId: retry.actorId, actorSource: retry.actorSource })) throw forbidden("The user who requested Retry can no longer change this task.");
+      return { actorId: retry.actorId, cause: "task_retry" };
+    }
   }
   const prefix = "queued-comment-interrupt:";
   if (!request?.idempotencyKey?.startsWith(prefix)) return null;

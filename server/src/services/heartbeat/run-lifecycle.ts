@@ -5,6 +5,7 @@ import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
+import { scheduledTaskRetryBinding } from "../task-retry-eligibility.js";
 import { notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../../modules/run-dispatch/index.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
@@ -1179,7 +1180,18 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (previous?.status === "running" && isHeartbeatRunTerminalStatus(status))
         await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
           contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
-      return write(tx);
+      const result = await write(tx);
+      // A scheduled join keeps its automatic wake. Settle the person's bound
+      // receipt with the actual run in this transaction too, not at click time.
+      // The coalesced status preserves its binding for late Resume checks.
+      if (previous?.contextSnapshot?.taskRetryRequestId && previous.status !== status && isHeartbeatRunTerminalStatus(status)) {
+        await tx.update(agentWakeupRequests).set({
+          finishedAt: sql`${heartbeatRuns.finishedAt}`, updatedAt: new Date(),
+          payload: sql`${agentWakeupRequests.payload} - 'executionWait'`,
+        }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, previous.companyId), eq(heartbeatRuns.id, previous.id),
+          eq(heartbeatRuns.status, status), sql`${heartbeatRuns.finishedAt} is not null`, scheduledTaskRetryBinding()));
+      }
+      return result;
     });
   }
 

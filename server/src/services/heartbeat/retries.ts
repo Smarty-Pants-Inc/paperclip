@@ -52,6 +52,7 @@ import {
   desc,
   eq,
   inArray,
+  isNull,
   ne,
   notInArray,
   or,
@@ -74,6 +75,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
+import { boundTaskRetryReceipt } from "../task-retry-eligibility.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
   MAX_TURN_CONTINUATION_RETRY_REASON,
@@ -102,7 +104,6 @@ import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } fro
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
-import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -941,6 +942,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "continuation_user_authorization_missing"
             | "workspace_verification_cleanup_pending"
             | "issue_execution_lock_changed"
+            | "task_retry_pending"
             | "person_stopped";
           issueId: string | null;
           details: Record<string, unknown>;
@@ -989,6 +991,40 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          // A person's accepted Retry of this run owns its successor. Under the
+          // issue lock that Retry admission also takes, an automatic retry
+          // queued beside it would be newer work, and the Retry's dispatch
+          // would retire the Retry as superseded.
+          if (issueId) {
+            const [pendingRetry] = await tx
+              .select({ id: agentWakeupRequests.id })
+              .from(agentWakeupRequests)
+              .where(
+                and(
+                  eq(agentWakeupRequests.companyId, run.companyId),
+                  eq(agentWakeupRequests.reason, "task_retry"),
+                  sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+                  sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${run.id}`,
+                  // The sweep may have read the failure before dispatch bound the
+                  // receipt. A manual successor uses previousRunId, not retryOfRunId.
+                  // A click joining this run itself is not its successor.
+                  or(
+                    and(inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
+                      isNull(agentWakeupRequests.runId)),
+                    and(ne(agentWakeupRequests.runId, run.id), boundTaskRetryReceipt(tx)),
+                  ),
+                ),
+              )
+              .limit(1);
+            if (pendingRetry)
+              return {
+                outcome: "not_scheduled",
+                reason: "A person's Retry of this run is already accepted and starts its successor.",
+                errorCode: "task_retry_pending",
+                issueId,
+                details: { taskRetryRequestId: pendingRetry.id },
+              };
+          }
           if (transientIssueId !== null) {
             if (transientIssueId !== issueId)
               await tx.execute(
@@ -2044,6 +2080,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     companyId: string,
     issueId: string,
     statuses: Array<"scheduled_retry" | "queued" | "running" | "cancelled">,
+    runId?: string,
   ) {
     if (statuses.length === 0) return null;
     return db
@@ -2057,6 +2094,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         and(
           eq(heartbeatRuns.companyId, companyId),
           inArray(heartbeatRuns.status, statuses),
+          runId ? eq(heartbeatRuns.id, runId) : undefined,
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
           sql`${heartbeatRuns.retryOfRunId} is not null`,
         ),
@@ -2091,6 +2129,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
   async function retryScheduledRetryNow(input: {
     issueId: string;
+    /** A Retry joining a particular successor must not expedite a newer one. */
+    runId?: string;
     actor?: {
       actorType?: "user" | "agent" | "system";
       actorId?: string | null;
@@ -2105,15 +2145,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       .then((rows) => rows[0] ?? null);
     if (!issue) throw notFound("Issue not found");
 
-    const scheduled = await getIssueRetryRun(issue.companyId, issue.id, [
-      "scheduled_retry",
-    ]);
+    const scheduled = await getIssueRetryRun(issue.companyId, issue.id, ["scheduled_retry"], input.runId);
     if (!scheduled) {
-      const alreadyPromoted = await getIssueRetryRun(
-        issue.companyId,
-        issue.id,
-        ["queued", "running"],
-      );
+      const alreadyPromoted = await getIssueRetryRun(issue.companyId, issue.id, ["queued", "running"], input.runId);
       if (alreadyPromoted) {
         return {
           outcome: "already_promoted" as const,
@@ -2128,8 +2162,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
-    const contextSnapshot = {
-      ...parseObject(scheduled.run.contextSnapshot),
+    const timing = {
       scheduledRetryAt: now.toISOString(),
       retryNowRequestedAt: now.toISOString(),
       retryNowRequestedByActorType: input.actor?.actorType ?? null,
@@ -2142,7 +2175,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
-          contextSnapshot: runContextWithRedactionHistory(contextSnapshot),
+          // Patch only timing on the live row: retain both a concurrent Retry
+          // binding and any redaction history written since the schedule read.
+          contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(timing)}::jsonb`,
           updatedAt: now,
         })
         .where(
@@ -2180,11 +2215,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     });
 
     if (!updated) {
-      const alreadyPromoted = await getIssueRetryRun(
-        issue.companyId,
-        issue.id,
-        ["queued", "running"],
-      );
+      const alreadyPromoted = await getIssueRetryRun(issue.companyId, issue.id, ["queued", "running"], input.runId);
       if (alreadyPromoted) {
         return {
           outcome: "already_promoted" as const,
