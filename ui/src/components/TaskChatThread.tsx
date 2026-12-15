@@ -201,6 +201,7 @@ import { issuesApi, queuedInterruptWitness, type QueuedInterruptWitness } from "
 import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
+import { rereadRunHistory } from "@/lib/issue-chat-history-queries";
 import { retryTransientOnly } from "@/lib/query-client";
 import { skipToken, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
@@ -1762,44 +1763,44 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     stopReturnedByRun: nativeStopReturnedByRun = NO_STOP_RECEIPTS,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
-  // The messages a person's Stop returns to this person, in Pi's order, per stopped run. The server
-  // saves Pi's receipt on the run (personStop.returned), but the page reads the run again only when it
-  // ends, seconds later. Pi's receipt itself is already on the page: until the saved one arrives, apply
-  // the server's rule to it (the stopper's own messages sent before the press).
+  // The messages a person's Stop returned, in Pi's order, per stopped run: only the server's saved
+  // receipt (personStop.returned). Pi's raw receipt is not enough: the server settles it after
+  // publishing it, applies its own rule (the stopper's messages sent before the press), and a task
+  // Pause gets the same receipt but keeps the messages for its Resume.
   const stopReturnedByRun = useMemo(() => {
     const returned = new Map<string, string[]>();
-    if (!currentUserId) return returned;
-    const mine = new Map(comments.filter(comment => comment.authorUserId === currentUserId).map(comment => [comment.id, comment]));
     for (const [runId, meta] of linkedRunMetaById) {
-      const stop = meta.resultJson?.personStop as { returned?: unknown; userId?: unknown } | undefined;
-      const saved = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : null;
-      const pressedAtMs = personStopPressedAtMs(meta);
-      const ids = saved ?? (stop?.userId === currentUserId && Number.isFinite(pressedAtMs)
-        ? (nativeStopReturnedByRun.get(runId) ?? []).filter(id => {
-          const comment = mine.get(id);
-          return comment != null && toMs(comment.createdAt) <= pressedAtMs;
-        }) : []);
+      const stop = meta.resultJson?.personStop as { returned?: unknown } | undefined;
+      const ids = Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
       if (ids.length) returned.set(runId, ids);
     }
     return returned;
-  }, [linkedRunMetaById, nativeStopReturnedByRun, comments, currentUserId]);
-  // A device that did not press Stop has no press time to apply that rule: read the saved receipt now.
-  const stopReceiptReads = useRef(new Set<string>());
+  }, [linkedRunMetaById]);
+  // The page reads the run again only when it ends, seconds after the receipt. When Pi's receipt
+  // lands, read the run history again (and on the run's next events while the saved receipt is
+  // still missing, a few times at most), so the box fills when the server has settled it.
+  const stopReceiptReads = useRef(new Map<string, { count: number; at: number }>());
   useEffect(() => {
     if (!issueId) return;
     for (const runId of nativeStopReturnedByRun.keys()) {
-      const stop = linkedRunMetaById.get(runId)?.resultJson?.personStop as { returned?: unknown } | undefined;
-      if (Array.isArray(stop?.returned) || stopReturnedByRun.has(runId) || stopReceiptReads.current.has(runId)) continue;
-      stopReceiptReads.current.add(runId);
-      // The run window may be keyed by the task's id or its identifier; only active reads refetch.
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId).slice(0, 2) });
+      if (stopReturnedByRun.has(runId)) continue;
+      const events = nativeTranscriptByRun.get(runId)?.length ?? 0;
+      const reads = stopReceiptReads.current.get(runId);
+      if (reads && (reads.count >= 3 || reads.at === events)) continue;
+      stopReceiptReads.current.set(runId, { count: (reads?.count ?? 0) + 1, at: events });
+      // The page may key its run history by the task's id or by its identifier: read each.
+      const refs = new Set([issueId, ...queryClient.getQueryCache().findAll({ queryKey: ["issues", "runs"] })
+        .map(query => query.queryKey[2]).filter((ref): ref is string => typeof ref === "string")]);
+      for (const ref of refs) void rereadRunHistory(queryClient, ref);
     }
-  }, [issueId, nativeStopReturnedByRun, linkedRunMetaById, stopReturnedByRun, queryClient]);
+  }, [issueId, nativeStopReturnedByRun, nativeTranscriptByRun, stopReturnedByRun, queryClient]);
   // Pi's Stop (Esc): the messages it hadn't taken go back into their author's input box, once. Several
   // people can stop one run, so each returned message goes to the person who wrote it, not to the run's
   // first stopper. Keyed on state (the returned messages still exist), so a reload or another of the
   // author's devices restores too.
   const restoredStopCommentIds = useRef(new Set<string>());
+  // The returned messages this screen itself put back in its box (the one line below reads them).
+  const [restoredHere, setRestoredHere] = useState<ReadonlySet<string>>(new Set());
   useLayoutEffect(() => {
     const availableIds = new Set(comments.filter(comment => !comment.deletedAt && comment.authorUserId === currentUserId).map(comment => comment.id));
     for (const orderedIds of stopReturnedByRun.values()) {
@@ -1809,23 +1810,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
       const keys = returned.map(id => `${issueId}:${id}`);
       keys.forEach(key => restoredStopCommentIds.current.add(key));
-      void onRestoreStoppedMessages(returned, orderedIds).then(done => {
-        if (!done) keys.forEach(key => restoredStopCommentIds.current.delete(key));
-      }, () => { keys.forEach(key => restoredStopCommentIds.current.delete(key)); });
+      setRestoredHere(current => new Set([...current, ...returned]));
+      const forget = () => {
+        keys.forEach(key => restoredStopCommentIds.current.delete(key));
+        setRestoredHere(current => new Set([...current].filter(id => !returned.includes(id))));
+      };
+      void onRestoreStoppedMessages(returned, orderedIds).then(done => { if (!done) forget(); }, forget);
     }
   }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages]);
-  // The one line that says so, drawn only once none of those messages is still in the thread: the same
-  // paint as the box refill and the bubbles leaving, never before. Only the person they went back to reads it.
+  // The one line that says so, for the person they went back to. It is drawn in the same paint as
+  // this screen's box refill and the bubbles leaving (the page hides a message only once its box
+  // took it), never before; after a reload, once those messages are gone from the thread.
   const stopReturnNoticeByRun = useMemo(() => {
     const notices = new Map<string, string>();
-    const inThread = new Set(comments.filter(comment => !comment.deletedAt && !hiddenThreadCommentIds?.has(comment.id)).map(comment => comment.id));
+    const live = new Set(comments.filter(comment => !comment.deletedAt).map(comment => comment.id));
     for (const [runId, ids] of stopReturnedByRun) {
       const stop = linkedRunMetaById.get(runId)?.resultJson?.personStop as { userId?: unknown } | undefined;
-      if (stop?.userId !== currentUserId || ids.some(id => inThread.has(id))) continue;
+      if (!currentUserId || stop?.userId !== currentUserId ||
+        !ids.every(id => !live.has(id) || (restoredHere.has(id) && hiddenThreadCommentIds?.has(id)))) continue;
       notices.set(runId, ids.length === 1 ? "Your message went back to the input box" : `Your ${ids.length} messages went back to the input box`);
     }
     return notices;
-  }, [stopReturnedByRun, comments, hiddenThreadCommentIds, linkedRunMetaById, currentUserId]);
+  }, [stopReturnedByRun, comments, restoredHere, hiddenThreadCommentIds, linkedRunMetaById, currentUserId]);
   const providerRefusalByRun = useMemo(() => {
     const refusals = new Map<string, TranscriptEntry>();
     for (const transcripts of [predecessorTranscriptByRun, nativeTranscriptByRun]) {
