@@ -263,21 +263,20 @@ function interactionWakeCommentIds(record: unknown) {
 }
 
 /**
- * A person's own message waiting when an active pause on its task (or an ancestor) started. Upstream
- * refuses a person's message to a paused task ("Resume it before sending a message"), so such a message
- * is not worked on during the pause: it is held until the last pause on the task is released.
- * Every comment id the wake carries is checked: each is a well-formed id of a comment on this task, and the
- * requester is a person who wrote at least one of them. The wake is held when one of the requester's own
- * comments in it is older than an active pause covering the task. A batch is held whole, including a comment
- * that was merged into the person's wake during the pause (an agent's, for example), so the merge never
- * cancels the person's message. A wake an agent or the system requested keeps today's rule. An ancestry walk
- * cut off by the depth limit fails closed (held). Comments and holds are compared by created_at.
+ * A person's message waiting when an active pause on its task (or an ancestor) started. Upstream refuses a
+ * person's message to a paused task ("Resume it before sending a message"), so such a message is not worked on
+ * during the pause: it is held until the last pause on the task is released.
+ * Every comment id the wake carries is checked: each is a well-formed id of a comment on this task. The wake is
+ * held when a person's comment in it is older than an active pause covering the task, whoever requested the
+ * wake: a person's message can sit in an agent's or the system's wake (a deferred merge keeps the first
+ * requester). A batch is held whole, so an agent's comment that shares a wake with a person's waits for the
+ * release with it: a delay, not a loss. A wake with no person's comment keeps today's rule. An ancestry walk cut
+ * off by the depth limit fails closed (held). Comments and holds are compared by created_at.
  */
 async function isPersonMessageHeldByPause(
   dbOrTx: Pick<Db, "select" | "execute">,
   input: InteractionWakeInput,
 ) {
-  if (input.requestedByActorType !== "user" || !input.requestedByActorId) return false;
   const ids = interactionWakeCommentIds(input.contextSnapshot);
   if (ids.length === 0 || !ids.every((id) => isUuidLike(id))) return false;
   const comments = await dbOrTx.select({
@@ -285,8 +284,7 @@ async function isPersonMessageHeldByPause(
   }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids),
   ));
-  const own = comments.filter((comment) => !comment.authorAgentId && comment.authorUserId === input.requestedByActorId)
-    .map((comment) => comment.id);
+  const own = comments.filter((comment) => !comment.authorAgentId && comment.authorUserId).map((comment) => comment.id);
   if (comments.length !== ids.length || own.length === 0) return false;
   const result = await dbOrTx.execute<{ held: boolean; truncated: boolean }>(sql`
     with recursive chain(id, depth, path) as (

@@ -1132,7 +1132,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
       { companyId, agentId, issueId, chatConversationId, durableActor },
     ) {
       assertAdmissionCompany(admittedCompanyId, companyId);
-      const row = await tx
+      const rows = await tx
         .select()
         .from(agentWakeupRequests)
         .where(
@@ -1175,9 +1175,11 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
               : []),
           ),
         )
-        .orderBy(...wakeDispatchOrder)
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
+        .orderBy(...wakeDispatchOrder);
+      // A person's message a subtree pause holds is never a merge target: a wake that arrives during the pause (an
+      // agent's comment) waits or runs on its own instead of joining the held message until the release.
+      const held = await pauseHeldWakeIds(tx, companyId, issueId, rows);
+      const row = rows.find((candidate) => !held.has(candidate.id));
       if (!row) return null;
       const payload = parseObject(row.payload);
       return {

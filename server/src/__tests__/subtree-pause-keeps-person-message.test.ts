@@ -192,7 +192,8 @@ const support = await getEmbeddedPostgresTestSupport();
       .filter(run => run.status !== "cancelled");
     const wakes = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
       .filter(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId));
-    const waiting = wakes.filter(wake => !wake.runId && !["cancelled", "skipped", "failed", "completed"].includes(wake.status));
+    // A coalesced wake was merged into another wake, which carries its messages; it waits for nothing itself.
+    const waiting = wakes.filter(wake => !wake.runId && !["cancelled", "skipped", "failed", "completed", "coalesced"].includes(wake.status));
     const trace = JSON.stringify(wakes.map(wake => [wake.status, wake.reason, wake.requestedByActorId, wake.runId, wake.error,
       (wake.payload as { executionWait?: { reason?: string } } | null)?.executionWait?.reason ?? null]));
     return { runs, wakes, waiting, trace };
@@ -966,27 +967,65 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(runs[0]!.contextSnapshot?.treeHoldInteraction).toBe(true);
   }, 60_000);
 
-  it("an agent's comment that merges into the held person's wake during the pause cancels neither; both are answered once after the release", async () => {
+  it("an agent's comment deferred during the pause never merges into the held person's wake: it runs as an interaction during the pause; the person's message is answered once after the release", async () => {
     const f = await seedTask();
     await priorRun(f);
     const reviewerId = randomUUID();
     await db.insert(agents).values({ id: reviewerId, companyId: f.companyId, name: "Reviewer", status: "idle", adapterType: "process" });
     const personal = await waitingMessage(f, "alice");
     const holdId = await pause(f);
-    // The assignee is busy with an earlier interaction run, so the agent's comment is deferred and merges into the
-    // person's waiting wake (the deferred-wake merge has no requester filter).
+    // The assignee is busy with an earlier interaction run, so the agent's comment is deferred. The deferred-wake
+    // merge has no requester filter, but a held wake is no merge target: the agent's comment waits on its own wake.
     const live = await liveRun(f);
     const fromAgent = await sendAgentComment(f, reviewerId);
-    const merged = await personWake(f, personal);
-    expect(queuedCommentIdsFromWakePayload(merged.payload), JSON.stringify(merged.payload)).toEqual([personal, fromAgent]);
+    const kept = await personWake(f, personal);
+    expect(queuedCommentIdsFromWakePayload(kept.payload), JSON.stringify(kept.payload)).toEqual([personal]);
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, live.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.taskId));
+    await settle(f);
+    const agentRuns = (await carried(f.companyId, fromAgent)).runs;
+    expect(agentRuns, (await carried(f.companyId, fromAgent)).trace).toHaveLength(1);
+    expect(agentRuns[0]!.contextSnapshot?.treeHoldInteraction).toBe(true);
+    expect(agentRuns[0]!.contextSnapshot?.wakeCommentIds).not.toContain(personal);
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, agentRuns[0]!.id));
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.taskId));
     await expectHeldDuringPause(f, personal);
     await release(f, holdId);
     await settle(f);
-    const run = await expectAnsweredOnceAfterRelease(f, personal);
-    expect((await expectAnsweredOnceAfterRelease(f, fromAgent)).id).toBe(run.id);
+    await expectAnsweredOnceAfterRelease(f, personal);
+    expect((await carried(f.companyId, fromAgent)).runs.map(run => run.id)).toEqual([agentRuns[0]!.id]);
   }, 60_000);
+
+  it("an agent's wake that a person's message joined before the pause (agent, person, agent) is held whole: the person's message never runs during the pause; all answered once after the release", async () => {
+    const f = await seedTask();
+    await priorRun(f);
+    const reviewerId = randomUUID();
+    await db.insert(agents).values({ id: reviewerId, companyId: f.companyId, name: "Reviewer", status: "idle", adapterType: "process" });
+    // Behind the busy assignee, before the pause: the agent, then alice, then the agent again. The agent's deferred
+    // wake stays the outer requester and takes alice's message into its batch.
+    const live = await liveRun(f);
+    const firstNote = await sendAgentComment(f, reviewerId);
+    const personal = await sendComment(f, "alice");
+    const secondNote = await sendAgentComment(f, reviewerId);
+    const outer = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"))))
+      .filter(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(personal));
+    expect(outer.map(wake => wake.requestedByActorType), JSON.stringify(outer.map(wake => wake.payload))).toContain("agent");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, live.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.taskId));
+    const holdId = await pause(f);
+    for (let pass = 0; pass < 3; pass += 1) {
+      await settle(f);
+      const { runs, waiting, trace } = await carried(f.companyId, personal);
+      expect(runs, `pass ${pass + 1} during the pause: ${trace}`).toEqual([]);
+      expect(waiting.length, `pass ${pass + 1} during the pause, still owed: ${trace}`).toBeGreaterThan(0);
+    }
+    await release(f, holdId);
+    await settle(f);
+    const run = await expectAnsweredOnceAfterRelease(f, personal);
+    for (const note of [firstNote, secondNote]) expect((await expectAnsweredOnceAfterRelease(f, note)).id).toBe(run.id);
+  }, 90_000);
 
   it("a native run the pause lets through (an agent's comment) neither seals the held message into its first turn nor steers it in", async () => {
     const f = await seedTask();
