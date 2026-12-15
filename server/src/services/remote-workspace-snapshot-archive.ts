@@ -139,6 +139,9 @@ export async function workspaceArchive(input: {
     if (/^[a-z]:[\/\\]/iu.test(value)) return false;
     return /^(?:[a-z0-9._-]+@)?(?:[a-z0-9._-]+|\[[a-f0-9:]+\]):[^\s]+$/iu.test(value);
   };
+  // A partial-clone filter on a remote the copy leaves out. Git still treats that
+  // remote as a promisor, so objects it never downloaded may be missing from the copy.
+  const omittedFilters = new Map([] as [string, string][]);
   const portableGitSettings = async (repo: string) => {
     // Read only the repository's own allowlisted values. Includes, execution
     // hooks, filters, credential helpers, and machine-specific paths stay out.
@@ -170,11 +173,7 @@ export async function workspaceArchive(input: {
     for (const setting of settings) if (setting.remote && ["url", "pushurl"].includes(setting.remote[2]!)) {
       if (!portableRemoteUrl(setting.value)) remotes.delete(setting.remote[1]!);
     }
-    // Git also makes a remote a promisor by its partial-clone filter alone, so
-    // a clone whose promisor mark was removed still lacks the objects it never
-    // downloaded. Treat it as the partial clone Git sees.
-    const promisors = new Set(settings.filter(setting => setting.remote?.[2] === "partialclonefilter"
-      || setting.remote?.[2] === "promisor" && boolean(setting.key, setting.value) === "true")
+    const promisors = new Set(settings.filter(setting => setting.remote?.[2] === "promisor" && boolean(setting.key, setting.value) === "true")
       .map(setting => setting.remote![1]!));
     // A promisor remote is kept only with a portable URL, so the restored copy
     // can fetch what it promises. `git fetch --filter <URL>` without a named
@@ -182,9 +181,7 @@ export async function workspaceArchive(input: {
     const unnamedPromisor = [...promisors].find(name => !remotes.has(name));
     if (unnamedPromisor !== undefined) {
       const hasUrl = settings.some(setting => setting.remote?.[1] === unnamedPromisor && setting.remote[2] === "url");
-      const marked = settings.some(setting => setting.remote?.[1] === unnamedPromisor && setting.remote[2] === "promisor");
-      refuse(`remote.${unnamedPromisor}.${marked ? "promisor" : "partialclonefilter"}`,
-        hasUrl ? "promisor_remote_url_not_portable" : "promisor_remote_without_url");
+      refuse(`remote.${unnamedPromisor}.promisor`, hasUrl ? "promisor_remote_url_not_portable" : "promisor_remote_without_url");
     }
     const branches = new Map<string, boolean>();
     for (const setting of settings) if (setting.branch?.[2] === "remote") {
@@ -194,9 +191,13 @@ export async function workspaceArchive(input: {
     const retained: Array<{ key: string; value: string }> = [];
     for (const setting of settings) {
       if (setting.remote) {
-        if (!remotes.has(setting.remote[1]!)) continue;
+        if (!remotes.has(setting.remote[1]!)) {
+          if (setting.remote[2] === "partialclonefilter") omittedFilters.set(repo, setting.key);
+          continue;
+        }
         if (setting.remote[2] === "promisor") setting.value = boolean(setting.key, setting.value);
         if (setting.remote[2] === "partialclonefilter") {
+          if (!promisors.has(setting.remote[1]!)) refuse(setting.key, "filter_without_promisor");
           if (!/^(blob:none|blob:limit=[0-9]+[kmg]?|tree:[0-9]+)$/iu.test(setting.value)) refuse(setting.key, "filter_not_supported");
         }
         if (setting.remote[2] === "fetch") {
@@ -222,9 +223,6 @@ export async function workspaceArchive(input: {
     }
     return retained;
   };
-  // A kept remote that Git treats as a promisor: marked, or with a partial-clone filter.
-  const keepsPromisor = (settings: { key: string; value: string }[]) => settings.some(setting =>
-    /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true" || /^remote\..*\.partialclonefilter$/u.test(setting.key));
   const assertRepositoryRoot = async (repo: string) => {
     // A damaged `.git` entry, such as a partly removed worktree, is not this
     // directory's repository. Git would fail with a raw command error that
@@ -621,7 +619,7 @@ export async function workspaceArchive(input: {
         const settings = await portableGitSettings(repo);
         await assertGitOperationComplete(repo);
         if (await gitStateHash(repo, "shallow") !== null
-          || keepsPromisor(settings)) await gitObjectFiles(repo);
+          || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true")) await gitObjectFiles(repo);
       } catch (error) {
         if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
         let operation: string | null = null, linkedWorktree = false;
@@ -660,7 +658,7 @@ export async function workspaceArchive(input: {
         const index = (await git(repo, ["rev-parse", "--path-format=absolute", "--git-path", "index"])).trim();
         const indexHash = await hashFile(index).catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error));
         const config = settings ?? await portableGitSettings(repo), shallow = await gitStateHash(repo, "shallow");
-        const partial = keepsPromisor(config);
+        const partial = config.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
         return JSON.stringify([await git(repo, ["status", "--porcelain=v2", "-z", "--untracked-files=no"]), await git(repo, ["for-each-ref", "--format=%(objectname) %(refname)"]), await git(repo, ["symbolic-ref", "-q", "HEAD"]).catch(() => git(repo, ["rev-parse", "HEAD"])), indexHash, config,
           shallow, await gitStateHash(repo, "info/sparse-checkout"), shallow || partial ? (await gitObjectFiles(repo)).files : null, operation, fence]);
       };
@@ -671,7 +669,7 @@ export async function workspaceArchive(input: {
         const settings = await portableGitSettings(repo);
         if (!singlePass) gitSignatures.set(relative, await signature(repo, settings));
         const offline = await gitStateHash(repo, "shallow") !== null
-          || keepsPromisor(settings);
+          || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
         if (offline) {
           // A shallow local clone uses upload-pack. It drops index-only objects
           // and asks a filtered source for promised blobs it never downloaded.
@@ -728,7 +726,13 @@ export async function workspaceArchive(input: {
         }
         await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
         if (!singlePass) {
-          await verifyGitObjects(restoredRepo);
+          // Missing objects (exit 2) promised by a left-out remote's filter cannot be
+          // supplied by any retry. Name that setting instead of an unexplained failure.
+          await verifyGitObjects(restoredRepo).catch((error: { code?: unknown }) => {
+            const filter = omittedFilters.get(repo);
+            if (filter && error?.code === 2) failGitSetting(repo, filter, "promisor_remote_url_not_portable");
+            throw error;
+          });
           if (await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
         }
       }

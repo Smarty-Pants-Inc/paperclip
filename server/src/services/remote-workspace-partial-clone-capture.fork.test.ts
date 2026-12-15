@@ -24,7 +24,7 @@ describe.skipIf(process.platform === "win32")("saving a partial clone's workspac
   });
   afterEach(async () => { await fs.rm(root, { recursive: true, force: true }); });
 
-  async function partialClone() {
+  async function partialClone(options: { depth?: number } = {}) {
     const source = path.join(root, "origin");
     await fs.mkdir(source);
     await git(source, ["init", "-q", "-b", "master"]);
@@ -35,13 +35,14 @@ describe.skipIf(process.platform === "win32")("saving a partial clone's workspac
       await git(source, ["commit", "-qm", `version ${version}`]);
     }
     const workspace = path.join(root, "workspace");
-    await git(root, ["clone", "-q", "--filter=blob:none", `file://${source}`, workspace]);
+    await git(root, ["clone", "-q", "--filter=blob:none", ...(options.depth ? [`--depth=${options.depth}`] : []), `file://${source}`, workspace]);
     await git(workspace, ["config", "remote.origin.url", "https://example.invalid/team/repo.git"]);
     await git(workspace, ["config", "remote.origin.pushurl", "no_push"]);
     const missing = (await execute("git", ["-C", workspace, "rev-list", "--objects", "--all", "--missing=print"],
       { env: { ...gitEnv, GIT_NO_LAZY_FETCH: "1" } })).stdout.trim()
       .split("\n").filter(line => line.startsWith("?"));
-    expect(missing.length).toBeGreaterThan(0);
+    if (options.depth) expect(missing).toEqual([]);
+    else expect(missing.length).toBeGreaterThan(0);
     return { source, workspace };
   }
 
@@ -50,17 +51,18 @@ describe.skipIf(process.platform === "win32")("saving a partial clone's workspac
 
   it("refuses at once, naming the filter, when only the clone's promisor mark was removed", async () => {
     // Git still counts origin as a promisor by its filter, and its history
-    // blobs are missing. Saving it as a complete clone failed Git's own object
-    // check on the copy, which recovery retried as a transient fault.
+    // blobs are missing. The copy leaves the remote out, so Git's object check
+    // on the copy fails; that failure used to be retried as a transient fault.
     const { workspace } = await partialClone();
     await git(workspace, ["config", "--unset", "remote.origin.promisor"]);
     expect(await refusal(workspace)).toMatch(/key=remote\.origin\.partialclonefilter reason=promisor_remote_url_not_portable$/);
   }, 60_000);
 
-  it("saves that clone with its promise boundary once its remote is portable", async () => {
-    const { workspace } = await partialClone();
+  it("still saves that clone when none of the objects its filter promises is missing", async () => {
+    // A shallow filtered clone whose checkout fetched every blob it reaches:
+    // the copy is complete without the remote, as before.
+    const { workspace } = await partialClone({ depth: 1 });
     await git(workspace, ["config", "--unset", "remote.origin.promisor"]);
-    await git(workspace, ["config", "remote.origin.pushurl", "https://push-disabled.invalid/no-push.git"]);
     await expect(capture(workspace)).resolves.toBeTruthy();
   }, 60_000);
 
