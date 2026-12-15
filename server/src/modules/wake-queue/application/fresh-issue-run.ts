@@ -161,9 +161,11 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
-    // Delivery to a failed attempt is not an answer. Preserve the Retry's
-    // independently validated owed-question attribution after legacy filtering.
-    const carried = input.retryQuestionCommentIds ?? [];
+    // Delivery to a failed or stopped attempt is not an answer. Preserve the owed questions a Retry
+    // validated, and those a restart already carries, after legacy filtering. Adopted messages can be
+    // newer than they are, so the whole batch goes in saved order and its latest is the newest message.
+    const carried = [...new Set([...input.retryQuestionCommentIds ?? [],
+      ...queuedCommentIdsFromRunContext({ wakeCommentIds: contextSnapshot.carriedQuestionCommentIds })])];
     if (carried.length) commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
     if (carried.length) Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
 
