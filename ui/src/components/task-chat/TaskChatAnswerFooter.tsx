@@ -117,19 +117,21 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
 export type TaskChatRunClock = { startedAtMs: number; finishedAtMs: number | null };
 
 /** The saved/native final's own seal, never the newest answer in its run. */
-export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false }: {
+export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false, awaitingSave = false }: {
   answer: TaskChatMessageItem;
   runId?: string | null;
   startedAtMs: number | null;
   runClock?: TaskChatRunClock;
   endingOwnedByRun?: boolean;
+  /** Its saved copy, whose time every view uses, has not arrived yet. */
+  awaitingSave?: boolean;
 }) {
   // A drawn answer shows its final state at once: "Worked for N" from
   // the run's start to this answer's own end. Saving after the answer is not
   // work the person waits for, so the run's later finish never changes it, and
   // a missing terminal event cannot leave a working label under the answer.
   const currentRunId = useTaskChatSessionRun();
-  const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
+  const end = awaitingSave ? undefined : answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
   const duration = end == null ? null
     : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs: runClock?.startedAtMs ?? startedAtMs, finishedAtMs: end }));
   const sealed = end != null && Number.isFinite(end) && duration != null;
