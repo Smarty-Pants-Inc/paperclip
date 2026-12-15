@@ -1741,7 +1741,7 @@ function invalidateIssueDetailsEmbeddingRelation(queryClient: QueryClient, refs:
 }
 
 /** Task changes a subtask card draws (status, assignee, title, decision label); comments and tool activity are not. */
-function changesSubtaskCard(action: string | undefined): boolean {
+function changesSubtaskCard(action: string | null | undefined): boolean {
   return action === "issue.created" || action === "issue.updated" || action === "issue.deleted"
     || action === "issue.status_decision_recorded" || !!action?.startsWith("board.task.");
 }

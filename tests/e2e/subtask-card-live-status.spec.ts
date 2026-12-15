@@ -27,9 +27,11 @@ test("a parent task's other window shows a subtask's new status within 2 s while
   // The page's subtask list (the source of its subtask cards) loads with the child in it, and the live socket is open.
   const loaded = watcher.waitForResponse(async (response) => descendants(response)
     && (await response.json().catch(() => []) as Array<{ id: string }>).some((row) => row.id === child.id), { timeout: 30_000 });
-  const socket = watcher.waitForEvent("websocket", { timeout: 30_000 });
+  // The first-frame listener is installed as soon as the socket opens, before navigation can deliver it.
+  const firstFrame = watcher.waitForEvent("websocket", { timeout: 30_000 })
+    .then((ws) => ws.waitForEvent("framereceived", { timeout: 30_000 }));
   await watcher.goto(`/${company.issuePrefix}/issues/${parent.identifier}`);
-  await Promise.all([loaded, socket.then((ws) => ws.waitForEvent("framereceived", { timeout: 30_000 }))]);
+  await Promise.all([loaded, firstFrame]);
 
   // Other company activity (as during a live run) makes the watcher's company-wide refresh lane flush once:
   // its spaced refresh re-reads the subtask list too.
