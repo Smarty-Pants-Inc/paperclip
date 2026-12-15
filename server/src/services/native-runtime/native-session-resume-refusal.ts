@@ -1,0 +1,29 @@
+import { and, desc, eq, isNotNull, or, sql } from "drizzle-orm";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
+
+/**
+ * Ours. Is this conversation's saved history refused on resume, so that
+ * nothing may replace it with a new conversation: not a wake, a retry, a safe-replacement or forced-fresh successor, a
+ * continuation, and not a fresh box (the Pi driver's own record lives in a box's home, and a box is thrown away)?
+ *
+ * No new state: the control plane already holds the evidence. A typed refusal (stale or missing checkpoint, a restore the
+ * store could not serve) fails its run with NATIVE_CHECKPOINT_RESUME_REFUSED (native-checkpoint-resume-stop.ts), and only
+ * that typed code sets it. The conversation is refused while that run is the newest of its runs that either succeeded or
+ * was refused. A later run that resumes it and succeeds lifts the fence by itself; a run that failed for another reason, was
+ * cancelled, or is still queued or running neither sets nor lifts it. A /new or a reset session has another id.
+ */
+export type NativeSessionResumeRefusal = { runId: string; finishedAt: Date | null };
+
+export async function readNativeSessionResumeRefusal(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string,
+  normalizedSessionId: string | null | undefined): Promise<NativeSessionResumeRefusal | null> {
+  if (!normalizedSessionId) return null;
+  const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+    finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.nativeSessionId, normalizedSessionId),
+    isNotNull(heartbeatRuns.finishedAt),
+    or(eq(heartbeatRuns.status, "succeeded"), and(eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED))),
+  )).orderBy(sql`${heartbeatRuns.finishedAt} desc`, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  return latest && latest.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED ? { runId: latest.id, finishedAt: latest.finishedAt } : null;
+}

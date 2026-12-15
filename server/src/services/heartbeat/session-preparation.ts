@@ -6,6 +6,7 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -278,6 +279,15 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const resetForWake = shouldResetTaskSessionForWake(context);
   let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset;
   const sessionResetReasons = [...sessionConfigFreshness.reasons];
+  // Ours: a conversation whose saved history was refused on resume (a restore the store could
+  // not serve, a stale or missing checkpoint) is never replaced by a wake, a retry, a forced-fresh request or a new box: its
+  // newest settled run says so (native-session-resume-refusal.ts), on the control plane, whichever box saw the refusal.
+  // /new and a reset session have another id and are not held.
+  const refusedSessionId = taskSession && resetTaskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
+  if (isNativeSessionId(refusedSessionId) && await readNativeSessionResumeRefusal(db, agent.companyId, refusedSessionId)) {
+    resetTaskSession = false;
+    sessionResetReasons.length = 0;
+  }
   if (workspaceSelectionChanged) sessionResetReasons.push(WORKSPACE_SELECTION_RESET_REASON);
   // The fingerprint check omits wake reasons when there is no saved task session.
   if (resetForWake && wakeSessionResetReason && !sessionResetReasons.includes(wakeSessionResetReason)) {
