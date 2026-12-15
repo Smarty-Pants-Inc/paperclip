@@ -28,7 +28,7 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
-import { providerFailureFromError, providerStartupFailedStage } from "../../vendor/paperclip-runner/index.js";
+import { NativeResumeRequirementUnmetError, providerFailureFromError, providerStartupFailedStage } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
@@ -92,7 +92,9 @@ import { createPluginRunnerTaskOwner, verifyPluginRunnerTaskReattachment } from 
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
-import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
+import { readNativeSessionResumeRefusal } from "./native-session-resume-refusal.js";
+import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointResumeRefusedAction,
+  nativeCheckpointResumeRefusalEvidence, nativeCheckpointRefusalProviderFailure,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
@@ -10055,11 +10057,48 @@ function loadWarmNativeCheckpoint(
   return resumed;
 }
 
+/** An early hold (before this attempt claims the run's coordinator) settles the run's unclaimed coordinator, the first
+ * attempt's observed row or one an earlier attempt left retryable: terminal native_checkpoint_resume_refused, no next
+ * attempt, so no scheduled resume restarts the run. Opens no owner; a coordinator another holder leases is left alone.
+ * The run row is settled by run completion. */
+export async function settleHeldResumeRequirement(db: Db, runId: string, error: Error,
+  ownResume?: { leaseOwner: string | undefined }): Promise<Error> {
+  const now = new Date();
+  // The run row's receipt (checkpointResumeRefusal with the bound owner) is written by run completion's failure write.
+  await db.update(nativeRunFinalizations).set({
+    phase: "terminal_failure", recoveryState: "blocked", failureCode: NATIVE_CHECKPOINT_RESUME_REFUSED, nextAttemptAt: null,
+    // Only a matching row is updated (see where); its claim ends here, as a normal failure releases it.
+    leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, failureDetail: { message: error.message, originalFailureCode: NATIVE_CHECKPOINT_RESUME_REFUSED,
+      recoverable: false, checkpointResumeRefusal: nativeCheckpointResumeRefusalEvidence(error) }, updatedAt: now,
+  }).where(and(eq(nativeRunFinalizations.runId, runId), isNull(nativeRunFinalizations.resultId), or(
+    // An earlier attempt of this run left it retryable (its lease released or expired).
+    and(eq(nativeRunFinalizations.phase, "retryable_failure"), or(isNull(nativeRunFinalizations.leaseOwner),
+      isNull(nativeRunFinalizations.leaseExpiresAt), sql`${nativeRunFinalizations.leaseExpiresAt} <= clock_timestamp()`)),
+    // Runtime selection's unclaimed row of a first attempt (the guard run completion uses for an unclaimed coordinator).
+    and(eq(nativeRunFinalizations.phase, "observed"), eq(nativeRunFinalizations.attempt, 0), isNull(nativeRunFinalizations.leaseOwner),
+      isNull(nativeRunFinalizations.controllerBootId)),
+    // This run's own scheduled resume: the exact claim the reconciler made for this execution (its lease owner is this
+    // execution's input.leaseOwner), never another claim or generation.
+    ...(ownResume?.leaseOwner ? [and(eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.failureCode),
+      eq(nativeRunFinalizations.leaseOwner, ownResume.leaseOwner))] : []))));
+  return error;
+}
+
+/** The runtime's resume requirement for a conversation refused on resume (rfs reader), or undefined. */
+export async function nativeSessionResumeRequirement(db: Db, companyId: string, normalizedSessionId: string | null | undefined) {
+  const refusal = await readNativeSessionResumeRefusal(db, companyId, normalizedSessionId);
+  return refusal ? { normalizedSessionId: refusal.normalizedSessionId, providerSessionId: refusal.providerSessionId,
+    refusedRunId: refusal.runId } : undefined;
+}
+
 export function providerSessionReplaceableAfterStateLoss(
-  checkpoint: Pick<PersistedNativeSession, "goal">,
+  checkpoint: Pick<PersistedNativeSession, "goal" | "providerRecoveryPolicy">,
   execution: Pick<NativeExecutionInput, "provider">,
 ): boolean {
   if (antigravityForcesSameSessionRecovery(execution.provider)) return false;
+  // Ours: a same-session-only checkpoint (a conversation whose resume was refused) is resumed or stops by name;
+  // a Runner reporting its saved state gone never replaces it here either.
+  if (checkpoint.providerRecoveryPolicy === "same_session_only") return false;
   return checkpoint.goal == null || checkpoint.goal.status === "complete";
 }
 
@@ -12735,7 +12774,26 @@ async function executePaperclipNativeSessionAttempt(
   // run's, so its Runner suspends and saves the last turn before this turn resumes the
   // conversation cold. Left alone, it holds the only copy of that turn until its idle
   // timer fires after this run, and this run starts a new provider session.
+  // Ours: a conversation refused on resume resumes only its own provider session or stops by name. Read once, here,
+  // before any warm owner is closed, recovered or attached: while it holds, no kept warm owner (remote or in memory)
+  // is closed, checkpointed, recovered, attached or saved; only the stored, identity-filtered checkpoint is resumed (or
+  // the runtime stops it). A kept warm owner, idle or busy, stops the run by name with nothing touched.
+  const resumeRequirement = await nativeSessionResumeRequirement(input.db, input.execution.binding.companyId,
+    nativeSessionKey(input.execution));
+  // Refused with no trusted provider owner (unknown or conflicting): nothing can be proven to be that session, so the
+  // run holds here, before any recovery, attach or replay. Never a wildcard.
+  if (resumeRequirement && !resumeRequirement.providerSessionId) {
+    throw await settleHeldResumeRequirement(input.db, input.execution.binding.runId,
+      new NativeResumeRequirementUnmetError(resumeRequirement, "no trusted provider session is recorded for it"),
+      { leaseOwner: input.leaseOwner });
+  }
+  let heldByKeptWarmOwner: Error | undefined;
   const supersededWarmOwner = warmNativeSessions.get(restartedOwnerScope);
+  if (resumeRequirement && supersededWarmOwner) {
+    throw await settleHeldResumeRequirement(input.db, input.execution.binding.runId,
+      new NativeResumeRequirementUnmetError(resumeRequirement, "a kept warm session of this conversation is held; it was not closed or attached"),
+      { leaseOwner: input.leaseOwner });
+  }
   if (canRecoverWarmOwner && input.execution.session.lifecyclePolicy.mode !== "warm"
     && input.execution.provider.kind === "pi_rpc"
     && supersededWarmOwner && !supersededWarmOwner.released && !supersededWarmOwner.busy
@@ -12994,7 +13052,7 @@ async function executePaperclipNativeSessionAttempt(
         !resumedOtherSandbox &&
         (await runnerdAuthorityLifecycleWithVerifiedBackup({ db: input.db, root, identity, execution: input.execution, allowVerifiedBackup: true }) !== "suspended"
           || await custodyCopyOverOwedClose(root, identity, taskTarget, portableSource?.taskId, input.onLog))) {
-      remoteWarmRecovery = await inspectRemoteWarmSessionRecovery({
+      remoteWarmRecovery = resumeRequirement ? undefined : await inspectRemoteWarmSessionRecovery({
         db: input.db, execution: input.execution, target: input.runnerExecutionTarget, identity,
         portableSourceTaskId: portableSource?.taskId,
         readControlState: () => record(JSON.parse(readBoundedNativeFile(
@@ -14188,7 +14246,13 @@ async function executePaperclipNativeSessionAttempt(
   const leaseRenewal = nativeSessionStartups.get(input.execution.binding.runId)?.executionLeaseRenewal;
   if (!leaseRenewal) throw new Error("native_session_renewal_owner_missing");
   if (warmSessionId !== null && warmConfigDigest !== null && canRecoverWarmOwner) {
-    const entry = warmNativeSessions.get(warmSessionId);
+    const keptWarmEntry = warmNativeSessions.get(warmSessionId);
+    // A refused conversation never closes, checkpoints, reuses or waits behind a kept warm owner (idle or busy). This
+    // attempt already claimed its coordinator, so the stop is raised inside the owned failure path below (typed run and
+    // coordinator), with the kept owner left untouched.
+    if (resumeRequirement && keptWarmEntry) heldByKeptWarmOwner = new NativeResumeRequirementUnmetError(resumeRequirement,
+      "a kept warm session of this conversation is held; it was not closed or attached");
+    const entry = heldByKeptWarmOwner ? undefined : keptWarmEntry;
     const releasedSource = entry?.released ? releasedWarmSource(input, entry.pluginTaskId ?? null) : undefined;
     if (entry || remoteWarmRecovery?.releasedSource) {
       if (input.execution.provider.kind === "codex" ||
@@ -14377,6 +14441,7 @@ async function executePaperclipNativeSessionAttempt(
         }
       : input.execution;
   try {
+    if (heldByKeptWarmOwner) throw heldByKeptWarmOwner;
     const usesPluginTask = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox" && !!input.runnerExecutionTarget.runnerTask;
     const prepareRunnerEnvironment = async () => {
       if (needsCoreGitHubAccess(input) && input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8") {
@@ -14667,6 +14732,25 @@ async function executePaperclipNativeSessionAttempt(
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
         const runExecution = () => nativeRunnerRegistrationTrace.run({ runId: input.execution.binding.runId, trace }, async () => {
+          // Ours: a conversation refused on resume must resume its own provider session or stop by name (read now, from the
+          // run rows). A kept warm checkpoint of another provider identity is not that session: the stored one is used instead,
+          // and the runtime refuses any replacement, fresh open or other identity it would admit.
+          // An unknown required identity holds: nothing kept can be proven to be the refused session.
+          if (resumeRequirement && persistedWarmSession
+              && (!resumeRequirement.providerSessionId || persistedWarmSession.providerSessionId !== resumeRequirement.providerSessionId)) {
+            persistedWarmSession = null;
+          }
+          // A kept live session is checked BEFORE the runtime attaches it: another, unknown or unreadable identity stops
+          // the run by name with nothing attached.
+          if (resumeRequirement && existingWarmSession) {
+            let held: string | null | undefined;
+            // A synchronous or asynchronous snapshot failure is an unreadable identity: stop, nothing attached.
+            try { held = (await existingWarmSession.snapshot()).providerSessionId ?? null; } catch { held = undefined; }
+            if (!resumeRequirement.providerSessionId || held !== resumeRequirement.providerSessionId) {
+              throw new NativeResumeRequirementUnmetError(resumeRequirement, held === undefined
+                ? "the kept session's identity could not be read" : "the kept session is not the refused provider session");
+            }
+          }
           const stateLossCheckpoint = priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
@@ -14856,8 +14940,9 @@ async function executePaperclipNativeSessionAttempt(
             existingSession: existingWarmSession,
             dynamicTools: runnerdBackend?.dynamicTools,
             persistedSession: persistedWarmSession,
-            replaceAfterConfirmedProviderStateLoss: stateLossCheckpoint
+            replaceAfterConfirmedProviderStateLoss: stateLossCheckpoint && !resumeRequirement
               ? providerSessionReplaceableAfterStateLoss(stateLossCheckpoint, input.execution) : false,
+            ...(resumeRequirement ? { resumeRequirement } : {}),
             keepSessionOpen: warmSessionId !== null,
             sessionGoalControl: input.sessionGoalControl,
             resumeSessionGoalHeartbeat: input.resumeSessionGoalHeartbeat,
@@ -15631,6 +15716,11 @@ async function executePaperclipNativeSessionAttempt(
         && error instanceof Error && runAttachRefusedSavedSession(error.message)
         && await controlPlane.provesNoRunProviderWork({ signal: AbortSignal.timeout(30_000) }).catch(() => false);
       const providerFailure = providerFailureFromError(error);
+      const checkpointResumeRefusal = sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
+        ? nativeCheckpointResumeRefusalEvidence(error) : null;
+      // This refusal's own typed Pi startup failure is the run's providerFailure receipt.
+      const refusalProviderFailure = checkpointResumeRefusal
+        ? outputRedactor.redact(nativeCheckpointRefusalProviderFailure(error)) as Record<string, unknown> | null : null;
       // A failed resume carries its typed refusal as evidence only (native-session-runtime.ts); nothing below decides on it.
       const recoveryProviderFailure = providerFailure ? null : nativeRecoveryProviderFailure(error);
       const providerFailedStage = providerFailure || recoveryProviderFailure ? providerStartupFailedStage(error) : null;
@@ -15815,6 +15905,17 @@ async function executePaperclipNativeSessionAttempt(
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
+              || ${checkpointResumeRefusal
+                // Ours (T11c): the refused resume stays on the run; a later attempt's error never displaces it.
+                ? sql`jsonb_build_object('checkpointResumeRefusal', ${JSON.stringify(checkpointResumeRefusal)}::jsonb)`
+                : sql`'{}'::jsonb`}
+              || ${refusalProviderFailure
+                // The terminal refusal's receipt is current; an earlier attempt's different failure is kept beside it.
+                ? sql`jsonb_build_object('providerFailure', ${JSON.stringify(refusalProviderFailure)}::jsonb)
+                  || case when ${heartbeatRuns.resultJson}->'providerFailure' is not null
+                      and ${heartbeatRuns.resultJson}->'providerFailure' <> ${JSON.stringify(refusalProviderFailure)}::jsonb
+                    then jsonb_build_object('earlierProviderFailure', ${heartbeatRuns.resultJson}->'providerFailure') else '{}'::jsonb end`
+                : sql`'{}'::jsonb`}
               || ${startupProviderLimit && phase === "terminal_failure"
                 // providerFailure keeps an earlier attempt's failure; this names the limit that ended the run.
                 ? sql`jsonb_build_object('providerLimitStartup', ${JSON.stringify({
@@ -15933,7 +16034,7 @@ async function executePaperclipNativeSessionAttempt(
                   : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                     ? NATIVE_SANDBOX_DISK_FULL_ACTION
                   : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-                    ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+                    ? nativeCheckpointResumeRefusedAction(error)
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                     ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
                   : sourceFailureCode === "native_provider_terminal_failed"
@@ -16159,7 +16260,7 @@ async function executePaperclipNativeSessionAttempt(
               : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                 ? NATIVE_SANDBOX_DISK_FULL_ACTION
               : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-                ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+                ? nativeCheckpointResumeRefusedAction(error)
               : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                 ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
               : sourceFailureCode === "native_provider_terminal_failed"
@@ -22509,11 +22610,22 @@ async function createRunnerdBackendWithinSessionClaim(
       cursorCloudRuntime?.register({ cleanupOnly: true });
       transientResumeProviderStateReadFailure = undefined;
       try {
-        const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
-        // Ours (T11c): the resume was refused because the saved checkpoint is stale or missing. Fail
-        // the run here, before the runtime may archive the saved state and open a replacement.
+        const logRefusal = (refused: unknown) => logger.warn({ runId: input.execution.binding.runId,
+          nativeSessionId: snapshot.identity.sessionId, ...nativeCheckpointResumeRefusalEvidence(refused) },
+          "native session resume refused by provider");
+        let result: Awaited<ReturnType<NonNullable<typeof backend.recoverSession>>>;
+        try {
+          result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        } catch (thrown) {
+          // A thrown typed refusal never reaches the runtime's replacement; name it here and keep the
+          // classifier's precedence (integrity, terminal, side-effect) by rethrowing the original.
+          if (findNativeCheckpointResumeRefusal(thrown)) logRefusal(thrown);
+          throw thrown;
+        }
+        // Ours (T11c): the resume was refused (stale or missing checkpoint, or the history store refused it).
+        // Fail the run here, before the runtime may archive the saved state and open a replacement.
         const checkpointRefusal = nativeCheckpointRefusalInRecovery(result as Parameters<typeof nativeCheckpointRefusalInRecovery>[0]);
-        if (checkpointRefusal) throw checkpointRefusal;
+        if (checkpointRefusal) { logRefusal(checkpointRefusal); throw checkpointRefusal; }
         // The reason says only "Provider request failed" for a typed refusal:
         // name it in the server log whether the run then fails or replaces.
         const refusal = result.recovered ? null
@@ -22576,6 +22688,14 @@ async function createRunnerdBackendWithinSessionClaim(
       return { providerLeaseId, sandboxStop: "stop_and_retain" as const };
     },
     openReplacementSession: async (sessionInput, previous) => {
+      // Ours (B6, never silently a new conversation): a Pi conversation with a real saved provider session is resumed
+      // exactly or held, whether this run restored a verified backup or found none to restore, and whether or not a
+      // refusal was typed. A failed or unconfirmed resume never archives it and opens a new conversation here.
+      if (input.execution.provider.kind === "pi_rpc" && (harnessStateRestored || Boolean(previous?.providerSessionId))) {
+        throw new NativeCheckpointResumeRefusedError("pi_history_restore_unconfirmed", harnessStateRestored
+          ? "pi_history_restore_unconfirmed: the restored conversation could not be resumed exactly; it was not replaced"
+          : "pi_history_restore_unconfirmed: the saved conversation could not be resumed and no restorable copy was confirmed; it was not replaced");
+      }
       const reattachClaim = input.restartRecovery?.kind === "reattach_remote_runner" ? input.restartRecovery : null;
       if (!reattachClaim && input.remoteWarmRecovery) {
         throw new Error("native_runner_replacement_requires_fresh_launch");
