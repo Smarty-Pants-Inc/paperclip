@@ -160,9 +160,24 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause of 
     expect(await wakesCarrying(f, f.taskMessage.id)).toHaveLength(1);
     expect(await runsAfterPause(f), "no run starts while the agent is pausing").toEqual([]);
   }
+  /** The run that took the task message finishes (its outcome is outside this test), releasing the task. */
+  async function finishTaskRuns(f: Fixture) {
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      sql`${heartbeatRuns.id} <> ${f.run.id}`, eq(heartbeatRuns.status, "queued")));
+    await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.task.id));
+  }
   async function expectDeliveredOnce(f: Fixture) {
     expect(await runsCarrying(f, f.taskMessage.id), "the kept task message is sent exactly once").toHaveLength(1);
+    // Each message keeps its own run: the chat message waits behind the task message's run, still owed.
+    expect((await wakesCarrying(f, f.chatMessage.id)).filter(row => row.status !== "cancelled")).toHaveLength(1);
+    await withChatOwner(f, async () => {
+      await finishTaskRuns(f);
+      await passes(f);
+      await chatIngress(f);
+      await passes(f);
+    });
     expect(await runsCarrying(f, f.chatMessage.id), "the kept chat message is sent exactly once").toHaveLength(1);
+    expect(await runsCarrying(f, f.taskMessage.id), "the task message is not sent again").toHaveLength(1);
   }
   function withChatOwner<T>(f: Fixture, work: () => Promise<T>) {
     const unregister = registerDeferredChatWakeOwner(db, async () => { await chatIngress(f, true); });
