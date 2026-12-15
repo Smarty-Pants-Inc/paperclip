@@ -1110,6 +1110,15 @@ export function redactNativeResultText<T>(value: T): T {
     ? Object.fromEntries(entries.map(([key, , masked]) => [key, masked])) : value) as T;
 }
 
+const NATIVE_RESULT_EVENT_TYPES = new Set(["run.result.proposed", "run.result.accepted", "run.terminal"]);
+
+/** A native protocol event that carries the structured result or terminal, with that text masked as the stored result is. */
+export function redactNativeResultEvent<T extends { eventType: string; payload: unknown }>(event: T): T {
+  if (!NATIVE_RESULT_EVENT_TYPES.has(event.eventType)) return event;
+  const payload = redactNativeResultText(event.payload);
+  return payload === event.payload ? event : { ...event, payload };
+}
+
 export function redactEventPayload(
   payload: Record<string, unknown> | null,
   options?: RedactionOptions,

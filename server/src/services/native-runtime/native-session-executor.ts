@@ -3823,12 +3823,15 @@ export function retainedNativeCleanupJournalMatches(input: {
   const event = submissions[0]!;
   const semantic = record(record(event.payload).semantic_tool);
   const correlation = record(semantic.correlation);
-  // boundRaw checks the raw receipt; the accepted result is stored masked, so compare the same masked projection.
-  const result = validatePrpStructuredRunResult(redactNativeResultText(semantic.input));
+  // boundRaw checks the raw receipt. A result accepted since results are masked is stored masked, so it is compared
+  // with the same masked projection; one accepted before is stored as received and still compared exactly.
+  const result = validatePrpStructuredRunResult(semantic.input);
+  const maskedResult = validatePrpStructuredRunResult(redactNativeResultText(semantic.input));
   if (
     !boundRaw(event) ||
     !result.ok ||
-    canonicalJson(result.result) !== canonicalJson(envelope.result) ||
+    (canonicalJson(result.result) !== canonicalJson(envelope.result)
+      && !(maskedResult.ok && canonicalJson(maskedResult.result) === canonicalJson(envelope.result))) ||
     semantic.schema !== "paperclip.prp.semantic_tool.v1" ||
     semantic.schemaVersion !== 1 ||
     semantic.phase !== "input" ||

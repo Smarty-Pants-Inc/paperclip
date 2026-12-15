@@ -11,7 +11,7 @@ import { and, desc, eq, inArray, lt } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
-import { redactNativeResultText } from "../../redaction.js";
+import { redactNativeResultEvent, redactNativeResultText } from "../../redaction.js";
 import {
   heartbeatRunEvents,
   heartbeatRuns,
@@ -326,7 +326,8 @@ export class NativeRunCoordinatorStore {
           eventType: event.eventType,
           stream: "system",
           level: event.eventType.includes("failed") ? "error" : "info",
-          payload: { prpEvent: canonicalPayload },
+          // Stored with the result's text masked; the digest stays over the received event.
+          payload: { prpEvent: redactNativeResultEvent(event) as unknown as Record<string, unknown> },
           sourceInstanceId: event.sourceInstanceId,
           sourceEventId: event.sourceEventId,
           sourceSeq: event.sourceSeq,
