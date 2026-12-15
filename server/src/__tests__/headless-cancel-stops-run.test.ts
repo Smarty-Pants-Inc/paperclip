@@ -92,4 +92,42 @@ const support = await getEmbeddedPostgresTestSupport();
     const [wakeAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, queuedWake!.id));
     expect(wakeAfter!.runId).toBeNull();
   }, 60_000);
+
+  // A task's binding names the run that checked it out. When a parent's run checked out its child, cancelling the
+  // child must not stop the parent's run, which is working the parent task.
+  it("leaves a run that is working another task running", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Headless cancel", issuePrefix: `G${companyId.slice(0, 6)}` });
+    const [parentAgent] = await db.insert(agents).values({ companyId, name: "Parent", role: "engineer", adapterType: "process",
+      status: "active" }).returning();
+    const [childAgent] = await db.insert(agents).values({ companyId, name: "Child worker", role: "engineer", adapterType: "process",
+      status: "active", reportsTo: parentAgent!.id }).returning();
+    const [parentIssue] = await db.insert(issues).values({ companyId, title: "Parent task", status: "in_progress",
+      assigneeAgentId: parentAgent!.id }).returning();
+    const startedAt = new Date(Date.now() - 60_000);
+    const [parentRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: parentAgent!.id, issueId: parentIssue!.id,
+      status: "running", invocationSource: "assignment", triggerDetail: "system", startedAt,
+      contextSnapshot: { issueId: parentIssue!.id, wakeReason: "issue_assigned" } }).returning();
+    await db.update(issues).set({ executionRunId: parentRun!.id, executionLockedAt: startedAt }).where(eq(issues.id, parentIssue!.id));
+    // The parent's run checked out the child, so the child's binding names the parent's run.
+    const [child] = await db.insert(issues).values({ companyId, title: "Duplicate child", status: "in_progress",
+      parentId: parentIssue!.id, createdByAgentId: parentAgent!.id, assigneeAgentId: childAgent!.id,
+      executionRunId: parentRun!.id, checkoutRunId: parentRun!.id, executionLockedAt: startedAt }).returning();
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "agent", agentId: parentAgent!.id, companyId, source: "agent_key" };
+      next();
+    });
+    app.use("/api", headlessQueuesEventsRoutes(db, { heartbeat: heartbeatService(db) }));
+    app.use(errorHandler);
+
+    const response = await request(app).post(`/api/issues/${child!.id}/cancel`).send({ force: true, reason: "Duplicate" });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, parentRun!.id));
+    expect(run).toMatchObject({ status: "running", errorCode: null });
+    const [task] = await db.select().from(issues).where(eq(issues.id, child!.id));
+    expect(task).toMatchObject({ status: "cancelled", executionRunId: null, checkoutRunId: null, executionLockedAt: null });
+  }, 60_000);
 });
