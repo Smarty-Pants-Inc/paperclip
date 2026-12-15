@@ -2752,7 +2752,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             { suppressImmediateRecovery: true, resumeStrandedQueue: true, settledRecoveryHoldId: holdId });
         }
         // A wake on a done or cancelled task that the drain left (a person's Stop of that run, a pending cleanup, a hold
-        // that names no run) can never run: it is closed out once recovery has really settled.
+        // that names no run) is closed out once recovery has really settled, but only when the drain's own rule could
+        // never run it: anything it may still deliver waits for it.
         if ((issue.status === "done" || issue.status === "cancelled") && await closeOutSettledHoldWake(wake, issue.id, holdId))
           await upsertParkedAgentMessageNotice(db, { companyId: wake.companyId, issueId: issue.id });
       } catch (err) {
@@ -2764,16 +2765,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   /** Under the task lock: the task is still done or cancelled and the wake agent's, the exact receipt still waits,
    * its hold is still settled, no hold is open and nothing (such as a copy-back still in progress) blocks execution, and
-   * the wake carries no person's message (a person's message is never closed out here: its own path owns it). */
+   * the wake carries no person's message (a person's message is never closed out here: its own path owns it).
+   * On a done task the drain may still deliver a wake: a comment may reopen the task or be read after completion,
+   * a comment may reopen it explicitly, and an onboarding task's completed hand-over reports its result. Those
+   * depend on the run that finished, so they wait for the drain's own decision; only a wake with none of them is
+   * closed out. On a cancelled task the drain closes out every such wake itself. */
   async function closeOutSettledHoldWake(wake: typeof agentWakeupRequests.$inferSelect, issueId: string, holdId: string) {
     return db.transaction(async tx => {
-      const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
-        .where(and(eq(issues.companyId, wake.companyId), eq(issues.id, issueId))).for("update");
+      const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId, originKind: issues.originKind })
+        .from(issues).where(and(eq(issues.companyId, wake.companyId), eq(issues.id, issueId))).for("update");
       if (!task || !["done", "cancelled"].includes(task.status) || task.assigneeAgentId !== wake.agentId) return false;
       const [receipt] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, wake.companyId),
         eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
         isNull(agentWakeupRequests.runId))).for("update");
       if (!receipt || receipt.requestedByActorType === "user") return false;
+      if (task.status === "done") {
+        const context = parseObject(receipt.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
+        if (queuedCommentIdsFromWakePayload(receipt.payload).length || task.originKind === "onboarding_first_task"
+          || [receipt.reason, context.wakeReason].includes("issue_reopened_via_comment")) return false;
+      }
       const holds = await tx.select({ id: issueRecoveryActions.id, status: issueRecoveryActions.status }).from(issueRecoveryActions)
         .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
       if (!holds.some(hold => hold.id === holdId && ["resolved", "cancelled"].includes(hold.status))
