@@ -525,7 +525,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const gitStateRetry = await gitStateRetryReceipt(tx, { companyId, issueId: issue.id, runId: run.id, holds });
   // A Git-state rest is never fenced without that receipt: the person's Retry
   // must have saved once more and been refused, whatever bound has elapsed.
-  if (!gitStateRetry && holds.some(hold => hold.status === "active" && gitStateSaveRest(readSystemRecovery(hold.evidence))))
+  // Every hold shape counts, including resolved no-replay obligations that copy the rest.
+  if (!gitStateRetry && holds.some(hold => gitStateSaveRest(readSystemRecovery(hold.evidence))))
     return { kind: "person_owned", reason: "retry_needed" };
   if (refused) {
     if (!holds.length) return { kind: "successor_exists" };

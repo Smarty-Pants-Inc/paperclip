@@ -235,7 +235,10 @@ export async function admitExplicitNativeContinuation(input: {
     || task.status === "done" && !input.queuedCommentInterruptId) return null;
   // R53: after a refused Git-state Retry restored the last saved files, the task
   // waits for the person's message. Their message ends that wait and is the turn.
-  if (commentId && !input.taskRetryRequestId && !input.dryRun) {
+  if (commentId && !input.taskRetryRequestId && !input.dryRun && z.string().guid().safeParse(commentId).success
+      && (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+        eq(issueComments.issueId, issueId), eq(issueComments.id, commentId), eq(issueComments.authorType, "user"),
+        isNull(issueComments.deletedAt), sql`length(trim(${issueComments.body})) > 0`)).limit(1)).length) {
     const now = new Date();
     await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
       ownerType: "system", resolutionNote: "person_message_continues" }).where(and(

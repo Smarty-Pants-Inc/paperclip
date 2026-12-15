@@ -172,7 +172,7 @@ export interface TaskInterruptionPresentation {
   /** A persisted Retry admission wait, normalized to public text by the server. */
   retryWait?: { reason: string; message: string };
   /** Retry is refused by code under a board hold (a paused subtree, e.g. a custody hold); the same words as the API's 409. */
-  retryRefusal?: { code: "task_retry_held"; message: string };
+  retryRefusal?: { code: "task_retry_held" | "task_retry_saved_files_restored"; message: string };
   intentId: string | null;
   responsibility: "system" | "user";
   state: "working" | "retry_scheduled" | "failed" | "waiting_for_user" | "resolved";

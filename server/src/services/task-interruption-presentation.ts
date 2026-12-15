@@ -7,6 +7,7 @@ import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
 import { and, desc, eq, gte, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, type TaskRetryHold } from "./task-retry-hold.js";
+import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { agents, agentWakeupRequests, approvals, chatActions, companies, environmentLeases, heartbeatRuns, issueApprovals, issueRecoveryActions,
@@ -336,6 +337,14 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
   const hold: TaskRetryHold | null = input.treeHold ?? null;
   if (hold && presentation && presentation.state !== "resolved")
     presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
+  // R53: a refused Git-state Retry restored the last saved files; the task waits for
+  // the person's message only, and Retry is refused (task-retry) in the same words.
+  else if (input.action?.evidence?.[GIT_STATE_RESTORED_KEY]
+      && !["done", "cancelled"].includes(issue.status))
+    presentation = { ...(presentation ?? { intentId: null, nextRetryAt: null, userAction: null,
+      sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null }),
+      responsibility: "user", state: "waiting_for_user", canRetry: false,
+      retryRefusal: { code: "task_retry_saved_files_restored", message: GIT_STATE_RESTORED_TEXT } };
   return presentation;
 }
 

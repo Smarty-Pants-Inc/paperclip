@@ -826,7 +826,9 @@ export async function listExecutionBlockersForIssues(
       && !["done", "cancelled"].includes(ctx.conversation.status) && canContinueCancelledRun(ctx.run));
     const recoveredFailure = Boolean(ctx.restoreHold && savedWorkOffersRetry(workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
     const canRetryCandidate = Boolean((!ctx.restoreHold || recoveredFailure) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
-      && !["done", "cancelled"].includes(ctx.conversation.status) && !heldIssueIds.has(ctx.issueId));
+      && !["done", "cancelled"].includes(ctx.conversation.status) && !heldIssueIds.has(ctx.issueId)
+      // R53: after a refused Git-state Retry restored the saved files, only a message continues.
+      && ctx.action.evidence.gitStateRestored === undefined);
     return { ...ctx, workspaceRepairRequired, workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, eligibleContinuation, recoveredFailure, canRetryCandidate };
   });
 
