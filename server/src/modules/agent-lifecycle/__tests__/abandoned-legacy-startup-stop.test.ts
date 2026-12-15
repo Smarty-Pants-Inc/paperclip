@@ -8,9 +8,10 @@ import { createAgentLifecycle, configureAgentLifecycle } from "../../../services
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
 import { agentExecutionStopBlocker } from "../../../services/agent-execution-stop.js";
 
-// The stuck shape seen on a real deployment: a claim by a controller boot that is
-// now gone, cancelled before its
-// executor unwound it, so it is still "preparing" with its Stop "requested".
+// A claim by a controller boot that is now gone, cancelled before its executor
+// unwound it, so it is still "preparing" with its Stop "requested". The Stop is
+// requested, then recorded as a cancellation, then marked as a startup
+// cancellation, then the run finishes; the claim's 60 s lease lapsed long ago.
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_AGENT_LIFECYCLE_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a legacy run left at startup by a gone executor", () => {
@@ -22,7 +23,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   }, 90_000);
   afterAll(async () => { if (external) await closeRegisteredClients(external); else await database?.cleanup(); });
 
-  const userId = "fXKcFNEK";
+  const userId = randomUUID();
   async function fixture(stop: "person" | "agent pause" = "person") {
     const id = randomUUID();
     const [company] = await db.insert(companies).values({ name: "Abandoned startup", issuePrefix: `A${id.slice(0, 7)}` }).returning();
@@ -33,21 +34,21 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const started = new Date(Date.now() - 31 * 60_000);
     const at = (ms: number) => new Date(started.getTime() + ms).toISOString();
     const cancellation = stop === "person"
-      ? { reason: "Cancelled by a user", source: "operator", expected: true, initiator: { type: "user", id: userId }, recordedAt: at(268) }
-      : { reason: "Cancelled due to agent pause", source: "control_plane", expected: true, initiator: { type: "system" }, recordedAt: at(268) };
+      ? { reason: "Cancelled by a user", source: "operator", expected: true, initiator: { type: "user", id: userId }, recordedAt: at(200) }
+      : { reason: "Cancelled due to agent pause", source: "control_plane", expected: true, initiator: { type: "system" }, recordedAt: at(200) };
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, issueId: issue.id,
       status: "cancelled", invocationSource: "on_demand", errorCode: "cancelled", error: cancellation.reason,
       runtimeMode: "legacy", executionStage: "preparing",
-      startedAt: started, finishedAt: new Date(started.getTime() + 272),
-      controllerBootId: randomUUID(), controllerLeaseExpiresAt: new Date(started.getTime() + 60_235),
+      startedAt: started, finishedAt: new Date(started.getTime() + 400),
+      controllerBootId: randomUUID(), controllerLeaseExpiresAt: new Date(started.getTime() + 60_000),
       runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } },
       contextSnapshot: { issueId: issue.id, taskKey: issue.id },
       resultJson: {
         stopReason: "cancelled", cancellation, timeoutFired: false, timeoutSource: "default",
         timeoutConfigured: false, effectiveTimeoutSec: 0,
-        startupCancellation: { errorCode: "cancelled", requestedAt: at(269), beforeNativeSelection: true },
+        startupCancellation: { errorCode: "cancelled", requestedAt: at(300), beforeNativeSelection: true },
         ...(stop === "person" ? { cancelledByUserId: userId, cancelledByActorType: "user",
-          executionCancellation: { state: "requested", requestedAt: at(261) } } : {}),
+          executionCancellation: { state: "requested", requestedAt: at(100) } } : {}),
       },
     }).returning();
     await db.insert(heartbeatRunEvents).values({ companyId: company.id, agentId: agent.id, runId: run.id,
