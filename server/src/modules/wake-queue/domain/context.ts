@@ -98,6 +98,24 @@ export function readWakeReasons(context: unknown): string[] {
   return [...listed, parsed.wakeReason].flatMap((value) => readNonEmptyString(value) ?? []);
 }
 
+/** A Send for review's ask: the stage wake that answers one recovery action. */
+export function isReviewStageRestoreContext(context: unknown): boolean {
+  const parsed = parseObject(context);
+  return parsed.source === "issue.execution_stage" && readNonEmptyString(parsed.recoveryActionId) !== null;
+}
+
+/**
+ * A message that joins a Send for review's ask adds its comments; the ask stays
+ * what it is. Its own source and reason are kept, so no gate that reads the
+ * latest reason takes it for a comment-only wake; the message's reason is kept
+ * among the merged ones.
+ */
+export function withReviewStageRestoreKept(merged: Record<string, unknown>, existing: unknown): Record<string, unknown> {
+  if (!isReviewStageRestoreContext(existing)) return merged;
+  const own = parseObject(existing);
+  return { ...merged, source: own.source, wakeReason: own.wakeReason };
+}
+
 export function withMergedWakeReasons(
   merged: Record<string, unknown>,
   existing: unknown,

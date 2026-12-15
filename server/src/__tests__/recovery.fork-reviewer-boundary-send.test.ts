@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import express, { type Request } from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
@@ -383,6 +383,79 @@ const support = await getEmbeddedPostgresTestSupport();
       expect((await reviewerRuns(f)).map(run => run.id).sort()).toEqual([live.turn.id, refused!.runId].sort());
       expect(await cardAction(f)).toMatchObject({ id: again.action.id });
     } finally {
+      await live.end();
+    }
+  }, 60_000);
+
+  it("blocks again at once on the same stage when a comment joins the queued review run and the reviewer refuses it", async () => {
+    const f = await blockedForBoundary();
+    // No boundary is set. Runs are held from starting until the comment has joined the queued review run.
+    startTaskDrain();
+    expect((await send(f, realWake)).status).toBe(200);
+    const [ask] = await sendWakes(f);
+    expect(ask).toMatchObject({ status: "queued" });
+    const commentId = await comment(f, f.board, "One more thing to check.");
+    await vi.waitFor(async () => expect(queuedCommentIdsFromRunContext((await db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, ask!.runId!)))[0]?.contextSnapshot)).toEqual([commentId]), { timeout: 10_000 });
+
+    // The review run starts with the comment and is refused at setup: its release blocks the stage again.
+    stopTaskDrain();
+    await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.reviewer.id);
+    const again = await waitForBoundaryBlock({ issueId: f.issueId, reviewerId: f.reviewer.id, stageId: f.stageId, after: f.refusal.id });
+    expect(again.refusal.id).toBe(ask!.runId);
+    expect(again.refusal.contextSnapshot).toEqual(forTheStage(f));
+    expect(queuedCommentIdsFromRunContext(again.refusal.contextSnapshot)).toEqual([commentId]);
+    expect((await reviewerRuns(f)).map(run => run.id)).toEqual([ask!.runId]);
+    expect(await cardAction(f)).toMatchObject({ id: again.action.id });
+  }, 60_000);
+
+  it("keeps the review ask when a comment is deleted before its wake has joined the ask", async () => {
+    const f = await blockedForBoundary();
+    const live = await liveReviewerTurn(f);
+    let releaseAsk: (() => void) | undefined;
+    try {
+      startTaskDrain();
+      await setBoundary(f.reviewer.id, f.projectId);
+      expect((await send(f, realWake)).status).toBe(200);
+      const [ask] = await sendWakes(f);
+      expect(ask).toMatchObject({ status: "deferred_issue_execution" });
+
+      // Another writer holds the ask's row, so the comment's wake (queued after the comment
+      // is saved) waits to join the ask while the person deletes the comment.
+      const lockWaiters = async () => (await db.execute(sql`select pid from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`)).length;
+      let held!: () => void;
+      const holding = new Promise<void>(resolve => { held = resolve; });
+      const writer = db.transaction(async tx => {
+        await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ask!.id)).for("update");
+        held();
+        await new Promise<void>(resolve => { releaseAsk = resolve; });
+      });
+      await holding;
+      const commentId = await comment(f, f.board, "Never mind.");
+      await vi.waitFor(async () => expect(await lockWaiters()).toBeGreaterThanOrEqual(1), { timeout: 10_000 });
+      let deleteSettled = false;
+      const deleting = request(app(f.board)).delete(`/api/issues/${f.issueId}/comments/${commentId}`)
+        .then(response => { deleteSettled = true; return response; });
+      await vi.waitFor(async () => expect(deleteSettled || await lockWaiters() >= 2).toBe(true), { timeout: 10_000 });
+      releaseAsk!();
+      await writer;
+      expect((await deleting).status).toBeLessThan(300);
+      // The comment's wake joined the ask after the comment was deleted.
+      await vi.waitFor(async () => expect(JSON.stringify((await sendWakes(f))[0]?.payload)).toContain(commentId), { timeout: 10_000 });
+      expect((await db.select({ deletedAt: issueComments.deletedAt }).from(issueComments)
+        .where(eq(issueComments.id, commentId)))[0]?.deletedAt ?? "deleted").toBeTruthy();
+
+      // When the turn ends, the ask still becomes the one reviewer run for the stage, without the comment.
+      await live.end();
+      await vi.waitFor(async () => expect((await sendWakes(f))[0]?.status).not.toBe("deferred_issue_execution"), { timeout: 20_000 });
+      expect((await sendWakes(f))[0]).toMatchObject({ id: ask!.id, status: "queued", error: null });
+      const promoted = await promotedAsk(f);
+      expect(promoted.run).toMatchObject({ status: "queued", contextSnapshot: forTheStage(f) });
+      expect(queuedCommentIdsFromRunContext(promoted.run.contextSnapshot)).toEqual([]);
+      expect((await reviewerRuns(f)).filter(run => run.id !== live.turn.id).map(run => run.id)).toEqual([promoted.run.id]);
+    } finally {
+      releaseAsk?.();
       await live.end();
     }
   }, 60_000);
