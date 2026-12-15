@@ -11,6 +11,7 @@ import { createAgentIdentityRedactor, secretOutputForms } from "../agent-identit
 import { createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "../run-secret-redaction.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { prepareConversationTurn } from "../agent-conversations.js";
 
 // Trusted positions for protected text, through the real control-plane port and database: a run's
 // protected text keeps its value only where routing reads it.
@@ -166,5 +167,28 @@ describe("protected text at trusted positions", () => {
     const summary = { summary: "the item says reattach-line-6Hd2Qp9w" };
     expect(JSON.stringify(warm.redact(summary))).not.toContain("reattach-line-6Hd2Qp9w");
     expect(JSON.stringify(port.normalizeReplayPayload(summary as never))).not.toContain("reattach-line-6Hd2Qp9w");
+  });
+
+  it("keeps a value a tool returned while a conversation turn reattaches, through the turn's own context write", async () => {
+    const f = await openPort();
+    const chatId = randomUUID();
+    await db.insert(issues).values({ id: chatId, companyId, title: "Ledger chat", status: "in_progress", assigneeAgentId: agentId,
+      workMode: "standard", conversationAgentId: agentId, conversationUserId: "chat-user", conversationState: "active" });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: chatId } }).where(eq(heartbeatRuns.id, f.identity.runId));
+    // The heartbeat reads the run; then a tool returns a value to it before the conversation turn is prepared.
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.identity.runId));
+    const value = "chat vault entry\nchat-line-8Jw3Rk5q\nother-line-Bn2Vx6Hs";
+    await createRunSecretRedactionRegistry(db).registerToolValues(companyId, f.identity.runId, [value]);
+    const prepared = await prepareConversationTurn(db, run!);
+    expect(prepared.conversation).toBe(true);
+    const close = holdRunProtectedText(f.identity.runId);
+    await registerStoredRunProtectedText(db, companyId, f.identity.runId);
+    const warm = attachRunOutputRedactor(f.identity.runId, createAgentIdentityRedactor());
+    const port = new PaperclipControlPlanePort(db, { ...f.identity, completionContractId: contractId, completionContractSha256: contractSha,
+      sourceInstanceId: f.runnerId, controlPlaneSourceInstanceId: "positions-control" });
+    close();
+    const summary = { summary: "the item says chat-line-8Jw3Rk5q" };
+    expect(JSON.stringify(warm.redact(summary))).not.toContain("chat-line-8Jw3Rk5q");
+    expect(JSON.stringify(port.normalizeReplayPayload(summary as never))).not.toContain("chat-line-8Jw3Rk5q");
   });
 });

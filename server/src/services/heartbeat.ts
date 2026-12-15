@@ -582,6 +582,7 @@ import {
 
 
 import { createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
 
 import { environmentService } from "./environments.js";
@@ -3795,6 +3796,8 @@ export function heartbeatService(
           message: "run started",
         }));
 
+        // The run's log redactor takes the tool values stored for the run before the log and its services start.
+        await registerStoredRunProtectedText(db, currentRun.companyId, currentRun.id);
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onSpanEvent, onDeferredSpanEvents } =
           await timePreparation("run_output", () => runOutput.begin(currentRun));
         if (runScopedMentionedSkillKeys.length > 0) {
