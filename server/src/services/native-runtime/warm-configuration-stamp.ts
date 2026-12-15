@@ -5,7 +5,7 @@ import { ORPHANED_SANDBOX_RECOVERY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "../s
 import { NATIVE_WORKSPACE_EXPORT_RESUME_KEY } from "./native-workspace-export-resume.js";
 
 /**
- * Per-message freshness of a conversation's open warm session (#22134).
+ * Per-message freshness of a conversation's open warm session.
  *
  * A live reply skips preparation, so it must prove that nothing preparation
  * reads has changed since the run that prepared the open session was admitted.

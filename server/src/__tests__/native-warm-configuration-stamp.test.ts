@@ -21,7 +21,7 @@ import {
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
 
-// #22134: a live reply reuses the open Pi only while nothing its run
+// A live reply reuses the open Pi only while nothing its run
 // prepared from has changed. Every change below happens while the conversation
 // is idle (no running run), between two messages, through the real writer.
 describeDatabase("warm conversation configuration stamp", () => {
