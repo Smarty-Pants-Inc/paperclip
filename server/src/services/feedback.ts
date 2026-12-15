@@ -48,6 +48,7 @@ import {
   sanitizeFeedbackValue,
   sha256Digest,
 } from "./feedback-redaction.js";
+import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { readRunSpanEvents, runSpanEventSnapshotColumns } from "./heartbeat/run-span-events.js";
 import { isObjectJournalBusyError } from "./object-byte-journal.js";
@@ -1489,6 +1490,11 @@ async function buildFeedbackTraceBundleFromRow(
   let rawAdapterTrace: Record<string, unknown> | null = null;
   let normalizedAdapterTrace: Record<string, unknown> | null = null;
   let adapterType: string | null = null;
+  // Values registered for the source run (secrets the run held, or a tool
+  // returned to it) are removed before the pattern sanitizer runs, and again
+  // from every file built for the bundle.
+  let runSecretValues: string[] = [];
+  const redactRun = <T>(value: T): T => runSecretValues.length > 0 ? redactRegisteredSecretValues(value, runSecretValues) : value;
 
   if (!sourceRunId) {
     appendNote(notes, "source_run_missing");
@@ -1547,6 +1553,7 @@ async function buildFeedbackTraceBundleFromRow(
       }));
     } else {
       adapterType = run.adapterType;
+      runSecretValues = await createRunSecretRedactionRegistry(db).redactionValuesForRun(run.companyId, run.id);
       const hasIndexedSpans = Boolean(run.logSpanIndex?.ranges.length);
       const events = await db
         .select()
@@ -1568,7 +1575,7 @@ async function buildFeedbackTraceBundleFromRow(
         }
         events.sort((a, b) => a.seq - b.seq);
       }
-      const logText = await readFullRunLog(db, run);
+      const logText = redactRun(await readFullRunLog(db, run));
       const logEntries = parseRunLogEntries(logText);
       const stdoutText = logEntries
         .filter((entry) => entry.stream === "stdout")
@@ -1576,7 +1583,7 @@ async function buildFeedbackTraceBundleFromRow(
         .join("");
 
       paperclipRun = sanitizeFeedbackValue(
-        {
+        redactRun({
           id: run.id,
           companyId: run.companyId,
           agentId: run.agentId,
@@ -1603,7 +1610,7 @@ async function buildFeedbackTraceBundleFromRow(
           logBytes: run.logBytes,
           logSha256: run.logSha256,
           eventCount: events.length,
-        },
+        }),
         state,
         "bundle.paperclipRun",
         MAX_TRACE_FILE_CHARS,
@@ -1617,7 +1624,7 @@ async function buildFeedbackTraceBundleFromRow(
       }));
 
       const sanitizedEvents = sanitizeFeedbackValue(
-        events,
+        redactRun(events),
         state,
         "bundle.paperclipRun.events",
         MAX_TRACE_FILE_CHARS,
@@ -1674,6 +1681,12 @@ async function buildFeedbackTraceBundleFromRow(
         appendNote(notes, "adapter_specific_trace_not_supported");
       }
     }
+  }
+
+  if (runSecretValues.length > 0) {
+    files.splice(0, files.length, ...files.map((file) => makeBundleFile({ ...file, contents: redactRun(file.contents) })));
+    rawAdapterTrace = redactRun(rawAdapterTrace);
+    normalizedAdapterTrace = redactRun(normalizedAdapterTrace);
   }
 
   const privacy = {
