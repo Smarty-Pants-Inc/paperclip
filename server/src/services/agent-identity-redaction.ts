@@ -1,3 +1,4 @@
+import { COMMAND_SECRET_HINTS } from "@paperclipai/adapter-utils";
 import { REDACTED_EVENT_VALUE, redactSensitiveText } from "../redaction.js";
 import { redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { protocolEnumValues } from "../vendor/paperclip-runner/index.js";
@@ -6,12 +7,63 @@ export const MIN_SECRET_OUTPUT_VALUE_LENGTH = 8;
 /** The longest trailing run of non-space characters a delta holds back for the pattern masker (a name=value assignment or a
  * token). Longer runs (base64 blobs, long paths) are released at once. */
 export const SHAPE_HOLD_MAX_CHARS = 512;
+/** The longest line a sensitive start (a secret name's assignment, a token prefix) holds back to its end. */
+export const SHAPE_LINE_HOLD_MAX_CHARS = 16 * 1024;
+/** The maskers' hints (adapter-utils, shared with the server's masker), in lower case. */
+const SECRET_HINTS: readonly string[] = COMMAND_SECRET_HINTS.map(hint => hint.toLowerCase());
+/** The hints that begin a token ("sk-", "ghp_", "AKIA", "AIza"): the prefixes, and the four-letter cloud key prefixes. */
+const TOKEN_HINTS = SECRET_HINTS.filter(hint => /[-_]$/.test(hint) || /^(?:akia|asia|aiza)$/.test(hint));
+/** The hints that make a name sensitive ("api", "token", "secret", "private", ...). */
+const NAME_HINTS = SECRET_HINTS.filter(hint => /^[a-z]+$/.test(hint) && !TOKEN_HINTS.includes(hint));
+const escapeSource = (text: string) => text.replace(/[.*+?^\${}()|[\]\\-]/g, "\\$&");
+/** A sensitive name's assignment or header: the name, an optional closing quote, then ":" or "=". */
+const SENSITIVE_NAME_SOURCE = String.raw`[A-Za-z0-9_.-]*(?:${NAME_HINTS.map(escapeSource).join("|")})[A-Za-z0-9_.-]*\\?["']?\s*[:=]`;
+const SENSITIVE_NAME_RE = new RegExp(SENSITIVE_NAME_SOURCE, "i");
 /**
- * A trailing run worth holding back: one that could still grow into what the pattern masker matches only whole. An
- * assignment or header (`=`, `:` or a quote), an identifier-like name (`_`, or an upper-case word such as `PASSW`), or
- * the start of a known token prefix. Ordinary words are emitted at once.
+ * A sensitive assignment whose quoted value is cut off: no closing quote before the end. The maskers need the closing
+ * quote (`password="abc`, `{"api_key": "abc`), so a stopped stream's last line has its value masked here.
  */
-const SHAPE_HOLD_RE = /[=:"'_]|^[A-Z0-9]{3,}\s*$|^(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|ASIA|eyJ|glpat-|npm_)/;
+const UNTERMINATED_SENSITIVE_VALUE_RE = new RegExp(String.raw`(${SENSITIVE_NAME_SOURCE}\s*\\?["'])((?:(?!\\?["'])[^\r\n])+)$`, "i");
+/** "Bearer" (one of the hints) and a credential still being written after it. */
+const SENSITIVE_BEARER_RE = new RegExp(String.raw`(?<![A-Za-z0-9_-])${escapeSource(SECRET_HINTS.find(hint => hint === "bearer")!)}[ \t]+\S*$`, "i");
+/**
+ * A token at a word boundary that runs to the end of the text, so it may still grow: a lower-case prefix ("sk-",
+ * "ghp_"), an upper-case cloud key prefix ("AKIA", "AIza"), or a JWT ("eyJ").
+ */
+const SENSITIVE_TOKEN_RE = new RegExp(String.raw`(?<![A-Za-z0-9_-])(?:${[
+  ...TOKEN_HINTS.filter(hint => /[-_]$/.test(hint)).map(escapeSource),
+  // "AKIA", "ASIA", "AIza": two upper-case letters, then either case.
+  ...TOKEN_HINTS.filter(hint => !/[-_]$/.test(hint))
+    .map(hint => hint.slice(0, 2).toUpperCase() + [...hint.slice(2)].map(letter => `[${letter}${letter.toUpperCase()}]`).join("")),
+  "eyJ",
+].join("|")})\S*$`);
+
+/**
+ * Where a not yet finished line starts to hold sensitive text that may still grow, and how far it runs: a sensitive
+ * name's assignment (its value can run to the line's end), or a token or bearer credential still being written (no
+ * space after it yet: it runs to the next whitespace).
+ */
+function sensitiveStart(line: string): { index: number; name: number; runsTo: "line" | "space" } | null {
+  const name = SENSITIVE_NAME_RE.exec(line);
+  const token = SENSITIVE_TOKEN_RE.exec(line) ?? SENSITIVE_BEARER_RE.exec(line);
+  if (name && (!token || name.index <= token.index)) return { index: name.index, name: name[0].length, runsTo: "line" };
+  return token ? { index: token.index, name: 0, runsTo: "space" } : null;
+}
+
+/**
+ * A trailing run worth holding back one more delta: one that could still grow into what the pattern masker matches only
+ * whole. An assignment or header (`=`, `:` or a quote), an identifier-like name (`_`, or an upper-case word such as
+ * `PASSW`), or a hint's start or prefix (`AI`, `sk-`, `ghp_1`), also after leading punctuation (a backtick, a bracket).
+ * Ordinary words are emitted at once.
+ */
+function holdsTrailingRun(run: string): boolean {
+  if (/[=:"'_`]/.test(run) || /^[A-Z0-9]{3,}\s*$/.test(run)) return true;
+  const word = run.replace(/^[^A-Za-z0-9]+/, "");
+  const lower = word.trimEnd().toLowerCase();
+  if (!lower) return false;
+  const open = word === word.trimEnd();
+  return [...SECRET_HINTS, "eyj"].some(hint => lower.startsWith(hint) || (open && hint.startsWith(lower)));
+}
 /** Emitted text kept per stream as context for rules that span a boundary ("Bearer <token>", a header line). */
 const SHAPE_CONTEXT_CHARS = 256;
 const MIN_RESUMED_SUFFIX_LENGTH = 4;
@@ -173,8 +225,13 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
   const pending = new Map<string, string>();
   const seenStreams = new Set<string>();
   const maskedPending = new Map<string, number>();
-  // Streams whose held text is the start of a known value, not a pattern-mask hold.
-  const knownPending = new Set<string>();
+  // Streams whose held text ends with the start of a known value: where that start is in the held text. The text
+  // before it is a pattern-mask hold, released as text; only the known start follows the known-value rule.
+  const knownPending = new Map<string, number>();
+  // Streams whose sensitive text ran past the hold's bound: what is left of it (to the line's end or the next space)
+  // is masked as it arrives, so the bound fails closed.
+  const overflowing = new Map<string, "line" | "space">();
+  const knownForms = () => [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
   // Pattern masking of streamed output: the emitted text before this delta, for rules that span a boundary.
   const shapeContext = new Map<string, string>();
   const shapeMask = (stream: string, text: string): string => {
@@ -224,7 +281,15 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     // token) until the next chunk or finish, then pattern-mask the emitted text with its context. Matching needs the
     // name and the value, or the whole token, in one text; a chunk boundary would otherwise split them.
     chunk(stream: string, chunk: string, shapes = false): string {
-      const text = (pending.get(stream) ?? "") + chunk;
+      let text = (pending.get(stream) ?? "") + chunk;
+      const overflow = shapes ? overflowing.get(stream) : undefined;
+      if (overflow) {
+        // The rest of a sensitive run that passed the bound: masked (already marked) up to where it ends.
+        const stop = overflow === "line" ? text.search(/[\r\n]/) : text.search(/\s/);
+        if (stop === -1) return "";
+        overflowing.delete(stream);
+        text = text.slice(stop);
+      }
       const candidates = [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
       const resumes = options.maskResumedSuffixes === true && !seenStreams.has(stream);
       const resumed = Math.max(resumes ? resumedSuffixLength(text, candidates) : 0, maskedPending.get(stream) ?? 0);
@@ -250,13 +315,27 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         } else index++;
       }
       const knownEnd = end;
+      let overflowFrom: { index: number; runsTo: "line" | "space" } | undefined;
       if (shapes && !(end < Math.min(resumed, text.length))) {
+        // Sensitive text (a secret name's assignment, a token) that may still grow is held from where it starts: an
+        // assignment to the line's end, a token to the next space. The masker then sees the name and the whole value
+        // however long it is (a key file's private_key line, a long JWT). Past the bound it fails closed: the text
+        // before it is released and the rest is masked as it arrives.
+        const lineStart = text.lastIndexOf("\n", end - 1) + 1;
+        const sensitive = sensitiveStart(text.slice(lineStart, end));
         const run = /\S+\s*$/.exec(text.slice(0, end));
-        if (run && end - run.index <= SHAPE_HOLD_MAX_CHARS && SHAPE_HOLD_RE.test(run[0])) end = run.index;
+        let holdFrom = end;
+        if (sensitive) {
+          holdFrom = lineStart + sensitive.index;
+          // Past the bound, the name is released and its value marked.
+          if (end - holdFrom > SHAPE_LINE_HOLD_MAX_CHARS) overflowFrom = { index: holdFrom + sensitive.name, runsTo: sensitive.runsTo };
+        }
+        if (run && end - run.index <= SHAPE_HOLD_MAX_CHARS && holdsTrailingRun(run[0])) holdFrom = Math.min(holdFrom, run.index);
+        end = overflowFrom ? overflowFrom.index : holdFrom;
       }
-      if (end < text.length) pending.set(stream, text.slice(end));
+      if (end < text.length && !overflowFrom) pending.set(stream, text.slice(end));
       else pending.delete(stream);
-      if (knownEnd < text.length) knownPending.add(stream);
+      if (knownEnd < text.length && !overflowFrom) knownPending.set(stream, knownEnd - end);
       else knownPending.delete(stream);
       if (end < Math.min(resumed, text.length)) maskedPending.set(stream, Math.min(resumed, text.length) - end);
       else maskedPending.delete(stream);
@@ -275,21 +354,34 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         cursor = Math.min(to, end);
       }
       output += text.slice(cursor, end);
-      return shapes ? shapeMask(stream, output) : output;
+      if (!shapes) return output;
+      if (!overflowFrom) return shapeMask(stream, output);
+      overflowing.set(stream, overflowFrom.runsTo);
+      maskedPending.delete(stream);
+      const released = shapeMask(stream, output) + REDACTED_EVENT_VALUE;
+      shapeContext.set(stream, (shapeContext.get(stream) ?? "") + REDACTED_EVENT_VALUE);
+      return released;
     },
     // An interrupted partial secret must not be flushed as plaintext.
     finish(stream: string): string {
       const held = pending.get(stream);
       const heldMasked = maskedPending.has(stream);
-      const heldKnown = knownPending.has(stream);
+      const knownAt = knownPending.get(stream);
       const shaped = shapeContext.has(stream);
       pending.delete(stream);
       maskedPending.delete(stream);
       knownPending.delete(stream);
+      overflowing.delete(stream);
       if (held && heldMasked) return REDACTED_EVENT_VALUE;
-      // A pattern-mask hold is ordinary text at the item's end: released, pattern-masked with its context.
-      if (held && shaped && !heldKnown) {
-        const released = shapeMask(stream, held);
+      // A pattern-mask hold is ordinary text at the item's end: released, pattern-masked with its context. Known values
+      // in it (a registered value as its last word) are masked first, and a value cut off after a sensitive name's
+      // opening quote is masked. A known value's start at its end follows the known-value rule on its own.
+      if (held && shaped && knownAt !== 0) {
+        const text = knownAt === undefined ? held : held.slice(0, knownAt);
+        const start = knownAt === undefined ? "" : held.slice(knownAt);
+        const masked = replaceValues(text, knownForms()).replace(UNTERMINATED_SENSITIVE_VALUE_RE, (_whole, head: string) =>
+          `${head}${REDACTED_EVENT_VALUE}`);
+        const released = shapeMask(stream, masked) + (start.length < 8 ? start : REDACTED_EVENT_VALUE);
         shapeContext.delete(stream);
         return released;
       }
