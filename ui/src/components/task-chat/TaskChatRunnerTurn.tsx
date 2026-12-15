@@ -470,7 +470,10 @@ function RunnerTurnContent({
   const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
-  const compactWorkDisclosure = completedDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
+  // A failed run read in compact form has no activity rows: its work opens from the same disclosure.
+  const failedWorkDisclosure = terminal && failed && !personStopped && !carriesTaskCards &&
+    !timelineRows.some(row => row.kind === "activity_phase");
+  const compactWorkDisclosure = (completedDisclosure || failedWorkDisclosure) && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
   const renderTimelineChild = (row: (typeof timelineRows)[number]) =>
@@ -588,7 +591,8 @@ function RunnerTurnContent({
       </div>,
     });
   }
-  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length);
+  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length) ||
+    compactWorkDisclosure;
   // A response wake can complete the answer while leaving the conversation open.
   const answerRunClock = final && !failed && !personStopped && !savedMarkerResponse && !pendingWait &&
     !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;

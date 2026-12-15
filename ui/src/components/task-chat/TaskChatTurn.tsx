@@ -140,7 +140,7 @@ function TaskChatTurnContent({
           ) : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
-        {item.workHistory && <SavedWork item={item} completed={completed || (item.settled && item.summary.failed === true)} />}
+        {item.workHistory && <SavedWork item={item} completed={completed || (item.settled && item.summary.failed === true) || item.workOnly === true} />}
         {item.items.length > 0 ? (
           <div
             className="flex min-w-0 flex-col gap-2 py-1"
@@ -164,7 +164,7 @@ function TaskChatTurnContent({
             <TaskChatMessageBody item={item.finalResponse} />
           </div>
         ) : null}
-        {item.settled && !hideFooter && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} cancelled={item.summary.cancelled} waiting={Boolean(item.waitingLabel)}
+        {item.settled && !hideFooter && !item.workOnly && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} cancelled={item.summary.cancelled} waiting={Boolean(item.waitingLabel)}
           duration={item.summary.durationLabel}
           state={answerEndState({ ...item.summary, duration: item.summary.durationLabel, waitingLabel: item.waitingLabel })}
           at={item.finishedAtMs ?? item.finalResponse?.createdAtIso ?? item.finalResponse?.atMs}

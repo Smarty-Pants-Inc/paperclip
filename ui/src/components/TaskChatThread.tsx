@@ -825,7 +825,8 @@ const TaskChatRunnerSegment = memo(function TaskChatRunnerSegment({ presentation
   stopReturnNotice?: string | null;
   onRuntimeRequestDecision: ComponentProps<typeof TaskChatRunnerTurn>["onRuntimeRequestDecision"];
 }) {
-  const hasContent = taskChatRunHasContent(paperclipRunnerTimelineItems(presentation.items)) || Boolean(presentation.finalResponse?.text.trim());
+  const hasContent = taskChatRunHasContent(paperclipRunnerTimelineItems(presentation.items)) || Boolean(presentation.finalResponse?.text.trim()) ||
+    Boolean(presentation.workHistory?.label);
   return <TaskChatShimmerScope runId={presentation.runId} items={presentation.items}>
     {presentation.items.length > 0 || !presentation.preparationLabel
       ? <TaskChatRunnerTurn {...presentation} showHeader={false} agentName={agentName} agentIcon={agentIcon} agent={agent}
@@ -3178,9 +3179,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const turnMergeMetaById = new Map<string, SettledTurnMergeMeta>();
     let previousExecutionWaitKey: string | null = null;
     for (const source of runs) {
+      // Recovery (or the retry that followed) owns a covered attempt's status. If the attempt did work
+      // that the compact read left out, its work stays openable on its own, without an ending.
+      const coveredWork = coveredAttemptIds.has(source.id) && isNativePaperclipRunnerRun(source) &&
+        compactNativeRunIds.has(source.id) && (linkedRunMetaById.get(source.id)?.workPreview?.length ?? 0) > 0;
       if (coveredAttemptIds.has(source.id)) {
         settledRunIds.add(source.id);
-        continue;
+        if (!coveredWork) continue;
       }
       // Keep the same segment owner while activeRun disappears ahead of the
       // terminal summary; otherwise a second settling tail bypasses dedupe.
@@ -3578,7 +3583,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A cold Stop can retain setup logs until reload without ever producing a display item.
       const stoppedBeforeOutput = source.runtimeMode === "legacy" && source.status === "cancelled" &&
         emptyStoppedRunIds.has(source.id) && parsedSource.length === 0;
-      if ((entries.length === 0 || stoppedBeforeOutput) && !deferredAnswer &&
+      if ((entries.length === 0 || stoppedBeforeOutput || coveredWork) && !deferredAnswer &&
         !(sourceIsPaperclipRunner && (openSegments || steeringAnchorsByRun.has(source.id) || handoffs.length))) {
         if (sourceIsPaperclipRunner && sourceYielded) {
           settledRunIds.add(source.id);
@@ -3663,7 +3668,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
               // A failed run has no answer to carry its work: the turn offers it on its own.
-              workHistory: failed && workHistory ? {
+              workOnly: coveredWork || undefined,
+              workHistory: (failed || coveredWork) && workHistory ? {
                 ...workHistory,
                 label: compactWorkLabel(meta?.workPreview, -Infinity, Infinity),
                 compact: compactReasoningByRun.get(source.id) &&
@@ -4057,7 +4063,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const preview = compactReasoningByRun.get(source.id);
         const startMs = segmentIndex === 0 ? -Infinity : segment.startMs;
         const endMs = projectedSegments[segmentIndex + 1]?.segment.startMs ?? Infinity;
-        const segmentWorkHistory = (savedReplySegment || finalResponse) && workHistory ? {
+        // A failed run's last segment offers its work even without an answer to carry it.
+        const failedWorkSegment = failed && !personStopped && segmentIndex === projectedSegments.length - 1;
+        const segmentWorkHistory = (savedReplySegment || finalResponse || failedWorkSegment) && workHistory ? {
           ...workHistory,
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
