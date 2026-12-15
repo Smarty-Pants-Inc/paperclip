@@ -1,8 +1,12 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
 import { ingestPassageLines, type Notice, type PutRecord } from "./ingest.js";
 import { lineHash, passageIdHash, type Passage } from "./passage.js";
+import { credentialMatches } from "./credential-check.js";
 import { PRODUCT_PATTERN_NAMES } from "./product-patterns.js";
+import { searchFilter } from "./search.js";
 import { SECRET_PATTERN_NAMES } from "./secret-patterns.js";
 import { executeSearchTraces, parseSearchTracesArgs, SEARCH_TRACES_DEFINITION } from "./tool.js";
 
@@ -89,8 +93,14 @@ describe("ingest guards", () => {
       ["product_authorization_scheme", "authorization" + "Header: Basic " + alnum(12)],
       ["product_standalone_bearer", "provider said Bea" + "rer " + alnum(12)],
       ["product_jwt", Buffer.from(' {"alg":"HS256","typ":"JWT"}').toString("base64url") + "." + alnum(11) + "." + alnum(12)],
+      // An argv list serialized as text: the element after a secret flag (the product redacts it in structured argv).
+      ["product_argv_secret_flag", '["deploy", "--api' + '-key", "' + alnum(9) + '"]'],
+      ["product_argv_secret_flag", '[\\"--pass' + 'word\\", \\"' + alnum(9) + '\\"]'],
+      // An escaped JSON secret field whose value holds an escaped backslash: only the product's real function takes it.
+      ["product_redact_diagnostic_text", '{\\"connection' + 'String\\":\\"' + alnum(6) + '\\\\\\\\' + alnum(6) + '\\"}'],
     ];
-    expect(new Set(inText.map(([name]) => name))).toEqual(new Set([...SECRET_PATTERN_NAMES, ...PRODUCT_PATTERN_NAMES]));
+    expect(new Set(inText.map(([name]) => name)))
+      .toEqual(new Set([...SECRET_PATTERN_NAMES, ...PRODUCT_PATTERN_NAMES, "product_redact_diagnostic_text"]));
     // One planted credential per stored field, with clean text; and in fields that are never stored.
     const inField: Array<[string, Record<string, unknown>]> = [
       ["session_id", { session_id: token(1) }], ["agent_id", { agent_id: token(2) }], ["role", { role: token(3) }],
@@ -156,9 +166,56 @@ describe("ingest guards", () => {
 
 describe("search tool", () => {
   it("binds the company server-side: agents cannot pass or name one", () => {
-    expect(() => parseSearchTracesArgs({ query: "x", company_id: "other" })).toThrow(/argument_unknown/);
-    expect(() => parseSearchTracesArgs({ query: "x", companyId: "other" })).toThrow(/argument_unknown/);
+    expect(() => parseSearchTracesArgs({ query: "x", company_id: "other" })).toThrow(/^search_traces_argument_unknown$/);
+    expect(() => parseSearchTracesArgs({ query: "x", companyId: "other" })).toThrow(/^search_traces_argument_unknown$/);
     expect(JSON.stringify(SEARCH_TRACES_DEFINITION).toLowerCase()).not.toContain("company_id");
+  });
+
+  it("sends a filter only in its stored field's shape", () => {
+    expect(() => parseSearchTracesArgs({ query: "x", run_id: "not-a-run" })).toThrow(/^search_traces_run_id_invalid$/);
+    expect(() => parseSearchTracesArgs({ query: "x", agent_id: "gh" + "p_" + "Ab1".repeat(12) })).toThrow(/^search_traces_agent_id_invalid$/);
+    expect(() => parseSearchTracesArgs({ query: "x", role: "narrator" })).toThrow(/^search_traces_role_invalid$/);
+    expect(parseSearchTracesArgs({ query: "x", run_id: RUN, role: "tool_result" })).toMatchObject({ run_id: RUN, role: "tool_result" });
+    // The server calls searchTraces directly, so the filter builder checks them again.
+    expect(() => searchFilter({ runId: "x" })).toThrow(/^trace_search_run_id_invalid$/);
+    expect(() => searchFilter({ tool: "bad tool!" })).toThrow(/^trace_search_tool_invalid$/);
+    expect(searchFilter({ runId: RUN, role: "user" })).toEqual({ $and: [{ run_id: { $eq: RUN } }, { role: { $eq: "user" } }] });
+  });
+
+  it("refuses wherever the product's real redaction would change the text (parity receipt)", async () => {
+    // The product's own text redaction, imported by path for this check only (the package does not depend on the
+    // server). If it cannot be imported, this test fails; it is never skipped.
+    const serverRedaction = fileURLToPath(new URL("../../../server/src/redaction.ts", import.meta.url));
+    const { redactSensitiveText } = await import(/* @vite-ignore */ serverRedaction) as { redactSensitiveText: (text: string) => string };
+    const { redactDiagnosticText } = await import("@paperclipai/adapter-utils/command-redaction");
+    const real = (text: string) => redactSensitiveText(redactDiagnosticText(text));
+    // Every string literal of the product's redaction test files, enumerated by code.
+    const files = ["../../../server/src/__tests__/redaction.test.ts", "../../../server/src/__tests__/remote-mcp-redaction.test.ts",
+      "../../adapter-utils/src/command-redaction.test.ts"];
+    const literals = files.flatMap(file => stringLiterals(readFileSync(new URL(file, import.meta.url), "utf8")));
+    expect(literals.length).toBeGreaterThan(500);
+    const changed = literals.filter(text => real(text) !== text);
+    expect(changed.length).toBeGreaterThan(50);
+    expect(changed.filter(text => credentialMatches(text).length === 0)).toEqual([]);
+    // At least one case per mirrored rule, each changed by the real function and named by the mirror.
+    const alnum = (n: number) => "Ab1".repeat(Math.ceil(n / 3)).slice(0, n);
+    const perRule: Array<[string, string]> = [
+      ["product_cli_secret_option", "tool --jwt " + alnum(9)], ["product_env_secret_assignment", "JWT=" + alnum(9)],
+      ["product_authorization_bearer", "Authori" + "zation: Bearer " + alnum(12)], ["product_openai_key", "s" + "k-" + alnum(14)],
+      ["product_underscore_secret_key", "sk" + "_live_" + alnum(18)], ["product_github_token", "gh" + "p_" + alnum(18)],
+      ["product_slack_token", "xo" + "xb-" + alnum(10)], ["product_aws_key_id", "AK" + "IA" + "ABCDEFGHIJKLMNOP"],
+      ["product_google_api_key", "AI" + "za" + alnum(22)], ["product_gitlab_pat", "gl" + "pat-" + alnum(17)],
+      ["product_json_secret_field", '{"apiKey' + 'Production": "' + alnum(10) + '"}'],
+      ["product_escaped_json_secret_field", '{\\"apiKey' + 'Production\\": \\"' + alnum(10) + '\\"}'],
+      ["product_authorization_scheme", "authorization" + "Header: Basic " + alnum(12)],
+      ["product_standalone_bearer", "provider said Bea" + "rer " + alnum(12)],
+      ["product_jwt", Buffer.from(' {"alg":"HS256","typ":"JWT"}').toString("base64url") + "." + alnum(11) + "." + alnum(12)],
+    ];
+    expect(new Set(perRule.map(([name]) => name))).toEqual(new Set(PRODUCT_PATTERN_NAMES.filter(name => name !== "product_argv_secret_flag")));
+    for (const [name, text] of perRule) {
+      expect(real(text), name).not.toBe(text);
+      expect(credentialMatches(text), name).toContain(name);
+    }
   });
 
   it("fails closed: withholds a hit whose run link does not resolve, and never sends a query carrying a credential", async () => {
@@ -169,13 +226,17 @@ describe("search tool", () => {
       return { vectors: [
         { key: `${RUN}#1`, distance: 0.1, metadata: { run_id: RUN, text: "shown text", ts_start: 0 } },
         { key: `${OTHER_RUN}#2`, distance: 0.2, metadata: { run_id: OTHER_RUN, text: "withheld text", ts_start: 0 } },
+        // A returned hit is checked again before output: a credential in it, or a field out of shape, withholds it.
+        { key: `${RUN}#3`, distance: 0.3, metadata: { run_id: RUN, text: "returned pass" + "word: hunter22", ts_start: 0 } },
+        { key: `${RUN}#4 extra`, distance: 0.4, metadata: { run_id: RUN, text: "bad key", ts_start: 0 } },
       ] };
     } };
     const result = await executeSearchTraces({ companyId: COMPANY }, { query: "build", mode: "bm25" },
       { client, bucket: "example-trace-search", resolveLink: async hit => hit.run_id === RUN ? `/TST/runs/${RUN}` : null });
     expect(result.results.map(hit => hit.text)).toEqual(["shown text"]);
     expect(JSON.stringify(result)).not.toContain("withheld text");
-    expect(result.note).toMatch(/1 result\(s\) withheld/);
+    expect(result.note).toMatch(/3 result\(s\) withheld/);
+    expect(JSON.stringify(result)).not.toContain("hunter22");
     const refused = await executeSearchTraces({ companyId: COMPANY }, { query: "pass" + "word: hunter22", mode: "bm25" },
       { client, bucket: "example-trace-search", resolveLink: async () => "/x" });
     expect(refused).toMatchObject({ results: [], note: expect.stringMatching(/credential/) });
@@ -183,3 +244,61 @@ describe("search tool", () => {
     expect(sent).toEqual(["QueryVectorsCommand"]);
   });
 });
+
+/**
+ * Every string literal of a TypeScript source: quoted strings, and the static parts of template literals, with
+ * their escapes evaluated. Comments and regular expression literals are skipped. An unreadable literal throws.
+ */
+function stringLiterals(source: string): string[] {
+  const out: string[] = [];
+  const cook = (raw: string, quote: string) => Function(`"use strict"; return ${quote}${raw}${quote};`)() as string;
+  let i = 0, last = "";
+  const scanString = (quote: string) => {
+    let j = i + 1;
+    while (source[j] !== quote) { if (source[j] === "\\") j++; if (j >= source.length || source[j] === "\n") throw new Error(`unterminated string at ${i}`); j++; }
+    out.push(cook(source.slice(i + 1, j), quote));
+    i = j + 1;
+  };
+  const scanTemplate = () => {
+    let j = i + 1, chunk = j;
+    while (source[j] !== "`") {
+      if (j >= source.length) throw new Error(`unterminated template at ${i}`);
+      if (source[j] === "\\") { j += 2; continue; }
+      if (source[j] === "$" && source[j + 1] === "{") {
+        out.push(cook(source.slice(chunk, j), "`"));
+        i = j + 2; scanCode("}"); j = i; chunk = j; continue;
+      }
+      j++;
+    }
+    out.push(cook(source.slice(chunk, j), "`"));
+    i = j + 1;
+  };
+  const scanCode = (until?: string) => {
+    let depth = 0;
+    while (i < source.length) {
+      const c = source[i]!;
+      if (until && c === "}" && depth === 0) { i++; return; }
+      if (c === "{") depth++;
+      if (c === "}") depth--;
+      if (c === "/" && source[i + 1] === "/") { i = source.indexOf("\n", i); if (i < 0) i = source.length; continue; }
+      if (c === "/" && source[i + 1] === "*") { i = source.indexOf("*/", i + 2) + 2; continue; }
+      if (c === '"' || c === "'") { scanString(c); last = "x"; continue; }
+      if (c === "`") { scanTemplate(); last = "x"; continue; }
+      if (c === "/" && /(?:^|[(,=:[!&|?{};+\-*%~^<>]|\b(?:return|typeof|case|in|of|new|delete|void|throw))$/.test(last)) {
+        let j = i + 1, inClass = false;
+        while (j < source.length && (source[j] !== "/" || inClass)) {
+          if (source[j] === "\\") j++; else if (source[j] === "[") inClass = true; else if (source[j] === "]") inClass = false;
+          if (source[j] === "\n") throw new Error(`unterminated regular expression at ${i}`);
+          j++;
+        }
+        i = j + 1; while (/[a-z]/.test(source[i] ?? "")) i++;
+        last = "x"; continue;
+      }
+      if (!/\s/.test(c)) last = /[A-Za-z0-9_$]/.test(c) ? (/[A-Za-z0-9_$]$/.test(last) ? last + c : c) : c;
+      i++;
+    }
+  };
+  scanCode();
+  return out;
+}
+

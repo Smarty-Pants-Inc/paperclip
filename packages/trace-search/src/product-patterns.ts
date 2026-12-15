@@ -48,6 +48,9 @@ const PRODUCT_ALTERNATIVES: Array<[string, string, string]> = [
   // redaction.ts redactAuthorizationCredentials: an *authorization* word, an optional quoted key and ':' or '=',
   // then a Bearer or Basic scheme (raw, quoted or escaped-quoted).
   ["product_authorization_scheme", String.raw`(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*Authorization[A-Za-z0-9_-]*\b(?:\\?["'][ \t]*(?=:))?[ \t]*[:=]?[ \t]*(?:\\?["']\s*)?(?:Bearer|Basic)\b`, "i"],
+  // redaction.ts sanitizeCommandArgs with CLI_SECRET_FLAG_RE: in an argv list the element after a secret flag is
+  // redacted. Serialized as text (a JSON or escaped-JSON list), that is a quoted secret flag followed by a comma.
+  ["product_argv_secret_flag", String.raw`\\*["']\s*-{1,2}${SECRET_FIELD_NAME_PATTERN}\s*\\*["']\s*,`, "i"],
   // redaction.ts redactStandaloneBearerCredentials: a Bearer word, inline whitespace, then anything on the line.
   ["product_standalone_bearer", String.raw`\bBearer\b[ \t]+[^\r\n]`, "i"],
 ];
@@ -72,7 +75,7 @@ function looksLikeCredentialJwt(value: string): boolean {
   }
 }
 
-export const PRODUCT_PATTERNS_SHA256 = "2f3de5b42ed28ca5d39c186ab78b9ef6a9e8992194d99ec07e2ea4213b2cd1c6";
+export const PRODUCT_PATTERNS_SHA256 = "0c0ba4218e6b77cbf3682468e3935d9255ecb4efeab123101f39e9354338858f";
 const productSources = [...PRODUCT_ALTERNATIVES.map(([, source, flags]) => `${flags}:${source}`), JWT_CANDIDATE.source].join("\n");
 if (createHash("sha256").update(productSources).digest("hex") !== PRODUCT_PATTERNS_SHA256) {
   throw new Error("trace_search_product_patterns_changed: update PRODUCT_PATTERNS_SHA256 with the list");

@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { productPatternMatches } from "./product-patterns.js";
-import { secretPatternMatches } from "./secret-patterns.js";
+import { credentialMatches } from "./credential-check.js";
 import { LIMITS } from "./spec.js";
 
 /** One passage line from the trace reader (the shared NDJSON contract). */
@@ -87,6 +86,11 @@ export function lineHash(line: string): string {
 export const ROLES = ["user", "assistant", "tool_call", "tool_result"] as const;
 export const ENTRY_TYPES = ["message", "compaction", "branch_summary", "custom_message"] as const;
 const TOOL = /^[A-Za-z0-9_.:-]{1,128}$/;
+/** The shapes a stored field may have (also checked on search filters and returned hits). */
+export const isUuid = (value: unknown): value is string => typeof value === "string" && UUID.test(value);
+export const isRole = (value: unknown): value is string => typeof value === "string" && (ROLES as readonly string[]).includes(value);
+export const isToolName = (value: unknown): value is string => typeof value === "string" && TOOL.test(value);
+export const isPassageKey = (value: unknown): value is string => typeof value === "string" && KEY.test(value);
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 /** A relative path inside the run's own folder, with an optional byte range: receipt.json#11783-58334. */
 const COMPACT_SOURCE = /^[A-Za-z0-9._-]{1,128}(?:\/[A-Za-z0-9._-]{1,128}){0,7}(?:#\d{1,15}-\d{1,15})?$/;
@@ -127,9 +131,9 @@ export type StoredRecordResult =
  * session_id and agent_id (UUIDs), role and entry_type (the reader's values), tool (a
  * tool name), ts_start and ts_end (epoch ms from ISO times), source (a compact relative
  * path) and text. Every other field of the line is never stored. Every input to a
- * stored field is checked first against the reader's credential and PEM patterns and
- * against the product's own redaction rules (product-patterns.ts): one match anywhere
- * refuses the passage, and so does a value outside its shape.
+ * stored field is checked first with credentialMatches (the reader's patterns and the
+ * product's redaction rules, credential-check.ts): one match anywhere refuses the passage,
+ * and so does a value outside its shape.
  */
 export function storedRecord(passage: Passage): StoredRecordResult {
   const inputs: Record<string, unknown> = {
@@ -140,7 +144,7 @@ export function storedRecord(passage: Passage): StoredRecordResult {
   const secrets = Object.entries(inputs).flatMap(([field, value]) => {
     if (value === undefined || value === null) return [];
     const text = typeof value === "string" ? value : JSON.stringify(value);
-    const names = [...secretPatternMatches(text), ...productPatternMatches(text)];
+    const names = credentialMatches(text);
     return names.length ? [`${field}:${names.join("+")}`] : [];
   });
   if (secrets.length) return { ok: false, secret: true, reason: `secret_pattern:${secrets.join(",")}` };
