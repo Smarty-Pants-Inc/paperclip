@@ -58,6 +58,7 @@ import {
 } from "../acknowledged-native-stop.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
+  environmentLeaseReleased,
   hasRemoteTerminationReceipt,
   remoteExecutionHasStopped,
   stoppedRemoteCleanupScopes,
@@ -2062,6 +2063,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
   }
 
+  /** The runs, of these, whose execution is proven ended by their environment leases, or that hold none:
+   * a remote lease by the provider's termination receipt bound to it, any other lease by its release. */
+  async function runsWithProvenTermination(runIds: string[]) {
+    const leases = await db.select({ runId: environmentLeases.heartbeatRunId, companyId: environmentLeases.companyId,
+      provider: environmentLeases.provider, releasedAt: environmentLeases.releasedAt, status: environmentLeases.status,
+      cleanupStatus: environmentLeases.cleanupStatus }).from(environmentLeases).where(inArray(environmentLeases.heartbeatRunId, runIds));
+    const proven = new Set<string>();
+    for (const runId of runIds) {
+      const held = leases.filter(lease => lease.runId === runId);
+      const remote = held.some(lease => lease.provider && lease.provider !== "local");
+      if (!held.length || (remote ? await remoteExecutionHasStopped(db, held[0]!.companyId, runId) : held.every(environmentLeaseReleased))) {
+        proven.add(runId);
+      }
+    }
+    return proven;
+  }
+
   /** Stop every live run of these agents. One run that cannot take its Stop does
    * not keep the others working, and a slow native owner does not hold up the
    * rest: every run's Stop (with its native Stop intent) is delivered first, then
@@ -2083,6 +2101,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const promote = new Set<string>();
       // Runs still live, or not confirmed stopped, when this answers: named, never counted as stopped.
       const unsettled: RunStopFailure[] = [];
+      // Runs whose Stop this sweep completed: each still needs its execution's end proven.
+      const stopped: { runId: string; agentId: string }[] = [];
       let runsSelected = 0;
       /** Null when the run stopped, was kept by a pause, or is unsettled; otherwise why its Stop did not complete. */
       const attempt = async (runId: string, agentId: string, firstPass: boolean): Promise<{ error: unknown } | null> => {
@@ -2106,7 +2126,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           if (before && before.runtimeMode !== "native" && before.status === "running" && before.controllerBootId
             && before.controllerBootId !== legacyControllerBootId) {
             unsettled.push({ runId, agentId, reason: "unconfirmed", code: "legacy_stop_unconfirmed", error: undefined });
-          }
+          } else stopped.push({ runId, agentId });
           return null;
         } catch (error) {
           return { error };
@@ -2152,6 +2172,20 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (cancelWakeups) {
         try { wakeupsCancelled = await cancelPendingWakeupsForAgentsInternal(agentIds, reason, stop); }
         catch (error) { cleanup.push({ stage: "wakeups", error }); }
+      }
+
+      // A cancelled row, or an owner's acknowledgement of its Stop, does not prove the run's
+      // execution ended. A run that holds environment leases is counted stopped only when its
+      // remote leases carry the provider's termination receipt and its other leases are released;
+      // otherwise it is named, as not confirmed stopped. A run that holds no lease keeps the
+      // proof its Stop already required.
+      if (stopped.length) {
+        let proven: Set<string>;
+        try { proven = await runsWithProvenTermination(stopped.map(run => run.runId)); }
+        catch { proven = new Set(); }
+        for (const run of stopped) if (!proven.has(run.runId)) {
+          unsettled.push({ ...run, reason: "unconfirmed", code: "termination_unconfirmed", error: undefined });
+        }
       }
 
       // An error's message and fields can hold a query's bound values and a run's stored

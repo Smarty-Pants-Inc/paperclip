@@ -4,7 +4,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -356,6 +356,78 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     const requestLine = lines.find(line => line.includes(`/api/agents/${agentId}/pause 500`));
     expect(requestLine).toContain('"type":"RunsNotStoppedError"');
     expect(JSON.parse(requestLine!).err.causes).toEqual([{ runId: brokenRunId, agentId, errorClass: "DrizzleQueryError", errorCode: "P0001" }]);
+  }, 90_000);
+
+  /** A remote sandbox lease held by a run, as its controller records it. */
+  async function remoteLease(companyId: string, runId: string, values: Partial<typeof environmentLeases.$inferInsert> = {}) {
+    const leaseId = randomUUID();
+    await db.insert(environmentLeases).values({ id: leaseId, companyId, heartbeatRunId: runId, provider: "plugin:sandbox-fixture:tasks",
+      providerLeaseId: `task-${leaseId.slice(0, 8)}`, status: "active", ...values });
+    return leaseId;
+  }
+
+  /** The owning controller takes the run's Stop once its intent is recorded and, when
+   * it saw the provider stop, binds the provider's termination receipt to the lease. */
+  async function ownerAcknowledges(companyId: string, runId: string, receiptLeaseId?: string) {
+    for (let i = 0; i < 200; i++) {
+      const [row] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      if ((row?.result as { nativeCancellation?: { intentId?: string } } | null)?.nativeCancellation?.intentId) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    await db.transaction(async tx => {
+      if (receiptLeaseId) {
+        const [lease] = await tx.select().from(environmentLeases).where(eq(environmentLeases.id, receiptLeaseId));
+        await tx.update(environmentLeases).set({ metadata: { remoteExecutionTermination: { schema: "paperclip.remote-termination.v1",
+          companyId, runId, leaseId: lease!.id, provider: lease!.provider, providerLeaseId: lease!.providerLeaseId, state: "stopped",
+          confirmedAt: new Date().toISOString() } } }).where(eq(environmentLeases.id, receiptLeaseId));
+      }
+      await notifyNativeCancellation(tx, runId);
+      await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{nativeCancellation}',
+        ${heartbeatRuns.resultJson}->'nativeCancellation' || ${JSON.stringify({ dispatchState: "acknowledged", dispatched: true,
+          acknowledgementAuditId: randomUUID() })}::jsonb)` }).where(eq(heartbeatRuns.id, runId));
+    });
+  }
+
+  it("a Pause names a native run whose owner took the Stop but left no termination receipt as unconfirmed, and not the run whose receipt is on its lease", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const companyId = await newCompany();
+    const { agentId, runIds: [noReceiptRunId, receiptRunId] } = await agentWithRuns(companyId, ["pending", "pending"]);
+    const noReceiptLeaseId = await remoteLease(companyId, noReceiptRunId!);
+    const receiptLeaseId = await remoteLease(companyId, receiptRunId!);
+
+    const owners = Promise.all([ownerAcknowledges(companyId, noReceiptRunId!), ownerAcknowledges(companyId, receiptRunId!, receiptLeaseId)]);
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+    await owners;
+
+    // Both owners took their Stop, so both rows are cancelled; only one lease carries the provider's receipt.
+    expect(await runStatus(noReceiptRunId!)).toBe("cancelled");
+    expect(await runStatus(receiptRunId!)).toBe("cancelled");
+    const [lease] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata }).from(environmentLeases)
+      .where(eq(environmentLeases.id, noReceiptLeaseId));
+    expect(lease?.metadata?.remoteExecutionTermination).toBeUndefined();
+    const named = [{ runId: noReceiptRunId, reason: "unconfirmed", code: "termination_unconfirmed" }];
+    expect(pause.status).toBe(202);
+    expect(pause.body.stop).toMatchObject({ state: "pending", runIds: [noReceiptRunId], runs: named, reason: NOT_CONFIRMED });
+    const paused = await pausedRecords(companyId, agentId);
+    expect(paused).toHaveLength(1);
+    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [noReceiptRunId], runs: named });
+  }, 90_000);
+
+  it("a Pause names an ordinary run whose lease cleanup failed as unconfirmed, and not a stopped run that holds no lease", async () => {
+    const companyId = await newCompany();
+    const { agentId, runIds: [leaseRunId, plainRunId] } = await agentWithRuns(companyId, ["live", "live"]);
+    await remoteLease(companyId, leaseRunId!, { status: "pending_cleanup", cleanupStatus: "failed", failureReason: "provider release failed" });
+
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+
+    expect(await runStatus(leaseRunId!)).toBe("cancelled");
+    expect(await runStatus(plainRunId!)).toBe("cancelled");
+    const named = [{ runId: leaseRunId, reason: "unconfirmed", code: "termination_unconfirmed" }];
+    expect(pause.status).toBe(202);
+    expect(pause.body.stop).toMatchObject({ state: "pending", runIds: [leaseRunId], runs: named, reason: NOT_CONFIRMED });
+    const paused = await pausedRecords(companyId, agentId);
+    expect(paused).toHaveLength(1);
+    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [leaseRunId], runs: named });
   }, 90_000);
 
   it("terminating an agent names only the run that did not stop, even though stopping the other run starts a fresh sweep of the terminated agent", async () => {
