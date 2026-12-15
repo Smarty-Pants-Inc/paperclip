@@ -3,7 +3,7 @@ import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { createHash } from "node:crypto";
 import { and, eq, exists, gt, isNotNull, isNull, lte, inArray, notExists, or, sql, type SQL } from "drizzle-orm";
-import { checkpointDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, primeDatabaseWorkTransactionId, type Db } from "@paperclipai/db";
+import { checkpointDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, primeDatabaseWorkTransactionId, type Db } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheckpoint, inspectUnclaimedBootstrapCheckpoint, decodeDurablePrpCheckpoint, type DurablePrpCheckpoint, type DurablePrpControlPlane, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
 import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
@@ -121,11 +121,28 @@ export async function validateNativeRunnerCheckpointOwner(
             .where(eq(nativeRunFinalizations.runId, heartbeatRuns.id))))) : [];
     const [unstartedSuccessor] = !successor && !preparingSuccessor && !waitingSuccessor && task?.executionRunId && task.executionRunId !== owner.runId
       ? await unstartedSuccessorOfOwner(tx, owner, task.executionRunId) : [];
-    if (!current.resultId || newWork || !task
+    // A follow-up that carried a settled predecessor's provider session (admission rebinds that checkpoint to it) and
+    // then failed before the Runner did anything for it holds exactly the predecessor's saved state. Its warm owner's
+    // close must still be able to save it: otherwise that owner can never be retired and every later run on the
+    // sandbox fails 'could not be retired' (#22613: the refused warm start's run was terminal, without a result).
+    const carriedOnly = !current.resultId && !newWork && (owned as { phase?: unknown }).phase === "terminal_failure"
+      && !await runnerOriginatedWork(tx, owner);
+    if ((!current.resultId && !carriedOnly) || newWork || !task
       || (task.executionRunId && task.executionRunId !== owner.runId && !successor && !preparingSuccessor && !waitingSuccessor && !unstartedSuccessor)) {
       throw new Error("native_runner_checkpoint_owner_lost");
     }
   }
+}
+
+/** Anything the Runner itself sent for this run, or a result: then the run's checkpoint is no longer only carried state. */
+async function runnerOriginatedWork(tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner): Promise<boolean> {
+  const [event] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, owner.companyId), eq(heartbeatRunEvents.runId, owner.runId),
+    or(isNotNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType, ["adapter.invoke", "tool.execution.started"])))).limit(1);
+  if (event) return true;
+  const [result] = await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, owner.companyId), eq(nativeRunResults.runId, owner.runId))).limit(1);
+  return result !== undefined;
 }
 
 class SuccessorCoordinatorCreated extends Error {}
