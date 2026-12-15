@@ -668,7 +668,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     || holds.some(hold => hold.ownerUserId || hold.evidence.ownerGoneAttestation || hold.evidence.explicitUserContinuation))
     return { kind: "person_owned", reason: "operator_decision_recorded" };
   const taskWait = await personOwnedTaskWait(tx, { companyId, issue, run });
-  if (taskWait) return { kind: "person_owned", reason: taskWait };
+  // A person's refused Git-state Retry still restores the last saved files while
+  // the agent's question or an approval waits: restoring starts no turn and
+  // leaves that wait for the person (R53).
+  const restoreBesideWait = gitStateRetry && (taskWait === "question_pending" || taskWait === "approval_pending");
+  if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
   let ownsBlock = false;
   if (issue.status === "blocked") {
     ownsBlock = failureOwnsBlock(holds, issue, run);
@@ -705,7 +709,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     }
   }
   let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
-    : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
+    : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
