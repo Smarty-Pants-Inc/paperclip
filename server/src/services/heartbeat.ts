@@ -581,7 +581,7 @@ import {
 } from "./agent-invokability.js";
 
 
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
 
 
 import { environmentService } from "./environments.js";
@@ -3597,7 +3597,7 @@ export function heartbeatService(
       await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: context,
+          contextSnapshot: runContextWithRedactionHistory(context),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id));
@@ -3725,7 +3725,7 @@ export function heartbeatService(
             startedAt,
             sessionIdBefore:
               runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-            contextSnapshot: context,
+            contextSnapshot: runContextWithRedactionHistory(context),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id))

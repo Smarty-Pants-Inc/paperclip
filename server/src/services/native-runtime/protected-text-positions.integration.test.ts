@@ -8,7 +8,7 @@ import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embed
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { attachRunOutputRedactor, holdRunProtectedText, registerRunProtectedText, registerStoredRunProtectedText } from "../run-protected-text.js";
 import { createAgentIdentityRedactor, secretOutputForms } from "../agent-identity-redaction.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "../run-secret-redaction.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 
@@ -144,5 +144,27 @@ describe("protected text at trusted positions", () => {
     const summary = JSON.stringify(JSON.stringify({ summary: "found recovery-line-4fQz8Lw2 in the item" }));
     const written = JSON.stringify(checkpoint.redact({ summary: "found recovery-line-4fQz8Lw2", nested: summary }));
     expect(written).not.toContain("recovery-line-4fQz8Lw2");
+  });
+
+  it("keeps a value a tool returned during reattachment when the context is written from an earlier read", async () => {
+    const f = await openPort();
+    // The reattachment reads the run's context; then a tool returns a value to the run, before this process holds it.
+    const [read] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.identity.runId));
+    const value = "vault entry\nreattach-line-6Hd2Qp9w\nother-line-Xc4Tn7Lb";
+    await createRunSecretRedactionRegistry(db).registerToolValues(companyId, f.identity.runId, [value]);
+    registerRunProtectedText(f.identity.runId, secretOutputForms([value]));
+    // Preparation writes the whole context it read earlier.
+    await db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory({ ...(read!.contextSnapshot as object), executionWorkspaceId: randomUUID() }) })
+      .where(eq(heartbeatRuns.id, f.identity.runId));
+    const close = holdRunProtectedText(f.identity.runId);
+    await registerStoredRunProtectedText(db, companyId, f.identity.runId);
+    // The dispatch's fresh redactors: the one that writes warm checkpoints, and the port's, which writes the database checkpoint.
+    const warm = attachRunOutputRedactor(f.identity.runId, createAgentIdentityRedactor());
+    const port = new PaperclipControlPlanePort(db, { ...f.identity, completionContractId: contractId, completionContractSha256: contractSha,
+      sourceInstanceId: f.runnerId, controlPlaneSourceInstanceId: "positions-control" });
+    close();
+    const summary = { summary: "the item says reattach-line-6Hd2Qp9w" };
+    expect(JSON.stringify(warm.redact(summary))).not.toContain("reattach-line-6Hd2Qp9w");
+    expect(JSON.stringify(port.normalizeReplayPayload(summary as never))).not.toContain("reattach-line-6Hd2Qp9w");
   });
 });

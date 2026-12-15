@@ -627,6 +627,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   // This process executes the run until the finally below: only then does it keep the run's protected text.
   const closeRunProtectedText = holdRunProtectedText(run.id);
   try {
+    // Values a tool returned to this run before now (during preparation, in another process, or in an earlier attempt),
+    // in the forms a live registration gives: the run's log redactor takes them now, and every later redactor of the
+    // run at attach, before anything is written or restored.
+    await registerStoredRunProtectedText(db, run.companyId, run.id);
     if (nativeRuntimeResolution.kind === "native") {
       if (!nativeExecution || !nativeRunnerInstanceId)
         throw new Error("native_runtime_selection_not_persisted");
@@ -727,9 +731,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       await outputSecretStore.registerAll(run.companyId, run.id,
         identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
       identityRedactor.addSecretValues(await outputSecretStore.valuesForRun(run.companyId, run.id));
-      // Values a tool returned to this run before this dispatch (another process, or an earlier attempt), in the forms
-      // a live registration gives, for every redactor of the dispatch before anything is written or restored.
-      await registerStoredRunProtectedText(db, run.companyId, run.id);
       const stopCleanup = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
         && await readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner);
       const guardedDispatch =
