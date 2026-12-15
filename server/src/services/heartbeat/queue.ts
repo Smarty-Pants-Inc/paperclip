@@ -5631,18 +5631,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
-          // A message held behind a cut turn's owed messages waits while the latest of their runs ended
-          // without success: that failure keeps its Retry, and this message runs only once the owed one is
-          // answered, never joined to it.
+          // A message held behind a cut turn's owed messages waits until the latest of their own runs succeeded:
+          // while one is pending or failed, that run (or its Retry) answers the owed message first and alone, and a
+          // failure keeps its Retry. A person's explicit "send now" (an Interrupt) is theirs to order.
           const [heldWake] = executionWaitRequestId && !parseObject(payload).cutRunOwedHeldFor
             ? await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.id, executionWaitRequestId))) : [];
-          if (parseObject(payload).cutRunOwedHeldFor || parseObject(heldWake?.payload).cutRunOwedHeldFor) {
-            const [latest] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
-              eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId), isNotNull(heartbeatRuns.finishedAt),
-              or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id)),
-            )).orderBy(desc(heartbeatRuns.finishedAt)).limit(1);
-            if (latest && ["failed", "cancelled", "timed_out"].includes(latest.status)) {
+          const heldFor = parseObject(parseObject(payload).cutRunOwedHeldFor ?? parseObject(heldWake?.payload).cutRunOwedHeldFor);
+          if (typeof heldFor.sourceRunId === "string" && !opts.queuedCommentInterruptId) {
+            const [latestOwed] = await tx.select({ status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId),
+              sql`${heartbeatRuns.contextSnapshot}#>>'{cutRunOwedOwnRun,sourceRunId}' = ${heldFor.sourceRunId}`,
+            )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+            // A later run of the task that succeeded (a Retry that continued it) also releases the held message.
+            const [laterSuccess] = latestOwed && latestOwed.status !== "succeeded" ? await tx.select({ id: heartbeatRuns.id })
+              .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId),
+                eq(heartbeatRuns.status, "succeeded"), sql`${heartbeatRuns.createdAt} > ${latestOwed.createdAt.toISOString()}::timestamptz`,
+                or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id)))).limit(1) : [];
+            if (latestOwed && latestOwed.status !== "succeeded" && !laterSuccess) {
               continuationWait = { reason: "execution_recovery",
                 message: "Waiting for an earlier message to be answered. Retry it to continue. Your message is saved." };
               return deferBlockedExecution(continuationHold());
