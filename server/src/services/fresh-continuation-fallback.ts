@@ -708,10 +708,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   let personInput = false;
   for (const wake of savedWakes) {
     const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
-    if (refused && !commentIds.length && object(wake.payload).taskRetry) {
-      personInput ||= wake.personOwn === true;
-      continue;
-    }
+    if (refused && !commentIds.length && object(wake.payload).taskRetry) continue;
     // A Git-state Retry restores the last saved files and starts no turn by itself:
     // only a person's undelivered message is input for a new turn (R53).
     if (gitStateRetry && !commentIds.length) continue;
@@ -723,28 +720,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       personInput ||= wake.personOwn === true && (undelivered.length > 0 || Boolean(object(wake.payload).taskRetry));
     }
   }
-  // A person's Retry that was refused at dispatch is still that person's request.
-  // The dispatch is user-attributed whoever asked, so read the Retry's own intent.
-  if (refused && !personInput) {
-    const [retry] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-      .innerJoin(agentWakeupRequests, sql`${agentWakeupRequests.id}::text = ${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId'`).where(and(
-        eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
-        or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
-          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-        sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`,
-        eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.startedAt), eq(heartbeatRuns.errorCode, "execution_reconciliation_required"),
-        sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'task_retry'`, personOwnWake())).limit(1);
-    personInput = Boolean(retry);
-  }
 
-  // (c) A person's request can bypass the cap only if the continuation
-  // does not need isolation. Check that after determining the workspace.
+  // (c) Only a person's saved wake can bypass the cap, and only for this turn.
+  // Count every continuation when deciding whether the next system run is due.
+  let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
+    : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
     ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
-  if (hourlyBackoff && !personInput) return hourlyBackoff;
-  let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
-    : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
+  if (hourlyBackoff && (!personInput || delivery !== "saved_input")) return hourlyBackoff;
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
@@ -798,7 +782,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
           : `The previous writer of run ${run.id} is not proven stopped, so the continuation starts in a new isolated workspace; no unverified files are applied.`
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
-    failureCode: run.errorCode ?? null, delivery, ...(personInput ? { personInput: true } : {}),
+    failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
@@ -811,11 +795,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     reason: "exact_resumption_unavailable", isolation, unverifiedActions: unverified, recordedAt: now.toISOString(),
     ...(owned.some(isRestoreHold) ? { heldFiles: "kept_not_applied" } : {}),
     ...(refused ? { refusedAtDispatchRunId: refused.id, requestedBy: personAsked ? "person_retry" : "system" } : {}) };
-  // An isolated continuation carries no person's messages: each person's saved
-  // wake stays deferred and runs as itself (its own author and reset boundary)
-  // once this continuation has settled the run.
-  // A person's continuation is delivered by the person-input pass, not after the system's spacing.
-  if (personInput && delivery === "recorded") await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionPersonInput);
   if ((refused && delivery === "recorded") || delivery === "restore_only") {
     await tx.update(agentWakeupRequests).set({ status: "coalesced", finishedAt: now, updatedAt: now,
       payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ coalescedIntoFreshContinuationOf: run.id })}::jsonb` })

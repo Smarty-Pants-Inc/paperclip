@@ -7,6 +7,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_SCHEMA, ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { sharedContinuationAttempts } from "../services/recovery/continuation-ledger.js";
+import { taskAutomaticAttempts } from "../services/recovery/task-automatic-attempts.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { subscribeDeliveryWork, type DeliveryQueue } from "../services/delivery-work-notifications.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -94,18 +95,20 @@ suite("hourly back-off and a person's own input", () => {
       .toMatchObject({ kind: "continued" });
   }, 60_000);
 
-  it("does not count a person's continuation against Paperclip's own attempts", async () => {
+  it("counts a proven saved turn before the next failure needs an isolated continuation", async () => {
     const first = await failedRun();
     await automaticContinuations(first.issueId, FRESH_CONTINUATIONS_PER_HOUR - 1);
     await retryWake(first.issueId, { observedRunId: first.runId });
     expect(await ensureFreshContinuation(db, { companyId, runId: first.runId, trigger: "held_recovery" }))
       .toMatchObject({ kind: "continued" });
-    // Five automatic attempts and one the person asked for: the system still has its sixth.
-    expect(await sharedContinuationAttempts(db, companyId, first.issueId, new Date())).toHaveLength(FRESH_CONTINUATIONS_PER_HOUR - 1);
+    // The user can bypass the cap, but the system cannot borrow that exemption later.
+    expect.soft(await sharedContinuationAttempts(db, companyId, first.issueId, new Date())).toHaveLength(FRESH_CONTINUATIONS_PER_HOUR);
     await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.companyId, companyId));
     const second = await failedRun(first.issueId);
+    await db.update(heartbeatRuns).set({ processPid: 4242, processHostHash: "replaced-server",
+      processStartedAt: new Date(Date.now() - 120_000) }).where(eq(heartbeatRuns.id, second.runId));
     expect(await ensureFreshContinuation(db, { companyId, runId: second.runId, trigger: "held_recovery" }))
-      .toMatchObject({ kind: "continued" });
+      .toMatchObject({ kind: "backoff" });
   }, 60_000);
 
   it("paces an isolated continuation after dispatch refusal and keeps the person's Retry attribution at rollover", async () => {
@@ -123,7 +126,8 @@ suite("hourly back-off and a person's own input", () => {
       .toMatchObject({ kind: "continued", isolation: "fresh_isolated_workspace" });
     const [record] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${f.runId}`));
-    expect(record!.evidence).toMatchObject({ freshContinuation: { personInput: true } });
+    expect(record!.evidence).toMatchObject({ freshContinuationSettlement: { requestedBy: "person_retry" } });
+    expect(await sharedContinuationAttempts(db, companyId, f.issueId, held.retryAt)).toHaveLength(FRESH_CONTINUATIONS_PER_HOUR);
   }, 60_000);
 
   it("paces a restart's automatic Retry that was refused at dispatch, though its dispatch is user-attributed", async () => {
@@ -140,6 +144,33 @@ suite("hourly back-off and a person's own input", () => {
       contextSnapshot: { issueId: f.issueId, wakeReason: "task_retry", taskRetryRequestId: intent!.id } });
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
       .toMatchObject({ kind: "backoff" });
+  }, 60_000);
+
+  it("charges the last automatic slot when an isolated continuation leaves the same message waiting", async () => {
+    const f = await failedRun(undefined, true);
+    await automaticContinuations(f.issueId, FRESH_CONTINUATIONS_PER_HOUR - 1);
+    const isolate = (id: string) => db.update(heartbeatRuns).set({ processPid: 4242, processHostHash: "replaced-server",
+      processStartedAt: new Date(Date.now() - 120_000) }).where(eq(heartbeatRuns.id, id));
+    await isolate(f.runId);
+    const [message] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: userId, body: "Still waiting for my own turn." }).returning();
+    const [receipt] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", reason: "issue_commented",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+      payload: withQueuedCommentIdsInWakePayload({ issueId: f.issueId, commentId: message!.id }, [message!.id]) }).returning();
+    const retry = (runId: string) => ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" });
+    expect(await retry(f.runId)).toMatchObject({ kind: "continued", delivery: "recorded", isolation: "fresh_isolated_workspace" });
+    const [record] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${f.runId}`));
+    expect.soft(record!.evidence.freshContinuation).not.toHaveProperty("personInput");
+    const at = new Date();
+    expect.soft(await sharedContinuationAttempts(db, companyId, f.issueId, at)).toHaveLength(FRESH_CONTINUATIONS_PER_HOUR);
+    expect.soft((await taskAutomaticAttempts(db, companyId, f.issueId, at)).started).toHaveLength(FRESH_CONTINUATIONS_PER_HOUR);
+    // Another failure on the same task cannot borrow the same saved message to run again.
+    const next = await failedRun(f.issueId);
+    await isolate(next.runId);
+    expect(await retry(next.runId)).toMatchObject({ kind: "backoff" });
+    const [waiting] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt!.id));
+    expect(waiting).toMatchObject({ status: "deferred_issue_execution", runId: null, requestedByActorId: userId });
   }, 60_000);
 
   it("keeps the hourly cap when the only way on is an isolated continuation that would take in a person's message", async () => {
