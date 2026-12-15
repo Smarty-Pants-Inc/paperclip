@@ -1,5 +1,6 @@
 import { notifyActiveRunSilence, notifyLiveRunRecovery, notifyLiveResourceRecovery } from "../../../services/live-run-recovery-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../../../services/workspace-busy-wake-after-run-end.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../../../services/native-status-reassessment-notifications.js";
@@ -577,6 +578,9 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
 
     if (!transactionResult) return { kind: "stale" };
     const finalizedRun = transactionResult;
+    // The fold ended a running run without writeRunStatus: wake its
+    // workspace-busy waiters now that the end has committed.
+    await wakeWorkspaceWaitersAfterRunEnded(db, input.run.id);
     if (input.admission) {
       // The fold is committed: send the cleanup for that decided run, then, in one
       // step guarded by the run's pending marker, replace that marker with the

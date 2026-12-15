@@ -6,7 +6,8 @@ import { currentControllerProcessStamp } from "../controller-process-identity.js
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
-import { pendingNativeRunProjectionCondition, wakeEndedNativeRunWorkspaceWaiters } from "./native-run-projection.js";
+import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { answeredConversationStatusCondition, nativeStatusReassessmentSourceIsSuperseded, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
 import { resolveNativeReconciliationStatus } from "./native-reconciliation-status.js";
 export { resolveNativeReconciliationStatus, type NativeReconciliationFacts } from "./native-reconciliation-status.js";
@@ -159,10 +160,12 @@ export async function claimNativeSessionResumptions(input: {
   for (const candidate of candidates) {
     const leaseOwner = `${input.runnerInstanceId}:resume:${randomUUID()}`;
     let terminalRunToEmit: typeof heartbeatRuns.$inferSelect | null = null;
+    let endedRunningRun = false;
     let claimFailed = false;
     let claimedAttempt = 0;
     let leaseLiveByDatabaseClock = false;
     const claimed = await input.db.transaction(async (tx) => {
+      endedRunningRun = false;
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
       // FOR UPDATE, not NO KEY UPDATE: the task update below locks this issue FOR UPDATE again, and a
       // weaker first lock would make that an upgrade, which deadlocks with a reader that holds the
@@ -294,7 +297,7 @@ export async function claimNativeSessionResumptions(input: {
         // A candidate that is already "failed" (the filter above admits
         // both "running" and "failed") must not send a second Sentry event,
         // unless that earlier write was an unreported pending retry.
-        if (updatedRun) await wakeEndedNativeRunWorkspaceWaiters(tx as unknown as Db, row.run.status, updatedRun);
+        endedRunningRun = Boolean(updatedRun) && row.run.status === "running";
         terminalRunToEmit =
           updatedRun && isNewTerminalRunFailure(row.run, updatedRun) ? updatedRun : null;
         await issueService(tx as unknown as Db).update(
@@ -372,6 +375,7 @@ export async function claimNativeSessionResumptions(input: {
       claimFailed = true;
       input.onError?.(error);
       terminalRunToEmit = null;
+      endedRunningRun = false;
       logger.warn({ err: error, companyId: candidate.companyId, runId: candidate.runId },
         "failed to claim native session recovery candidate");
       return false;
@@ -382,6 +386,8 @@ export async function claimNativeSessionResumptions(input: {
       void emitAgentTaskRun(input.db, terminalRunToEmit);
       void reportRunFailure(input.db, terminalRunToEmit);
     }
+    // The run left running in the committed transaction: wake its waiters now.
+    if (endedRunningRun) await wakeWorkspaceWaitersAfterRunEnded(input.db, candidate.runId);
     if (claimed) claims.push({ runId: candidate.runId, leaseOwner, attempt: claimedAttempt });
     else if (!leaseLiveByDatabaseClock && (claimFailed || input.deferIneligible !== false)) await input.db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);

@@ -1,8 +1,8 @@
-// A native run that holds a shared project workspace ends through the native
-// finalizer. A workspace-busy retry parked behind it must become due when the
-// holder ends, not when its fallback re-check comes due.
+// A native run that holds a shared project workspace ends without the generic
+// terminal write. A workspace-busy retry parked behind it must become due when
+// the holder ends, not when its fallback re-check comes due.
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, completionContracts, createDb, heartbeatRuns, issues, nativeRunFinalizations,
   nativeRunResults, projectWorkspaces, projects, type Db } from "@paperclipai/db";
@@ -11,6 +11,9 @@ import { parkWorkspaceBusyRetryInTx } from "../../modules/run-dispatch/adapters/
 import { WORKSPACE_BUSY_PARKED_RECHECK_MS, WORKSPACE_BUSY_RETRY_REASON } from "../../modules/run-dispatch/domain/wake-context.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { reconcileAbandonedExecutionControl } from "../execution-control-reconciliation.js";
+import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "../execution-control-deadline.js";
+import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../heartbeat/run-lifecycle.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("a native holder of a shared project workspace ends", () => {
@@ -22,7 +25,7 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
   }, 60_000);
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
-  async function fixture() {
+  async function fixture(options: { finalization?: boolean } = {}) {
     const companyId = randomUUID(), holderAgentId = randomUUID(), waiterAgentId = randomUUID();
     const projectId = randomUUID(), projectWorkspaceId = randomUUID();
     const holderIssueId = randomUUID(), waiterIssueId = randomUUID(), holderRunId = randomUUID(), waiterRunId = randomUUID();
@@ -61,7 +64,8 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
     await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId: holderIssueId, runId: holderRunId,
       completionContractId: contractId, serverFingerprint: randomUUID(), canonicalSha256: randomUUID(),
       schemaStatus: "accepted", resultJson: result });
-    await db.insert(nativeRunFinalizations).values({ companyId, issueId: holderIssueId, runId: holderRunId, phase: "observed", resultId });
+    if (options.finalization !== false)
+      await db.insert(nativeRunFinalizations).values({ companyId, issueId: holderIssueId, runId: holderRunId, phase: "observed", resultId });
 
     // The waiter: a workspace-busy retry behind the holder whose retry time has come.
     await db.insert(heartbeatRuns).values({ id: waiterRunId, companyId, agentId: waiterAgentId, status: "scheduled_retry",
@@ -94,5 +98,86 @@ describe.skipIf(!support.supported)("a native holder of a shared project workspa
     expect(woken.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
     // Promotion no longer keeps it parked: the holder has ended.
     expect(await f.park()).toBe(false);
+  }, 60_000);
+
+  it("makes the parked waiter due when the control deadline fails the holder outside the native runtime", async () => {
+    // No native finalization record: the abandoned control deadline, not the
+    // native finalizer, ends this holder (a direct terminal write).
+    const f = await fixture({ finalization: false });
+    expect(await f.park()).toBe(true);
+    await db.update(heartbeatRuns).set({ executionControlDeadlineAt: new Date(Date.now() - 1_000) })
+      .where(eq(heartbeatRuns.id, f.holderRunId));
+
+    await reconcileAbandonedExecutionControl(db);
+    const holder = await f.readRun(f.holderRunId);
+    expect(holder.status).toBe("failed");
+    expect(holder.errorCode).toBe(EXECUTION_FINALIZATION_DEADLINE_EXCEEDED);
+
+    const woken = await f.readRun(f.waiterRunId);
+    expect(woken.status).toBe("scheduled_retry");
+    expect(woken.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(await f.park()).toBe(false);
+  }, 60_000);
+
+  it("does not deadlock when the generic terminal write and the native finalizer end the same holder at once", async () => {
+    const f = await fixture();
+    expect(await f.park()).toBe(true);
+    // A deadlock would be detected after deadlock_timeout and the victim's
+    // transaction retried, which hides it. Make detection slower than this
+    // test's patience, so a lock cycle shows as writers that never finish.
+    await db.execute(sql`alter system set deadlock_timeout = '20s'`);
+    await db.execute(sql`select pg_reload_conf()`);
+    try {
+      // The generic terminal write (writeRunStatus) locks the waiters and then
+      // the holder. Hold the waiter row so both writers queue on it, the generic
+      // writer first, then release it and let them run.
+      let releaseGate!: () => void;
+      const gateOpen = new Promise<void>((resolve) => { releaseGate = resolve; });
+      let gateHeld!: () => void;
+      const gateLocked = new Promise<void>((resolve) => { gateHeld = resolve; });
+      const gate = db.transaction(async (tx) => {
+        await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.waiterRunId)).for("update");
+        gateHeld();
+        await gateOpen;
+      });
+      await gateLocked;
+      const lockWaiters = async () => Number((await db.execute(sql`select count(*)::int as n from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`) as unknown as Array<{ n: number }>)[0]!.n);
+      const waitUntil = async (ready: () => Promise<boolean>) => {
+        const deadline = Date.now() + 20_000;
+        while (!(await ready())) {
+          if (Date.now() > deadline) throw new Error("the writers did not reach the waiter lock");
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      };
+
+      const generic = createHeartbeatLifecycle(db, { emitTerminalAgentTaskRun: () => {} } as unknown as HeartbeatLifecycleDependencies)
+        .setRunStatus(f.holderRunId, "cancelled", { finishedAt: new Date(), errorCode: "test_generic_cancel", error: "Generic end" });
+      const genericSettled = generic.then(() => "ok", (error: unknown) => error);
+      await waitUntil(async () => await lockWaiters() >= 1);
+      let nativeDone = false;
+      const native = finalizeNativeRun({ db, runId: f.holderRunId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+      const nativeSettled = native.then(() => "ok", (error: unknown) => error).finally(() => { nativeDone = true; });
+      // The native writer now queues on the waiter row too (or, if it never
+      // wakes waiters, has already finished).
+      await waitUntil(async () => nativeDone || await lockWaiters() >= 2);
+      releaseGate();
+      await gate;
+
+      // Both writers finish well before a deadlock could be detected.
+      const finished = await Promise.race([
+        Promise.all([genericSettled, nativeSettled]),
+        new Promise<"lock cycle">((resolve) => setTimeout(() => resolve("lock cycle"), 10_000)),
+      ]);
+      expect(finished).toEqual(["ok", "ok"]);
+      const holder = await f.readRun(f.holderRunId);
+      expect(["succeeded", "cancelled"]).toContain(holder.status);
+      const woken = await f.readRun(f.waiterRunId);
+      expect(woken.status).toBe("scheduled_retry");
+      expect(woken.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    } finally {
+      await db.execute(sql`alter system reset deadlock_timeout`);
+      await db.execute(sql`select pg_reload_conf()`);
+    }
   }, 60_000);
 });

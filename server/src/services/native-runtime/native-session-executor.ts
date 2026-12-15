@@ -290,7 +290,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { readRemoteUserHome } from "./remote-user-home.js";
 import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, nativeRunnerRegistrationTrace, resolveRemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import type { Db } from "@paperclipai/db";
-import { wakeEndedNativeRunWorkspaceWaiters } from "./native-run-projection.js";
+import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
 import {
   and,
   desc,
@@ -15899,7 +15899,10 @@ async function executePaperclipNativeSessionAttempt(
           if (!stillWritable) rejectStaleFailureOwner();
           throw unsettledFailure;
         }
-        await wakeEndedNativeRunWorkspaceWaiters(tx as unknown as Db, runBeforeWrite?.status, updatedRun);
+        // A run that left running wakes its workspace-busy waiters once this
+        // transaction commits, never under its run lock.
+        if (runBeforeWrite?.status === "running" && executionStatusDeliveryId !== null)
+          wakeWorkspaceWaitersAfterCommit(input.db, runId);
         if (recoveryEvidence.unclaimedBootstrap && bootstrap) {
           const currentEvidence = await nativeProviderRecoveryEvidence({ db: tx as unknown as Db,
             runId, executionTargetKind: input.runnerExecutionTarget?.kind ?? "local", sourceFailureCode, bootstrap });
