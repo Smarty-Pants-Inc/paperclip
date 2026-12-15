@@ -401,6 +401,23 @@ function completeLegacyArguments(invocation: typeof toolInvocations.$inferSelect
     ? { arguments: parsed } : null;
 }
 
+// An approved read runs later, outside the run that asked, so its masked audit summary is all that run could get back:
+// a 1Password value read cannot wait for approval. It is allowed or denied.
+const ONEPASSWORD_VALUE_READS = new Set(["onepassword_get_item", "onepassword_resolve_secret"]);
+function requireApproval(
+  ctx: ToolAccessContext,
+  reasonCode: ToolAccessReasonCode,
+  explanation: string,
+  effectiveProfileIds: string[],
+  matchedPolicyIds: string[],
+  extra: Partial<ToolAccessDecision> = {},
+): ToolAccessDecision {
+  return ctx.connectionTransport === "rest_api" && ONEPASSWORD_VALUE_READS.has(ctx.upstreamToolName ?? "")
+    ? decision("deny", "deny_ask_first_secret_read", "Reads of 1Password values cannot use Ask first; allow or deny this action.",
+      effectiveProfileIds, matchedPolicyIds, extra)
+    : decision("require_approval", reasonCode, explanation, effectiveProfileIds, matchedPolicyIds, extra);
+}
+
 function decision(
   kind: ToolPolicyDecision,
   reasonCode: ToolAccessReasonCode,
@@ -1740,8 +1757,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
 
         if (trustRuleNeedsReview(policy, ctx)) {
-          return decision(
-            "require_approval",
+          return requireApproval(
+            ctx,
             "requires_review_changed_tool",
             "Tool definition changed or was quarantined after this trust rule was created; review is required.",
             effectiveProfileIds,
@@ -1782,7 +1799,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         if (policy.config?.source === "connection_intent" && explicitBlock) {
           return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
         }
-        return decision("require_approval", "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+        return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
       if (policy.policyType === "allow") {
         return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
