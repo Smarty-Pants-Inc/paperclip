@@ -3166,30 +3166,17 @@ export function createToolGatewayService(
   }
 
   /**
-   * The provider's own target for an approval card. Arguments the action would refuse get no card: the pending request
-   * is cancelled and the call is denied with the provider's reason.
+   * The provider's own target for an approval card. Arguments the action would refuse get no card: an Ask-first call
+   * checks this before anything is recorded, so a refused call leaves no pending request, invocation or key behind,
+   * and a repeat is refused the same way.
    */
-  async function approvalTargetOrRefuse(
-    tool: ToolGatewayDescriptor,
-    parameters: unknown,
-    actionRequest: typeof toolActionRequests.$inferSelect,
-    invocationId: string,
-  ): Promise<NativeApprovalTarget | null> {
+  function reviewableApprovalTarget(tool: ToolGatewayDescriptor, parameters: unknown): NativeApprovalTarget | null {
     if (tool.providerType !== "provider_rest") return null; // A native provider's actions run as REST calls.
     try {
       return nativeProviderApprovalTarget(tool.upstreamToolName, parameters);
     } catch (error) {
       const message = error instanceof Error ? error.message : "The action's arguments are invalid";
-      await writeToolReviewChange(db, actionRequest.companyId, tx => tx
-        .update(toolActionRequests)
-        .set({ status: "cancelled", resolvedAt: new Date(), updatedAt: new Date() })
-        .where(and(eq(toolActionRequests.id, actionRequest.id), eq(toolActionRequests.status, "pending"))));
-      await db
-        .update(toolInvocations)
-        .set({ status: "denied", errorCode: "approval_target_invalid", errorMessage: message, completedAt: new Date(), updatedAt: new Date() })
-        .where(eq(toolInvocations.id, invocationId));
-      void emitConnectionInvoked(db, invocationId);
-      throw new ToolGatewayHttpError(400, message, "approval_target_invalid", { invocationId, tool: tool.name });
+      throw new ToolGatewayHttpError(400, message, "approval_target_invalid", { tool: tool.name });
     }
   }
 
@@ -3275,7 +3262,7 @@ export function createToolGatewayService(
       );
     }
     const actionRequest = input.actionRequest;
-    const approvalTarget = await approvalTargetOrRefuse(input.tool, input.parameters, actionRequest, input.invocation.id);
+    const approvalTarget = reviewableApprovalTarget(input.tool, input.parameters); // checked before recording
     // Human review has no implicit token/session deadline. Explicit action
     // deadlines, task closure and current authorization still gate execution.
     const expiresAt = actionRequest.expiresAt;
@@ -12928,6 +12915,7 @@ export function createToolGatewayService(
       } };
       if (callerDecisionInput && callerDecision) await policyService.writeAudit(callerDecisionInput, callerDecision);
       if (accessDecision.allowed || accessDecision.decision === "require_approval") await assertDelegatedTestCredentialAccess(session, tool);
+      if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, requestedParameters);
       const recorded = await recordToolInvocation(
         decisionInput,
         accessDecision,
@@ -12966,7 +12954,7 @@ export function createToolGatewayService(
           );
         }
         const pendingActionRequest = recorded.actionRequest;
-        const approvalTarget = await approvalTargetOrRefuse(tool, requestedParameters, pendingActionRequest, invocationId);
+        const approvalTarget = reviewableApprovalTarget(tool, requestedParameters); // checked before recording
         const canonicalArguments = canonicalToolArguments(requestedParameters);
         const canonicalArgumentsHash = toolRequestIdentityHash(requestedParameters, options.toolActionSigningSecret);
         const approvalSnapshot = await connectedRemoteApprovalSnapshot(
@@ -14373,6 +14361,7 @@ export function createToolGatewayService(
             explanation: unreachableGitHubTarget.message,
           };
         }
+        if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, effectiveParameters);
         const recorded = await recordToolInvocation(
           decisionInput,
           accessDecision,
@@ -14967,6 +14956,7 @@ export function createToolGatewayService(
         consumeRateLimit: true,
       });
       const accessDecision = await policyService.decide(decisionInput);
+      if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, requestedParameters);
       const recorded = await recordToolInvocation(
         decisionInput,
         accessDecision,
