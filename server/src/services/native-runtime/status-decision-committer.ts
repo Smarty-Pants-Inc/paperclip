@@ -69,6 +69,7 @@ import {
 import {
   heldByAnotherRun,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
+  REVIEW_DETAILS_MAX_CHARS,
   REVIEW_PROMPT_MAX_CHARS,
   type NativeGovernanceGate,
   type NativeStatusDecision,
@@ -663,8 +664,6 @@ function maskedEffect(effect: NativeStatusEffect): NativeStatusEffect {
   return masked as NativeStatusEffect;
 }
 
-/** A review request card's details limit (requestConfirmationPayloadSchema.detailsMarkdown). */
-const REVIEW_DETAILS_MAX_CHARS = 20_000;
 
 async function materializeDecisionEffect(input: {
   tx: Db;
