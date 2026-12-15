@@ -142,9 +142,27 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
       result: { attempts: 8, retryable: false, code: "check_publication_failed" } });
   }
 
+  // The real heartbeat lifecycle for one delivery: admission writes the real wake receipt, starts the real run and
+  // runs its real completion. The run fails for real here (the test server has no runtime API URL for the managed
+  // MCP servers), which is the failed-run ending these cases need. Only GitHub is faked, at fetch.
+  async function realFailedRun(f: Awaited<ReturnType<typeof admittedReview>>) {
+    const { heartbeatService } = await import("../../services/heartbeat.js");
+    const { agents } = await import("@paperclipai/db");
+    await db.update(agents).set({ adapterType: "paperclip_runner",
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.assignedAgentId));
+    (f as unknown as { wakeup: { mockImplementation(fn: unknown): void } }).wakeup.mockImplementation(heartbeatService(db).wakeup);
+    const d = await f.admit();
+    const ownRun = async () => {
+      const [receipt] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${d.review.issueId}`));
+      return receipt?.runId ? (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, receipt.runId)))[0] : undefined;
+    };
+    await expect.poll(async () => (await ownRun())?.status, { timeout: 30_000 }).toBe("failed");
+    return d;
+  }
+
   it.each([
     ["succeeded", null, "incomplete"],
-    ["failed", "adapter_failed", "error"],
     ["cancelled", "github_review_superseded", "superseded"],
   ] as const)("an exhausted check whose own run %s settles only its own review, locally, and tells the person", async (runStatus, code, state) => {
     const f = await admittedReview();
@@ -268,11 +286,9 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     } finally { await p.stop(); vi.useRealTimers(); }
   });
 
-  it("dispatch cancels on connection_changed after the run ended and wakes settlement", async () => {
+  it("dispatch cancels on connection_changed after the real run failed and wakes settlement", async () => {
     const f = await admittedReview();
-    const d = await f.admit();
-    const { end } = await d.startRun();
-    await end("failed", "adapter_failed");
+    const d = await realFailedRun(f);
     const p = projection();
     try {
       await p.work.ready;
@@ -557,28 +573,27 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
 
   it("the real heartbeat lifecycle: the delivery's real run fails, the check exhausts, the review settles as error", async () => {
     const f = await admittedReview();
-    const { heartbeatService } = await import("../../services/heartbeat.js");
-    const { agents } = await import("@paperclipai/db");
-    await db.update(agents).set({ adapterType: "paperclip_runner",
-      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.assignedAgentId));
-    // Admission goes through the real heartbeat: it writes the wake receipt, starts the run and runs its completion.
-    (f as unknown as { wakeup: { mockImplementation(fn: unknown): void } }).wakeup.mockImplementation(heartbeatService(db).wakeup);
     const errors: unknown[] = [];
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
     try {
       await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
-      const d = await f.admit();
-      // The run fails for real here (the test server has no runtime API URL for the managed MCP servers).
-      const ownRun = async () => {
-        const [receipt] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-          sql`${agentWakeupRequests.payload}->>'issueId' = ${d.review.issueId}`));
-        return receipt?.runId ? (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, receipt.runId)))[0] : undefined;
-      };
-      await expect.poll(async () => (await ownRun())?.status, { timeout: 30_000 }).toBe("failed");
+      const d = await realFailedRun(f);
       expect((await d.read()).state).toBe("queued");
       await exhaust(f, d);
       await expect.poll(async () => (await d.read()).state, { timeout: 10_000 }).toBe("error");
-      expect((await d.notices()).map(n => n.body).join("\n")).toContain("8 attempts");
+      expect(await d.read()).toMatchObject({ state: "error", assessment: null });
+      const notices = await d.notices();
+      expect(notices).toHaveLength(1);
+      expect(notices[0]!.body).toContain("after 8 attempts");
+      // No GitHub write, no re-armed check, and no ninth attempt from a stale dequeue of the same action.
+      const calls = f.calls.length;
+      await f.worker.dispatch((await d.action()).id);
+      await d.pass();
+      expect(f.calls).toHaveLength(calls);
+      expect(await d.action()).toMatchObject({ status: "failed", result: { attempts: 8, retryable: false } });
+      // Repeating the repair settles nothing twice and writes no second notice.
+      await settleGitHubReviewProjection(db);
+      expect(await d.notices()).toHaveLength(1);
       expect(errors).toEqual([]);
     } finally { await coordinator.stop(); }
   });
