@@ -971,35 +971,34 @@ function shouldDeferIssueRefetchForVisibleAgentActivity(
   );
 }
 
-function visibleIssueCommentTarget(
-  queryClient: QueryClient,
-  pathname: string,
-  payload: Record<string, unknown>,
-  options?: VisibleRouteOptions,
-) {
-  if (payload.entityType !== "issue" || payload.action !== "issue.comment_added") return null;
-  const entityId = readString(payload.entityId);
-  const details = readRecord(payload.details);
-  // Signed-in browsers receive the comment ID in notificationDetails. Use it
-  // to read the message, never the truncated text meant for a notification.
-  const detailId = readString(details?.commentId);
-  const commentId = detailId ?? (payload.actorType === "user"
-    ? readString(readRecord(payload.notificationDetails)?.commentId) : null);
-  if (!entityId || !commentId) return null;
-
-  const context = resolveVisibleIssueRouteContext(queryClient, pathname, options);
-  if (!context || (!detailId && !context.conversation)) return null;
-  if (!overlaps(context.issueRefs, buildIssueRefsForPayload(entityId, details))) return null;
-  return { context, commentId };
-}
-
 function shouldDeferVisibleIssueCommentActivity(
   queryClient: QueryClient,
   pathname: string,
   payload: Record<string, unknown>,
   options?: VisibleRouteOptions,
 ): boolean {
-  return visibleIssueCommentTarget(queryClient, pathname, payload, options) !== null;
+  const entityType = readString(payload.entityType);
+  const entityId = readString(payload.entityId);
+  const action = readString(payload.action);
+  const details = readRecord(payload.details);
+
+  if (entityType !== "issue" || !entityId) return false;
+  if (action !== "issue.comment_added") return false;
+  // Authenticated events omit comment details. Only defer a refetch when
+  // the event contains the ID needed to hydrate the new comment separately.
+  if (!readString(details?.commentId)) return false;
+
+  const context = resolveVisibleIssueRouteContext(
+    queryClient,
+    pathname,
+    options,
+  );
+  if (!context) return false;
+
+  return overlaps(
+    context.issueRefs,
+    buildIssueRefsForPayload(entityId, details),
+  );
 }
 
 async function hydrateVisibleIssueComment(
@@ -1008,9 +1007,28 @@ async function hydrateVisibleIssueComment(
   payload: Record<string, unknown>,
   options?: VisibleRouteOptions,
 ) {
-  const target = visibleIssueCommentTarget(queryClient, pathname, payload, options);
-  if (!target) return false;
-  const { context, commentId } = target;
+  const entityType = readString(payload.entityType);
+  const action = readString(payload.action);
+  const details = readRecord(payload.details);
+  const commentId = readString(details?.commentId);
+
+  if (entityType !== "issue" || action !== "issue.comment_added" || !commentId)
+    return false;
+
+  const context = resolveVisibleIssueRouteContext(
+    queryClient,
+    pathname,
+    options,
+  );
+  if (!context) return false;
+
+  const entityId = readString(payload.entityId);
+  if (
+    !entityId ||
+    !overlaps(context.issueRefs, buildIssueRefsForPayload(entityId, details))
+  ) {
+    return false;
+  }
 
   try {
     const comment = await issuesApi.getComment(
@@ -2658,10 +2676,12 @@ function handleLiveEvent(
         inboxMineUrgency: options?.inboxMineUrgency,
       },
     );
-    const action = readString(payload.action);
-    if (action === "issue.comment_added") {
+    if (
+      shouldDeferVisibleIssueCommentActivity(queryClient, pathname, payload)
+    ) {
       void hydrateVisibleIssueComment(queryClient, pathname, payload);
     }
+    const action = readString(payload.action);
     const toast =
       (event.toastEligible === true ? buildActivityToast(
         queryClient,
