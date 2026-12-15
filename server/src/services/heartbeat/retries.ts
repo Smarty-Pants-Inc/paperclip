@@ -2064,6 +2064,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     companyId: string,
     issueId: string,
     statuses: Array<"scheduled_retry" | "queued" | "running" | "cancelled">,
+    runId?: string,
   ) {
     if (statuses.length === 0) return null;
     return db
@@ -2077,6 +2078,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         and(
           eq(heartbeatRuns.companyId, companyId),
           inArray(heartbeatRuns.status, statuses),
+          runId ? eq(heartbeatRuns.id, runId) : undefined,
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
           sql`${heartbeatRuns.retryOfRunId} is not null`,
         ),
@@ -2111,6 +2113,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
   async function retryScheduledRetryNow(input: {
     issueId: string;
+    /** A Retry joining a particular successor must not expedite a newer one. */
+    runId?: string;
     actor?: {
       actorType?: "user" | "agent" | "system";
       actorId?: string | null;
@@ -2125,15 +2129,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       .then((rows) => rows[0] ?? null);
     if (!issue) throw notFound("Issue not found");
 
-    const scheduled = await getIssueRetryRun(issue.companyId, issue.id, [
-      "scheduled_retry",
-    ]);
+    const scheduled = await getIssueRetryRun(issue.companyId, issue.id, ["scheduled_retry"], input.runId);
     if (!scheduled) {
-      const alreadyPromoted = await getIssueRetryRun(
-        issue.companyId,
-        issue.id,
-        ["queued", "running"],
-      );
+      const alreadyPromoted = await getIssueRetryRun(issue.companyId, issue.id, ["queued", "running"], input.runId);
       if (alreadyPromoted) {
         return {
           outcome: "already_promoted" as const,
@@ -2148,8 +2146,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
-    const contextSnapshot = {
-      ...parseObject(scheduled.run.contextSnapshot),
+    const timing = {
       scheduledRetryAt: now.toISOString(),
       retryNowRequestedAt: now.toISOString(),
       retryNowRequestedByActorType: input.actor?.actorType ?? null,
@@ -2162,7 +2159,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
-          contextSnapshot,
+          // Merge into the locked row, never overwrite a concurrent Retry binding.
+          contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(timing)}::jsonb`,
           updatedAt: now,
         })
         .where(
@@ -2200,11 +2198,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     });
 
     if (!updated) {
-      const alreadyPromoted = await getIssueRetryRun(
-        issue.companyId,
-        issue.id,
-        ["queued", "running"],
-      );
+      const alreadyPromoted = await getIssueRetryRun(issue.companyId, issue.id, ["queued", "running"], input.runId);
       if (alreadyPromoted) {
         return {
           outcome: "already_promoted" as const,

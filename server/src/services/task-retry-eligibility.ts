@@ -52,6 +52,22 @@ export function boundTaskRetryReceipt(db: Pick<Db, "select">) {
       sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${wake.id}::text`))));
 }
 
+/** A person's claim on the automatic successor itself. A copied request ID
+ * from its predecessor is not authority for this run. Both tables must be in scope. */
+export function scheduledTaskRetryBinding() {
+  const wake = agentWakeupRequests;
+  const run = heartbeatRuns;
+  return and(eq(wake.status, "coalesced"), canonicalTaskRetryReceipt(),
+    eq(wake.companyId, run.companyId), eq(wake.agentId, run.agentId), eq(wake.runId, run.id),
+    sql`${run.retryOfRunId} is not null`,
+    sql`${wake.payload}->>'issueId' = ${run.issueId}::text`,
+    sql`${run.contextSnapshot}->>'issueId' = ${run.issueId}::text`,
+    sql`${run.contextSnapshot}->>'taskRetryRequestId' = ${wake.id}::text`,
+    sql`${wake.payload}#>>'{taskRetry,sourceRunId}' = ${run.id}::text`,
+    sql`${wake.payload}#>>'{taskRetry,canonicalIntentId}' is null`,
+    sql`${wake.payload}#>>'{taskRetry,initiatedBy}' is null`);
+}
+
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {
   return sql`${heartbeatRuns.status} in ('queued', 'running') and ${heartbeatRuns.id} = (select ${issues.executionRunId} from ${issues}
     where ${issues.companyId} = ${companyId} and ${issues.id} = ${issueId})`;

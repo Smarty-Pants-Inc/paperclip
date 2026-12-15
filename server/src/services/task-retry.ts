@@ -24,7 +24,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeupCondition } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
-import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
+import { liveExecutionOwnerCondition, scheduledTaskRetryBinding, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
@@ -383,8 +383,19 @@ function admitTaskRetry(input: TaskRetryRequest) {
     // The server can queue its own retry of the run this person saw just before the
     // click commits (the stranded-task check when a hold ends, for example). A Retry
     // of that run joins the retry that has not started and starts it now; it is not stale.
-    const observedRunRetryPending = Boolean(latest && input.observedRunId && latest.id !== input.observedRunId &&
-      latest.status === "scheduled_retry" && latest.retryOfRunId === input.observedRunId);
+    const successor = latest && input.observedRunId && latest.retryOfRunId === input.observedRunId;
+    // Lock in dispatch order (issue, then run). A previous generation's ID
+    // can be inherited through retry context; only a binding to this exact
+    // successor wins. Contending clicks must return that same receipt.
+    const [claim] = successor && ["scheduled_retry", "queued", "running"].includes(latest.status)
+      ? await tx.select({ status: heartbeatRuns.status, owner: agentWakeupRequests }).from(heartbeatRuns)
+          .leftJoin(agentWakeupRequests, scheduledTaskRetryBinding())
+          .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latest.id),
+            eq(heartbeatRuns.agentId, latest.agentId), eq(heartbeatRuns.retryOfRunId, input.observedRunId!)))
+          .for("update", { of: heartbeatRuns })
+      : [];
+    const observedRunRetryPending = claim?.status === "scheduled_retry" ||
+      Boolean(claim?.owner && ["queued", "running"].includes(claim.status));
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
         latest.agentId !== issue.assigneeAgentId || (input.observedRunId !== latest.id && !observedRunRetryPending)) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
@@ -425,7 +436,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
     if (input.retryAction === "move_forward" && !["queued", "running"].includes(latest.status) &&
         !(await undeliveredContinuation(tx, { companyId: issue.companyId, issueId: issue.id })))
       return { requestId: null, accepted: false, stale: false, alreadyMovedOn: true, observedRunId: latest.id, chatActionId: undefined };
-    let active = (await tx.select().from(agentWakeupRequests).where(and(
+    let active = claim?.owner ?? (await tx.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
       sql`${agentWakeupRequests.payload}->'taskRetry'->>'schema' = 'paperclip.task-retry.v1'`,
@@ -598,10 +609,13 @@ function admitTaskRetry(input: TaskRetryRequest) {
       payload: { issueId: issue.id, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
     // The not-yet-started server retry this Retry joined becomes the Retry's run, as a run the
     // Retry started would be: it carries the Retry's request id.
-    if (observedRunRetryPending && !active) await tx.update(heartbeatRuns).set({ contextSnapshot:
-      sql`jsonb_set(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb), '{taskRetryRequestId}', to_jsonb(${id}::text))` })
-      .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latest.id),
-        eq(heartbeatRuns.status, "scheduled_retry"), sql`not coalesce(${heartbeatRuns.contextSnapshot} ? 'taskRetryRequestId', false)`));
+    if (observedRunRetryPending && !active) {
+      const [bound] = await tx.update(heartbeatRuns).set({ contextSnapshot:
+        sql`jsonb_set(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb), '{taskRetryRequestId}', to_jsonb(${id}::text))` })
+        .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latest.id),
+          eq(heartbeatRuns.status, "scheduled_retry"))).returning({ id: heartbeatRuns.id });
+      if (!bound) throw conflict("The scheduled retry changed before this request could join it.");
+    }
     if (chat && !boardMessageOrigin && !intent.queuedChatRequestId && !active && !busy && !savedBoardTurn) {
       if (!input.prepareChatRetry && input.initiatedBy) throw conflict("Retry is unavailable for this connected conversation.");
       const prepareChatRetry = input.prepareChatRetry ?? (() => { throw conflict("Retry is unavailable for this connected conversation.",
