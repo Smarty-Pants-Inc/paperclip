@@ -561,7 +561,9 @@ export async function deliverReconciledExecutions(
             eq(heartbeatRuns.companyId, action.companyId), sql`${heartbeatRuns.id}::text <> ${decision.runId}`,
             or(eq(heartbeatRuns.nativeIssueId, task.id), eq(heartbeatRuns.issueId, task.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id}::text`),
-            sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
+            sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`,
+            // A message held behind a cut turn's owed message does not continue the owed message's run.
+            sql`not coalesce(${heartbeatRuns.contextSnapshot} ? 'cutRunOwedHeldFor', false)`)).limit(1);
           if (newer) {
             await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(
               { continuationDelivery: "delivered", continuationRunId: newer.id, continuationSupersededByRun: true })}::jsonb` })

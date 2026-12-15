@@ -119,6 +119,8 @@ export type PromoteDeferredWakeInput = {
 export interface WakeQueueTransaction {
   findInvokableAgent(input: { companyId: string; agentId: string }): Promise<InvokableAgentSnapshot | null>;
   findNextDeferredWake(input: { companyId: string; issueId: string; excludedWakeIds?: string[] }): Promise<DeferredWakeCandidate | null>;
+  /** True while this wake is held behind a cut turn's owed message whose latest own run has not succeeded. */
+  heldBehindUnansweredOwedRun?(input: { companyId: string; agentId: string; issueId: string; payload: Record<string, unknown> }): Promise<boolean>;
   getQueuedCommentLiveness(input: {
     companyId: string;
     issueId: string;

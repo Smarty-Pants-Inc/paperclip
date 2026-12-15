@@ -73,6 +73,9 @@ type FreshIssueRunInput = {
   boardRetryReceiptId?: string;
   /** Server-validated source questions still owed by this person's Retry, not undelivered legacy input. */
   retryQuestionCommentIds?: string[];
+  /** When set, the run takes only the carried questions. The wake's other messages and its receipts (primary
+   * first, before this run binds them) are handed to this callback once the run exists. */
+  carriedQuestionsOnly?: (laterCommentIds: string[], runId: string, receiptIds: string[]) => Promise<void>;
   failedChatRetryReceiptId?: string;
   ownsReconstructionContinuation: boolean;
   conversationResetCommentId?: string | null;
@@ -98,6 +101,8 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
     payload.preDispatchInputOnly !== true &&
+    // A message held behind a cut turn's owed message runs by its own wake, never folded into another run.
+    payload.cutRunOwedHeldFor === undefined &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
@@ -143,9 +148,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
+    // Messages saved after one held behind a cut turn's owed message wait behind it too: no run takes them first.
+    const firstHeld = candidates.findIndex((wake) => parseObject(wake.payload).cutRunOwedHeldFor !== undefined);
+    const foldable = new Set((firstHeld < 0 ? candidates : candidates.slice(0, firstHeld)).map((wake) => wake.id));
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && foldable.has(wake.id) && isOrdinaryBoardComment(wake)));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
@@ -165,6 +173,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // independently validated owed-question attribution after legacy filtering.
     const carried = input.retryQuestionCommentIds ?? [];
     if (carried.length) commentIds = await store.orderCommentIds?.(issue.id, [...carried, ...commentIds]) ?? [...new Set([...carried, ...commentIds])];
+    const later = carried.length && input.carriedQuestionsOnly ? commentIds.filter((id) => !carried.includes(id)) : [];
+    if (later.length) commentIds = commentIds.filter((id) => carried.includes(id));
     if (carried.length) Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
 
     await store.notifyRunMilestones(issue.id);
@@ -189,6 +199,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       } : {}),
     });
     await input.recordContinuationDelivery(run.id);
+    if (later.length) await input.carriedQuestionsOnly!(later, run.id, [primary.id, ...adoptedWakeIds.filter((id) => id !== primary.id)]);
     await store.bindReceipts({
       wakeId: primary.id,
       runId: run.id,
