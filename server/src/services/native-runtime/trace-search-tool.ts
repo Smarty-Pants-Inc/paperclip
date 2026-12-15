@@ -3,6 +3,10 @@ import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import type * as TraceSearchPackage from "@paperclipai/trace-search";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import { getHeartbeatRunReadDecisions } from "../heartbeat-run-privacy.js";
+import { instanceSettingsService } from "../instance-settings.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { redactCurrentUserValue } from "../../log-redaction.js";
+import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
 
 type TraceSearch = typeof TraceSearchPackage;
@@ -90,10 +94,28 @@ async function readableRuns(db: Db, actor: AuthorizationActor, companyId: string
 }
 
 /**
+ * Each kept hit's text, redacted as the run-events read redacts what it
+ * returns (routes/agents.ts, GET /heartbeat-runs/:runId/events): the event
+ * payload sanitizer, then the current-user censor, then the secrets
+ * registered for that hit's own run. The registries are read in one batch.
+ */
+async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: string; text: string }>) {
+  if (!hits.length) return [];
+  const currentUser = { enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs };
+  const redactRuns = await createRunSecretRedactionRegistry(db).prepareRedactorForRuns(companyId, hits.map(hit => hit.runId));
+  const sanitized = hits.map(hit => redactCurrentUserValue({
+    id: hit.runId,
+    text: String(redactEventPayload({ text: hit.text })?.text ?? ""),
+  }, currentUser));
+  return redactRuns(sanitized).map(hit => hit.text);
+}
+
+/**
  * Runs search_traces for the company bound to the calling run, as the run's
  * own actor (its agent and the person it acts for). The agent's arguments
  * cannot name a company. Hits from runs the actor cannot read are dropped
- * before the agent sees anything; only the count can be smaller. Argument and
+ * before the agent sees anything; only the count can be smaller. Each kept
+ * hit's text is redacted as that run's events are. Argument and
  * search-service errors come back as a failed tool outcome; the service's
  * error (its name and message) is logged on the server only.
  */
@@ -116,9 +138,11 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
       throw error;
     }
     const runs = await readableRuns(db, actor, binding.companyId, hits.map(hit => hit.run_id));
-    const results = hits.filter(hit => hit.run_id !== null && runs.has(hit.run_id)).slice(0, args.limit).map((hit) => {
+    const kept = hits.filter(hit => hit.run_id !== null && runs.has(hit.run_id)).slice(0, args.limit);
+    const texts = await redactHitTexts(db, binding.companyId, kept.map(hit => ({ runId: hit.run_id!, text: hit.text })));
+    const results = kept.map((hit, index) => {
       const run = runs.get(hit.run_id!)!;
-      return { text: hit.text, link: run.link, run_id: hit.run_id, agent: run.agentName ?? hit.agent,
+      return { text: texts[index]!, link: run.link, run_id: hit.run_id, agent: run.agentName ?? hit.agent,
         role: hit.role, ts: hit.ts, entry_id: hit.key };
     });
     return { mode: args.mode, results };
