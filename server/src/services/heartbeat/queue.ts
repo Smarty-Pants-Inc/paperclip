@@ -5021,6 +5021,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !monitorWakeVerified
           ) {
             if (caseRequest) waitForCaseAdmission("issue_dependencies_blocked", "Case handoff is waiting for task dependencies to resolve");
+            // A request parked behind a recovery hold is rechecked on every pass once that hold resolves: its saved
+            // receipt records this wait in place instead of adding a skipped row each time.
+            const [parked] = executionWaitRequestId ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+              .where(and(eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.id, executionWaitRequestId),
+                eq(agentWakeupRequests.status, "deferred_issue_execution"),
+                sql`${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}`)) : [];
+            if (parked) {
+              await writeDeferredExecutionWait(tx as unknown as Db, { companyId: agent.companyId, requestId: parked.id }, {
+                reason: "issue_dependencies_blocked",
+                unresolvedBlockerIssueIds: [...dependencyReadiness.unresolvedBlockerIssueIds].sort(),
+                message: "Waiting for the tasks blocking this one to finish. Your message is saved.",
+              }, { replace: true });
+              return { kind: "skipped" as const };
+            }
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,
