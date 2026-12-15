@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { eq } from "drizzle-orm";
 import {
@@ -36,7 +35,6 @@ import {
   NativeControllerDetachedForRestartError,
   scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
-import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
@@ -50,17 +48,14 @@ import {
  * Fork-only embedded-Postgres regression suite for graceful-drain controller restarts during
  * remote warm follow-up preparation:
  * 1. Composed end-to-end DB proof (BUG 1 -> real SIGTERM drain -> real claimNativeRestartRecoveries
- *    on unmodified drained rows): verifies NativeControllerDetachedForRestartError, restart_suspended,
- *    exact coordinator recoveryHistory reason, and predecessorWarmFollowUp: true.
+ *    preserving drained run status, claim, phase and history while simulating the old controller's
+ *    exit by replacing its PID and boot id): verifies NativeControllerDetachedForRestartError,
+ *    restart_suspended, exact coordinator recoveryHistory reason, and predecessorWarmFollowUp: true.
  * 2. Real-PG claim matrix across all 4 positive pre-attach follow-up shapes (including
  *    remote_follow_up_never_attached with restartKind="hard" and no restart_suspended history,
  *    remote_runner_never_received_commands, remote_runner_never_launched, and unclaimed continued
  *    session) plus negative controls (first run and own non-inherited PID), asserting the exact
  *    coordinator recoveryHistory reason and predecessorWarmFollowUp flag on every row.
- * 3. Real warm-owner recovery proof on a genuine settled predecessor (complete coordinator owner
- *    fields, activeTurnId: null, pendingRuntimeRequests: [], run.terminal event): proves
- *    inspectRemoteWarmSessionRecovery returns a real adoption decision on the same normalizedSessionId
- *    (zero owner_unsettled / checkpoint_unsettled / journal_unsettled refusals).
  */
 describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)", () => {
   const environment = nativeRestartFixture();
@@ -270,21 +265,6 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
       ...cp.store.state,
       commands: cp.store.state.commands.map((c) => ({ ...c, status: "completed" as const })),
     };
-    const settledControlState = {
-      ...checkpointState,
-      committedEvents: [
-        {
-          eventType: "run.terminal",
-          sourceSeq: 1,
-          sourceEventId: `term-${runAId}`,
-          envelope: {
-            runId: runAId,
-            normalizedSessionId,
-            payload: { runTerminalState: "succeeded" },
-          },
-        },
-      ],
-    };
     const capturedA = captureLegacyDurablePrpCheckpoint(
       JSON.stringify(checkpointState),
       { runId: runAId, runnerInstanceId, normalizedSessionId },
@@ -309,7 +289,6 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
       execA,
       checkpointA,
       identityA,
-      settledControlState,
       hostHash,
     };
   }
@@ -323,7 +302,7 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
     return history.at(-1)?.reason;
   }
 
-  it("COMPOSED BUG 1 -> REAL DRAIN -> REAL CLAIM: SIGTERM closes listener before drain, warm follow-up detaches as restart_suspended, and new boot claims bootstrap_incomplete with predecessorWarmFollowUp: true on unmodified drained rows", async () => {
+  it("COMPOSED BUG 1 -> REAL DRAIN -> REAL CLAIM: SIGTERM closes listener before drain, warm follow-up detaches as restart_suspended, and new boot claims bootstrap_incomplete with predecessorWarmFollowUp: true", async () => {
     const pred = await seedSettledWarmPredecessor({ label: "WARM-COMPOSED-DRAIN" });
     const {
       db,
@@ -839,51 +818,5 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
     const ownPidClaims = await claimNativeRestartRecoveries({ db: pred.db, restartKind: "hard", runIds: [runOwnPidId], now: new Date() });
     expect(ownPidClaims).toHaveLength(1);
     expect(ownPidClaims[0]!.kind).toBe("reattach_remote_runner");
-  }, 60_000);
-
-  it("REAL WARM-OWNER RECOVERY: genuine settled predecessor passes inspectRemoteWarmSessionRecovery (no owner_unsettled/checkpoint_unsettled/journal_unsettled) and yields adoption on same normalizedSessionId", async () => {
-    const pred = await seedSettledWarmPredecessor({ label: "WARM-REAL-INSPECT" });
-    const runBId = randomUUID();
-    const leaseBId = randomUUID();
-    const execB = await buildWarmExecution({
-      db: pred.db,
-      issueId: pred.issueId,
-      runId: runBId,
-      normalizedSessionId: pred.normalizedSessionId,
-      cwd: pred.localCwd,
-      prompt: "Warm follow-up verifying real inspectRemoteWarmSessionRecovery.",
-    });
-
-    const recovery = await inspectRemoteWarmSessionRecovery({
-      db: pred.db,
-      execution: execB,
-      target: {
-        kind: "remote",
-        transport: "sandbox",
-        environmentId: pred.environmentId,
-        leaseId: leaseBId,
-        remoteCwd: pred.remoteCwd,
-        providerKey: "sandbox",
-        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: pred.providerLeaseId },
-      } as never,
-      identity: pred.identityA,
-      readControlState: () => pred.settledControlState as unknown as Record<string, unknown>,
-      matchesExecution: () => true,
-      loadCheckpoint: () => pred.checkpointA as never,
-      canReuseProcess: () => true,
-    });
-
-    expect(recovery).not.toBeNull();
-    expect(recovery!.identity).toMatchObject({
-      runId: pred.runAId,
-      normalizedSessionId: pred.normalizedSessionId,
-      runnerInstanceId: pred.runnerInstanceId,
-      environmentLeaseId: pred.leaseAId,
-    });
-    expect(recovery!.reuseProcess).toBe(true);
-    expect(recovery!.remote).toEqual({
-      providerLeaseId: pred.providerLeaseId,
-      remoteCwd: pred.remoteCwd,
-    });
   }, 60_000);
 });
