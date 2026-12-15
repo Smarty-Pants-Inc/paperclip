@@ -60,12 +60,20 @@ export async function parkJoinedTaskRetry(db: Db, companyId: string, runId: stri
 }
 
 /** Use the same exclusion for the due batch and its next deadline. Release
- * signals the scheduler, which checks all gates again, including outer holds. */
+ * signals the scheduler, which checks all gates again, including outer holds.
+ * The recorded hold parks the run only while it still covers the task: a move
+ * out of its subtree (signalled by the issue update) makes the run due again. */
 export function scheduledTaskRetryNotParked(db: Pick<Db, "select">) {
   const wake = agentWakeupRequests;
   return notExists(db.select({ id: wake.id }).from(wake).innerJoin(issueTreeHolds, and(
     eq(issueTreeHolds.companyId, wake.companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"),
     sql`${issueTreeHolds.id}::text = ${wake.payload}#>>'{executionWait,holdId}'`,
+    // The task and its live ancestors, with the pause gate's depth bound.
+    sql`${issueTreeHolds.rootIssueId} in (with recursive chain(id, depth) as (
+      select ${heartbeatRuns.issueId}, 1
+      union all select ancestor.parent_id, chain.depth + 1 from chain
+      join issues ancestor on ancestor.id = chain.id and ancestor.company_id = ${wake.companyId}
+      where ancestor.parent_id is not null and chain.depth < 100) select id from chain)`,
   )).where(and(scheduledTaskRetryBinding(), sql`${wake.payload}#>>'{executionWait,reason}' = ${TASK_RETRY_PARKED_REASON}`)));
 }
 
