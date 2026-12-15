@@ -169,6 +169,9 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       })).rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
       expect(requestAnotherModelStep).not.toHaveBeenCalled();
       expect(stopSupersededRun).toHaveBeenCalledExactlyOnceWith(f.run.id);
+      // The Stop bound the exact replacement to the review it replaced.
+      const [bound] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+      expect(bound!.payload?.replacesSupersededReviewRunId, "the replacement names the stopped review").toBe(f.run.id);
       await expect(readReview()).rejects.toThrow("no longer authorized");
       expect(stopSupersededRun).toHaveBeenCalledTimes(1);
       const replacementRuns = async () => (await db.select().from(heartbeatRuns)

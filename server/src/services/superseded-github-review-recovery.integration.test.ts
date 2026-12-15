@@ -65,13 +65,13 @@ suite("superseded GitHub review recovery", () => {
     eq(issueRecoveryActions.sourceIssueId, issueId), sql`${issueRecoveryActions.evidence}->'freshContinuation' is not null`));
 
   /** The replacement review the Stop left queued for the current head: the assignment saved behind the hold. */
-  const queueReplacement = (issueId: string) => db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment",
+  const queueReplacement = (issueId: string, runId: string) => db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment",
     triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
-    payload: { issueId, _paperclipWakeContext: { issueId, wakeReason: "issue_assigned" } } });
+    payload: { issueId, replacesSupersededReviewRunId: runId, _paperclipWakeContext: { issueId, wakeReason: "issue_assigned" } } });
 
   it("settles the hold of a superseded review run without a fresh continuation, a successor or a blocked task", async () => {
     const f = await cancelledReviewRun("github_review_superseded");
-    await queueReplacement(f.issueId);
+    await queueReplacement(f.issueId, f.runId);
     await settleUnrecoverableExecutions(db);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     expect(hold).toMatchObject({ status: "resolved", outcome: "cancelled" });
