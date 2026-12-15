@@ -2,44 +2,57 @@ import { and, eq } from "drizzle-orm";
 import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { parseNativeExecutionInput, type NativeExecutionInput, type PersistedNativeSession, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
-import {
-  currentNativeControllerIdentity,
-  evaluateNativeControllerTakeover,
-  liveWarmSessionOwnerRetryAt,
-  persistedWarmLifecyclePolicy,
-  recordLegacyHostFallbackProof,
-  WARM_OWNER_RECHECK_MS,
-} from "./native-restart-recovery.js";
+import { currentNativeControllerIdentity, evaluateNativeControllerTakeover, recordLegacyHostFallbackProof } from "./native-restart-recovery.js";
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { readyPortableTaskSource } from "../plugin-task-ownership.js";
+import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
+import { currentControllerBootId } from "../controller-process-identity.js";
+import { currentProcessProbe, proveOwnerGone } from "../owner-proof.js";
 
-export { liveWarmSessionOwnerRetryAt, WARM_OWNER_RECHECK_MS };
+export const WARM_OWNER_RECHECK_MS = 5_000;
+const WARM_OWNER_CLOSE_MARGIN_MS = 2 * 60_000;
+
+export async function liveWarmSessionOwnerRetryAt(input: {
+  owner: Pick<typeof nativeRunFinalizations.$inferSelect, "controllerBootId" | "controllerPid" | "controllerHostHash"
+    | "controllerProcessStartedAt" | "updatedAt">;
+  finishedAt: Date | null;
+  idleTimeoutMs: number | null;
+  now?: Date;
+}): Promise<Date | null> {
+  const { owner } = input;
+  const now = input.now ?? new Date();
+  if (!owner.controllerBootId || owner.controllerBootId === currentControllerBootId()) return null;
+  const releasedAt = (input.finishedAt ?? owner.updatedAt).getTime();
+  const closesBy = releasedAt + (input.idleTimeoutMs ?? PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS) + WARM_OWNER_CLOSE_MARGIN_MS;
+  if (closesBy <= now.getTime()) return null;
+  const proof = await proveOwnerGone({
+    kind: "local", scope: "native_warm_session", generation: null, host: null,
+    processSpace: owner.controllerHostHash, processSpaceUnrecorded: owner.controllerHostHash == null,
+    bootId: owner.controllerBootId, pid: owner.controllerPid,
+    processStartedAt: owner.controllerProcessStartedAt?.toISOString() ?? null,
+    touchedAt: owner.updatedAt.toISOString(),
+  }, { ...currentProcessProbe(), readOnly: true });
+  if (proof.verdict !== "alive") return null;
+  return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
+}
 
 export async function waitForLiveWarmSessionOwner(input: {
   db: Db;
   execution: NativeExecutionInput;
   priorRunId: string;
   checkpointedAt: () => Promise<Date | null>;
-  now?: Date;
 }): Promise<void> {
   const { binding } = input.execution;
   const [owner] = await input.db.select().from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.runId, input.priorRunId), eq(nativeRunFinalizations.companyId, binding.companyId))).limit(1);
   if (!owner) return;
-  const [prior] = await input.db.select({
-    finishedAt: heartbeatRuns.finishedAt,
-    runnerProfileJson: heartbeatRuns.runnerProfileJson,
-  }).from(heartbeatRuns).where(and(
+  const [prior] = await input.db.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, input.priorRunId), eq(heartbeatRuns.companyId, binding.companyId),
     eq(heartbeatRuns.agentId, binding.agentId))).limit(1);
-  // Share the exact same persisted warm lifecycle and idle-timeout bound as claimNativeRestartRecoveries:
-  // a released per_turn predecessor has no warm owner, and a warm predecessor is bounded by A's own idleTimeoutMs.
-  const priorWarm = persistedWarmLifecyclePolicy(prior?.runnerProfileJson);
-  if (!priorWarm) return;
   const finishedAt = prior?.finishedAt ?? null;
   const retryAt = await liveWarmSessionOwnerRetryAt({ owner, finishedAt,
-    idleTimeoutMs: priorWarm.idleTimeoutMs, now: input.now });
+    idleTimeoutMs: input.execution.session.lifecyclePolicy.idleTimeoutMs ?? null });
   if (!retryAt || !owner.controllerBootId) return;
   const checkpointedAt = await input.checkpointedAt();
   if (checkpointedAt && finishedAt && checkpointedAt >= finishedAt) return;
@@ -250,10 +263,8 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
   }
   if (prior.owner.phase !== "committed" || prior.owner.leaseOwner) return deny("owner_unsettled");
-  const liveOwnerRetryAt = previous.session?.lifecyclePolicy?.mode === "warm"
-    ? await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
-        idleTimeoutMs: previous.session.lifecyclePolicy.idleTimeoutMs ?? null })
-    : null;
+  const liveOwnerRetryAt = await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
+    idleTimeoutMs: previous.session?.lifecyclePolicy?.idleTimeoutMs ?? null });
   if (liveOwnerRetryAt) {
     throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });
   }

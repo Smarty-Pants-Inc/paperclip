@@ -27,7 +27,6 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
-import { isProcessRunAdmissionClosed } from "../heartbeat/run-admission.js";
 import { providerFailureFromError, providerStartupFailedStage } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
@@ -8958,17 +8957,9 @@ async function restoreWarmRunnerdController(input: {
   restartRecovery?: NativeRestartRecoveryClaim;
   ignoreWarmOwner?: boolean;
 }): Promise<void> {
-  const allowBootstrapWarmRestore =
-    input.restartRecovery?.kind === "bootstrap_incomplete"
-    && input.restartRecovery.predecessorWarmFollowUp === true;
-  if ((input.restartRecovery && !allowBootstrapWarmRestore) ||
-      input.runnerExecutionTarget?.kind !== "remote" ||
+  if (input.restartRecovery || input.runnerExecutionTarget?.kind !== "remote" ||
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
-  if (allowBootstrapWarmRestore) {
-    const prior = readRunnerdDurableIdentity(root) ?? readRunnerdDurableIdentity(root, true);
-    if (prior?.runId === input.execution.binding.runId) return;
-  }
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
   if (!retiredContinuityBreak) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
@@ -12744,12 +12735,7 @@ async function executePaperclipNativeSessionAttempt(
     throw remoteRecoveryLeaseMismatch("runner_verification", "plugin_task");
   }
   const replayPortablePreparation = portablePreparationLeaseId !== undefined;
-  const recoverPreAttachWarmFollowUp =
-    input.restartRecovery?.kind === "bootstrap_incomplete"
-    && input.restartRecovery.predecessorWarmFollowUp === true
-    && input.runnerExecutionTarget?.kind === "remote"
-    && input.execution.session.lifecyclePolicy.mode === "warm";
-  const canRecoverWarmOwner = !input.restartRecovery || replayPortablePreparation || recoverPreAttachWarmFollowUp;
+  const canRecoverWarmOwner = !input.restartRecovery || replayPortablePreparation;
   // A provider reboot preserves the conversation but invalidates the cached
   // process on this same allocation. Different-task released owners go through
   // the scoped released-owner branch below, including its stop-proof check.
@@ -15451,9 +15437,7 @@ async function executePaperclipNativeSessionAttempt(
     // same-run retry. A remote Runner has no process evidence on this host, so
     // it keeps the bootstrap retry below.
     if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)
-      || (error instanceof LocalRuntimeApiListenerClosedError
-        && (input.runnerExecutionTarget?.kind !== "remote"
-          || (isProcessRunAdmissionClosed() && input.execution.session.lifecyclePolicy.mode === "warm")))) {
+      || (error instanceof LocalRuntimeApiListenerClosedError && input.runnerExecutionTarget?.kind !== "remote")) {
       await leaseRenewal.stop().catch(() => undefined);
       liveQuestions.close();
       activeNativeSessions.delete(input.execution.binding.runId);
