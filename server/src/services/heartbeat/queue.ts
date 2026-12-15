@@ -2456,52 +2456,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     // Resolution (including direct SQL settlement) releases saved input through
     // normal admission, not the cancelled source run's deliberately inert drain.
-    const resolvedWaits = await db.select({ wake: agentWakeupRequests, action: issueRecoveryActions })
-      .from(agentWakeupRequests).innerJoin(issueRecoveryActions, and(
-        eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId),
-        sql`${issueRecoveryActions.sourceIssueId}::text = ${agentWakeupRequests.payload}->>'issueId'`,
-        sql`${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'`,
-        eq(issueRecoveryActions.status, "resolved")))
-      .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
-        scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-        eq(agentWakeupRequests.requestedByActorType, "user"),
-        sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'`,
-        sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
-        cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
-      .orderBy(...wakeDispatchOrder).limit(50);
+    const resolvedWaits = await resolvedHoldHints({ companyId: scope.companyId, requestId: scope.requestId }, cutoff);
     const resolvedPersonQueues = new Set<string>();
     for (const { wake: hinted, action } of resolvedWaits) {
       const issueId = action.sourceIssueId;
       const key = `${hinted.companyId}:${issueId}:${hinted.agentId}`;
       if (resolvedPersonQueues.has(key)) continue;
       resolvedPersonQueues.add(key);
-      // An agent that cannot be invoked (paused again, for example) refuses every admission here,
-      // and each refusal rewrote the receipt's wait. Its saved messages wait for the Resume, which
-      // the pause-lifted pass owns; no Retry notice is posted while it is paused.
-      const [owner] = await db.select({ status: agents.status }).from(agents)
-        .where(and(eq(agents.companyId, hinted.companyId), eq(agents.id, hinted.agentId)));
-      if (!owner || ["paused", "terminated", "pending_approval"].includes(owner.status)) continue;
-      // A later request hint is not permission to overtake an earlier person.
-      const saved = await db.select().from(agentWakeupRequests).where(and(
-        eq(agentWakeupRequests.companyId, hinted.companyId), eq(agentWakeupRequests.agentId, hinted.agentId),
-        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-        eq(agentWakeupRequests.requestedByActorType, "user"),
-        sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
-        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
-        .orderBy(...wakeDispatchOrder);
-      const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, hinted.companyId, issueId,
-        hinted.agentId, saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
-      const wake = saved.find(receipt => !queuedCommentIdsFromWakePayload(receipt.payload).length ||
-        queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id)));
-      if (!wake || wake.idempotencyKey?.startsWith("chat-inbound:")) continue;
-      // Once a false-positive hold disappears, admission no longer sees its
-      // source. Retain that source's Stop boundary; old input cannot undo Stop.
-      const [source] = await db.select().from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, hinted.companyId),
-        sql`${heartbeatRuns.id}::text = ${String(action.evidence.runId ?? action.evidence.sourceRunId ?? "")}`,
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
-      const predatesStop = source && recordedUserStop(source) && wake.requestedAt <= userStopBoundaryAt(source)!;
+      const pick = await resolvedHoldPersonPick(hinted, action);
+      if (!pick) continue;
+      const { wake, predatesStop } = pick;
       try {
         if (!predatesStop) await enqueueWakeup(wake.agentId, {
           source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
@@ -2699,6 +2663,60 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   }
 
+  /** The resolved-hold resumer's hints: a person's saved request that waits on a hold that has since resolved, in
+   * dispatch order. */
+  function resolvedHoldHints(scope: { companyId?: string; requestId?: string; issueId?: string; agentId?: string },
+    cutoff: Date | null) {
+    return db.select({ wake: agentWakeupRequests, action: issueRecoveryActions })
+      .from(agentWakeupRequests).innerJoin(issueRecoveryActions, and(
+        eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId),
+        sql`${issueRecoveryActions.sourceIssueId}::text = ${agentWakeupRequests.payload}->>'issueId'`,
+        sql`${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'`,
+        eq(issueRecoveryActions.status, "resolved")))
+      .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
+        scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
+        scope.issueId ? sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}` : undefined,
+        scope.agentId ? eq(agentWakeupRequests.agentId, scope.agentId) : undefined,
+        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+        eq(agentWakeupRequests.requestedByActorType, "user"),
+        sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'`,
+        sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
+        cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
+      .orderBy(...wakeDispatchOrder).limit(50);
+  }
+
+  /** The resolved-hold resumer's choice for one hint, or null when it sends nothing: the owner's oldest saved person
+   * request on the task with undelivered input, and whether it is older than a person's Stop of the hint hold's run. */
+  async function resolvedHoldPersonPick(hinted: typeof agentWakeupRequests.$inferSelect, action: typeof issueRecoveryActions.$inferSelect) {
+    const issueId = action.sourceIssueId;
+    // An agent that cannot be invoked (paused again, for example) refuses every admission here,
+    // and each refusal rewrote the receipt's wait. Its saved messages wait for the Resume, which
+    // the pause-lifted pass owns; no Retry notice is posted while it is paused.
+    const [owner] = await db.select({ status: agents.status }).from(agents)
+      .where(and(eq(agents.companyId, hinted.companyId), eq(agents.id, hinted.agentId)));
+    if (!owner || ["paused", "terminated", "pending_approval"].includes(owner.status)) return null;
+    // A later request hint is not permission to overtake an earlier person.
+    const saved = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, hinted.companyId), eq(agentWakeupRequests.agentId, hinted.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.requestedByActorType, "user"),
+      sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
+      .orderBy(...wakeDispatchOrder);
+    const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, hinted.companyId, issueId,
+      hinted.agentId, saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
+    const wake = saved.find(receipt => !queuedCommentIdsFromWakePayload(receipt.payload).length ||
+      queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id)));
+    if (!wake || wake.idempotencyKey?.startsWith("chat-inbound:")) return null;
+    // Once a false-positive hold disappears, admission no longer sees its
+    // source. Retain that source's Stop boundary; old input cannot undo Stop.
+    const [source] = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, hinted.companyId),
+      sql`${heartbeatRuns.id}::text = ${String(action.evidence.runId ?? action.evidence.sourceRunId ?? "")}`,
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
+    return { wake, predatesStop: Boolean(source && recordedUserStop(source) && wake.requestedAt <= userStopBoundaryAt(source)!) };
+  }
+
   async function releaseSettledHoldWakes(scope: DeferredReceiptRecoveryOptions, cutoff: Date | null,
     personQueues: ReadonlySet<string>) {
     const rows = await db.select({ wake: agentWakeupRequests, issue: issues,
@@ -2753,7 +2771,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A person's earlier request that a resumer still takes goes first, through ordinary admission; the release waits.
           // Never on a done or cancelled task: there the drain and the close-out decide.
           if (issue.status !== "done" && issue.status !== "cancelled"
-            && await admitPassedOverPersonRequests(wake.companyId, issue.id, wake.agentId!, holdRunId)) continue;
+            && await admitPassedOverPersonRequests(wake.companyId, issue.id, wake.agentId!, holdRunId, cutoff)) continue;
           // Each pass visits the least recently tried saved wake first, as the stranded-queue drain does.
           await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id),
             eq(agentWakeupRequests.status, "deferred_issue_execution")));
@@ -2775,14 +2793,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   /**
    * The release passes over the owner's saved person requests that wait as "owner changed" (the hold of another agent's
    * run refused them). One that a resumer still takes is a barrier, not passed over: a request saved by a Pause (the
-   * pause-lifted pass sends it), and, while another saved person request waits on a resolved hold of the task, the
-   * request the resolved-hold resumer selects (the owner's oldest saved person request with undelivered input). Before
-   * the release, those are sent through ordinary admission, in order, exactly as their resumer sends them; one older than
-   * a person's Stop of the hold's run is not. Only on an open task of the same owner: admission re-checks the task's
+   * pause-lifted pass sends it), and the request the resolved-hold resumer would send now (its own hint, pick and Stop
+   * boundary, shared). Before the release, those are sent through ordinary admission, in order, exactly as their resumer
+   * sends them; one older than a person's Stop of the releasing hold's run is not either. Only on an open task of the same owner: admission re-checks the task's
    * status and owner under the task lock, so a task closed meanwhile starts nothing. Returns whether one was admitted: it
    * goes first, and the release waits behind it. A refusal leaves the request saved, and the release passes over it.
    */
-  async function admitPassedOverPersonRequests(companyId: string, issueId: string, agentId: string, holdRunId: string) {
+  async function admitPassedOverPersonRequests(companyId: string, issueId: string, agentId: string, holdRunId: string,
+    cutoff: Date | null) {
     const people = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -2797,17 +2815,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       people.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
     const owed = (wake: (typeof people)[number]) => !queuedCommentIdsFromWakePayload(wake.payload).length
       || queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id));
-    const [hint] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).innerJoin(issueRecoveryActions, and(
-      eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-      sql`${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'`,
-      eq(issueRecoveryActions.status, "resolved"))).where(and(
-      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-      eq(agentWakeupRequests.requestedByActorType, "user"),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-      sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'`,
-      sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`)).limit(1);
-    const resumerPick = hint ? people.find(owed) : undefined;
+    // Exactly the resolved-hold resumer's choice: its first hint for this owner and task, its pick, its Stop boundary.
+    const [hint] = await resolvedHoldHints({ companyId, issueId, agentId }, cutoff);
+    const pick = hint ? await resolvedHoldPersonPick(hint.wake, hint.action) : null;
+    const resumerPick = pick && !pick.predatesStop ? pick.wake : undefined;
     const pauseOwned = (wake: (typeof people)[number]) => {
       const wait = parseObject(wake.payload?.executionWait);
       return wait.savedAtPauseStop === true && ["pause_lifted", "reconciler_backstop"].includes(String(wait.trigger));
