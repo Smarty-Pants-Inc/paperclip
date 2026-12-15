@@ -546,7 +546,10 @@ export function issueTreeControlRoutes(
             // The snapshot may predate reopening a task or releasing another
             // pause. Current task state and remaining holds govern execution.
             if (await treeControlSvc.getActivePauseHoldGate(root.companyId, issue.id)) continue;
-            if (await treeControlSvc.findOwedPauseResume(root.companyId, issue.id)) {
+            const owed = await treeControlSvc.findOwedPauseResume(root.companyId, issue.id, { releasedHoldId: hold.id });
+            // A person's Stop ended this task's work before the pause: the Resume does not undo it.
+            if (owed && "personStopped" in owed) continue;
+            if (owed) {
               owedMembers.push(issue.id);
               continue;
             }

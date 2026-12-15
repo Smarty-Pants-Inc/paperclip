@@ -1312,7 +1312,9 @@ export function issueTreeControlService(db: Db) {
    * must be executable by the same agent, and the claim marker makes the
    * resume happen at most once. Execution blockers are the caller's.
    */
-  async function findOwedPauseResume(companyId: string, issueId: string) {
+  async function findOwedPauseResume(companyId: string, issueId: string, options: { releasedHoldId?: string } = {}): Promise<{
+    issueId: string; agentId: string; interruptedRunId: string; holdId: string; unfinished: boolean; turnStopped: boolean;
+  } | { personStopped: true } | null> {
     const [issue] = await db.select({
       status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
     }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
@@ -1325,6 +1327,14 @@ export function issueTreeControlService(db: Db) {
       eq(heartbeatRuns.companyId, companyId),
       sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
     )).orderBy(sql`${heartbeatRuns.createdAt} desc`).limit(1);
+    // For the release of `releasedHoldId`: a person's Stop that ended the task's latest run before that pause, whether
+    // it had finished or the Pause only joined it, is the person's (pauseOwnsStopSql). The release wakes none of it.
+    if (run && options.releasedHoldId) {
+      const [stopped] = await db.select({ byPause: pauseOwnsStopSql(sql`${heartbeatRuns}`, sql`(select ${issueTreeHolds.createdAt}
+        from ${issueTreeHolds} where ${issueTreeHolds.companyId} = ${companyId} and ${issueTreeHolds.id} = ${options.releasedHoldId})`) })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+      if (stopped?.byPause === false) return { personStopped: true };
+    }
     // A pause that stopped only the live turn leaves a run that ended through its result.
     const turnStop = run?.resultJson?.treeHoldTurnStop as { holdId?: unknown; stoppedAt?: unknown } | undefined;
     const turnStopHoldId = turnStop?.holdId;

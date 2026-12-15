@@ -713,6 +713,43 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload)).toEqual([f.first]);
     }, 60_000);
 
+    /** The board's Pause of the task ("More task actions", "Pause work") and its Resume with "Wake affected agents". */
+    async function boardPauseThenResume(f: Turn, holdId?: string) {
+      const app = boardApp(f);
+      if (!holdId) {
+        const paused = await request(app).post(`/api/issues/${f.issueId}/tree-holds`)
+          .send({ mode: "pause", expectedScope: "leaf", releasePolicy: { strategy: "manual", note: "leaf_pause" } });
+        expect(paused.status, JSON.stringify(paused.body)).toBeLessThan(300);
+        holdId = paused.body.hold.id as string;
+      }
+      const released = await request(app).post(`/api/issues/${f.issueId}/tree-holds/${holdId}/release`)
+        .send({ metadata: { wakeAgents: true } });
+      expect(released.status, JSON.stringify(released.body)).toBeLessThan(300);
+      return resumedWakes(f);
+    }
+
+    it.each([false, true])("wakes nothing a person's Stop ended before the board's Pause and Resume (chat %s)", async chat => {
+      const f = await seedRunningTurn({ chat });
+      await endStoppedTurn(f, { stop: "person_stop" });
+      expect(await boardPauseThenResume(f), "the person stopped this work; Resume does not restart it").toEqual([]);
+    }, 60_000);
+
+    it("wakes nothing when the board's Pause only joined a person's Stop", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      const holdId = await pauseTask(f);
+      await endStoppedTurn(f, { stop: "stop_then_pause", holdId });
+      expect(await boardPauseThenResume(f, holdId)).toEqual([]);
+    }, 60_000);
+
+    it("still wakes a task whose last run ended on its own, with Wake affected agents", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.issueId));
+      await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+      const wakes = await boardPauseThenResume(f);
+      expect(wakes.map(wake => wake.idempotencyKey), "the plain wake of the board's default Resume").toEqual([null]);
+    }, 60_000);
+
     it("restarts a paused task moved out of the paused tree before the board's Resume, with Wake affected agents", async () => {
       const f = await seedRunningTurn({ chat: false, beforeFirstTurn: true });
       const parentId = randomUUID();

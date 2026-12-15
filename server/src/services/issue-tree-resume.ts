@@ -166,7 +166,7 @@ export async function resumePauseInterruptedWork(
     if (excluded.has(issueId)) continue;
     try {
       const target = await treeControl.findOwedPauseResume(input.companyId, issueId);
-      if (!target) continue;
+      if (!target || "personStopped" in target) continue;
       if (target.unfinished) {
         // A turn-stopped run still finishing: claim it now. Its executor's end, or the
         // sweep once the run is terminal, sends the one restart (resumeTurnStoppedRun).
