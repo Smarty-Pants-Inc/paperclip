@@ -14,7 +14,6 @@ import { asObject, cn } from "../lib/utils";
 import { createUuid } from "../lib/uuid";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/textarea";
-import { RECOVERY_TAKING_LONGER, recoveryWindowEnds, useRecoveryWindowPassed, type RecoveryWindow } from "./RecoveryWindow";
 
 /** Reports whether this surface owns the task's next recovery action. The task's
  * generic Retry stays hidden only while this surface offers its own control. */
@@ -66,11 +65,8 @@ export function isPreviousServerStopCause(cause: string | null | undefined) {
 }
 
 /** Requests preservation; the existing worker owns stop, copyback and verification. */
-export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange, retryHeld = false, settleOnOwnRead = false, recoveryWindow }: {
+export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange, retryHeld = false, settleOnOwnRead = false }: {
   className?: string; action: IssueRecoveryAction | null; issueId?: string; companyId?: string; showStatus?: boolean;
-  /** The saved-work recovery's retry window (the task's execution blocker), shown while recovery runs here: when it
-   * ends, or that it has already ended (overdue). */
-  recoveryWindow?: RecoveryWindow;
   onRecoveryControlChange?: (owns: boolean) => void;
   /** A board hold refuses Retry (the task's notice names it): never say Retry is the way on. */
   retryHeld?: boolean;
@@ -91,8 +87,7 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
   if (action && issueId && companyId && isRetainedExport(action, issueId, companyId)) {
     return <RetainedFilesRecovery key={`${companyId}:${issueId}:${action.id}:${action.evidence.runId}`}
       action={action} issueId={issueId} companyId={companyId} className={className}
-      onRecoveryControlChange={onRecoveryControlChange} retryHeld={retryHeld} settleOnOwnRead={settleOnOwnRead}
-      recoveryWindow={recoveryWindow} />;
+      onRecoveryControlChange={onRecoveryControlChange} retryHeld={retryHeld} settleOnOwnRead={settleOnOwnRead} />;
   }
   // An ephemeral server cannot judge a pre-upgrade controller row by PID.
   if (action?.cause === CONTROLLER_HOST_UNVERIFIED && issueId && companyId
@@ -267,11 +262,10 @@ function unverifiedSourceText(inspected: WorkspaceSourceInspection | undefined):
     : `Paperclip can’t verify the saved files’ recorded source (${code}).`;
 }
 
-function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange, retryHeld, settleOnOwnRead, recoveryWindow }: {
+function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange, retryHeld, settleOnOwnRead }: {
   action: IssueRecoveryAction; issueId: string; companyId: string; className?: string;
-  onRecoveryControlChange?: (owns: boolean) => void; retryHeld: boolean; settleOnOwnRead: boolean; recoveryWindow?: RecoveryWindow;
+  onRecoveryControlChange?: (owns: boolean) => void; retryHeld: boolean; settleOnOwnRead: boolean;
 }) {
-  const windowPassed = useRecoveryWindowPassed(recoveryWindow?.waitUntil);
   const runId = action.evidence.runId as string;
   const owner = useDraftOwner();
   const readOwner = useDraftOwnerReader();
@@ -328,8 +322,6 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   const retryable = recovery.status === "blocked" && recovery.retryable === true;
   const invalidate = () => {
     void client.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) });
-    // And under every other address it is open at (its identifier).
-    refreshTaskDetail(client, issueId);
     void client.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId) });
     void client.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
   };
@@ -421,17 +413,6 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // `waiting` already excludes a failed accepted request, so the reason stays
   // visible after a failed attempt and hides only while recovery is running.
   const unverified = Boolean(current && !verified && !saved && !waiting);
-  // The window applies only to the recovery it was read for: this action and run, and the generation this panel's own
-  // read shows. A person's later request starts another generation, which has its own window (none until it fails).
-  const boundWindow = recoveryWindow && current && recoveryWindow.recoveryActionId === current.id && recoveryWindow.runId === runId
-    && typeof system.generationId === "string" && recoveryWindow.generationId === system.generationId ? recoveryWindow : undefined;
-  // While recovery runs here, name when its retry window ends; once passed, say it is taking longer (no past time).
-  const windowEnds = boundWindow?.overdue ? undefined : recoveryWindowEnds(boundWindow?.waitUntil, windowPassed);
-  const windowOverdue = Boolean(boundWindow?.overdue || (!windowEnds && Number.isFinite(Date.parse(boundWindow?.waitUntil ?? ""))));
-  // Only while the matched action itself is queued or recovering: a request this panel just sent (acknowledged, its
-  // read not back yet) starts a new attempt, which has no window of its own until it fails.
-  const recoveryWindowText = !(restoring && !saved && !failedReceipt && !userActionSaveRest) ? ""
-    : windowEnds ? ` Its retry window ends at ${windowEnds}.` : windowOverdue ? ` ${RECOVERY_TAKING_LONGER}` : "";
   // With no task detail to follow, this panel's own read of the restore settles it (the run page).
   if (settleOnOwnRead && sourceSawRestore) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
   return <div className={cn("flex flex-col gap-2 text-sm", className)} data-testid="retained-file-recovery">
@@ -449,7 +430,7 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
       : failedReceipt ? "File recovery has not finished. The saved source remains protected."
       : restoring ? "Recovering saved files. Work remains paused until recovery is verified."
         : waiting ? "File recovery is queued. Waiting for verified saved files."
-          : "The saved files need recovery before work can continue."}{recoveryWindowText}</p>
+          : "The saved files need recovery before work can continue."}</p>
     {canMutate ? <>
       {current && verified && retryable && !waiting && !userActionSaveRest && !retryHeld && (!pending || unconfirmed && checkedUnconfirmed || confirmedFailedAttempt) ? <Button variant="outline" size="sm"
         className="self-start" disabled={request.isPending || check.isPending}
