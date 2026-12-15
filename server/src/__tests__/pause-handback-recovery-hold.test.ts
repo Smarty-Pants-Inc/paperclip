@@ -414,7 +414,8 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
 
   // The person is told to press Retry when nothing will send the message on its own: the
   // saved-work recovery gave up, it ran past its own deadline, or the receipt has no Pause claim.
-  it.each(["recovery-exhausted", "recovery-past-deadline", "recovery-past-window", "not-adopted-past-window", "no-pause-claim"] as const)
+  it.each(["recovery-exhausted", "recovery-past-deadline", "recovery-past-window", "first-attempt-heartbeating-past-window",
+    "not-adopted-past-window", "no-pause-claim"] as const)
   ("posts the press-Retry notice once while the hold stands (%s)", async shape => {
     const f = await seedPausedChat();
     await requeueNativePreDispatchInput(db, { id: f.runId, companyId: f.companyId });
@@ -428,7 +429,15 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
       .where(eq(issueRecoveryActions.id, action.id));
     // No first failure yet, so no deadline: the recovery window from its start bounds the wait.
     if (shape === "recovery-past-window") await db.update(issueRecoveryActions).set({ evidence: { ...evidence,
-      systemRecoveryActiveAt: Date.now() - 31 * 60_000 } }).where(eq(issueRecoveryActions.id, action.id));
+      systemRecoveryActiveAt: Date.now() - 31 * 60_000 }, createdAt: new Date(Date.now() - 31 * 60_000) })
+      .where(eq(issueRecoveryActions.id, action.id));
+    // A first attempt still running past the window, its save still marking itself active every 15 s:
+    // that live mark must not move the window's start.
+    if (shape === "first-attempt-heartbeating-past-window") await db.update(issueRecoveryActions).set({ evidence: { ...evidence,
+      systemRecovery: { ...recovery, state: "running", attemptId: randomUUID(), attempts: 1 }, systemRecoveryActiveAt: Date.now() },
+      createdAt: new Date(Date.now() - 31 * 60_000) }).where(eq(issueRecoveryActions.id, action.id));
+    expect(readSystemRecovery((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id)))[0]!
+      .evidence)).toMatchObject({ state: expect.any(String) });
     // Files owed, but recovery never adopted the hold within the window from its creation.
     if (shape === "not-adopted-past-window") {
       const { systemRecovery: _recovery, systemRecoveryActiveAt: _activeAt, ...unadopted } = evidence;
