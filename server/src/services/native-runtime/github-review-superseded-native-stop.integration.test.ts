@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, chatActions, companies, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations }
   from "@paperclipai/db";
@@ -15,12 +15,13 @@ import { errorHandler } from "../../middleware/error-handler.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { setupRunnerPrpWebSocketServer, runnerPrpWebSocketInternals } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../heartbeat.js";
+import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "../chat-github-reviews.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { registerAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import type { StorageService } from "../../storage/types.js";
-import { type TestDb, describeEmbeddedPostgres } from "../../__tests__/chat-channels/providers.js";
+import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime } from "../../__tests__/chat-channels/providers.js";
 import { createChatChannelHarness } from "../../__tests__/chat-channels/harness.js";
 import { createGitHubHarness } from "../../__tests__/chat-channels/github-harness.js";
 import { createGitHubReviewHarness } from "../../__tests__/chat-channels/github-review-harness.js";
@@ -152,6 +153,53 @@ for await (const line of createInterface({input:process.stdin})) {
     }
   }
 
+  /** Asks the run dispatcher (whose loop production runs) once a second and makes each review run that starts read
+   * the pull request, as its next GitHub tool call would. A run for an older head is stopped as superseded; the
+   * run that reads the newest head is returned. Which saved push starts first is not fixed. */
+  async function followReviewsToNewestHead(f: { runs: () => Promise<Array<typeof heartbeatRuns.$inferSelect>>;
+    startedTurns: () => Promise<number>; before: number; session: { companyId: string; agentId: string; issueId: string; runId: string };
+    providerFetch: Parameters<typeof githubChatReviewService>[1] }, reviewed: Set<string>, bound = 150_000) {
+    const review = githubChatReviewService(db, f.providerFetch, stopSuperseded);
+    const started: Array<typeof heartbeatRuns.$inferSelect> = [];
+    const deadline = Date.now() + bound;
+    for (;;) {
+      if (Date.now() > deadline) throw new Error(`newest head's review did not start: ${JSON.stringify(await f.runs())}`);
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+      await heartbeat.resumeQueuedRuns();
+      const run = (await f.runs()).find(row => row.status === "running" && !reviewed.has(row.id));
+      if (!run || await f.startedTurns() < f.before + reviewed.size + 1) continue;
+      reviewed.add(run.id);
+      started.push(run);
+      const read = await review.execute({ ...f.session, runId: run.id }, "read_pull_request", { section: "metadata" })
+        .then(result => ({ result }), error => ({ error }));
+      if ("error" in read) {
+        expect(read.error).toMatchObject({ details: { reasonCode: "github_review_superseded" } });
+        continue;
+      }
+      expect(read.result).toMatchObject({ pull: { head: { sha: "f".repeat(40) } } });
+      return { newest: (await f.runs()).find(row => row.id === run.id)!, started };
+    }
+  }
+
+  /** After the review is stopped: the newest push's saved request has run and read the newest head, every stopped
+   * review is settled, the task is not blocked, and no saved wake was skipped. */
+  async function expectNewestPushReviewed(f: Awaited<ReturnType<typeof runningReviewWithNewerHead>>, reviewed: Set<string>) {
+    const { newest, started } = await followReviewsToNewestHead(f, reviewed);
+    expect(newest).toMatchObject({ runtimeMode: "native", nativeIssueId: f.issueId, wakeupRequestId: f.wake.id });
+    expect((await f.runs()).filter(run => run.wakeupRequestId === f.wake.id)).toHaveLength(1);
+    const stopped = [...reviewed].filter(id => id !== newest.id);
+    await waitFor(() => db.select({ leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations)
+      .where(inArray(nativeRunFinalizations.runId, stopped)), rows => rows.every(row => row.leaseOwner === null),
+      "a stopped review's finalization stayed owned");
+    expect((await f.task()).status).toBe("in_progress");
+    expect((await db.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId)))
+      .every(row => row.status !== "active" && row.status !== "escalated")).toBe(true);
+    expect((await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.agentId, f.assignedAgentId), eq(agentWakeupRequests.status, "skipped"))))).toEqual([]);
+    return { newest, started };
+  }
+
   /** An automatic review whose native run is running, and a newer head's wake deferred behind it. */
   async function runningReviewWithNewerHead() {
     const f = await rev.reviewBotFixture();
@@ -210,7 +258,7 @@ for await (const line of createInterface({input:process.stdin})) {
     return { ...f, run: run!, issueId, first: first!, wake: wake!, session, runs, incidents, task, startedTurns, before };
   }
 
-  it("starts the newer head's review after the superseded Stop, skipping no saved wake", async () => {
+  it("starts the newest push's review after the superseded Stop, skipping no saved wake", async () => {
     const f = await runningReviewWithNewerHead();
     // The review's next GitHub tool call finds the newer head and stops this run.
     const review = githubChatReviewService(db, f.providerFetch, stopSuperseded);
@@ -221,32 +269,31 @@ for await (const line of createInterface({input:process.stdin})) {
     expect((await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations)
       .where(eq(nativeRunFinalizations.runId, f.run.id)))).toEqual([{ leaseOwner: null }]);
     // Saved input from the same GitHub conversation is admitted once the old
-    // run's cleanup finishes, although it arrived before the system's Stop. The
-    // run dispatcher (whose loop production runs) starts it: the provider gets
-    // a new turn. Here that work is the first push, whose unacknowledged
-    // steering is recovered as its own run; its review reads the current head.
-    const deadline = Date.now() + 90_000;
-    let replacement: typeof heartbeatRuns.$inferSelect | undefined;
-    while (!(replacement && ["running", "succeeded"].includes(replacement.status))) {
-      if (Date.now() > deadline) throw new Error(`newer head's review did not start: ${JSON.stringify(replacement ?? null)}`);
-      await new Promise(resolve => setTimeout(resolve, 1_000));
-      await heartbeat.resumeQueuedRuns();
-      replacement = (await f.runs()).find(run => run.id !== f.run.id);
-    }
-    await waitFor(f.startedTurns, count => count === f.before + 2, "provider did not start the newer head's turn");
-    expect((await f.runs()).find(run => run.id === replacement!.id))
-      .toMatchObject({ runtimeMode: "native", nativeIssueId: f.issueId, wakeupRequestId: f.first.id });
-    // The task is not left blocked, and the reconciliation check is closed.
-    expect((await f.task()).status).toBe("in_progress");
-    expect((await db.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions)
-      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId)))
-      .every(row => row.status !== "active" && row.status !== "escalated")).toBe(true);
-    // The second push's wake is not skipped: it stays saved behind that run.
-    expect((await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
-      .where(eq(agentWakeupRequests.id, f.wake.id)))[0]).toEqual({ status: "deferred_issue_execution", runId: null });
-    expect((await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
-      .where(and(eq(agentWakeupRequests.agentId, f.assignedAgentId), eq(agentWakeupRequests.status, "skipped"))))).toEqual([]);
+    // run's cleanup finishes, although it arrived before the system's Stop.
+    // Either saved push may start first; a run for the older push is stopped
+    // as superseded in turn, and the newest push's run reads the newest head.
+    await expectNewestPushReviewed(f, new Set([f.run.id]));
   }, 200_000);
+
+  it.each(["the newest push", "the older push"] as const)(
+    "starts the newest push's review when %s's saved request is admitted first", async first => {
+    const f = await runningReviewWithNewerHead();
+    // The inbound owner is down while the review is stopped, so neither saved
+    // request is admitted then. Admitting one first fixes the order.
+    await f.service.shutdown();
+    await expect(githubChatReviewService(db, f.providerFetch, stopSuperseded).execute(f.session, "read_pull_request",
+      { section: "metadata" })).rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
+    await heartbeat.drainActiveRunExecutions();
+    h.createService(new FakeChatSdkRuntime(), f.providerFetch, { wakeup: heartbeat.wakeup });
+    const [admitted, other] = first === "the newest push" ? [f.wake.id, f.first.id] : [f.first.id, f.wake.id];
+    await resumeDeferredChatWake(db, { companyId: f.companyId, agentId: f.assignedAgentId, issueId: f.issueId,
+      requestId: admitted, recoverySweep: true });
+    expect((await f.runs()).find(run => run.id !== f.run.id)?.wakeupRequestId).toBe(admitted);
+    expect((await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, other)))[0]).toEqual({ status: "deferred_issue_execution", runId: null });
+    const { started } = await expectNewestPushReviewed(f, new Set([f.run.id]));
+    expect(started[0]!.wakeupRequestId).toBe(admitted);
+  }, 240_000);
 
   it.each([
     ["a person's Stop", "cancelled"],
