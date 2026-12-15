@@ -2470,6 +2470,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const key = `${hinted.companyId}:${issueId}:${hinted.agentId}`;
       if (resolvedPersonQueues.has(key)) continue;
       resolvedPersonQueues.add(key);
+      // An agent that cannot be invoked (paused again, for example) refuses every admission here,
+      // and each refusal rewrote the receipt's wait. Its saved messages wait for the Resume, which
+      // the pause-lifted pass owns; no Retry notice is posted while it is paused.
+      const [owner] = await db.select({ status: agents.status }).from(agents)
+        .where(and(eq(agents.companyId, hinted.companyId), eq(agents.id, hinted.agentId)));
+      if (!owner || ["paused", "terminated", "pending_approval"].includes(owner.status)) continue;
       // A later request hint is not permission to overtake an earlier person.
       const saved = await db.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, hinted.companyId), eq(agentWakeupRequests.agentId, hinted.agentId),

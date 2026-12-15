@@ -320,6 +320,67 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     await heartbeat.agentInvocationStopBlocker([f.agentId], "Agent lifecycle stop requested", { preservePauseDeferred: true });
     expect(await handBack(f)).toMatchObject({ status: "deferred_issue_execution", runId: null,
       payload: { executionWait: { trigger: "pause_lifted", savedAtPauseStop: true } } });
+    // While paused again, passes 30 s apart leave the kept hand-back alone: no waiting row
+    // and no worker signal per pass, no run.
+    const waits = async () => (await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.action, "issue.execution_waiting")))).map(row => (row.details as { reason?: string }).reason);
+    const signals = receiptSignals();
+    await agedPass(f);
+    await agedPass(f);
+    const settled = await waits(), signalled = signals.events.length;
+    expect(signalled).toBeGreaterThan(0);
+    for (let count = 0; count < 3; count += 1) await agedPass(f);
+    signals.stop();
+    console.info("second Pause: activity", JSON.stringify(await waits()), "signals", signalled, signals.events.length);
+    expect(await runsAfterStop(f)).toEqual([]);
+    expect(await waits()).toEqual(settled);
+    expect(await waits()).not.toContain("agent.not_invokable");
+    expect(signals.events.length).toBe(signalled);
+    expect((await handBack(f))?.status).toBe("deferred_issue_execution");
+    // Resume, not Retry, is what the person needs while paused.
+    expect(await retryNotices(f)).toEqual([]);
+
+    // The skip is keyed to the agent's status: Resumed again with the hold still standing, the
+    // receipt is tried again without growing the rows, and it runs once the hold clears.
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+    await agedPass(f);
+    expect((await waits()).length).toBeLessThanOrEqual(settled.length + 1);
+    expect(await waits()).not.toContain("agent.not_invokable");
+    expect(await runsAfterStop(f)).toEqual([]);
+    const [hold] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, f.companyId),
+      eq(issueRecoveryActions.sourceIssueId, f.issueId)));
+    // Stand-in for an operator or recovery clearing the hold (not a product path): replay allowed.
+    await db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence,
+      automaticRecovery: { ...(hold!.evidence.automaticRecovery as Record<string, unknown>), replay: "allowed" } } })
+      .where(eq(issueRecoveryActions.id, hold!.id));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    await agedPass(f);
+    expect((await runsAfterStop(f)).filter(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(f.firstId)))
+      .toHaveLength(1);
+  }, 60_000);
+
+  it("while the agent is paused again, leaves alone a saved message without the Pause's trigger too", async () => {
+    const f = await seedPausedChat();
+    await requeueNativePreDispatchInput(db, { id: f.runId, companyId: f.companyId });
+    await recordSavedNoReplayHold(f);
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 10,
+      eventType: "native.process_start_requested", stream: "system", level: "info", message: "runner start requested" });
+    await resume(f);
+    // A saved person message without the Pause's marks (for example one rewritten before them).
+    const saved = await handBack(f);
+    const { trigger: _trigger, savedAtPauseStop: _claim, status: _status, ...wait } = saved!.payload!.executionWait as Record<string, unknown>;
+    await db.update(agentWakeupRequests).set({ payload: { ...saved!.payload, executionWait: wait } }).where(eq(agentWakeupRequests.id, saved!.id));
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+    const waits = async () => (await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.action, "issue.execution_waiting")))).map(row => (row.details as { reason?: string }).reason);
+    await agedPass(f);
+    await agedPass(f);
+    const settled = await waits();
+    for (let count = 0; count < 3; count += 1) await agedPass(f);
+    console.info("paused, no trigger: activity", JSON.stringify(await waits()));
+    expect(await waits()).toEqual(settled);
+    expect(await waits()).not.toContain("agent.not_invokable");
+    expect(await runsAfterStop(f)).toEqual([]);
   }, 60_000);
 
   it("a Resume before the files are saved sends the hand-back once they are", async () => {
