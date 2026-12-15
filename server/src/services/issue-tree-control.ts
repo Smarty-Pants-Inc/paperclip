@@ -37,6 +37,7 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import type { IssuePostCommitAction } from "./issues.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { readRunCancellation } from "./run-cancellation.js";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
 
 type IssueRow = typeof issues.$inferSelect;
 type HoldRow = typeof issueTreeHolds.$inferSelect;
@@ -1368,7 +1369,17 @@ export function issueTreeControlService(db: Db) {
     return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt, turnStopped };
   }
 
-  async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string) {
+  /**
+   * Cancels the subtree's wakes that have no run yet. A pause keeps a person's own message: every
+   * pause gate (enqueue, claim, deferred promotion) lets a verified interaction wake through, so the
+   * pause's start must not cancel one either; nothing would deliver it later.
+   */
+  async function cancelUnclaimedWakeupsForTree(
+    companyId: string,
+    rootIssueId: string,
+    reason: string,
+    options: { keepInteractionWakes?: boolean } = {},
+  ) {
     const treeIssues = await listTreeIssues(companyId, rootIssueId);
     const issueIds = treeIssues.map((issue) => issue.id);
     if (issueIds.length === 0) return [];
@@ -1380,16 +1391,35 @@ export function issueTreeControlService(db: Db) {
       );
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
       // starts to match during the cancel is treated as one that arrived just after it.
+      const candidateFields = {
+        id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId, payload: agentWakeupRequests.payload,
+        requestedByActorType: agentWakeupRequests.requestedByActorType, requestedByActorId: agentWakeupRequests.requestedByActorId,
+      };
       let lockedIds: string[] | null = null;
-      let affected: { agentId: string }[];
+      let candidates: Array<{ id: string; agentId: string; payload: Record<string, unknown> | null;
+        requestedByActorType: string | null; requestedByActorId: string | null }>;
       if (crossProcessWorkEnabled()) {
-        const locked = await tx.select({ id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
+        candidates = await tx.select(candidateFields).from(agentWakeupRequests)
           .where(unclaimed).orderBy(agentWakeupRequests.id).for("update");
-        lockedIds = locked.map(wake => wake.id);
-        affected = locked;
+        lockedIds = candidates.map(wake => wake.id);
       } else {
-        affected = await tx.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(unclaimed).for("update");
+        candidates = await tx.select(candidateFields).from(agentWakeupRequests).where(unclaimed).for("update");
       }
+      const keptIds = new Set<string>();
+      if (options.keepInteractionWakes) {
+        for (const wake of candidates) {
+          const issueId = readNonEmptyStringFromRecord(wake.payload, "issueId");
+          const context = wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY];
+          if (issueId && context && typeof context === "object" && !Array.isArray(context)
+            && await isVerifiedIssueTreeControlInteractionWake(tx, {
+              companyId, issueId, agentId: wake.agentId, contextSnapshot: context as Record<string, unknown>,
+              requestedByActorType: wake.requestedByActorType, requestedByActorId: wake.requestedByActorId,
+              wakeupRequestId: wake.id,
+            })) keptIds.add(wake.id);
+        }
+      }
+      if (lockedIds) lockedIds = lockedIds.filter(id => !keptIds.has(id));
+      const affected = candidates.filter(wake => !keptIds.has(wake.id));
       for (const agentId of new Set(affected.map(wake => wake.agentId))) await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId });
       return tx
@@ -1400,7 +1430,8 @@ export function issueTreeControlService(db: Db) {
           error: reason,
           updatedAt: now,
         })
-        .where(lockedIds ? and(inArray(agentWakeupRequests.id, lockedIds), unclaimed) : unclaimed)
+        .where(lockedIds ? and(inArray(agentWakeupRequests.id, lockedIds), unclaimed)
+          : keptIds.size ? and(unclaimed, notInArray(agentWakeupRequests.id, [...keptIds])) : unclaimed)
         .returning({
           id: agentWakeupRequests.id,
           agentId: agentWakeupRequests.agentId,

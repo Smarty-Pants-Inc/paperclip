@@ -256,6 +256,8 @@ export function issueTreeControlRoutes(
         result.hold.mode === "pause"
           ? "Cancelled because an active subtree pause hold was created"
           : "Cancelled because a subtree cancel operation was applied",
+        // A pause, like its other gates, keeps a person's own message for the agent.
+        { keepInteractionWakes: result.hold.mode === "pause" },
       );
       for (const wakeup of cancelledWakeups) {
         await logActivity(db, {
