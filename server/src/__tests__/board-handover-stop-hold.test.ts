@@ -11,6 +11,9 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { heartbeatService } from "../services/heartbeat.js";
 import { releaseDecisionHeldExecution, writeDeferredExecutionWait } from "../services/deferred-execution-wait.js";
 import { chatChannelService } from "../services/chat-channels.js";
+import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { credentialFingerprint } from "../services/chat-channels/credential-fingerprint.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -372,8 +375,18 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       "that run delivers the board note").toContain(f.commentId);
   }, 60_000);
 
-  it("a person's answer to the sender's question, given during recovery after a bare hand-over, runs once after the save", async () => {
+  it.each([["already delivered", true], ["not yet delivered", false]])("a person's answer to the sender's question about a note %s, given during recovery after a bare hand-over, runs once after the save", async (_source, delivered) => {
     const f = await seedHandover();
+    if (delivered) {
+      // The receiver's earlier turn on this task already received the note the question is about.
+      const before = new Date(Date.now() - 350_000), past = new Date(Date.now() - 265_000);
+      await db.update(issueComments).set({ createdAt: before, updatedAt: before }).where(eq(issueComments.id, f.commentId));
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, issueId: f.issueId, nativeIssueId: f.issueId, agentId: f.receiverId,
+        status: "succeeded", runtimeMode: "native", createdAt: past, startedAt: past, finishedAt: new Date(past.getTime() + 1000),
+        contextSnapshot: { issueId: f.issueId, wakeCommentIds: [f.commentId], wakeCommentId: f.commentId } });
+      expect((await deliveredQueuedCommentIds(db, { companyId: f.companyId, issueId: f.issueId, agentId: f.receiverId,
+        commentIds: [f.commentId] })).has(f.commentId), "the note was delivered").toBe(true);
+    }
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
     await queueCommentlessHandover(f);
     const hold = await openFileHold(f);
@@ -428,6 +441,48 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     const live = (await receiverRuns(f)).filter(run => ["queued", "scheduled_retry"].includes(run.status));
     expect(live, "the new owner runs once").toHaveLength(1);
     expect(live[0]!.contextSnapshot?.interactionId, "and that run delivers the answer").toBe(question!.id);
+  }, 60_000);
+
+  it.each([[true, true], [false, true], [true, false], [false, false]])("a follow-up parked with the hand-over and taken into the first turn (accepted=%s, recheck before the next comment=%s) is delivered once", async (accepted, recheckBeforeNext) => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f), hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    const { issueId, companyId, receiverId: agentId } = f;
+    // A person's comment wakes the owner exactly as the comment route does.
+    const comment = async (body: string) => {
+      const [row] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: f.userId, body }).returning();
+      const commentId = row!.id;
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId, commentId, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: f.userId,
+        contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented", commentId, wakeCommentId: commentId } });
+      return commentId;
+    };
+    const follow = await comment("Second note before the save");
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "both are saved").toHaveLength(2);
+    await saveFiles(f, hold);
+    const recheck = () => heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    await recheck();
+    const [first] = (await receiverRuns(f)).filter(run => run.status === "queued");
+    expect(first, "the hand-over runs").toBeDefined();
+    // The native receiver takes the follow-up into its first turn.
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", runtimeModeResolvedAt: new Date(), nativeIssueId: issueId,
+      startedAt: new Date() }).where(eq(heartbeatRuns.id, first!.id));
+    await db.update(issues).set({ executionRunId: first!.id, status: "in_progress" }).where(eq(issues.id, issueId));
+    expect(await claimFirstTurnQueuedInput(db, { companyId, issueId, agentId, runId: first!.id })).toContain("Second note before the save");
+    if (accepted) await appendHeartbeatRunEvent(db, { companyId, agentId, runId: first!.id, eventType: "turn.accepted", stream: "system",
+      level: "info", message: "turn accepted" });
+    await db.update(heartbeatRuns).set({ status: accepted ? "succeeded" : "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first!.id));
+    await db.update(agentWakeupRequests).set({ status: accepted ? "succeeded" : "failed", finishedAt: new Date() })
+      .where(eq(agentWakeupRequests.id, first!.wakeupRequestId!));
+    await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null }).where(eq(issues.id, issueId));
+    expect((await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [follow] })).has(follow),
+      "delivered only once the turn was accepted").toBe(accepted);
+    if (recheckBeforeNext) await recheck();
+    const fresh = await comment("Third note after the save");
+    const inputs = (await receiverRuns(f)).filter(run => run.status === "queued")
+      .flatMap(run => run.contextSnapshot?.wakeCommentIds ?? [run.contextSnapshot?.wakeCommentId]);
+    expect(inputs.includes(follow), "the follow-up is delivered again only if its turn was not accepted").toBe(!accepted);
+    if (accepted) expect(inputs, "the new comment runs").toContain(fresh);
   }, 60_000);
 
   it("a hand-over saved behind a hold recorded first, then waiting on a blocking task, keeps one saved request", async () => {
