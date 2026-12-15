@@ -21285,8 +21285,10 @@ export function issueRoutes(
             ...req.body.chatDelivery, revision: randomUUID(), state: "pending" as const,
             ...(req.body.chatDelivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
           } : undefined;
+          const resubmittedCommentIds = req.body.resubmittedCommentIds;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            ...(resubmittedCommentIds ? { metadata: { version: 1, sections: [], resubmittedCommentIds } } : {}),
             ...(chatDeliveryIntent ? { chatDeliveryIntent } : {}),
             ...(validatedCommentKvLabels !== undefined ? { kvLabels: validatedCommentKvLabels } : {}),
             ...(validatedCommentSchemaBlocks.length > 0 || req.body.schemaBlocks !== undefined
@@ -21296,7 +21298,8 @@ export function issueRoutes(
           if (!existing) await logActivity(tx as unknown as Db, {
             companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
             action: "issue.comment_added", entityType: "issue", entityId: issue.id,
-            details: { commentId: saved.id, identifier: issue.identifier },
+            details: { commentId: saved.id, identifier: issue.identifier,
+              ...(resubmittedCommentIds ? { resubmittedCommentIds } : {}) },
           }, publications);
           if (!existing) await enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });

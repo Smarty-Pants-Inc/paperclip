@@ -1161,6 +1161,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const browserSteerDelayMs = conversationMode && !queuedMessageAutoSteerDelayMs ? null : queuedMessageAutoSteerDelayMs;
   const locallySubmittedCommentIds = useLocalCommentSendIds(companyId, issueId, browserSteerDelayMs == null ? null : queuedMessageQueue);
   const hasBacklog = Boolean(queuedMessageQueue?.entries.length || queuedMessageQueue?.pendingQueue?.entries.length);
+  const resubmittedCommentIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!conversationMode || !currentUserId) return ids;
+    for (const comment of comments) {
+      if (comment.companyId !== companyId || comment.issueId !== issueId || comment.authorType !== "user" ||
+        comment.authorUserId !== currentUserId || !comment.clientRequestId || comment.id.startsWith("optimistic-")) continue;
+      for (const id of comment.metadata?.resubmittedCommentIds ?? []) ids.add(id);
+    }
+    for (const event of props.creationActivity ?? []) {
+      if (event.companyId !== companyId || event.entityType !== "issue" || event.entityId !== issueId ||
+        event.actorType !== "user" || event.actorId !== currentUserId || event.action !== "issue.comment_added") continue;
+      const resent = event.details?.resubmittedCommentIds;
+      if (Array.isArray(resent)) for (const id of resent) if (typeof id === "string") ids.add(id);
+    }
+    return ids;
+  }, [conversationMode, currentUserId, companyId, issueId, comments, props.creationActivity]);
   const returnedCommentIds = useMemo(() => new Set((linkedRuns ?? []).flatMap(run => {
     const stop = run.resultJson?.personStop as { returned?: unknown } | undefined;
     return Array.isArray(stop?.returned) ? stop.returned.filter((id): id is string => typeof id === "string") : [];
@@ -6283,6 +6299,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                 (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)) } : undefined}
                           onRetainedSubmissionChange={onRetainedSubmissionChange}
                           onRestoreReady={onRestoreReady}
+                          resubmittedCommentIds={resubmittedCommentIds}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !comment.id.startsWith("optimistic-")
