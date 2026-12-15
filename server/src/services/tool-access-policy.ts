@@ -369,12 +369,13 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
     }
     return out;
   };
-  const redacted = visit(value ?? {}, "");
-  const text = stableStringify(maskProviderSecrets(redacted));
+  const redacted = visit(value ?? {}, ""), masked = maskProviderSecrets(redacted);
+  if (masked !== redacted) redactedFields.push("provider_secret"); // never replayed as complete arguments
+  const plain = stableStringify(redacted), text = masked === redacted ? plain : stableStringify(masked);
   return {
     summary: {
       summary: text.length > 4000 ? `${text.slice(0, 4000)}...[truncated]` : text,
-      sizeBytes: Buffer.byteLength(text),
+      sizeBytes: Buffer.byteLength(plain),
       sha256: sha256(redacted),
       redactedFields,
     },

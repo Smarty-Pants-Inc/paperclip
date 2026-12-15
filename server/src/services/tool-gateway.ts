@@ -8518,16 +8518,11 @@ export function createToolGatewayService(
       const budgetMs = Math.min(ms, 30_000);
       const deadlineAt = Date.now() + budgetMs;
       const signal = AbortSignal.timeout(budgetMs);
-      const data = await nativeProvider.execute({ binding: session, connection,
-        headers: await resolveCredentialHeaders(session, connection, grant),
-        request: (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
-          : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()),
-        toolName: entry.toolName, parameters, signal, deadlineAt });
-      // Secret values handed to the agent join the run's redaction before the
-      // agent sees them, so the run's excerpts, result, errors and reads hide them.
-      const secrets = [data, parameters].flatMap(value => nativeProvider.secretValues?.(entry.toolName, value) ?? [])
-        .filter(value => secretOutputForms([value]).length > 0);
-      if (secrets.length > 0 && session.runId) {
+      // Secret values handed over (in the arguments, before the call; in the result, before the agent sees it) join the
+      // run's redaction, so the run's excerpts, result, errors and reads hide them. A provider error is redacted with them.
+      const protect = async (value: unknown) => {
+        const secrets = (nativeProvider.secretValues?.(entry.toolName, value) ?? []).filter(item => secretOutputForms([item]).length > 0);
+        if (secrets.length === 0 || !session.runId) return;
         try {
           await createRunSecretRedactionRegistry(db).registerToolValues(session.companyId, session.runId, secrets);
           await createRunOutputSecretStore(db).registerAll(session.companyId, session.runId, secrets);
@@ -8537,7 +8532,20 @@ export function createToolGatewayService(
           // A failed write can carry its parameters: drop it and withhold the result.
           throw new ToolGatewayHttpError(500, "The result held secret values that could not be protected, so it was withheld.", "tool_secret_protection_failed");
         }
-      }
+      };
+      await protect(parameters);
+      const data = await nativeProvider.execute({ binding: session, connection,
+        headers: await resolveCredentialHeaders(session, connection, grant),
+        request: (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
+          : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()),
+        toolName: entry.toolName, parameters, signal, deadlineAt }).catch(async (error: unknown) => {
+        if (!session.runId || !(error instanceof Error)) throw error;
+        const redact = await createRunSecretRedactionRegistry(db).redactorForRun(session.companyId, session.runId);
+        error.message = redact(error.message);
+        if (error.stack) error.stack = redact(error.stack); // The request log prints the stack, which repeats the message.
+        throw error;
+      });
+      await protect(data);
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     if (isBrowserUseConnection(connection)) {

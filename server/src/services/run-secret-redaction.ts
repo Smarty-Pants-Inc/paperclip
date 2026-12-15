@@ -59,20 +59,38 @@ function registryEntries(contextSnapshot: unknown, key = REGISTRY_KEY): Registry
   });
 }
 
-// A value is stored JSON-string-escaped in NDJSON logs and events, and a multi-line value (an SSH key) can be
-// read line by line: redact those forms too (secretOutputForms: escaped, and lines of 8+ characters), longest first.
+// A value is stored JSON-string-escaped in NDJSON logs and events, up to three times (a tool result's JSON text inside
+// a native event inside an NDJSON record), and a multi-line value (an SSH key) can be read line by line: redact those
+// forms too (secretOutputForms: escaped, and lines of 8+ characters), each escaped up to twice more, longest first.
 const valueForms = new WeakMap<string[], string[]>();
+const escaped = (form: string) => JSON.stringify(form).slice(1, -1);
 function redactionForms(values: string[]) {
   let forms = valueForms.get(values);
-  if (!forms) valueForms.set(values, forms = [...new Set([...values, ...secretOutputForms(values)])].sort((a, b) => b.length - a.length));
+  if (!forms) valueForms.set(values, forms = [...new Set([...values, ...secretOutputForms(values)]
+    .flatMap(form => [form, escaped(form), escaped(escaped(form))]))].sort((a, b) => b.length - a.length));
   return forms;
 }
 
+/** A string cut out of a longer text (a run-log byte range, a streamed delta) can begin or end inside a value, or lie
+ * inside one: mask an edge, or the whole string, that is 8+ characters of a form (the floor for a registered value).
+ * Edges are found on the text as read, before whole forms are replaced. */
 function redactText(input: string, values: string[]) {
-  return redactionForms(values).reduce(
-    (result, value) => value.length > 0 ? result.split(value).join(REDACTED_EVENT_VALUE) : result,
-    input,
-  );
+  const forms = redactionForms(values);
+  if (input.length >= 8 && forms.some(form => form.length > input.length && form.includes(input))) return REDACTED_EVENT_VALUE;
+  let head = 0, tail = input.length;
+  for (const form of forms) {
+    if (form.length <= 8) continue;
+    const end = input.slice(-(form.length - 1)), lead = form.slice(0, 8);
+    for (let at = end.indexOf(lead); at >= 0; at = end.indexOf(lead, at + 1))
+      if (form.startsWith(end.slice(at))) { tail = Math.min(tail, input.length - end.length + at); break; }
+    const start = input.slice(0, form.length - 1), last = form.slice(-8);
+    for (let at = start.lastIndexOf(last); at >= 0; at = at > 0 ? start.lastIndexOf(last, at - 1) : -1)
+      if (form.endsWith(start.slice(0, at + 8))) { head = Math.max(head, at + 8); break; }
+  }
+  if (head >= tail) return REDACTED_EVENT_VALUE;
+  const middle = forms.reduce((result, value) => value.length > 0 ? result.split(value).join(REDACTED_EVENT_VALUE) : result,
+    input.slice(head, tail));
+  return (head ? REDACTED_EVENT_VALUE : "") + middle + (tail < input.length ? REDACTED_EVENT_VALUE : "");
 }
 
 export function redactRegisteredSecretValues<T>(input: T, values: string[], credentialConnectionName: string | null = null): T {

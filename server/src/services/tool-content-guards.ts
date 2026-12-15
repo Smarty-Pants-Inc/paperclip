@@ -391,8 +391,9 @@ function cutWholeCharacters(text: string, max: number): string {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
 }
 
-// A 1Password item's secret-typed field values, and a resolved secret ({ value }), are masked by shape in audit
-// summaries, also inside a JSON string such as a result's `content`. The hash and size still describe the value.
+// Audit summaries of 1Password payloads are content-free: an item (an object whose `fields` carry a `fieldType`, in a
+// result or in arguments) becomes its shape, and a stray secret-typed field or a resolved secret ({ value }) is masked,
+// also inside a JSON string such as a result's `content`. The hash and size still describe the value.
 const PROVIDER_SECRET_FIELD_TYPES = new Set(["Concealed", "Totp", "CreditCardNumber", "SshKey"]);
 export function maskProviderSecrets(value: unknown): unknown {
   if (typeof value === "string") {
@@ -401,6 +402,8 @@ export function maskProviderSecrets(value: unknown): unknown {
   }
   if (!value || typeof value !== "object" || value instanceof Date) return value;
   const record = value as Record<string, unknown>, entries = Object.entries(record);
+  if (Array.isArray(record.fields) && record.fields.some(field => typeof (field as { fieldType?: unknown })?.fieldType === "string"))
+    return { onePasswordItem: "content withheld", keys: Object.keys(record).sort(), fieldCount: record.fields.length };
   const secret = !Array.isArray(value) && typeof record.value === "string"
     && (PROVIDER_SECRET_FIELD_TYPES.has(String(record.fieldType)) || entries.length === 1);
   const masked = entries.map(([key, item]) => [key, secret && key === "value" ? REDACTED_EVENT_VALUE : maskProviderSecrets(item)] as const);
@@ -411,12 +414,13 @@ export function maskProviderSecrets(value: unknown): unknown {
 export function summarizeToolValue(value: unknown) {
   const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
   const serialized = stableSerialize(redacted);
-  const redactedText = redactSensitiveText(stableSerialize(maskProviderSecrets(redacted)));
+  const masked = maskProviderSecrets(redacted); // A masked summary is never complete arguments (redactedFields says so).
+  const redactedText = redactSensitiveText(masked === redacted ? serialized : stableSerialize(masked));
   return {
     summary: redactedText.length > 4000 ? `${cutWholeCharacters(redactedText, 3997)}...` : redactedText,
     sizeBytes: Buffer.byteLength(serialized, "utf8"),
     sha256: createHash("sha256").update(serialized).digest("hex"),
-    redactedFields: redactedText.includes(REDACTED_EVENT_VALUE) ? ["sensitive_value"] : [],
+    redactedFields: redactedText.includes(REDACTED_EVENT_VALUE) || masked !== redacted ? ["sensitive_value"] : [],
   };
 }
 
