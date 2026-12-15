@@ -2087,8 +2087,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   /** Stop every live run of these agents. One run that cannot take its Stop does
    * not keep the others working, and a slow native owner does not hold up the
    * rest: every run's Stop (with its native Stop intent) is delivered first, then
-   * all unacknowledged native Stops share one acknowledgement wait, so the call
-   * answers within it. Each run's own outcome is kept apart from the work after
+   * all unacknowledged native Stops share one acknowledgement wait. That wait's
+   * deadline starts when the stop begins, before the first Stop is delivered, so
+   * a slow first pass shortens the wait and never adds a second one. Each run's own outcome is kept apart from the work after
    * the Stops (a stopped run's cleanup, the agent's next run, its wakes), and all
    * of them are reported together. */
   async function stopAgentRuns(agentIds: string[], reason: string, errorCode: string, stop: StopInvocationOptions, cancelWakeups: boolean) {
@@ -2100,6 +2101,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const owned = agentIds.filter(agentId => !inScope.has(agentId));
     const scope = { agentIds: new Set([...inScope, ...owned]), active: true };
     const sweep = async () => {
+      // One deadline for both passes: delivering the Stops and waiting for their owners.
+      const deadline = Date.now() + NATIVE_STOP_ACK_WAIT_MS;
       const failures: RunStopFailure[] = [];
       const cleanup: StopCleanupFailure[] = [];
       const promote = new Set<string>();
@@ -2159,11 +2162,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
       }
 
-      // One shared wait for every owner that has not acknowledged yet; then finish the runs that were.
+      // One shared wait, for what is left of the deadline, for every owner that has not acknowledged
+      // yet; then finish the runs that were. A first pass that used the whole deadline leaves one check.
       if (pending.length) {
-        const deadline = Date.now() + NATIVE_STOP_ACK_WAIT_MS;
         const acknowledged = await Promise.all(pending.map(({ runId }) =>
-          waitForRecordedNativeCancellation(db, runId, deadline - Date.now()).catch((error: unknown) => ({ error }))));
+          waitForRecordedNativeCancellation(db, runId, Math.max(0, deadline - Date.now())).catch((error: unknown) => ({ error }))));
         for (const [index, failure] of pending.entries()) {
           const waited = acknowledged[index]!;
           const result = waited === true ? await attempt(failure.runId, failure.agentId, false) : waited === false ? failure : waited;

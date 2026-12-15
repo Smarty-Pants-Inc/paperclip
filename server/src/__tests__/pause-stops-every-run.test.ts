@@ -13,7 +13,7 @@ import pino from "pino";
 import { createHttpLogger, logger } from "../middleware/logger.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { adapterExecutionControls, createAdapterExecutionControl, registerAdapterExecutionControl } from "../services/adapter-execution-control.js";
-import { notifyNativeCancellation } from "../services/native-runtime/native-cancellation-delivery.js";
+import { NATIVE_STOP_ACK_WAIT_MS, notifyNativeCancellation } from "../services/native-runtime/native-cancellation-delivery.js";
 import { listPendingBudgetCancellationScopes, pendingBudgetRunIdsForScopeQuery } from "../services/heartbeat/budget-cancellation.js";
 import { markBudgetCancelledWorkForResume } from "../services/budget-resume-continuation.js";
 
@@ -164,6 +164,51 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(paused).toHaveLength(1);
     expect(sorted(stopOf(paused[0]!.details)!.runs!.map(run => `${run.runId}:${run.reason}`)))
       .toEqual(sorted([`${firstPending}:pending`, `${secondPending}:pending`]));
+  }, 90_000);
+
+  // The first pass stalls: another transaction holds a live run's row, so that run's Stop waits on
+  // PostgreSQL for one whole acknowledgement wait. The silent owner's wait shares the deadline that
+  // began with the stop, so it waits for no more than what is left of it, not another full wait.
+  it("a Pause whose first pass stalls for one acknowledgement wait still answers within it and names the silent run", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const companyId = await newCompany();
+    const { agentId, runIds } = await agentWithRuns(companyId, ["pending", "live"]);
+    const [silent, stalled] = runIds as [string, string];
+
+    let locked!: () => void;
+    const lockTaken = new Promise<void>(resolve => { locked = resolve; });
+    let sweepBlocked = false;
+    let startedAt = 0;
+    const holder = db.transaction(async tx => {
+      await tx.execute(sql`select id from heartbeat_runs where id = ${stalled} for update`);
+      locked();
+      // Hold the row until one acknowledgement wait has passed since the Pause began, noting that the Stop waited on it.
+      while (!startedAt || Date.now() - startedAt < NATIVE_STOP_ACK_WAIT_MS) {
+        const waiting = await db.execute(sql`select 1 from pg_stat_activity where wait_event_type = 'Lock'
+          and datname = current_database() and pid <> pg_backend_pid()`);
+        if ((waiting as unknown as unknown[]).length) sweepBlocked = true;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    });
+    await lockTaken;
+
+    startedAt = Date.now();
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+    const elapsedMs = Date.now() - startedAt;
+    await holder;
+
+    // The first pass did stall on the held row, for the whole wait.
+    expect(sweepBlocked).toBe(true);
+    expect(elapsedMs).toBeGreaterThanOrEqual(NATIVE_STOP_ACK_WAIT_MS);
+    // One deadline covers both passes: no second full wait after the stalled first pass.
+    expect(elapsedMs).toBeLessThan(NATIVE_STOP_ACK_WAIT_MS + 8_000);
+    expect(pause.status).toBe(202);
+    expect(pause.body.stop.runIds).toEqual([silent]);
+    expect(await runStatus(stalled)).toBe("cancelled");
+    expect(await runStatus(silent)).toBe("running");
+    const paused = await pausedRecords(companyId, agentId);
+    expect(paused).toHaveLength(1);
+    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [silent], runs: [{ runId: silent, reason: "pending" }] });
   }, 90_000);
 
   it("a native run whose owner acknowledges during the shared wait is stopped, the other stays pending", async () => {
