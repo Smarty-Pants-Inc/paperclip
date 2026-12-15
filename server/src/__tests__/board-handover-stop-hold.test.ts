@@ -35,6 +35,7 @@ import { externalObjectService } from "../services/external-objects.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { issueService } from "../services/issues.js";
+import { resumeDeferredChatWake } from "../services/durable-chat-wakeup.js";
 
 // A Board hand-over during the sender's live native run, in the order a real
 // deployment recorded:
@@ -637,6 +638,30 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status, "the task stays cancelled").toBe("cancelled");
       expect((await receiverRuns(f)).filter(run => !refused.has(run.id)), "no run").toEqual([]);
       expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
+    } finally { await service.shutdown(); }
+  }, 60_000);
+
+  it("a linked chat message withdrawn by a cancellation stays withdrawn when a person reopens the task", async () => {
+    const f = await seedHandover();
+    const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
+    try {
+      await inboundChatMessage(f, service);
+      const hold = await openFileHold(f);
+      for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+      const [saved] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+      expect(saved, "the chat message is saved").toBeDefined();
+      const refused = new Set((await receiverRuns(f)).map(run => run.id));
+      await issueService(db).updateForCompany(f.issueId, f.companyId, { status: "cancelled", actorUserId: f.userId });
+      // A caller other than the recovery sweep reaches the chat's reauthorization first, and ignores its answer.
+      await resumeDeferredChatWake(db, { companyId: f.companyId, issueId: f.issueId, requestId: saved!.id, agentId: f.receiverId });
+      // A person reopens the task before any sweep: the cancellation no longer shows on it.
+      await issueService(db).updateForCompany(f.issueId, f.companyId, { status: "todo", actorUserId: f.userId });
+      await saveFiles(f, hold);
+      for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+      const [after] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id));
+      expect(after, "the withdrawn message is settled").toMatchObject({ status: "skipped", error: "task_closed", runId: null });
+      expect((await receiverRuns(f)).filter(run => !refused.has(run.id)
+        && JSON.stringify(run.contextSnapshot ?? {}).includes(f.commentId)), "the old message never runs").toEqual([]);
     } finally { await service.shutdown(); }
   }, 60_000);
 
