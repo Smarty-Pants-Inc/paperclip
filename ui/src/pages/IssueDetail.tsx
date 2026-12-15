@@ -166,6 +166,7 @@ import {
   hasIssueReadBody,
   normalizeIssueQueuedCommentQueue,
   startingQueuedCommentIds,
+  type QueuedStartRun,
 } from "../lib/issue-queued-comment-queue";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import {
@@ -1644,6 +1645,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   );
   const {
     data: liveRuns,
+    dataUpdatedAt: liveRunsReadAt,
     isFetched: liveRunsFetched,
     isError: liveRunsError,
     refetch: refetchLiveRuns,
@@ -1696,7 +1698,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     !classicTaskInterfaceEnabled &&
     runtimeSelectionKnown &&
     Boolean(liveRuntimeRun || issueAssigneeAgentId);
-  const { data: authoritativeQueuedCommentQueue } = useQuery({
+  const { data: authoritativeQueuedCommentQueue, dataUpdatedAt: queuedCommentQueueReadAt } = useQuery({
     queryKey: queryKeys.issues.queuedComments(issueId),
     queryFn: async () =>
       normalizeIssueQueuedCommentQueue(
@@ -1747,6 +1749,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     : recentIssueRunWindowQueryKey(issueQueryRef);
   const {
     data: linkedRunHistory,
+    dataUpdatedAt: linkedRunsReadAt,
     isPending: linkedRunsPending,
     isPlaceholderData: linkedRunsPlaceholder,
     isError: linkedRunsError,
@@ -2367,9 +2370,37 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     resolvedLiveRuns,
     interruptibleIssueRun,
   ]);
-  const startingCommentIds = useMemo(() =>
-    startingQueuedCommentIds(authoritativeQueuedCommentQueue, resolvedLinkedRuns),
-    [authoritativeQueuedCommentQueue, resolvedLinkedRuns]);
+  // The queue, live-run and run-window reads arrive separately. The run window
+  // can come a second after the queue names a new wake, while the live-run read
+  // already lists that wake's run. Judge with both, so a message that is
+  // starting a run is never moved from the thread into the queue meanwhile.
+  const { startingCommentIds, queueAheadOfRunReads } = useMemo(() => {
+    const windowRunIds = new Set(resolvedLinkedRuns.map(run => run.runId));
+    const liveOnly = resolvedLiveRuns.filter(run => !windowRunIds.has(run.id)).map((run): QueuedStartRun => ({
+      runId: run.id, status: run.status, startedAt: run.startedAt, createdAt: run.createdAt,
+      contextIssueId: run.issueId ?? issueId, wakeupRequestId: run.wakeupRequestId,
+      wakeCommentId: run.contextWakeCommentId, contextCommentId: run.contextCommentId,
+    }));
+    const runs = liveOnly.length ? [...resolvedLinkedRuns, ...liveOnly] : resolvedLinkedRuns;
+    const queue = authoritativeQueuedCommentQueue;
+    const starting = startingQueuedCommentIds(queue, runs);
+    // The server says "queued" only while the wake has a queued run, and no
+    // other run is live. When neither run read is newer than the queue read,
+    // that run is just not read yet: keep the wake's messages in the thread
+    // until a run read after it decides.
+    const ahead = starting.size === 0 && queue?.state === "queued" && !queue.targetRunId && !!queue.queueId &&
+      !runs.some(run => run.wakeupRequestId === queue.queueId || run.status === "running") &&
+      Math.max(liveRunsReadAt, linkedRunsReadAt) < queuedCommentQueueReadAt;
+    return {
+      queueAheadOfRunReads: ahead,
+      startingCommentIds: ahead ? new Set(queue!.entries.flatMap(entry =>
+        !entry.source && !entry.comment.authorAgentId && !entry.comment.deletedAt ? [entry.comment.id] : [])) : starting,
+    };
+  }, [authoritativeQueuedCommentQueue, resolvedLinkedRuns, resolvedLiveRuns, issueId,
+    liveRunsReadAt, linkedRunsReadAt, queuedCommentQueueReadAt]);
+  useEffect(() => {
+    if (queueAheadOfRunReads) void refetchLiveRuns();
+  }, [queueAheadOfRunReads, refetchLiveRuns]);
   const effectiveQueuedCommentQueue = useMemo(() => {
     if (!queuedCommentQueueEnabled) return null;
     const deliveredCommentRunIds = new Map<string, string>();
