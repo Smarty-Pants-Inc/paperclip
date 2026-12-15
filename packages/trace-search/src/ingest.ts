@@ -1,6 +1,6 @@
 import { PutVectorsCommand } from "@aws-sdk/client-s3vectors";
 import type { Embedder } from "./embedder.js";
-import { parsePassageLine, passageKey, passageMetadata, type Passage } from "./passage.js";
+import { metadataLogicalBytes, parsePassageLine, passageKey, passageMetadata, type Passage } from "./passage.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, LIMITS, MIN_BILLED_PUT_BYTES, traceIndexName, traceSearchBucket } from "./spec.js";
 
 /** The AWS boundary: an S3VectorsClient, or a recording double in tests. */
@@ -45,9 +45,9 @@ export type IngestReport = {
 
 type Pending = { key: string; text: string; metadata: Record<string, string | number> };
 
-/** Logical bytes S3 Vectors bills: vector data, key and metadata. */
+/** Logical bytes of one vector: vector data, key and metadata (same model as the measure command). */
 function logicalBytes(item: Pending): number {
-  return EMBEDDING_DIMENSION * 4 + Buffer.byteLength(item.key) + Buffer.byteLength(JSON.stringify(item.metadata));
+  return EMBEDDING_DIMENSION * 4 + Buffer.byteLength(item.key) + metadataLogicalBytes(item.metadata);
 }
 
 /**

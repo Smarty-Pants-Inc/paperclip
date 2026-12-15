@@ -95,6 +95,18 @@ export function compactSource(passage: Pick<Passage, "source" | "run_id">): stri
   return at >= 0 ? source.slice(at + marker.length) : source;
 }
 
+/**
+ * Logical size of one vector's metadata as this package counts it everywhere (ingest
+ * batching and reports, and the measure command): each key name plus its value, in
+ * UTF-8 bytes, with numbers counted as their decimal digits. No JSON punctuation or
+ * escaping. A model of what S3 Vectors bills, not its meter.
+ */
+export function metadataLogicalBytes(metadata: Record<string, string | number>): number {
+  let bytes = 0;
+  for (const [key, value] of Object.entries(metadata)) bytes += Buffer.byteLength(key) + Buffer.byteLength(String(value));
+  return bytes;
+}
+
 /** Metadata for one vector. Keys must match the index's non-filterable list (spec.ts). */
 export function passageMetadata(passage: Passage): Record<string, string | number> {
   const epoch = (value: string | null | undefined) => value ? Date.parse(value) : Number.NaN;

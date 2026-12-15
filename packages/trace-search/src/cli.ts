@@ -18,7 +18,7 @@ import { createInterface } from "node:readline";
 import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
 import { createLocalEmbedder } from "./embedder.js";
 import { ingestPassageLines } from "./ingest.js";
-import { parsePassageLine, passageKey, passageMetadata } from "./passage.js";
+import { metadataLogicalBytes, parsePassageLine, passageKey, passageMetadata } from "./passage.js";
 import { provisionTraceSearch } from "./provision.js";
 import { searchTraces, type SearchMode } from "./search.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, NON_FILTERABLE_KEYS, TEXT_FIELD, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
@@ -158,8 +158,8 @@ async function main() {
         t.keyBytes += Buffer.byteLength(passageKey(parsed.passage));
         t.sessions.add(session);
         for (const [key, value] of Object.entries(metadata)) {
-          // Logical size of one metadata entry: key plus value bytes.
-          const bytes = Buffer.byteLength(key) + Buffer.byteLength(typeof value === "string" ? value : String(value));
+          // The same per-entry model as the ingest's batching and report (metadataLogicalBytes).
+          const bytes = metadataLogicalBytes({ [key]: value });
           if (nonFilterable.has(key)) t.nonFilterableBytes += bytes; else t.filterableBytes += bytes;
         }
       }
@@ -183,7 +183,8 @@ async function main() {
           U: +((t.nonFilterableBytes - t.textBytes - Buffer.byteLength(TEXT_FIELD) * t.passages) / n).toFixed(2),
           textKeyNameBytesPerVector: Buffer.byteLength(TEXT_FIELD), searchableTextBytes: +(t.textBytes / n).toFixed(2),
           note: "metadata bytes are key-name + value UTF-8 bytes; numbers counted as their decimal digits" },
-        searchableFraction: t.passages ? +((t.textBytes / n) / perVector).toFixed(3) : 0 };
+        // Text bytes as a share of the logical vector size (not text as a share of the source).
+        textShareOfLogicalBytes: t.passages ? +((t.textBytes / n) / perVector).toFixed(3) : 0 };
     };
     print({ all: summary(all), ...(prefixes.length ? { subset: { prefixes, ...summary(subset) } } : {}) });
     return;
