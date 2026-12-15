@@ -10053,10 +10053,13 @@ function loadWarmNativeCheckpoint(
 }
 
 export function providerSessionReplaceableAfterStateLoss(
-  checkpoint: Pick<PersistedNativeSession, "goal">,
+  checkpoint: Pick<PersistedNativeSession, "goal" | "providerRecoveryPolicy">,
   execution: Pick<NativeExecutionInput, "provider">,
 ): boolean {
   if (antigravityForcesSameSessionRecovery(execution.provider)) return false;
+  // Ours: a same-session-only checkpoint (a conversation whose resume was refused) is resumed or stops by name;
+  // a Runner reporting its saved state gone never replaces it here either.
+  if (checkpoint.providerRecoveryPolicy === "same_session_only") return false;
   return checkpoint.goal == null || checkpoint.goal.status === "complete";
 }
 
