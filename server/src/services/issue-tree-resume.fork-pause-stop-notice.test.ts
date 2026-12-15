@@ -583,7 +583,7 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
         "answered once, under B").toEqual([[[steer], b]]);
     }, 60_000);
 
-    it("carries no channel's message, received or handed back, as the person's own", async () => {
+    it("does not carry a channel's message, received or handed back, but answers it once on its own after the restart", async () => {
       const f = await seedRunningTurn({ chat: false });
       // An automatic review posted through a channel, under the person's name, was the run's input.
       await db.update(issueComments).set({ metadata: { version: 1, sections: [], sourceChannel: "github" } }).where(eq(issueComments.id, f.first));
@@ -596,6 +596,16 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       const wakes = await resumeTask(f, holdId);
       expect(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))).toEqual([]);
       expect(wakes.flatMap(wake => (wake.contextSnapshot.carriedQuestionCommentIds as string[] | undefined) ?? [])).toEqual([]);
+      // Not lost: the channel's messages wait as their author's own saved message, apart from the restart.
+      expect(await savedFor(f), "saved once, under the comment's author").toEqual([{ by: f.userId, ids: [f.first, returned] }]);
+      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, wakes[0]!.run!.id));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.issueId));
+      await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      const queued = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        eq(heartbeatRuns.status, "queued")));
+      expect(queued.map(run => queuedCommentIdsFromRunContext(run.contextSnapshot ?? {})), "answered once, after the restart")
+        .toEqual([[f.first, returned]]);
     }, 60_000);
   });
 
