@@ -336,7 +336,8 @@ function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
 
 /** In a chat, the time before which a later message is held from this run rather than steered in: the run's
  * creation, or, for a run a message woke, its first reply (until then, every message). */
-async function chatSteeringBoundary(executor: IssueQueueDb, issue: AutomaticSteeringIssue, activeRun: AutomaticSteeringRun) {
+async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
+  activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const context = parseObject(activeRun.contextSnapshot);
   const woken = Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds.length > 0 : Boolean(context.wakeCommentId);
   if (!woken) return activeRun.createdAt.getTime();
@@ -354,6 +355,8 @@ export async function findAutomaticSteeringHead(
   issue: AutomaticSteeringIssue,
   activeRun: AutomaticSteeringRun,
   includeAnswers: boolean,
+  /** A person's own Steer keeps the line at the run's creation; only automatic delivery waits for the first reply. */
+  mode: "automatic" | "manual" = "automatic",
 ): Promise<{ queueId: string; commentId: string; answeredByUserId?: string } | null> {
   if (!issue.assigneeAgentId || activeRun.status !== "running" || !runTargetsIssue(activeRun as IssueQueueRun, issue.id)) return null;
   const wakes = await executor.select().from(agentWakeupRequests).where(and(
@@ -395,7 +398,8 @@ export async function findAutomaticSteeringHead(
     // will, nothing behind it is steered either. Unmarked parked input left out of this run's opening has
     // no such route (the drain skips it), so it keeps its steer; parked input never holds the queue.
     const parked = wake.payload?.preDispatchInputOnly === true;
-    if (issue.conversationAgentId && chatBoundary === undefined) chatBoundary = await chatSteeringBoundary(executor, issue, activeRun);
+    if (issue.conversationAgentId && chatBoundary === undefined) chatBoundary = mode === "manual"
+      ? activeRun.createdAt.getTime() : await chatSteeringBoundary(executor, issue, activeRun);
     if (pauseSaved(wake) || (!parked && issue.conversationAgentId && ordered.some(comment =>
       isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? "") && comment.createdAt.getTime() < chatBoundary!))) {
       if (wake.requestedByActorType === "user" && !parked) return null;
@@ -546,6 +550,18 @@ export async function readBoardQueuedComments(input: {
     actorId: input.actor.actorId,
   });
   if (group) queue.revision = group.revision;
+  // A chat message automatic delivery holds until this run's first reply (findAutomaticSteeringHead) says so, so
+  // a plain Send is not shown as joining this reply. A person's Steer of it is still offered.
+  if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running" && input.issue.conversationAgentId) {
+    const [run] = await input.executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId,
+      createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.activeRun.id), eq(heartbeatRuns.companyId, input.issue.companyId)));
+    const boundary = run ? await chatSteeringBoundary(input.executor, input.issue, run) : null;
+    if (boundary !== null && boundary > run!.createdAt.getTime()) for (const entry of queue.entries) {
+      if (entry.source?.kind !== "interaction" && isAutomaticSteeringComment(entry.comment, input.issue.assigneeAgentId ?? "")
+        && new Date(entry.comment.createdAt).getTime() < boundary) entry.automaticHold = "until_first_reply";
+    }
+  }
   if (wake && queuedInteractionId(wake.payload)) {
     if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
     const entry = response && comments.some(comment => comment.id === response.comment.id) ? queuedInteractionEntry(response, input.actor) : null;
@@ -833,7 +849,8 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
                 // Send's browser automation respects a saved answer; a person's explicit Steer keeps its existing priority.
                 const includeAnswers = Boolean(automaticAnswer || options.includeAnswersInQueueHead ||
                   (input.automatic && !issue.conversationAgentId));
-                const first = await findAutomaticSteeringHead(tx, issue, run, includeAnswers);
+                const first = await findAutomaticSteeringHead(tx, issue, run, includeAnswers,
+                  input.automatic || automaticAnswer ? "automatic" : "manual");
                 if (!first || first.queueId !== input.queueId || first.commentId !== commentId ||
                     first.answeredByUserId !== (automaticAnswer ? actor.actorId : undefined) ||
                     (automaticAnswer && actor.actorType !== "user")) {

@@ -297,6 +297,44 @@ function SortableQueuedMessage({
         ? "Steering is temporarily unavailable"
         : "Steer this message into the active turn";
 
+  const deliveryAction = showDeliveryAction ? (interruptUnavailableReason ? (
+        <span className="px-1 text-xs text-muted-foreground">{interruptUnavailableReason}</span>
+      ) : showHandoff ? (
+        <button
+          type="button"
+          onClick={onInterrupt}
+          aria-label={!queue.targetRunId ? "Send queued messages" : undefined}
+          disabled={busy || !queue.queueId || !onInterrupt}
+          title={queue.targetRunId ? "Interrupt the active turn and send queued messages" : "Send queued messages now"}
+          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+          data-testid={`task-chat-queued-interrupt-${entry.comment.id}`}
+        >
+          {action === "interrupt" ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+          ) : (
+            <CornerDownRight className="h-3.5 w-3.5" aria-hidden />
+          )}
+          {queue.targetRunId ? "Interrupt" : "Send"}
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={onSteer}
+          disabled={steerDisabled}
+          title={steerTitle}
+          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+          data-testid={`task-chat-queued-steer-${entry.comment.id}`}
+        >
+          {action === "steer" ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+          ) : (
+            <CornerDownRight className="h-3.5 w-3.5" aria-hidden />
+          )}
+          Steer
+        </button>
+      )
+  ) : null;
+
   return (
     <div
       ref={sortable.setNodeRef}
@@ -372,6 +410,12 @@ function SortableQueuedMessage({
           : joinsLiveReply && !entry.comment.chatDeliveryIntent?.mode ? "Joins this turn when the agent is ready" : "Queued"}</span>
       ) : entry.steeringPending ? (
         <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
+      ) : entry.automaticHold === "until_first_reply" ? (
+        // Held for its own run after this reply; the person can still Steer it in.
+        <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-held-${entry.comment.id}`}>
+          <span className="px-1 text-xs text-muted-foreground">Queued for next run</span>
+          {deliveryAction}
+        </span>
       ) : autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
@@ -397,42 +441,7 @@ function SortableQueuedMessage({
             Cancel
           </button>
         </span>
-      ) : showDeliveryAction && (interruptUnavailableReason ? (
-        <span className="px-1 text-xs text-muted-foreground">{interruptUnavailableReason}</span>
-      ) : showHandoff ? (
-        <button
-          type="button"
-          onClick={onInterrupt}
-          aria-label={!queue.targetRunId ? "Send queued messages" : undefined}
-          disabled={busy || !queue.queueId || !onInterrupt}
-          title={queue.targetRunId ? "Interrupt the active turn and send queued messages" : "Send queued messages now"}
-          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
-          data-testid={`task-chat-queued-interrupt-${entry.comment.id}`}
-        >
-          {action === "interrupt" ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-          ) : (
-            <CornerDownRight className="h-3.5 w-3.5" aria-hidden />
-          )}
-          {queue.targetRunId ? "Interrupt" : "Send"}
-        </button>
-      ) : (
-        <button
-          type="button"
-          onClick={onSteer}
-          disabled={steerDisabled}
-          title={steerTitle}
-          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
-          data-testid={`task-chat-queued-steer-${entry.comment.id}`}
-        >
-          {action === "steer" ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-          ) : (
-            <CornerDownRight className="h-3.5 w-3.5" aria-hidden />
-          )}
-          Steer
-        </button>
-      ))}
+      ) : deliveryAction}
 
       <button
         type="button"

@@ -128,6 +128,7 @@ export function normalizeIssueQueuedCommentQueue(
           canEdit: entry?.canEdit === true,
           canDiscard: entry?.canDiscard === true,
           ...(entry?.steeringPending === true ? { steeringPending: true as const } : {}),
+          ...(entry?.automaticHold === "until_first_reply" ? { automaticHold: "until_first_reply" as const } : {}),
         },
       ];
     })
@@ -249,4 +250,14 @@ export function mergePendingIssueQueuedComments(params: {
  */
 export function isQueuedInterruptHandoff(queue: Pick<IssueQueuedCommentQueue, "state" | "executionWait"> | null | undefined) {
   return queue?.state === "deferred" && queue.executionWait?.reason === "interrupt_handoff";
+}
+
+/**
+ * Whether the server's queue keeps this comment from the live reply for now: it lists the comment while that
+ * reply cannot take steering, or holds it for its own run (`automaticHold`). A plain Send that expected to join
+ * the reply is then shown as queued, not as "Sending into this reply".
+ */
+export function queuedCommentHeldFromLiveReply(queue: IssueQueuedCommentQueue | null | undefined, commentId: string): boolean {
+  const entry = queue?.entries.find(item => item.comment.id === commentId);
+  return Boolean(entry && (queue!.steeringDisposition !== "available" || entry.automaticHold));
 }

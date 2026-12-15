@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
-import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, FIRST_TURN_QUEUED_INPUT_SCHEMA } from "../services/native-runtime/first-turn-queued-input.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -86,6 +86,39 @@ const support = await getEmbeddedPostgresTestSupport();
   it("keeps the line at the run's creation for a chat run that no message woke", async () => {
     const f = await seed({ woken: false, kiwiAfterMs: 17_000 });
     expect(await head(f)).toMatchObject({ commentId: f.kiwiId });
+  }, 60_000);
+
+  // A person's own Steer of the held message is theirs to make: only automatic delivery waits for the first reply.
+  // The board mutation is driven as the Steer route drives it (requireQueueHead). No live provider session exists
+  // here, so a Steer that passes the queue checks is then refused by delivery; what matters is which check refuses it.
+  it("lets a person Steer a chat message the fence holds, and still refuses it automatically", async () => {
+    const f = await seed({ kiwiAfterMs: 70_000 });
+    const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
+    const board = await readBoardQueuedComments({ executor: db, issue: f.issue, activeRun: f.run, actor });
+    const input = { issue: f.issue, actor, queueId: board.queueId!, commentId: f.kiwiId, targetRunId: f.run.id,
+      revision: board.revision };
+    const code = (error: unknown) => (error as { code?: string; details?: { code?: string } }).code
+      ?? (error as { details?: { code?: string } }).details?.code ?? String(error);
+    const manual = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })(input).then(() => "accepted", code);
+    const automatic = await createBoardQueuedCommentSteering(db, { requireQueueHead: true })({ ...input, automatic: true })
+      .then(() => "accepted", code);
+    process.stdout.write(`STEER_HELD ${JSON.stringify({ manual, automatic })}\n`);
+    expect(manual).not.toBe("queued_comment_order_mismatch");
+    expect(automatic).toBe("queued_comment_order_mismatch");
+  }, 60_000);
+
+  // The board read says so: a held message is not shown as joining this reply (a plain Send's optimistic
+  // "Sending into this reply"), and a message after the first reply is not marked.
+  it("marks the held message on the board read, and only that one", async () => {
+    const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
+    const held = await seed({ kiwiAfterMs: 70_000 });
+    const heldBoard = await readBoardQueuedComments({ executor: db, issue: held.issue, activeRun: held.run, actor });
+    process.stdout.write(`BOARD_HELD ${JSON.stringify(heldBoard.entries.map(entry => ({ id: entry.comment.id === held.kiwiId
+      ? "KIWI" : entry.comment.id, automaticHold: entry.automaticHold ?? null })))}\n`);
+    expect(heldBoard.entries.find(entry => entry.comment.id === held.kiwiId)).toMatchObject({ automaticHold: "until_first_reply" });
+    const after = await seed({ kiwiAfterMs: 90_000, replyAfterMs: 80_000 });
+    const afterBoard = await readBoardQueuedComments({ executor: db, issue: after.issue, activeRun: after.run, actor });
+    expect(afterBoard.entries.find(entry => entry.comment.id === after.kiwiId)?.automaticHold).toBeUndefined();
   }, 60_000);
 
   it("still steers a task's message sent while its run was starting", async () => {

@@ -1240,6 +1240,11 @@ export interface IssueQueuedCommentEntry {
   canDiscard: boolean;
   /** An explicit Steer was recorded for this revision and is waiting for a safe send. */
   steeringPending?: true;
+  /**
+   * Automatic delivery holds this chat message from the live reply until that run has replied once; it then
+   * runs on its own after the run. A person's own Steer still sends it.
+   */
+  automaticHold?: "until_first_reply";
 }
 
 /**
