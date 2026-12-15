@@ -85,8 +85,20 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.restoreAllMocks(); });
 
+  // The result the runner proposed for the stopped turn: before the fix it claimed the work done; now it reports
+  // the work unfinished. Either way the run succeeds and Pi's "Stopped." is the latest final message.
+  const reportedResults = {
+    done: { reportedWorkDisposition: "done", completionClaim: { contractRevision: "1", objectiveSatisfied: true,
+      criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: ["provider:pi_rpc:agent-message"] }], remainingWork: [] },
+      evidence: [{ ref: "provider:pi_rpc:agent-message" }], attentionRequests: [] },
+    unfinished: { reportedWorkDisposition: "needs_review", completionClaim: { contractRevision: "1", objectiveSatisfied: false,
+      criteria: [{ criterionId: "objective", status: "unknown", evidenceRefs: [] }],
+      remainingWork: [{ description: "Review the stopped Pi run and continue the task.", blocksCompletion: true }] },
+      evidence: [], attentionRequests: [{ kind: "review", summary: "Review the stopped Pi run before continuing.", ownerClass: "human" }] },
+  } as const;
+
   /** A task's Pi run whose turn was interrupted: `mark` is the run's mark of who stopped the turn. */
-  async function stoppedPiTurn(mark: "pauseTurnStop" | "personStop") {
+  async function stoppedPiTurn(mark: "pauseTurnStop" | "personStop", reported: keyof typeof reportedResults) {
     const requestedAt = new Date(Date.now() - 5_000).toISOString();
     const [company] = await db.insert(companies).values({ name: "Pause", issuePrefix: `P${randomUUID().slice(0, 6).toUpperCase()}` }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Pi worker", adapterType: "paperclip_runner" }).returning();
@@ -97,23 +109,36 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: agent.id, source: "on_demand",
       status: "claimed" }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, wakeupRequestId: wake.id,
-      status: "running", runtimeMode: "native", nativeIssueId: issue.id, nextEventSeq: 2,
+      status: "running", runtimeMode: "native", nativeIssueId: issue.id, nextEventSeq: 7,
       contextSnapshot: { issueId: issue.id, wakeCommentId: opening.id },
       runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } },
       resultJson: mark === "pauseTurnStop" ? { pauseTurnStop: { requestedAt } } : { personStop: { requestedAt, userId: "local-board" } },
     }).returning();
-    // Pi's answer to the interrupt, as the runner records it.
-    const turnId = `turn-${randomUUID()}`, itemId = `${turnId}:stopped`, sourceEventId = `event-${randomUUID()}`;
-    await db.insert(heartbeatRunEvents).values({ companyId: company.id, runId: run.id, agentId: agent.id, seq: 1,
-      eventType: "item.completed", sourceEventId, protocolSchemaVersion: 1,
-      payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceEventId,
-        eventType: "item.completed", runId: run.id, turnId, itemId,
-        payload: { kind: "agentMessage", channel: "final", text: "Stopped.", item: { id: itemId, type: "agentMessage", text: "Stopped." } } } } });
-    const stoppedResult = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "needs_review", summary: "Stopped.",
-      completionClaim: { contractRevision: "1", objectiveSatisfied: false, criteria: [],
-        remainingWork: [{ description: "Review the stopped Pi run and continue the task.", blocksCompletion: true }] },
-      evidence: [], verification: [], artifacts: [], runnerFallback: true,
-      attentionRequests: [{ kind: "review", summary: "Review the stopped Pi run before continuing.", ownerClass: "human" }] };
+    // The turn's events in their recorded order: a foreground command is running when the interrupt is
+    // acknowledged, the command fails, Pi's own "<turnId>:stopped" message completes, then the result and the turn.
+    const turnId = randomUUID(), itemId = `${turnId}:stopped`, runnerItem = `item-${run.id}`, instance = randomUUID();
+    const eventId = (seq: number) => `${instance}:${run.id}:${seq}`;
+    const sourceEventId = eventId(4);
+    const stoppedResult = { schema: "paperclip.run_result.v1", summary: "Stopped.", verification: [], artifacts: [],
+      ...reportedResults[reported] };
+    const tool = (status: "running" | "failed") => ({ schema: "paperclip.tool.execution.v1", name: "bash", subject: "sleep 90",
+      operation: "execute", transport: "process", status, output: status === "failed" ? "Partial: output withheld because completeness is unknown." : "" });
+    const recorded: Array<[string, string | undefined, Record<string, unknown>]> = [
+      ["tool.execution.started", runnerItem, tool("running")],
+      ["item.completed", `${turnId}:interrupt:1`, { kind: "interrupt_acknowledgement", text: "Interrupt accepted for the active turn.",
+        reason: "person_stop", status: "acknowledged" }],
+      ["tool.execution.completed", runnerItem, tool("failed")],
+      ["item.completed", itemId, { kind: "agentMessage", text: "Stopped.", channel: "final", providerPhase: "final_answer",
+        item: { id: itemId, type: "agentMessage", phase: "final_answer", status: "completed", channel: "final" } }],
+      ["run.result.proposed", runnerItem, stoppedResult],
+      ["turn.completed", undefined, { status: "completed", error: null }],
+    ];
+    await db.insert(heartbeatRunEvents).values(recorded.map(([eventType, prpItemId, payload], index) => ({
+      companyId: company.id, runId: run.id, agentId: agent.id, seq: index + 1, eventType,
+      sourceEventId: eventId(index + 1), protocolSchemaVersion: 1,
+      payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceEventId: eventId(index + 1),
+        sourceInstanceId: instance, eventType, runId: run.id, turnId, ...(prpItemId ? { itemId: prpItemId } : {}), payload } },
+    })));
     const input: CompleteHeartbeatRunInput = {
       run, agent, issueId: issue.id, issueRef: issue, signal: new AbortController().signal,
       output: { handle: { store: "local_file", logRef: "test-log" }, outputProgressState: { pending: { bytes: 1 } },
@@ -127,12 +152,12 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       readFailureReportSecrets: () => [],
       adapterResult: { exitCode: 0, signal: null, timedOut: false, sessionId: "pi-session", sessionParams: { sessionId: "pi-session" },
         provider: "pi_rpc", model: "test-model", resultJson: { finalizationPhase: "committed" },
-        // The native finalizer's committed outcome: the turn stopped before it finished the work.
+        // The native finalizer's committed outcome for the stopped turn.
         nativeFinalization: { schema: NATIVE_FINALIZATION_SCHEMA, runtimeMode: "native", runId: run.id, issueId: issue.id,
           companyId: company.id, result: stoppedResult, terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed",
-            runTerminalState: "succeeded", reportedWorkDisposition: "needs_review" },
+            runTerminalState: "succeeded", reportedWorkDisposition: stoppedResult.reportedWorkDisposition },
           turnId, sourceInstanceId: "runner-1", normalizedSessionId: "pi-session", providerSessionId: null, driverKind: "pi_rpc",
-          driverVersion: "test", nativeEventCount: 1, highestContiguousSourceSeq: 1, workspaceFinalizeStatus: "succeeded" } },
+          driverVersion: "test", nativeEventCount: recorded.length, highestContiguousSourceSeq: recorded.length, workspaceFinalizeStatus: "succeeded" } },
       sessionCodec: getAdapterSessionCodec(agent.adapterType), taskSessionForRun: null, sessionCompaction: { rotate: false, reason: null },
       configFreshnessResultMetadata: { version: 1 }, runLedgerScope: {}, currentUserRedactionOptions: { enabled: false },
       providerTraceCapture: false, onProviderTraceFinalized: vi.fn(),
@@ -146,8 +171,10 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
   }
 
   // The control: a person's Stop already gets the marker's receipt.
-  it.each(["personStop", "pauseTurnStop"] as const)("%s: records Pi's Stopped. as the Stop notice, not the opening's reply", async mark => {
-    const { run, posted, replyKey, sourceEventId } = await stoppedPiTurn(mark);
+  it.each([
+    ["personStop", "done"], ["personStop", "unfinished"], ["pauseTurnStop", "done"], ["pauseTurnStop", "unfinished"],
+  ] as const)("%s, %s result: records Pi's Stopped. as the Stop notice, not the opening's reply", async (mark, reported) => {
+    const { run, posted, replyKey, sourceEventId } = await stoppedPiTurn(mark, reported);
     expect(run.status).toBe("succeeded");
     expect(posted.map(comment => comment.body)).toEqual(["Stopped."]);
     // The marker's exact receipt: readers tell a Stop notice from an answer by it.
