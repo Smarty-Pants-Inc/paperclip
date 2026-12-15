@@ -1001,8 +1001,15 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
  */
 const RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease"] as const;
 
-/** A lease fingerprint, and the one a lease saved before the Runner lifecycle keys left it carries. */
-type ReusableSandboxLeaseFingerprint = EffectiveRunConfigFingerprint & { legacyFingerprint: string };
+/**
+ * Sandbox pool settings (#26029): how many spare sandboxes are kept and created, how a new one is prepared, and how
+ * long an idle one is kept. None of them changes which sandbox a retained lease is, so an operator's pool tuning must
+ * not mark retained sandboxes obsolete.
+ */
+const SANDBOX_POOL_LEASE_CONFIG_KEYS = ["spares", "spareCreateCapPerHour", "skipFreshCreateHydration", "ttlSeconds"] as const;
+
+/** A lease fingerprint, and the ones leases saved before the lifecycle keys, then the pool keys, left it carry. */
+type ReusableSandboxLeaseFingerprint = EffectiveRunConfigFingerprint & { legacyFingerprints: readonly string[] };
 
 async function buildReusableSandboxLeaseFingerprint(input: {
   db: Db;
@@ -1030,6 +1037,8 @@ async function buildReusableSandboxLeaseFingerprint(input: {
     ? await readNativeWorkspaceMigration(input.db, { companyId: input.companyId, id: input.executionWorkspaceId }) : null;
   const lifecycleFree = { ...input.providerConfig };
   for (const key of RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS) delete lifecycleFree[key];
+  const poolFree = { ...lifecycleFree };
+  for (const key of SANDBOX_POOL_LEASE_CONFIG_KEYS) delete poolFree[key];
   const fingerprint = (providerConfig: Record<string, unknown>) => createEffectiveRunConfigFingerprints({
     lease: {
       companyId: input.companyId,
@@ -1049,7 +1058,8 @@ async function buildReusableSandboxLeaseFingerprint(input: {
     },
     secretManifest: secretMetadata,
   }).leaseFingerprint;
-  return { ...fingerprint(lifecycleFree), legacyFingerprint: fingerprint(input.providerConfig).fingerprint };
+  return { ...fingerprint(poolFree),
+    legacyFingerprints: [fingerprint(lifecycleFree).fingerprint, fingerprint(input.providerConfig).fingerprint] };
 }
 
 function buildReusableSandboxLeaseScope(input: {
@@ -1127,7 +1137,7 @@ function reusableSandboxLeaseScopeMatches(input: {
     const storedLeaseFingerprint = readLeaseFingerprint(scope.leaseFingerprint);
     if (storedLeaseFingerprint) {
       return storedLeaseFingerprint === expectedLeaseFingerprint
-        || storedLeaseFingerprint === input.leaseFingerprint?.legacyFingerprint;
+        || (input.leaseFingerprint?.legacyFingerprints.includes(storedLeaseFingerprint) ?? false);
     }
     if (!input.allowLegacyRuntimeFingerprint) return false;
   }

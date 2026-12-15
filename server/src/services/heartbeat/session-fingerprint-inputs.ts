@@ -100,6 +100,13 @@ export const ENVIRONMENT_CONFIG_SESSION_INPUTS = {
   archiveOnRelease: excluded("What happens to a released sandbox; lease reuse decisions already ignore it."),
   streamRunLogs: excluded("Host log streaming during a run."),
   timeoutMs: excluded("Sandbox provider RPC timeout."),
+  // #26029: an operator tuning the sandbox pool rotated every conversation on the environment.
+  spares: excluded("Warm spare sandboxes kept ready for new runs; none of them holds this conversation."),
+  spareCreateCapPerHour: excluded("Rate limit on creating spare sandboxes."),
+  skipFreshCreateHydration: excluded("How a freshly created sandbox is prepared; the run's workspace is restored either way."),
+  ttlSeconds: excluded("How long the provider keeps an idle sandbox; a resumed session does not depend on it."),
+  apiKey: excluded("Reference to the sandbox provider's API credential, not run behavior."),
+  from: kept(`Sandbox source the box is created from. ${PI_REATTACH}`),
 } as const satisfies Record<string, SessionFingerprintClassification>;
 
 export const AGENT_RUNTIME_CONFIG_SESSION_INPUTS = {
@@ -332,17 +339,29 @@ export function sessionAgentRuntimeConfig(runtimeConfig: unknown): unknown {
  * session resumes from its checkpoint). The environment id stays hashed: a move
  * to another environment is another machine and still starts a fresh session.
  */
-export const PI_REATTACH_ENVIRONMENT_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease"] as const;
+export const PI_REATTACH_ENVIRONMENT_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease", "from"] as const;
 
-export function sessionEnvironment(environment: unknown, options: { piReattach?: boolean } = {}): unknown {
+/**
+ * Environment config keys that sessions saved before #26029 still hashed: the sandbox pool keys now excluded, and
+ * `from`, which a Pi session now re-attaches across. A saved session matches one more compatible candidate built
+ * with these keys put back, so this change itself does not start new sessions.
+ */
+export const ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_26029 =
+  ["spares", "spareCreateCapPerHour", "skipFreshCreateHydration", "ttlSeconds", "apiKey", "from"] as const;
+
+export function sessionEnvironment(environment: unknown, options: {
+  piReattach?: boolean;
+  /** Compatibility candidates only: config keys to hash as an older saved session did. */
+  retainConfigKeys?: readonly string[];
+} = {}): unknown {
   if (!isRecord(environment)) return environment;
   const result = omitKeys(environment, ENVIRONMENT_SELECTION_EXCLUDED_KEYS);
   if (!isRecord(result.selectedEnvironment)) return result;
   const selected = omitKeys(result.selectedEnvironment, SELECTED_ENVIRONMENT_EXCLUDED_KEYS);
   if (isRecord(selected.config)) {
-    selected.config = omitKeys(selected.config, options.piReattach
-      ? [...ENVIRONMENT_CONFIG_EXCLUDED_KEYS, ...PI_REATTACH_ENVIRONMENT_CONFIG_KEYS]
-      : ENVIRONMENT_CONFIG_EXCLUDED_KEYS);
+    const retained = new Set(options.retainConfigKeys ?? []);
+    const omitted = [...ENVIRONMENT_CONFIG_EXCLUDED_KEYS, ...(options.piReattach ? PI_REATTACH_ENVIRONMENT_CONFIG_KEYS : [])];
+    selected.config = omitKeys(selected.config, omitted.filter(key => !retained.has(key)));
   }
   return { ...result, selectedEnvironment: selected };
 }
