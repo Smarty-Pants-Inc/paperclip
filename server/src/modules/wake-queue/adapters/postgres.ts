@@ -79,6 +79,7 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
 import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, joinedCommentReplyContext, readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { carriesOwnRequest } from "../../../lib/wake-own-request.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
@@ -1207,8 +1208,13 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       const mergedConversationId = readWakeChatConversationId(input.mergedContextSnapshot);
       if (mergedConversationId && commentIds.length > 0 && (await otherConversationCommentIds(tx, {
         companyId: input.companyId, conversationId: mergedConversationId, commentIds })).length > 0) return null;
+      // A queued run's own wake lists the messages that join it, so the task's
+      // queue can show and discard them. A stage wake or a Send for review ask
+      // lists its first joining message too: discarding it keeps the wake and
+      // its run. Any other wake must already carry messages of its own.
       const synchronizeBatch = current.status === "queued" && commentIds.length > 0
-        && primary?.status === "queued" && queuedCommentIdsFromWakePayload(primary.payload).length > 0;
+        && primary?.status === "queued" && (queuedCommentIdsFromWakePayload(primary.payload).length > 0
+          || carriesOwnRequest({ idempotencyKey: primary.idempotencyKey, context: current.contextSnapshot }));
       if (current.status === "queued" && commentIds.length && current.wakeupRequestId &&
           (!primary || !["queued", "claimed"].includes(primary.status) || primary.runId !== current.id
             || (input.durableReceipt && (primary.requestedByActorType !== input.requestedByActorType || primary.requestedByActorId !== input.requestedByActorId))

@@ -587,6 +587,31 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   }, 60_000);
 
+  it("lists the first comment that joins the queued review ask, so the person can discard it", async () => {
+    const f = await blockedForBoundary();
+    // The reviewer is idle: Send for review queues the ask as its run, held from starting.
+    startTaskDrain();
+    await setBoundary(f.reviewer.id, f.projectId);
+    expect((await send(f, realWake)).status).toBe(200);
+    const [ask] = await sendWakes(f);
+    expect(ask).toMatchObject({ status: "queued" });
+    expect(ask!.runId).toBeTruthy();
+    // A person's first comment joins the queued review run.
+    const commentId = await comment(f, f.board, "Please also check the totals.");
+    await vi.waitFor(async () => expect(queuedCommentIdsFromRunContext((await db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, ask!.runId!)))[0]?.contextSnapshot)).toEqual([commentId]), { timeout: 10_000 });
+    // The task page's queue lists it under the ask, so it can be discarded before the review starts.
+    const queue = await request(app(f.board)).get(`/api/issues/${f.issueId}/queued-comments`);
+    expect(queue.body, JSON.stringify(queue.body)).toMatchObject({ queueId: ask!.id, state: "queued",
+      entries: [expect.objectContaining({ comment: expect.objectContaining({ id: commentId }) })] });
+    await discard(f, commentId, queue.body);
+    // Discarding it keeps the review run for the stage, without the comment.
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, ask!.runId!));
+    expect(run).toMatchObject({ status: "queued", contextSnapshot: forTheStage(f) });
+    expect(queuedCommentIdsFromRunContext(run!.contextSnapshot)).toEqual([]);
+    expect(await sendWakes(f)).toEqual([expect.objectContaining({ id: ask!.id, status: "queued", runId: ask!.runId })]);
+  }, 60_000);
+
   it("delivers a second person's comment that joins the ask in the review run, leaving nothing to ask again", async () => {
     const f = await blockedForBoundary();
     const secondUser = `second-board-user-${randomUUID()}`;

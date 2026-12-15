@@ -116,6 +116,29 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(queuedCommentIdsFromRunContext(run!.contextSnapshot)).toEqual([commentId]);
   }, 60_000);
 
+  it("lists the first comment that joins a queued review run, and discarding it keeps the review", async () => {
+    const t = await task();
+    startTaskDrain();
+    await toReview(t);
+    await vi.waitFor(async () => expect((await stageWakes(t)).map(wake => wake.status)).toEqual(["queued"]), { timeout: 10_000 });
+    const [stage] = await stageWakes(t);
+    const commentId = await comment(t, "Please also check the totals.");
+    await vi.waitFor(async () => expect(queuedCommentIdsFromRunContext((await db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, stage!.runId!)))[0]?.contextSnapshot)).toEqual([commentId]), { timeout: 10_000 });
+    // The task page's queue lists the comment under the stage's wake, so the person can discard it.
+    const queue = await request(app(t.board)).get(`/api/issues/${t.issueId}/queued-comments`);
+    expect(queue.body, JSON.stringify(queue.body)).toMatchObject({ queueId: stage!.id, state: "queued",
+      entries: [expect.objectContaining({ comment: expect.objectContaining({ id: commentId }) })] });
+    const discarded = await request(app(t.board)).delete(`/api/issues/${t.issueId}/queued-comments/${commentId}`)
+      .send({ queueId: queue.body.queueId, revision: queue.body.revision });
+    expect(discarded.status, JSON.stringify(discarded.body)).toBeLessThan(300);
+    // The stage's wake and its review run stay queued for the stage, without the comment.
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, stage!.runId!));
+    expect(run).toMatchObject({ status: "queued", contextSnapshot: forTheStage(t) });
+    expect(queuedCommentIdsFromRunContext(run!.contextSnapshot)).toEqual([]);
+    expect(await stageWakes(t)).toEqual([expect.objectContaining({ id: stage!.id, status: "queued", runId: stage!.runId })]);
+  }, 60_000);
+
   it("delivers a person's comment that joined the queued review run when the same edit adds an open blocker", async () => {
     const t = await task();
     const [company] = await db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, t.companyId));
