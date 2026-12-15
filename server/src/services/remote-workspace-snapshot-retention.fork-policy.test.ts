@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { createDb, executionWorkspaceSnapshots as snapshots, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { companies, createDb, executionWorkspaceSnapshots as snapshots, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { loadConfig } from "../config.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
-import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
+import { canRegisterSnapshotRetention, remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
 import { beginWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, uploadWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
 
 const mode = "PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION";
@@ -47,12 +47,22 @@ it("previews without claiming, then retires only the allowed company's encrypted
       storage, now: () => now, ...loadConfig(null).remoteWorkspaceSnapshotRetention,
     });
     vi.stubEnv(mode, "on");
-    vi.stubEnv(exclusions, `${keep.companyId},invalid`);
-    expect(worker).toThrow(exclusions);
+    for (const invalid of ["", "  ", `${keep.companyId},invalid`]) {
+      vi.stubEnv(exclusions, invalid);
+      expect(worker).toThrow(exclusions);
+    }
     vi.stubEnv(exclusions, ` ${keep.companyId.toUpperCase()}, ${pending.companyId},${keep.companyId} `);
-    vi.stubEnv(mode, "preview");
-    expect(worker).toThrow(mode);
+    const canRegister = () => canRegisterSnapshotRetention(db, loadConfig(null).remoteWorkspaceSnapshotRetention);
+    await db.insert(companies).values({ id: keep.companyId, name: "Keep", issuePrefix: "KEEP" });
+    expect(await canRegister()).toBe(false);
+    await db.insert(companies).values({ id: pending.companyId, name: "Pending", issuePrefix: "PEND" });
+    expect(await canRegister()).toBe(true);
+    for (const invalid of ["", "  ", "preview"]) {
+      vi.stubEnv(mode, invalid);
+      expect(worker).toThrow(mode);
+    }
     vi.stubEnv(mode, "off");
+    expect(await canRegister()).toBe(false);
     expect((await worker().tick()).checked).toBe(0);
     expect(await records()).toEqual(initial);
     vi.stubEnv(mode, "dry-run");
@@ -77,6 +87,7 @@ it("previews without claiming, then retires only the allowed company's encrypted
 
     // No settings: the next worker claims both the overdue version and the prior retry.
     vi.stubEnv(exclusions, undefined);
+    expect(await canRegister()).toBe(true);
     expect(await worker().tick()).toMatchObject({ checked: 2, deleted: 2, failed: 0 });
     expect((await records()).every(row => row.status === "deleted")).toBe(true);
     expect((await storage.headObject(keep.companyId, keep.objectKey)).exists).toBe(false);

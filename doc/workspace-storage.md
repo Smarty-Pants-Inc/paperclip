@@ -515,9 +515,13 @@ not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accept
 without changing rows or touching storage), or `off` (no retention worker).
 `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES` is a
 comma-separated list of company UUIDs to skip, including pending deletion
-retries. Invalid modes or company IDs stop startup. Exclusion does not restore
-a snapshot already claimed for deletion. The controller logs the mode and
-exclusions at startup. Cleanup failures log a
+retries. Omit the variable for no exclusions. Blank or invalid values for
+either setting stop startup. If a UUID matches no company, the controller
+logs `snapshot_retention_unknown_company` with `unknownCompanyCount` and
+starts without retention for any company. Check the mode, exclusions and
+`matchedCompanyCount` on every controller after restart. An old process
+keeps its previous settings until it stops. Exclusion does not restore a
+snapshot already claimed for deletion. Cleanup failures log a
 `snapshot_cleanup_failed` warning with `count` and `errorCode`.
 
 When retention finds a pinned version, it records the first reference that holds

@@ -64,7 +64,8 @@ import {
 } from "./services/native-runtime/native-harness-backup-expiration.js";
 import { registerNativeRunnerEvidenceRetentionWork } from "./services/native-runtime/native-runner-evidence-retention-work.js";
 import { gitRestorePointRetentionService, registerGitRestorePointWork } from "./services/git-restore-point-ledger.js";
-import { remoteWorkspaceSnapshotRetentionService, registerRemoteWorkspaceSnapshotRetentionWork } from "./services/remote-workspace-snapshot-retention.js";
+import { loadRemoteWorkspaceSnapshotRetention } from "./storage/config.js";
+import { canRegisterSnapshotRetention, remoteWorkspaceSnapshotRetentionService, registerRemoteWorkspaceSnapshotRetentionWork } from "./services/remote-workspace-snapshot-retention.js";
 import { startStandardInitialSeed } from "./services/remote-workspace-transport.js";
 import {
   nativeWorkspaceSyncRetentionService,
@@ -1843,9 +1844,8 @@ async function startServerWithDatabaseTeardown(
         logger.info(result, "git restore point retention");
       }
     });
-    const snapshotRetention = config.remoteWorkspaceSnapshotRetention;
-    logger.info(snapshotRetention, "remote workspace snapshot retention configured");
-    if (snapshotRetention.mode !== "off") {
+    const snapshotRetention = config.remoteWorkspaceSnapshotRetention ?? loadRemoteWorkspaceSnapshotRetention();
+    if (await canRegisterSnapshotRetention(db, snapshotRetention)) {
       registerRemoteWorkspaceSnapshotRetentionWork(deliveryWork,
         remoteWorkspaceSnapshotRetentionService(db, { storage: storageService, ...snapshotRetention }), result => {
           if (result.deleted || result.failed) logger.info(result, "remote workspace snapshot retention");

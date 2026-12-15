@@ -1,9 +1,9 @@
 import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
+import { companies, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipai/shared";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
-import type { RemoteWorkspaceSnapshotRetentionConfig } from "../config.js";
+import type { RemoteWorkspaceSnapshotRetentionConfig } from "../storage/config.js";
 import type { StorageService } from "../storage/types.js";
 import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -324,6 +324,23 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
     return row?.at ? new Date(row.at).getTime() : null;
   }
   return { tick, nextDeadlineAt, resetCursor: () => { if (scanning || after !== null) rescanRequested = true; } };
+}
+
+/** Check the whole exclusion list before registering any work. A valid UUID
+ * from the wrong instance must not silently enable cleanup everywhere. */
+export async function canRegisterSnapshotRetention(db: Pick<Db, "select">, settings: RemoteWorkspaceSnapshotRetentionConfig) {
+  const { excludedCompanyIds } = settings;
+  const matchedCompanyCount = excludedCompanyIds.length
+    ? (await db.select({ id: companies.id }).from(companies).where(inArray(companies.id, excludedCompanyIds))).length
+    : 0;
+  const unknownCompanyCount = excludedCompanyIds.length - matchedCompanyCount;
+  logger.info({ ...settings, matchedCompanyCount }, "remote workspace snapshot retention configured");
+  if (unknownCompanyCount) {
+    logger.error({ code: "snapshot_retention_unknown_company", unknownCompanyCount },
+      "remote workspace snapshot retention disabled: unknown company exclusions");
+    return false;
+  }
+  return settings.mode !== "off";
 }
 
 export function registerRemoteWorkspaceSnapshotRetentionWork(
