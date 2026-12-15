@@ -3,7 +3,8 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations,
+  environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions,
+  nativeRunFinalizations, workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -567,6 +568,87 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
     const runs = (await receiverRuns(f)).filter(run => run.status === "queued");
     expect(runs, "the comment runs once").toHaveLength(1);
     expect(runs[0]!.contextSnapshot?.wakeCommentIds ?? [runs[0]!.contextSnapshot?.wakeCommentId]).toContain(commentId);
+  }, 60_000);
+
+  it.each([["agent"], ["general"]] as const)(
+    "a person's answer about a note the owner already received, waiting as 'owner changed' (%s pass first), goes first before the agent's comment, then each runs once",
+    async order => {
+    const f = await seedHandover();
+    const { companyId, issueId, receiverId: agentId, userId } = f;
+    // The owner's earlier turn already received the note the sender's question is about.
+    const earlier = randomUUID(), past = new Date(Date.now() - 265_000);
+    await db.insert(issueComments).values({ id: earlier, companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "Earlier note: what colour?", createdAt: new Date(Date.now() - 350_000) });
+    await db.insert(heartbeatRuns).values({ companyId, issueId, nativeIssueId: issueId, agentId, status: "succeeded", runtimeMode: "native",
+      createdAt: past, startedAt: past, finishedAt: new Date(past.getTime() + 1000),
+      contextSnapshot: { issueId, wakeCommentIds: [earlier], wakeCommentId: earlier } });
+    const hold = await openFileHold(f);
+    // The person answers the sender's question while the files are held, exactly as question-response delivery wakes.
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions", status: "answered",
+      sourceCommentId: earlier, sourceRunId: f.senderRunId, resolvedByUserId: userId, resolvedAt: new Date(), createdByAgentId: f.senderId,
+      payload: { version: 1, questions: [{ id: "tone", prompt: "Which tone?", selectionMode: "single", required: true,
+        options: [{ id: "green", label: "Green" }] }] } as never,
+      result: { version: 1, answers: [{ questionId: "tone", optionIds: ["green"] }] } as never }).returning();
+    const interaction = { issueId, interactionId: question!.id, interactionKind: "ask_user_questions", interactionStatus: "answered",
+      sourceCommentId: earlier, sourceRunId: f.senderRunId, externalChatContinuation: false, wakeCommentId: earlier,
+      wakeCommentIds: [earlier], mutation: "interaction" };
+    await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", payload: interaction,
+      idempotencyKey: `question-response:${question!.id}`, allowRunCoalescing: true, requestedByActorType: "user", requestedByActorId: userId,
+      contextSnapshot: { ...interaction, taskId: issueId, wakeReason: "issue_commented", source: "issue.interaction.respond" } })
+      .catch(() => undefined);
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    const [parked] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"
+      && wake.payload?.interactionId === question!.id);
+    expect(parked, "the answer is saved").toBeDefined();
+    // Stored in the earlier shape ("owner changed"), which no saved-request resumer selects by itself.
+    const answer = await asStoredOwnerChanged(parked!);
+    expect(answer.payload?.executionWait).toMatchObject({ reason: "source_unavailable", recoveryActionId: hold.id });
+    const { commentId, wakeId } = await savedAgentComment(f);
+    // A later person's message waits on the hold itself: once the hold resolves, its resumer takes the owner's oldest
+    // owed request, the answer.
+    const laterId = randomUUID();
+    await db.insert(issueComments).values({ id: laterId, companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "And a footer.", createdAt: new Date() });
+    await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId, commentId: laterId }, requestedByActorType: "user", requestedByActorId: userId,
+      contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: laterId, wakeCommentId: laterId, wakeCommentIds: [laterId] } }).catch(() => undefined);
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    const [later] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"
+      && JSON.stringify(wake.payload ?? {}).includes(laterId));
+    expect(later, "the later message is saved").toBeDefined();
+    await db.update(agentWakeupRequests).set({ payload: { ...later!.payload, executionWait: {
+      ...parseObject(later!.payload?.executionWait), reason: "execution_recovery", recoveryActionId: hold.id } } })
+      .where(eq(agentWakeupRequests.id, later!.id));
+    await settleHold(f, hold);
+    const before = (await receiverRuns(f)).map(run => run.id);
+    const started = () => receiverRuns(f).then(runs => runs.filter(run => !before.includes(run.id)));
+    const passes = async () => {
+      for (let i = 0; i < 3; i++) {
+        if (order === "general") await pass();
+        else await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: wakeId });
+      }
+      await settleAndPass(f);
+    };
+    const answered = (run: typeof heartbeatRuns.$inferSelect) => run.contextSnapshot?.interactionId === question!.id;
+    await passes();
+    const [first, ...others] = await started();
+    expect(others, "one run at a time").toEqual([]);
+    expect(first && { answer: answered(first), comment: carries(first, commentId) }, "the person's answer goes first")
+      .toEqual({ answer: true, comment: false });
+    // Each run completes and releases the task; the queue moves on until nothing is saved.
+    for (let i = 0; i < 4; i++) {
+      if (!(await receiverWakes(f)).some(wake => wake.status === "deferred_issue_execution")) break;
+      for (const run of (await started()).filter(run => ["queued", "running"].includes(run.status)))
+        await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, issueId));
+      await passes();
+    }
+    const runs = await started();
+    expect(runs.filter(answered), "the answer runs once").toHaveLength(1);
+    expect(runs.filter(run => carries(run, commentId)), "the agent's comment runs once").toHaveLength(1);
+    expect(runs.filter(run => carries(run, laterId)), "the later message runs once").toHaveLength(1);
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
   }, 60_000);
 
   it.each([["cancelled"], ["done"]])("another agent's comment saved behind the hold, on a task %s meanwhile, is closed out when the hold settles, not run", async closed => {
