@@ -346,7 +346,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     await pass();
     const [rewritten] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
     expect(rewritten, "the hand-over is still saved").toBeDefined();
-    expect(rewritten!.payload?.executionWait?.recoveryActionId ?? null,
+    expect((rewritten!.payload?.executionWait as { recoveryActionId?: string } | undefined)?.recoveryActionId ?? null,
       "admission refused it again behind the cleanup, which names no hold").not.toBe(hold.id);
     expect(await retryNotices(f), "the files were saved: nobody is told they could not be recovered").toEqual([]);
     await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
@@ -682,25 +682,61 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       .toEqual([f.commentId]);
   }, 60_000);
 
-  /** The production release of a finished run, with the host callbacks the heartbeat wires. */
-  function releaseRun() {
+  /** The production release of a finished run, with the host callbacks the heartbeat wires (on `on`, a transaction if given). */
+  function releaseRun(on: typeof db = db) {
     const preparation = createHeartbeatRunPreparation(db), state = createHeartbeatRunState(db);
-    const issueLock = createPostgresWakeQueueAdapter(db, {
-      resolveResponsibleUserId: async input => preparation.resolveResponsibleUserIdForRunSeed({ ...input, issueContext: input.issue }),
+    type SeedInput = Parameters<typeof preparation.resolveResponsibleUserIdForRunSeed>[0];
+    const issueLock = createPostgresWakeQueueAdapter(on, {
+      // As the heartbeat wires it: the port widens the routine env to `unknown`; it always comes from getRoutineEnv below.
+      resolveResponsibleUserId: async input => preparation.resolveResponsibleUserIdForRunSeed({ ...input, issueContext: input.issue,
+        routineEnvContext: input.routineEnvContext as SeedInput["routineEnvContext"],
+        source: input.source as SeedInput["source"], triggerDetail: input.triggerDetail as SeedInput["triggerDetail"] }),
       getRoutineEnv: async input => preparation.getRoutineEnvForExecutionIssue(input.companyId, input.issue),
       resolveSessionBeforeForWakeup: async input => {
         const [agent] = await db.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
         return agent ? state.resolveSessionBeforeForWakeup(agent, input.taskKey) : null;
       },
     });
-    return createReleaseIssueExecution({ issueLock });
+    // Each release here suppresses immediate recovery, so no stranded-work escalation is reached.
+    return createReleaseIssueExecution({ issueLock,
+      recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+  }
+
+  /** Holds the task's lock until `start()` is waiting on it, then `next()` is waiting behind `start()` (real lock waits). */
+  async function lockQueue(issueId: string, start: () => Promise<unknown>, next: () => Promise<unknown>) {
+    let first: Promise<unknown> | undefined, second: Promise<unknown> | undefined;
+    await db.transaction(async gate => {
+      await gate.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+      const [{ pid }] = await gate.execute(sql`select pg_backend_pid() as pid`) as unknown as Array<{ pid: number }>;
+      const waiterOn = async (holder: number) => {
+        const deadline = Date.now() + 10_000;
+        do {
+          const [waiter] = await gate.execute(sql`select pid from pg_stat_activity where datname = current_database()
+            and pid <> pg_backend_pid() and ${holder}::int = any(pg_blocking_pids(pid))`) as unknown as Array<{ pid: number }>;
+          if (waiter) return waiter.pid;
+          await gate.execute(sql`select pg_stat_clear_snapshot()`);
+        } while (Date.now() < deadline);
+        throw new Error("expected lock wait did not occur");
+      };
+      first = start();
+      const firstPid = await waiterOn(pid);
+      second = next();
+      await waiterOn(firstPid);
+    });
+    await Promise.all([first, second]);
   }
 
   it.each([["completes the task without reading it", "done"],
     ["completes the task without reading it, the note it is about also new to the receiver", "done-unseen"],
-    ["reads it and replies while a later message waits", "consumed"]])(
+    ["completes the task while a saved-input pass is between checking the task and admitting the answer", "done-between"],
+    ["reads it and replies while a later message waits", "consumed"],
+    ["reads it and replies, leaving the task waiting for review with no later message", "review"],
+    ["reads it and replies, leaving the task waiting for review behind an unfinished blocking task", "review-blocked"],
+    ["ends with the task in progress while another agent's later comment waits", "later-agent"]])(
     "a parked answer about a note, after the hand-over run %s, is neither lost nor in the way", async (_how, scenario) => {
-    const consumed = scenario === "consumed", unseen = scenario === "done-unseen";
+    const done = scenario.startsWith("done"), unseen = scenario === "done-unseen", between = scenario === "done-between";
+    const review = scenario.startsWith("review"), blocked = scenario === "review-blocked", laterAgent = scenario === "later-agent";
+    const consumed = scenario === "consumed" || review, laterFile = scenario === "consumed";
     const f = await seedHandover();
     const { companyId, issueId, receiverId: agentId, userId } = f;
     // The receiver's earlier turn already received the note the sender's question is about.
@@ -728,7 +764,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", payload: interaction,
       idempotencyKey: key, allowRunCoalescing: true, requestedByActorType: "user", requestedByActorId: userId,
       contextSnapshot: { ...interaction, taskId: issueId, wakeReason: "issue_commented", source: "issue.interaction.respond" } });
-    if (consumed) {
+    if (laterFile) {
       // A later message with a file, which the first turn does not take.
       await db.insert(issueComments).values({ id: fileId, companyId, issueId, authorType: "user", authorUserId: userId, body: "Read the attachment." });
       const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: `${companyId}/sample`,
@@ -738,7 +774,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
         payload: { issueId, commentId: fileId, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
         contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented", commentId: fileId, wakeCommentId: fileId } });
     }
-    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")).toHaveLength(consumed ? 3 : 2);
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")).toHaveLength(laterFile ? 3 : 2);
 
     // The files are saved: the hand-over's note runs first, alone.
     await saveFiles(f, hold);
@@ -762,31 +798,86 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       await db.insert(issueComments).values({ companyId, issueId, createdByRunId: handover!.id, authorAgentId: agentId, authorType: "agent",
         body: "I read the answer and will use green." });
     }
-    // The run ends: the task is done (without reading the answer), or stays in progress.
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, handover!.id));
-    await db.update(agentWakeupRequests).set({ status: "succeeded", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, handover!.wakeupRequestId!));
-    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: handover!.id, phase: "committed" });
-    if (!consumed) await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issueId));
+    let blocking: typeof issues.$inferSelect | undefined;
+    if (blocked) {
+      [blocking] = await db.insert(issues).values({ companyId, title: "Prerequisite", status: "todo" }).returning();
+      await db.insert(issueRelations).values({ companyId, issueId: blocking!.id, relatedIssueId: issueId, type: "blocks" });
+    }
+    const laterId = randomUUID();
+    if (laterAgent) {
+      // Another agent comments while the receiver runs: its wake waits behind the run, after the parked answer.
+      await db.insert(issueComments).values({ id: laterId, companyId, issueId, authorType: "agent", authorAgentId: f.senderId,
+        body: "One later note." });
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId, commentId: laterId }, requestedByActorType: "agent", requestedByActorId: f.senderId,
+        contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented", commentId: laterId,
+          wakeCommentId: laterId, wakeCommentIds: [laterId] } });
+      expect((await receiverWakes(f)).some(wake => wake.status === "deferred_issue_execution" && wake.requestedByActorType === "agent"),
+        "the later comment waits").toBe(true);
+    }
     const answer = () => receiverWakes(f).then(wakes => wakes.find(wake => wake.idempotencyKey === key)!);
-    expect(Boolean(await readQueuedInteractionResponse(db, companyId, issueId, (await answer()).payload)), "the answer is owed").toBe(!consumed);
-    await releaseRun()({ companyId, runId: handover!.id, now: new Date(), suppressImmediateRecovery: true });
+    // The run ends: the task is done (without reading the answer), waits for review, or stays in progress.
+    const end = async (on: typeof db) => {
+      await on.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, handover!.id));
+      await on.update(agentWakeupRequests).set({ status: "succeeded", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, handover!.wakeupRequestId!));
+      await on.insert(nativeRunFinalizations).values({ companyId, issueId, runId: handover!.id, phase: "committed" });
+      if (done) await on.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issueId));
+      if (review) await on.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+    };
+    const release = (on: typeof db = db) => releaseRun(on)({ companyId, runId: handover!.id, now: new Date(), suppressImmediateRecovery: true });
+    if (between) {
+      // A saved-input pass for the answer finds the task still in progress; the run then commits Done and its release
+      // before that pass admits the answer. Each waits on the task's lock in that order.
+      const answerId = (await answer()).id;
+      await lockQueue(issueId,
+        () => heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: answerId, onError: error => { throw error; } }),
+        () => db.transaction(async tx => {
+          await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+          await end(tx as unknown as typeof db);
+          await release(tx as unknown as typeof db);
+        }));
+    } else {
+      await end(db);
+      expect(Boolean(await readQueuedInteractionResponse(db, companyId, issueId, (await answer()).payload)), "the answer is owed").toBe(!consumed);
+      await release();
+    }
     for (let i = 0; i < 3; i++) await pass();
 
-    // Exactly one next run, and it passes the dispatch gate.
+    const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
     const next = (await receiverRuns(f)).filter(run => run.status === "queued");
+    if (review) {
+      // Consuming the answer stands in for its continuation's checkout: no run, and no false review wait.
+      expect(next, "no second run for an answer already read").toEqual([]);
+      if (blocked) {
+        expect((await task()).status, "a refused checkout leaves the task as it was").toBe("in_review");
+        expect((await answer()).status, "and keeps the answer's receipt").toBe("deferred_issue_execution");
+        // The blocking task finishes: the next pass settles it.
+        await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, blocking!.id));
+        await pass();
+        expect((await receiverRuns(f)).filter(run => run.status === "queued"), "still no second run").toEqual([]);
+      }
+      expect((await task()).status, "the review wait is cleared").toBe("in_progress");
+      expect((await answer()).status, "the consumed answer is settled").toBe("cancelled");
+      expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
+      return;
+    }
+    // Exactly one next run, and it passes the dispatch gate.
     expect(next, "one next run").toHaveLength(1);
     const gate = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: next[0]!.id, now: new Date(),
       expectedStatus: "queued" });
     expect(gate.outcome, "and it can start").toBe("not_stale");
-    if (consumed) {
+    if (laterFile) {
       expect(next[0]!.contextSnapshot?.wakeCommentIds, "the later message runs").toContain(fileId);
       expect((await answer()).status, "the consumed answer is settled").toBe("cancelled");
     } else {
-      expect(next[0]!.contextSnapshot?.interactionId, "the unread answer runs").toBe(question!.id);
+      expect(next[0]!.contextSnapshot?.interactionId, "the unread answer runs first").toBe(question!.id);
       if (unseen) expect(next[0]!.contextSnapshot?.wakeCommentIds, "with the note it is about").toContain(earlier);
-      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status, "the task is reopened to continue").toBe("in_progress");
+      expect((await task()).status, "the task is reopened to continue").toBe("in_progress");
     }
-    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
+    const saved = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+    if (laterAgent && !(next[0]!.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(laterId)) {
+      expect(saved.map(wake => queuedCommentIdsFromWakePayload(wake.payload)), "the later comment waits its turn").toEqual([[laterId]]);
+    } else expect(saved, "nothing is left saved").toEqual([]);
   }, 60_000);
 
   it("a person's message parked behind a hold that is then cancelled runs once", async () => {
