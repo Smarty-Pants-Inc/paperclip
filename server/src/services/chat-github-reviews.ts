@@ -674,6 +674,13 @@ export function githubChatReviewService(
       .limit(1);
     if (prior && prior.runId === source.run.id) return prior;
     if (prior && !prior.runId && prior.deliveryId === source.delivery.id) {
+      // Settlement leaves an unclaimed delivery's runId null. A late retry cannot reopen it and
+      // post a second failure notice. A new delivery is still a separate review.
+      if (prior.assessment || !["queued", "running"].includes(prior.state)) {
+        throw conflict("This review has ended. Request a new review to start another.", {
+          code: "github_review_already_settled", retryable: false,
+        });
+      }
       const [claimed] = await db.transaction(async tx => {
         await notifyGitHubReviewProjection(tx, { companyId: source.endpoint.companyId, endpointId: source.endpoint.id });
         await notifyGitHubReviewChecks(tx, { companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
@@ -684,6 +691,8 @@ export function githubChatReviewService(
           .where(
             and(
               eq(chatGitHubReviews.id, prior.id),
+              eq(chatGitHubReviews.state, prior.state),
+              isNull(chatGitHubReviews.assessment),
               isNull(chatGitHubReviews.runId),
             ),
           )
