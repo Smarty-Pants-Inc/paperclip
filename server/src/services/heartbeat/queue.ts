@@ -519,13 +519,15 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
 async function handedOverHoldToPark(db: Db, input: { companyId: string; issueId: string; agentId: string;
   recoveryActionId: string | null | undefined; actorType: string | null | undefined; actorId: string | null | undefined;
   commentIds: string[] }): Promise<string | null> {
-  if (!input.recoveryActionId || input.actorType !== "user" || !input.actorId || !input.commentIds.length) return null;
+  // The same conditions as the dispatch gate's parking (run-dispatch postgres adapter, deferWakeBehindRecoveryHold).
+  if (!input.recoveryActionId || input.actorType !== "user" || !input.actorId || !input.commentIds.length
+    || !input.commentIds.every(isUuidLike)) return null;
   const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
       sql`${heartbeatRuns.id}::text = coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`))
     .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.recoveryActionId),
       eq(issueRecoveryActions.sourceIssueId, input.issueId), ne(heartbeatRuns.agentId, input.agentId),
-      inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]), isNotNull(heartbeatRuns.finishedAt),
+      inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]),
       sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.issueId}`))
     .limit(1);
   if (!hold) return null;
@@ -2522,8 +2524,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .orderBy(...wakeDispatchOrder);
       const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, hinted.companyId, issueId,
         hinted.agentId, saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
-      const wake = saved.find(receipt => !queuedCommentIdsFromWakePayload(receipt.payload).length ||
-        queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id)));
+      // A receipt is still owed when it has an undelivered message, or an answer not yet delivered (a new answer is
+      // owed even when the note it is about was delivered earlier). A parked receipt owing neither was delivered,
+      // for example in the first turn of the run its hand-over started: it is consumed, never sent again.
+      let wake: (typeof saved)[number] | undefined;
+      for (const receipt of saved) {
+        const ids = queuedCommentIdsFromWakePayload(receipt.payload);
+        const owed = !ids.length || ids.some(id => undelivered.has(id))
+          || Boolean(await readQueuedInteractionResponse(db, hinted.companyId, issueId, receipt.payload));
+        if (owed) { wake ??= receipt; continue; }
+        if (!parseObject(receipt.payload)[PARKED_BEHIND_RECOVERY_HOLD_KEY]) continue;
+        const now = new Date();
+        await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
+          error: QUEUED_MESSAGES_DELIVERED_REASON }).where(and(eq(agentWakeupRequests.companyId, hinted.companyId),
+          eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          isNull(agentWakeupRequests.runId)));
+      }
       if (!wake || wake.idempotencyKey?.startsWith("chat-inbound:")) continue;
       // Once a false-positive hold disappears, admission no longer sees its
       // source. Retain that source's Stop boundary; old input cannot undo Stop.
@@ -4103,7 +4119,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (opts.queuedCommentRequestId) {
               const ids = await undeliveredLegacyUserCommentIds(tx as unknown as Db,
                 agent.companyId, issueId, agentId, queuedCommentIdsFromWakePayload(pending.payload));
-              if (!wakeCommentId || !ids.includes(wakeCommentId)) return { kind: "deferred" as const };
+              // A new answer is owed even when the note it is about was delivered earlier: it starts with the answer
+              // and without the note again.
+              const owedAnswer = !ids.length && Boolean(await readQueuedInteractionResponse(tx as unknown as Db,
+                agent.companyId, issueId, pending.payload));
+              if (!owedAnswer && (!wakeCommentId || !ids.includes(wakeCommentId))) return { kind: "deferred" as const };
               pending.payload = withQueuedCommentIdsInWakePayload(parseObject(pending.payload), ids);
               await tx.update(agentWakeupRequests).set({ payload: pending.payload }).where(and(
                 eq(agentWakeupRequests.id, pending.id), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -4594,7 +4614,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               ? await handedOverHoldToPark(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, agentId,
                 recoveryActionId: executionBlocker.recoveryActionId, actorType: opts.requestedByActorType,
                 actorId: opts.requestedByActorId, commentIds: [...queuedCommentIdsFromRunContext(enrichedContextSnapshot),
-                  ...(wakeCommentId ? [wakeCommentId] : [])].filter(isUuidLike) }) : null;
+                  ...(wakeCommentId ? [wakeCommentId] : [])] }) : null;
             return recovery.defer({
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,

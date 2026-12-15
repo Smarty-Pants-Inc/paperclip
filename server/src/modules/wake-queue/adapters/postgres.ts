@@ -1827,7 +1827,21 @@ export function createFreshIssueRunStore(
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
           : getExecutionBlocker(tx, companyId, issueId)
       );
-      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
+      if (blocked) return { handoffAgentId: handoff?.agentId ?? null, candidates: [] };
+      // A request parked behind a recovery hold may have been delivered meanwhile (taken into the first turn of the
+      // run its hand-over started). Its delivered messages are never adopted again; a parked request left with none
+      // and no answer still owed is not adopted at all (the resolved-hold resumer consumes it).
+      const fresh: typeof candidates = [];
+      for (const candidate of candidates) {
+        const ids = queuedCommentIdsFromWakePayload(candidate.payload);
+        if (!parseObject(candidate.payload)[PARKED_BEHIND_RECOVERY_HOLD_KEY] || !ids.length) { fresh.push(candidate); continue; }
+        const delivered = await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId, commentIds: ids });
+        if (!delivered.size) { fresh.push(candidate); continue; }
+        const remaining = ids.filter(id => !delivered.has(id));
+        if (!remaining.length && !(await readQueuedInteractionResponse(tx, companyId, issueId, candidate.payload))) continue;
+        fresh.push({ ...candidate, payload: withQueuedCommentIdsInWakePayload(parseObject(candidate.payload), remaining) });
+      }
+      return { handoffAgentId: handoff?.agentId ?? null, candidates: fresh };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);
