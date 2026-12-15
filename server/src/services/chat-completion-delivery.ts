@@ -12,6 +12,7 @@ import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./native-runtime/stopped-follower.js";
+import { runContextWithRedactionHistory } from "./run-secret-redaction.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 /** Run event: the conversation agent read its handed-off task after it was done. */
@@ -315,7 +316,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run, restartRecover
       const children = await tx.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.parentId, source.id), eq(issues.status, "done"))).orderBy(issues.createdAt).limit(20);
       const contextSnapshot = { ...run.contextSnapshot, onboardingCompletion: true,
         chatCompletionUpdates: await Promise.all(children.map(child => taskResult(tx, child))) };
-      await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(contextSnapshot) }).where(eq(heartbeatRuns.id, run.id));
       return { ...run, contextSnapshot };
     }
     const initialIds = ids(run);
@@ -346,12 +347,12 @@ export async function prepareChatCompletionTurn(db: Db, run: Run, restartRecover
     }
     if (accepted.length === 0 && reported.length > 0) {
       const contextSnapshot = { ...run.contextSnapshot, chatCompletionDeliveryIds: [], chatCompletionAlreadyReported: reported };
-      await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(contextSnapshot) }).where(eq(heartbeatRuns.id, run.id));
       return { ...run, contextSnapshot };
     }
     if (accepted.length === 0) throw new ChatCompletionSupersededError();
     const contextSnapshot = { ...run.contextSnapshot, chatCompletionDeliveryIds: accepted, chatCompletionUpdates: updates };
-    await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
+    await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(contextSnapshot) }).where(eq(heartbeatRuns.id, run.id));
     return { ...run, contextSnapshot };
   });
 }

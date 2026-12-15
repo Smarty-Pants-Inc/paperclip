@@ -18,7 +18,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -4088,9 +4088,7 @@ export function issueRoutes(
       (readDb === db ? environmentsSvc : environmentService(readDb)).getById(agent.defaultEnvironmentId),
       (readDb === db ? instanceSettings : instanceSettingsService(readDb)).getReadOnly(),
     ]);
-    return settings && settings.general.executionMode !== "kubernetes"
-      && environment?.driver === "sandbox" && environment.status === "active"
-      ? environment.id : undefined;
+    return piChatCatalogEnvironmentId(environment, settings);
   }
 
   async function queueTaskWatchdogEvaluation(
@@ -10894,7 +10892,11 @@ export function issueRoutes(
     const { requestTaskRetry } = await import("../services/task-retry.js");
     const receipt = await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
       ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source,
-      prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry });
+      prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry,
+      // A model Retry offers the same choices as Send: the pinned catalog's models and their own levels.
+      validateModelCorrection: (tx, agent, overrides) => validatePiGatewayModelSelection(tx, agent,
+        req.actor.userId ?? issue.responsibleUserId ?? null, overrides,
+        { id: issue.id, environmentId: () => managedPiSelectionEnvironment(issue, agent, undefined, tx), send: true }) });
     const actor = getActorInfo(req);
     const scheduledRetryRunId = "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
     const scheduledRetry = scheduledRetryRunId
@@ -19440,7 +19442,8 @@ export function issueRoutes(
       const { queue, turnId, duplicate, pending } = await runQueuedCommentMutation(() =>
         queuedCommentQueue.steerQueuedComment({
           issue, actor, commentId, queueId: req.body.queueId, revision: req.body.revision, targetRunId: req.body.targetRunId,
-          ...(!crossProcess && req.body.automatic === true ? { automatic: true as const } : {}),
+          // An automatic send stays automatic on every hop, so the chat fence applies to it.
+          ...(req.body.automatic === true ? { automatic: true as const } : {}),
         }, { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId }),
       );
       if (!crossProcess) await logActivity(db, {
@@ -21278,7 +21281,7 @@ export function issueRoutes(
             await validatePiGatewayModelSelection(txDb, agent, userId, lockedSelection.assigneeAdapterOverrides, {
               id: issue.id,
               environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
-              initialSend: { credentialDb: db },
+              send: true,
             });
           }
           const chatDeliveryIntent = !existing && req.body.chatDelivery ? {

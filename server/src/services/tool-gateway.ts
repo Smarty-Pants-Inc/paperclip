@@ -97,6 +97,9 @@ import {
   type McpTaskTransport,
 } from "./mcp-tasks.js";
 import { logger } from "../middleware/logger.js";
+import { secretOutputForms } from "./agent-identity-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { registerRunProtectedText } from "./run-protected-text.js";
 import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
 import { connectionSourceSlug, pluginAppSlug } from "@paperclipai/shared";
 import { pluginAppCatalogFor } from "./plugin-app-catalog.js";
@@ -308,6 +311,8 @@ import {
   readSignedToolArgumentsPayload,
   resolveToolActionSigningSecret,
   signToolArguments,
+  maskProviderSecrets,
+  providerSecretValues,
   summarizeToolValue,
   toolRequestIdentityHash,
   TOOL_ACTION_REQUEST_SIGNING_GRACE_MS,
@@ -545,6 +550,34 @@ export function toolResultErrorDetails(result: Record<string, unknown>): { toolC
   const retryable = toolCode !== "deferred_to_person" && (sources.some((source) => source.retryable === true || source.retryability === "later") || RETRYABLE_TOOL_TEXT.test(text));
   return { ...(toolCode ? { toolCode } : {}), ...(retryable ? { retryable: true as const } : {}) };
 }
+
+const TOOL_ERROR_WITHHELD = "The tool call failed. Its error text was withheld because it could not be checked for secret values.";
+
+/** A copy of an error with the scrubbed text: the same class and fields when its message is a plain own field (every
+ * error this gateway raises), otherwise (a DOMException's getter-only message, a frozen error) a plain Error. */
+function scrubbedErrorCopy(error: Error, message: string, stack: string | undefined): Error {
+  try {
+    const own = Object.getOwnPropertyDescriptor(error, "message");
+    if (own && "value" in own) {
+      const copy = Object.create(Object.getPrototypeOf(error)) as Error;
+      for (const key of Reflect.ownKeys(error)) {
+        const descriptor = Object.getOwnPropertyDescriptor(error, key);
+        if (descriptor && key !== "message" && key !== "stack" && key !== "cause") Object.defineProperty(copy, key, descriptor);
+      }
+      Object.defineProperty(copy, "message", { value: message, writable: true, configurable: true, enumerable: false });
+      Object.defineProperty(copy, "stack", { value: stack ?? `${copy.name}: ${message}`, writable: true, configurable: true, enumerable: false });
+      return copy;
+    }
+  } catch {
+    // Fall through to a plain error.
+  }
+  const plain = new Error(message);
+  try { plain.name = String(error.name); } catch { plain.name = "Error"; }
+  if (stack) plain.stack = stack;
+  return plain;
+}
+
+const ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for the run's secret values]";
 
 function failedCallEventError(error: unknown, reasonCode: string): { errorCode: string; errorMessage: string } {
   const toolCode = error instanceof ToolGatewayHttpError && typeof error.details.toolCode === "string" ? error.details.toolCode : undefined;
@@ -8516,11 +8549,32 @@ export function createToolGatewayService(
       const budgetMs = Math.min(ms, 30_000);
       const deadlineAt = Date.now() + budgetMs;
       const signal = AbortSignal.timeout(budgetMs);
+      // Secret values handed over (in the arguments, before the call; in the result, before the agent sees it) join the
+      // run's redaction, so the run's excerpts, result, errors and reads hide them. A provider error is redacted with them.
+      const protect = async (value: unknown) => {
+        const secrets = (nativeProvider.secretValues?.(entry.toolName, value) ?? []).filter(item => secretOutputForms([item]).length > 0);
+        if (secrets.length === 0 || !session.runId) return;
+        try {
+          await createRunSecretRedactionRegistry(db).registerToolValues(session.companyId, session.runId, secrets);
+          await createRunOutputSecretStore(db).registerAll(session.companyId, session.runId, secrets);
+          // The run's live output redactors in this process (events, results, log) mask them from now on.
+          registerRunProtectedText(session.runId, secretOutputForms(secrets));
+        } catch {
+          // A failed write can carry its parameters: drop it and withhold the result.
+          throw new ToolGatewayHttpError(500, "The result held secret values that could not be protected, so it was withheld.", "tool_secret_protection_failed");
+        }
+      };
+      await protect(parameters);
       const data = await nativeProvider.execute({ binding: session, connection,
         headers: await resolveCredentialHeaders(session, connection, grant),
         request: (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
           : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()),
-        toolName: entry.toolName, parameters, signal, deadlineAt });
+        toolName: entry.toolName, parameters, signal, deadlineAt }).catch(async (error: unknown) => {
+        // A scrubbed copy goes on (the request log prints the stack, which repeats the message); the provider's error is
+        // never changed, and scrubbing never throws, so the call's failure is still recorded.
+        throw (await scrubToolError(session, parameters, error)).error;
+      });
+      await protect(data);
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     if (isBrowserUseConnection(connection)) {
@@ -10414,6 +10468,46 @@ export function createToolGatewayService(
    * of a parked ask-first request, so both produce identical persistence,
    * events, and audit entries.
    */
+  /** A failed call's error text, stored, logged and forwarded with the run's CURRENT registered values and the provider
+   * secrets in the call's arguments, also for a call bound to no run (a Test-tab or board call). Never throws and never
+   * changes the error it is given, so the call's failure is always recorded: it returns the scrubbed text and a copy of
+   * the error carrying it, and the fixed text when the run's values cannot be read or the error cannot be read. */
+  async function scrubToolError(session: ToolGatewaySession, parameters: unknown, error: unknown): Promise<{ message: string; error: unknown }> {
+    let message = TOOL_ERROR_WITHHELD;
+    let stack: string | undefined;
+    try {
+      const redactRun = session.runId ? await createRunSecretRedactionRegistry(db).redactorForRun(session.companyId, session.runId) : null;
+      const handed = providerSecretValues(parameters);
+      const scrub = (text: string) => redactRegisteredSecretValues(redactRun ? redactRun(text) : text, handed);
+      message = scrub(error instanceof Error ? String(error.message) : String(error));
+      stack = error instanceof Error && typeof error.stack === "string" ? scrub(error.stack) : undefined;
+    } catch {
+      message = TOOL_ERROR_WITHHELD;
+      stack = undefined;
+    }
+    if (!(error instanceof Error)) return { message, error };
+    try {
+      if (error.message === message && (typeof error.stack === "string" ? error.stack : undefined) === stack) return { message, error };
+    } catch {
+      // An unreadable error is replaced below.
+    }
+    return { message, error: scrubbedErrorCopy(error, message, stack) };
+  }
+
+  /** The masking for an argument summary before it is stored (tool invocations, call events, audit and activity rows):
+   * the run's registered values, so a later call that passes one back as an argument stores it masked. It applies to
+   * the summary's text before it is cut; the arguments the tool receives, hashes and sizes are unchanged. When the
+   * run's values cannot be read, the summary is withheld. */
+  async function runValuesSummaryMask(session: { companyId: string; runId?: string | null }): Promise<((text: string) => string) | undefined> {
+    if (!session.runId) return undefined;
+    try {
+      const redactRun = await createRunSecretRedactionRegistry(db).registeredValuesRedactorForRun(session.companyId, session.runId);
+      return (text: string) => redactRun(text);
+    } catch {
+      return () => ARGUMENTS_WITHHELD;
+    }
+  }
+
   async function runTestToolInvocation(args: {
     session: ToolGatewaySession;
     tool: ToolGatewayDescriptor;
@@ -10533,7 +10627,9 @@ export function createToolGatewayService(
           : err instanceof ToolGatewayHttpError
             ? err.reasonCode
             : "tool_execution_failed";
-      const message = err instanceof Error ? err.message : String(err);
+      const scrubbed = await scrubToolError(args.session, args.parameters, err);
+      const message = scrubbed.message;
+      err = scrubbed.error;
       await persistToolTestOutcome(db, args.invocationId, {
         status: status === 504 ? "timed_out" : status === 429 ? "rate_limited" : "failed",
         errorCode: reasonCode, errorMessage: message,
@@ -10751,7 +10847,7 @@ export function createToolGatewayService(
       if (!access.allowed && access.decision !== "require_approval") {
         throw new ToolGatewayHttpError(403, access.explanation, access.reasonCode);
       }
-      const argumentsSummary = (await validateToolContent({ value: signedPayload.arguments,
+      const argumentsSummary = (await validateToolContent({ maskSummary: await runValuesSummaryMask(session), value: signedPayload.arguments,
         direction: "arguments", sensitiveMode: "redact", promptInjectionMode: "ignore" })).summary;
       execution = { session, managementContext, tool, parameters: signedPayload.arguments, invocationId: invocation.id,
         companyId: invocation.companyId, agentId, userId, argumentsSummary, reasonCode: "approval_granted",
@@ -11286,7 +11382,7 @@ export function createToolGatewayService(
         });
       }
 
-      const argumentsSummary = (await validateToolContent({
+      const argumentsSummary = (await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
         value: parameters,
         direction: "arguments",
         sensitiveMode: "redact",
@@ -11757,12 +11853,12 @@ export function createToolGatewayService(
       typeof signed.arguments === "object" &&
       !Array.isArray(signed.arguments)
     ) {
-      const redacted = (await validateToolContent({
+      const redacted = maskProviderSecrets((await validateToolContent({
         value: signed.arguments,
         direction: "arguments",
         sensitiveMode: "redact",
         promptInjectionMode: "ignore",
-      })).value;
+      })).value);
       if (
         redacted &&
         typeof redacted === "object" &&
@@ -12766,7 +12862,7 @@ export function createToolGatewayService(
         tool,
         input.parameters ?? {},
       );
-      const argumentValidation = await validateToolContent({
+      const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
         value: requestedParameters,
         direction: "arguments",
         sensitiveMode: "redact",
@@ -13641,7 +13737,7 @@ export function createToolGatewayService(
         tool.name === "search_tools" &&
         tool.providerType === "paperclip_virtual"
       ) {
-        const argumentValidation = await validateToolContent({
+        const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
           value: requestedParameters,
           direction: "arguments",
           sensitiveMode: "redact",
@@ -13775,7 +13871,7 @@ export function createToolGatewayService(
         governedRemote = governed.remote;
       }
 
-      const argumentValidation = await validateToolContent({
+      const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
         value: requestedParameters,
         direction: "arguments",
         sensitiveMode: "redact",
@@ -14131,7 +14227,7 @@ export function createToolGatewayService(
           );
         }
         const storedParameters = signedPayload.arguments;
-        const storedArgumentValidation = await validateToolContent({
+        const storedArgumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
           value: storedParameters,
           direction: "arguments",
           sensitiveMode: "redact",
@@ -14624,7 +14720,7 @@ export function createToolGatewayService(
           result: resultValidation.value,
         };
       } catch (err) {
-        const normalizedError =
+        let normalizedError =
           err instanceof ToolRuntimeSupervisorError
             ? new ToolGatewayHttpError(
                 err.status,
@@ -14649,10 +14745,9 @@ export function createToolGatewayService(
             reasonCode === "runtime_restart_backoff" ||
             reasonCode === "runtime_restart_suppressed");
         const isDeferred = status === 504 || isRuntimeDeferred;
-        const message =
-          normalizedError instanceof Error
-            ? normalizedError.message
-            : String(normalizedError);
+        const scrubbed = await scrubToolError(session, effectiveParameters, normalizedError);
+        const message = scrubbed.message;
+        normalizedError = scrubbed.error;
         if (reasonCode === "elicitation_required") {
           throw normalizedError;
         }
@@ -14820,7 +14915,7 @@ export function createToolGatewayService(
       }
 
       const requestedParameters = input.parameters ?? {};
-      const argumentValidation = await validateToolContent({
+      const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(sessionLike),
         value: requestedParameters,
         direction: "arguments",
         sensitiveMode: "redact",

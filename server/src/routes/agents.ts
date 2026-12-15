@@ -349,7 +349,7 @@ import { managedAgentProfileService } from "../services/managed-agent-profiles.j
 import { remoteAgentProfileService } from "../services/remote-agent-profiles.js";
 import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
-import { assertPiHireModelPolicy, nativeCodexHireChoiceError, normalizePiHireConfig, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
+import { assertPiHireModelPolicy, nativeCodexHireChoiceError, normalizePiHireConfig, piChatCatalogEnvironmentId, piChatCatalogModels, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
 
@@ -3481,6 +3481,14 @@ export function agentRoutes(
     }
     if (type === "paperclip_runner" && provider && !isPaperclipRunnerProvider(provider)) {
       throw unprocessable("Unknown Paperclip Runner provider");
+    }
+    // A managed Pi chat lists the pinned pack's models with the levels each offers.
+    const piCatalogEnvironmentId = type === "paperclip_runner" && provider === "pi_rpc" && environment
+      ? piChatCatalogEnvironmentId(environment, await instanceSettings.getReadOnly()) : undefined;
+    const piCatalog = piCatalogEnvironmentId ? await piChatCatalogModels(piCatalogEnvironmentId) : null;
+    if (piCatalog) {
+      res.json(piCatalog);
+      return;
     }
     const modelAdapterType = type === "paperclip_runner"
       ? provider === "acpx" && req.query.acpxAgent === "grok" ? "grok_local"

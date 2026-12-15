@@ -167,6 +167,7 @@ function TaskChatTurnContent({
         {item.settled && !hideFooter && (!item.workOnly || (item.footerNotice?.kind === "message" && Boolean(item.footerNotice.endStateRunId))) && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} cancelled={item.summary.cancelled} waiting={Boolean(item.waitingLabel)}
           duration={item.summary.durationLabel}
           state={answerEndState({ ...item.summary, duration: item.summary.durationLabel, waitingLabel: item.waitingLabel })}
+          endPending={item.finalResponse?.nativeEndPending}
           at={item.finishedAtMs ?? item.finalResponse?.createdAtIso ?? item.finalResponse?.atMs}
           timestamp={timestampPrefix ?? item.finalResponse?.timestamp} copyText={item.finalResponse?.text || answerCopyText(item.items)}
           actions={leading} notice={item.footerNotice} retry={footerRetry} /> : null}
