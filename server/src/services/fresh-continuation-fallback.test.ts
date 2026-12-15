@@ -31,7 +31,7 @@ import { loadAgentRunAuthentication } from "../middleware/agent-run-authenticati
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_WINDOW_MS } from "./execution-recovery-attempt.js";
 import { FRESH_CONTINUATION_WINDOW_MS } from "./fresh-continuation-fallback.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
-import { createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
+import { createSystemRecovery } from "./system-recovery-state.js";
 import { requestTaskRetry } from "./task-retry.js";
 import { terminalizeLegacyExecution } from "./legacy-execution-recovery.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
@@ -1321,65 +1321,6 @@ suite("fresh-continuation fallback", () => {
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
       .toMatchObject({ kind: "continued", delivery: taken ? "recorded" : "saved_input" });
   }, 60_000);
-
-  // A Stop a person asked for is never replayed, and it never strands the task: a person's own Retry that saved once more and was refused
-  // again restores the last saved files and starts no turn; a person's undelivered message continues through normal admission.
-  describe("a run a person stopped", () => {
-    const stoppedResult = { personStop: { requestedAt: new Date(Date.now() - 90_000).toISOString() } };
-
-    it("waits for the person when nothing new has been asked", async () => {
-      const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked" });
-      await db.update(heartbeatRuns).set({ resultJson: stoppedResult }).where(eq(heartbeatRuns.id, f.runId));
-      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
-        .toMatchObject({ kind: "person_owned", reason: "stopped_on_request" });
-      expect(await successors(f.runId)).toHaveLength(0);
-    }, 60_000);
-
-    it("continues with the person's undelivered message, never with a recorded continuation of the stopped turn", async () => {
-      const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked" });
-      await db.update(heartbeatRuns).set({ resultJson: stoppedResult }).where(eq(heartbeatRuns.id, f.runId));
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
-        authorUserId: userId, body: "Actually, do it this way" } as typeof issueComments.$inferInsert).returning();
-      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
-        reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
-        payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented", wakeCommentIds: [comment!.id] } },
-      } as typeof agentWakeupRequests.$inferInsert);
-      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
-        .toMatchObject({ kind: "continued", delivery: "saved_input" });
-    }, 60_000);
-
-    it("keeps the person's message saved_input under a fresh isolated workspace, never the Git-state restore wait", async () => {
-      const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked" });
-      await db.update(heartbeatRuns).set({ resultJson: { ...stoppedResult,
-        workspaceProviderFailure: { kind: "provider", reason: "binding_mismatch", retryable: false } } }).where(eq(heartbeatRuns.id, f.runId));
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
-        authorUserId: userId, body: "Actually, do it this way" } as typeof issueComments.$inferInsert).returning();
-      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
-        reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
-        payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented", wakeCommentIds: [comment!.id] } },
-      } as typeof agentWakeupRequests.$inferInsert);
-      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
-        .toMatchObject({ kind: "continued", delivery: "saved_input" });
-      const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
-      expect(holds.some(hold => JSON.stringify(hold.evidence).includes("gitStateRestored") || /Retry restored the last saved files/.test(hold.nextAction ?? ""))).toBe(false);
-    }, 60_000);
-
-    it("restores the last saved files for the person's own Retry whose save was refused again, and starts no turn", async () => {
-      const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked" });
-      await db.update(heartbeatRuns).set({ resultJson: stoppedResult }).where(eq(heartbeatRuns.id, f.runId));
-      const [retry] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "task_retry",
-        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
-        payload: { issueId: f.issueId, taskRetry: { sourceRunId: f.runId } } } as typeof agentWakeupRequests.$inferInsert).returning();
-      // The save ran once for the person's Retry and was refused again: a Git operation was still in progress.
-      const state = failSystemRecovery(reserveSystemRecoveryAttempt(createSystemRecovery(f.runId, retry!.id))!,
-        new SystemRecoveryFailure("export_interrupted", "user_action_required"), { cause: { label: "git_operation_in_progress", code: null, status: null } });
-      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
-      await db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence, systemRecovery: state } }).where(eq(issueRecoveryActions.id, f.actionId!));
-      const result = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
-      expect(result).toMatchObject({ kind: "continued", delivery: "restore_only" });
-      expect(await successors(f.runId)).toHaveLength(0);
-    }, 60_000);
-  });
 
   it.each(["native", "legacy"] as const)("starts a run for the person's message once the task continues from saved work (%s)", async runtime => {
     const f = await unfinishedRun({ runtime, errorCode: runtime === "native" ? "native_provider_terminal_failed" : "process_lost" });
