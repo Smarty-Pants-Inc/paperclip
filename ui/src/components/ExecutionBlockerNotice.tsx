@@ -1,4 +1,4 @@
-import { useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
@@ -219,8 +219,24 @@ function statusCopy(text: string, content: ReactNode) {
   return <TaskStatusCopy text={text}>{content}</TaskStatusCopy>;
 }
 
-export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof ExecutionBlockerNoticeContent>, "heldVisible" | "retainingSlowStatus">) {
+/** True once a recovery's stop time has passed. A timer redraws the notice at that moment; once passed, it stays passed
+ * for that stop time. */
+function useRecoveryStopPassed(waitUntil: string | undefined) {
+  const stopAt = Date.parse(waitUntil ?? "");
+  const [passed, setPassed] = useState<string | null>(null);
+  useEffect(() => {
+    if (!waitUntil || !Number.isFinite(stopAt) || passed === waitUntil) return;
+    const remaining = stopAt - Date.now();
+    if (remaining <= 0) { setPassed(waitUntil); return; }
+    const timer = setTimeout(() => setPassed(waitUntil), Math.min(remaining, 2_147_483_647));
+    return () => clearTimeout(timer);
+  }, [waitUntil, stopAt, passed]);
+  return Boolean(waitUntil) && (passed === waitUntil || (Number.isFinite(stopAt) && stopAt <= Date.now()));
+}
+
+export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof ExecutionBlockerNoticeContent>, "heldVisible" | "retainingSlowStatus" | "recoveryStopPassed">) {
   const { heldVisible } = useTaskChatStatus();
+  const recoveryStopPassed = useRecoveryStopPassed(props.blocker?.workspaceRecovery?.waitUntil);
   // Optimism is only a placeholder. Server-owned setup/access/repair facts
   // already have their own branches below, and must remain reachable.
   const optimistic = props.optimistic && !(props.presentation?.projectAccess || props.presentation?.setupFailure || props.presentation?.workspaceFailure || props.presentation?.runtimeSecretFailure);
@@ -237,7 +253,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
   const retainSlowRetry = props.presentation?.projectAccess && props.canRetry && props.presentation?.canRetry !== false && props.blocker?.canRetry !== false && !refused
     && (props.presentation.canRetry || props.blocker?.canRetry);
   const retryError = props.error && !optimistic && !takingLonger ? describeError(props.error).body : null;
-  return <><ExecutionBlockerNoticeContent {...props} optimistic={optimistic} takingLonger={takingLonger} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} />
+  return <><ExecutionBlockerNoticeContent {...props} optimistic={optimistic} takingLonger={takingLonger} heldVisible={heldVisible} retainingSlowStatus={Boolean(retainSlowStatus)} recoveryStopPassed={recoveryStopPassed} />
     {retryError && statusCopy(retryError, <div role="alert" className={cn("text-sm text-destructive", props.className)}>{retryError}</div>)}
     {retainSlowStatus ? <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", props.className)}>
       <span>Taking longer than usual…{retainSlowRetry ? ` ${retryAlternative}` : ""}</span>
@@ -245,9 +261,11 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, projectName, blockers, savedMessageBlocked = false, conversationMode = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   heldVisible?: boolean;
+  /** The recovery's stop time has passed (latched by the notice's timer). */
+  recoveryStopPassed?: boolean;
   retainingSlowStatus?: boolean;
   /** Answer-footer layout only; server facts and capability gates are unchanged. */
   compact?: boolean;
@@ -290,10 +308,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const repairSource = (blocker?.workspaceRepairRequired ? blocker.nextAction : repairWait?.message) ?? "";
   const repairStatus = blocker?.workspaceRecovery?.status;
   // A recovery in progress names the latest time it stops waiting. A time already past is never shown as a promise.
-  const recoveryStopAt = repairStatus === "queued" || repairStatus === "recovering"
-    ? Date.parse(blocker?.workspaceRecovery?.waitUntil ?? "") : Number.NaN;
+  const recoveryInProgress = repairStatus === "queued" || repairStatus === "recovering";
+  const recoveryStopAt = recoveryInProgress ? Date.parse(blocker?.workspaceRecovery?.waitUntil ?? "") : Number.NaN;
   const recoveryStopText = !Number.isFinite(recoveryStopAt) ? ""
-    : recoveryStopAt > Date.now() ? `It stops waiting by ${formatTaskChatTimestamp(new Date(recoveryStopAt))} at the latest.`
+    : !recoveryStopPassed && recoveryStopAt > Date.now() ? `It stops waiting by ${formatTaskChatTimestamp(new Date(recoveryStopAt))} at the latest.`
       : "This is taking longer than expected.";
   const repairStateText = blocker?.workspaceRecovery?.message
     ? [blocker.workspaceRecovery.message, recoveryStopText].filter(Boolean).join(" ") : undefined;
@@ -452,7 +470,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const addedReason = hasOtherContinuation(failureCopy) && hasRetryInstruction(reasonCopy)
       ? `Alternatively, ${reasonCopy}` : reasonCopy;
     const shownCopy = recovering && !decisive ? calmText : failureCopy;
-    const countdown = recovering && recoveryStopText && !retryTime ? recoveryStopText
+    // A saved-work recovery in progress shows its own stop line (or nothing), never the open-ended calm line.
+    const countdown = recovering && recoveryInProgress && !retryTime ? recoveryStopText
       : recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason))) ? calmText : "";
     const alternative = (savedWait && hasRetryInstruction(addedReason))
       || /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""

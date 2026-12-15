@@ -548,7 +548,7 @@ async function canRetryStoppedRunIds(db: Db, companyId: string, runs: readonly B
 }
 
 /** An instruction to use Retry inside a clause: "press Retry", "then retry the task", "Retry to ...". */
-const RETRY_INSTRUCTION = /\b(?:press|use|click|choose|select|then|can)\s+retry\b|\bretry\s+to\b/i;
+const RETRY_INSTRUCTION = /\b(?:press|use|click|choose|select|then)\s+retry\b|\bretry\s+to\b/i;
 const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
 /**
@@ -564,14 +564,16 @@ function withoutRetryAdvice(text: string): string {
     if (!/\bretry\b/i.test(sentence)) return [sentence];
     return sentence.split(/(?<=;)\s*/u).map((part) => {
       const clause = part.trim().replace(/;$/u, ".");
-      if (/^retry\s+\w+ed\b/i.test(clause)) return clause;
+      // What a Retry already did, or a fact about Retry itself, stays; so does a header such as "Retry-After".
+      if (/^retry(?:-|\s+\w+ed\b|\s+(?:is|was|isn't|wasn't)\b)/i.test(clause)) return clause;
       const alternative = /^retry,?\s+or\s+(.+?)(?:,\s+(.+))?$/i.exec(clause);
       if (alternative) return capitalized(alternative[2] ? `${alternative[1]} ${alternative[2]}` : alternative[1]);
       if (/^retry\b/i.test(clause)) return "";
       const instruction = RETRY_INSTRUCTION.exec(clause);
       if (!instruction) return capitalized(clause);
-      const fact = clause.slice(0, instruction.index).replace(/(?:,?\s*\b(?:or|and|alternatively))?[,;\s]*$/iu, "").trim();
-      return fact ? capitalized(/[.!?…]$/u.test(fact) ? fact : `${fact}.`) : "";
+      const fact = clause.slice(0, instruction.index).replace(/(?:,?\s*\b(?:or|and|alternatively|then))?[,;\s]*$/iu, "").trim();
+      // A lone word left before the instruction ("You") is not a fact.
+      return /\s/u.test(fact) ? capitalized(/[.!?…]$/u.test(fact) ? fact : `${fact}.`) : "";
     }).filter(Boolean);
   }).join(" ");
 }
