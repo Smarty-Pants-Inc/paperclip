@@ -1,4 +1,5 @@
 import { notifyInstructionCollection } from "./instruction-collection-notifications.js";
+import { createRunPreparationTiming } from "./execution-preparation-timing.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -474,17 +475,19 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       try {
         const previous = row.receipt?.checkpointManifest as AgentFileManifest | undefined ?? checkpointBaseline(baseline(row));
         captured = attempt === 0 && reusable ? reusable
-          : await captureAgentFileCheckpoint({ runId: row.runId, localRoot: row.localRoot, executionRoot: row.executionRoot, previous, target });
+          : await createRunPreparationTiming(row.runId, "native.controller")("instruction_checkpoint_capture", () =>
+            captureAgentFileCheckpoint({ runId: row.runId, localRoot: row.localRoot, executionRoot: row.executionRoot, previous, target }));
         const snapshot = checkpointSnapshot(captured.manifest);
         const nextHash = directorySnapshotSha256(snapshot);
         const changed = nextHash !== row.baseHash;
         // An unchanged run writes no agent file. Its save skips the row lock
         // when the durable head is already current for the local projection.
-        const { storageWarning } = changed
-          ? await store.apply({ companyId: row.companyId, agentId: row.agentId, sourceDir: path.join(captured.directory, "files"), baseline: baseline(row), checkpoint: captured.manifest }, actor(row))
+        const saving = captured;
+        const { storageWarning } = await createRunPreparationTiming(row.runId, "native.controller")("instruction_checkpoint_save", async () => changed
+          ? await store.apply({ companyId: row.companyId, agentId: row.agentId, sourceDir: path.join(saving.directory, "files"), baseline: baseline(row), checkpoint: saving.manifest }, actor(row))
           : await store.saveUnchanged(row.companyId, row.agentId, actor(row)).then(() => ({
             storageWarning: typeof row.receipt?.storageWarning === "string" ? row.receipt.storageWarning : null,
-          }));
+          })));
         row = await patch(row, { state: stopped ? (changed ? "saved" : "unchanged") : "warm_saved", baseHash: nextHash,
           candidateHash: nextHash, errorCode: null, errorMessage: null, attempts: 0, nextAttemptAt: null,
           ...(stopped ? { processStoppedAt: new Date() } : {}),
@@ -741,9 +744,12 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
   return { prepare: (input: Parameters<typeof prepareCopy>[0]) => prepareCopy(input), hasChanges, adopt, canReuse, recoverUnavailable,
     recoverStoppedRemote: (row: Copy) => serial(row, current => current.receipt?.retainedByRunId ? Promise.resolve(current) : recoverStoppedRemote(current), "agent_directory_collect"),
     checkpointWarm: async (row: Copy, target?: AdapterExecutionTarget | null) => {
-      const early = await precapture(row, target);
+      const timed = createRunPreparationTiming(row.runId, "native.controller");
+      const early = await timed("instruction_checkpoint_precapture", () => precapture(row, target));
       try {
-        return await serial(row, current => current.receipt?.warm === true ? checkpoint(current, target, false, early) : Promise.resolve(current), "agent_directory_checkpoint");
+        // Includes the directory merge lock and the database operation lock before the checkpoint itself.
+        return await timed("instruction_checkpoint_serial", () => serial(row, current => current.receipt?.warm === true
+          ? checkpoint(current, target, false, early) : Promise.resolve(current), "agent_directory_checkpoint"));
       } finally {
         await early?.captured.cleanup().catch(error => logger.warn({ err: error, runId: row.runId }, "Agent checkpoint scratch cleanup deferred to session retirement"));
       }

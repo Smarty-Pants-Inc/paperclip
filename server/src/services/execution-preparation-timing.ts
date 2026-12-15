@@ -39,6 +39,10 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "github_access" | "github_access_bridge" | "github_access_probe" | "github_access_launchers" | "wake_binding" | "backend_setup" | "connector_assignments"
   | "assigned_mcp" | "tool_authority" | "companion_selection" | "runner_binary"
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
+  // The warm instruction checkpoint's own steps: report-only, so a slow checkpoint names its step in the run log.
+  | "instruction_checkpoint_precapture" | "instruction_checkpoint_serial" | "instruction_checkpoint_capture"
+  | "instruction_checkpoint_save" | "instruction_checkpoint_upload" | "instruction_checkpoint_exec"
+  | "instruction_checkpoint_download" | "instruction_checkpoint_cleanup"
   | "instruction_changes" | "warm_release" | "instruction_collection"
   | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration";
 
