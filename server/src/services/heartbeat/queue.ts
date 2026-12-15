@@ -5751,25 +5751,35 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "deferred" as const };
           }
           // A pre-turn failure already named these comments in its run, so the
-          // legacy delivery filter would discard them. Recheck the locked Retry
-          // here, then carry its input alongside any newer deferred comments.
+          // legacy delivery filter would discard them. Whether the Retry or a
+          // new comment wins admission, carry only the still-owed input.
           const retryQuestionCommentIds = owedBySource ?? [];
+          let liveRestartIds: string[] = [];
           if (restartCommentIds.length && taskRetryActorId) {
             const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
               eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
               eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, taskRetryActorId),
               isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
               inArray(issueComments.id, restartCommentIds)));
-            const ids = live.map(row => row.id);
+            liveRestartIds = live.map(row => row.id);
+          } else if (!personRetryQuestionSource && wakeCommentId && reason === "issue_commented" && !durableRequest &&
+              !opts.queuedCommentInterruptId && !recovery.conversationResetCommentId &&
+              opts.requestedByActorType === "user" && opts.requestedByActorId) {
+            const { interruptedCommentsForFollowup } = await import("./restart-interrupted-turn.js");
+            liveRestartIds = await interruptedCommentsForFollowup(tx, {
+              companyId: issue.companyId, issueId: issue.id, agentId, userId: opts.requestedByActorId,
+            });
+          }
+          if (liveRestartIds.length) {
             if (isConversation(issue)) {
               const { unansweredHandedInputs } = await import("../conversation-owed-input.js");
-              const owed = await unansweredHandedInputs(tx as unknown as Db, issue.companyId, issue.id, ids);
+              const owed = await unansweredHandedInputs(tx, issue.companyId, issue.id, liveRestartIds);
               for (const id of owed) if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
             } else {
               const delivered = await deliveredQueuedCommentIds(tx, {
-                companyId: issue.companyId, issueId: issue.id, agentId, commentIds: ids,
+                companyId: issue.companyId, issueId: issue.id, agentId, commentIds: liveRestartIds,
               });
-              retryQuestionCommentIds.push(...ids.filter(id => !delivered.has(id)));
+              retryQuestionCommentIds.push(...liveRestartIds.filter(id => !delivered.has(id)));
             }
           }
           const newRun = await freshRecovery.admitFresh({
