@@ -119,7 +119,7 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     // The replacement review's assignment, saved behind the holds.
     await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
       reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
-      payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
+      payload: { issueId: f.issueId, replacesSupersededReviewRunId: f.runId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
     await passes();
     expect(decided(continuation, await read(continuation.id)), "the active hold is decided after its save").toBe(true);
     void workspace;
@@ -163,7 +163,7 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     await copiedBack(f, workspace.id);
     if (input.replacement) await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment",
       triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
-      payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
+      payload: { issueId: f.issueId, replacesSupersededReviewRunId: f.runId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
     await db.update(issueRecoveryActions).set({ ownerType: input.ownerType }).where(eq(issueRecoveryActions.id, workspace.id));
     await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
     expect(await getExecutionBlocker(db, companyId, f.issueId), "the files hold still holds the agent's next run")
@@ -176,7 +176,7 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     await db.update(issues).set({ statusVersion: 5 }).where(eq(issues.id, f.issueId));
     await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", triggerDetail: "system",
       reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
-      payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
+      payload: { issueId: f.issueId, replacesSupersededReviewRunId: f.runId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
     const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
     await passes();
     expect(await read(continuation.id)).toMatchObject({ status: "resolved", outcome: "cancelled" });
@@ -225,6 +225,22 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     const s = await snapshot(f.issueId);
     const openHold = s.holds.some(h => ["active", "escalated"].includes(h.status));
     expect(s.status !== "blocked" || openHold || Boolean(s.blocker?.canRetry || s.blocker?.canContinue)).toBe(true);
+  }, 60_000);
+
+  it("an unrelated later wake does not stand in for a superseded review's replacement", async () => {
+    const f = await stoppedRun({ status: "cancelled", errorCode: "github_review_superseded", wakeReason: "issue_assigned" });
+    const continuation = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
+    const workspace = await hold(f, { fingerprint: `native-workspace:${f.runId}`, returnOwner: false, save: "complete", settledBlocked: true });
+    await copiedBack(f, workspace.id);
+    // A later saved wake of the same agent for the task that the Stop did not bind as the replacement.
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented" } } });
+    await passes();
+    expect((await read(continuation.id)).status, "the hold keeps holding").toBe("active");
+    expect(await getExecutionBlocker(db, companyId, f.issueId), "the stopped review's holds still hold the task").not.toBeNull();
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(task!.status).toBe("blocked");
   }, 60_000);
 
   it("a superseded review whose replacement is gone is never continued: its saved holds keep holding, and nothing runs", async () => {
