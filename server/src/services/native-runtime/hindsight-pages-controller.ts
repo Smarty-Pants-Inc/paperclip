@@ -20,11 +20,11 @@ export type PagesGuestRunner = {
 };
 
 /** One derivation of the entitled source, in memory only. pages: "<folder>--kf-<id>/<page>--kp-<id>.md" -> markdown. */
-export type PagesSource = { pages: Record<string, string>; stamps: Record<string, string>; mentalModelIds: string[]; derivedAt: number };
+export type PagesSource = { pages: Record<string, string>; stamps: Record<string, string>; mentalModelIds: string[]; derivedAt: number; stale?: string[] };
 
 type Generation = {
   gen: string; n: number; digests: Record<string, string>; stamps: Record<string, string>;
-  mentalModelIds: string[]; genDigest: string; derivedAt: number; validUntil: number;
+  mentalModelIds: string[]; genDigest: string; derivedAt: number; validUntil: number; stale?: string[];
 };
 
 /** The off-box record for one box (no page bytes). Retention: current (accepted) plus previous. */
@@ -37,6 +37,8 @@ export type PagesBoxRecord = {
   nextN: number; isolated: string | null; unconfirmedRuns: string[];
   /** An accepted generation that failed a run-start check: reported once, then replaced, never selected again. */
   distrusted?: string | null;
+  /** Why the guard deselected the accepted generation before a first input; the next publication reports it as replaced. */
+  deselected?: string | null;
 };
 
 export type PagesBoxStore = {
@@ -51,7 +53,7 @@ export type PagesReceipt = {
   start_wait_ms: number; publish_ms: number | null; readback_ms: number | null; accept_ms: number;
   published: string | null; unavailable: string | null; counts_as_7b_success: boolean;
   generation_id: string | null; generation_digest: string | null;
-  refresh_stamps?: Record<string, string>; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
+  refresh_stamps?: Record<string, string>; stale_pages?: string[]; replaced?: string; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
 };
 
 export type PagesRunStart = { receipt: PagesReceipt; background: Promise<unknown> };
@@ -145,7 +147,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     if (record) receipt.epoch = record.epoch;
     if (gen && !why) {
       Object.assign(receipt, { published: gen.gen, unavailable: null, counts_as_7b_success: true,
-        generation_id: gen.gen, generation_digest: gen.genDigest, refresh_stamps: gen.stamps });
+        generation_id: gen.gen, generation_digest: gen.genDigest, refresh_stamps: gen.stamps, stale_pages: gen.stale ?? [] });
       return { receipt, background };
     }
     Object.assign(receipt, { published: null, unavailable: why ?? "unknown", counts_as_7b_success: false });
@@ -172,6 +174,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   }
   let rec = record!;
   const E = rec.epoch;
+  if (rec.deselected) receipt.replaced = rec.deselected;
 
   const first = await guest.call("readback", [E]); // The deciding readback: base present and on our epoch? A wiped tree or a fresh box takes the first-run path.
   receipt.readback_ms = first.ms;
@@ -195,7 +198,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   const derive = async (): Promise<Generation & { pages: Record<string, string> }> => {
     const source = await input.deriveSource();
     const digests = Object.fromEntries(Object.entries(source.pages).map(([path, text]) => [path, sha256(text)]));
-    return { gen: "", n: 0, digests, stamps: source.stamps, mentalModelIds: source.mentalModelIds,
+    return { gen: "", n: 0, digests, stamps: source.stamps, mentalModelIds: source.mentalModelIds, stale: source.stale ?? [],
       genDigest: hindsightPagesGenerationDigest(digests), derivedAt: source.derivedAt,
       validUntil: source.derivedAt + HINDSIGHT_PAGES_VALIDITY_MS, pages: source.pages };
   };
@@ -205,7 +208,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     const n = rec.nextN;
     rec.nextN += 1;
     const gen: Generation = { gen: `gen-${rec.lease8}-${n}`, n, digests: built.digests, stamps: built.stamps,
-      mentalModelIds: built.mentalModelIds, genDigest: built.genDigest, derivedAt: built.derivedAt, validUntil: built.validUntil };
+      mentalModelIds: built.mentalModelIds, genDigest: built.genDigest, derivedAt: built.derivedAt, validUntil: built.validUntil, stale: built.stale };
     if (!GEN.test(gen.gen)) return "bad_generation_name";
     await input.store.save(rec); // N only rises, even when the stage fails
     const started = Date.now();
@@ -233,9 +236,10 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     if (!switched.ok || !switched.readback) switched = await guest.call("readback", [E]); // settle by readback only
     const why2 = switched.ok ? await accept(gen, switched.readback, "selected") : `readback:${switched.error}`;
     if (why2) return `accept2:${why2}`;
-    rec.previous = rec.accepted?.gen ?? null;
+    rec.previous = rec.accepted?.gen ?? rec.previous;
     rec.accepted = gen;
     rec.pending = null;
+    rec.deselected = null;
     await input.store.save(rec);
     // Only after final acceptance: prune generations older than the current one, keeping the previous one.
     const cleaned = await guest.call("cleanup", [E, gen.gen, ...(rec.previous && GEN.test(rec.previous) ? [rec.previous] : [])]);
@@ -251,7 +255,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     }
     if (rec.isolated) return { async: "isolated" }; // a save from a record another writer moved on fails (store)
     if (!force && rec.accepted && rec.accepted.genDigest === fresh.genDigest) {
-      rec.accepted = { ...rec.accepted, stamps: fresh.stamps, derivedAt: fresh.derivedAt, validUntil: fresh.validUntil };
+      rec.accepted = { ...rec.accepted, stamps: fresh.stamps, derivedAt: fresh.derivedAt, validUntil: fresh.validUntil, stale: fresh.stale };
       await input.store.save(rec);
       return { async: "unchanged_valid_extended" };
     }
@@ -260,32 +264,52 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     return typeof staged === "string" ? { async: staged } : { async: "staged", pending: staged.gen };
   })().catch(error => ({ async: `failed:${reason(error)}` }));
 
-  if (rec.accepted || rec.pending) { // Existing generation: fast local checks only, never a source fetch on the start path.
+  /** Derive, stage and publish a new generation now: the first run for this owner, or after a selected one was rejected. */
+  const publishFresh = async (prefix: string): Promise<PagesRunStart> => {
+    let fresh: Generation & { pages: Record<string, string> };
+    try { fresh = await derive(); } catch (error) { return finish(null, `${prefix}source:${reason(error)}`, rec); }
+    const staged = await stage(fresh);
+    if (typeof staged === "string") return finish(null, `${prefix}${staged}`, rec);
+    const why = await publishPending(staged);
+    return finish(why ? null : rec.accepted, why ? `${prefix}${why}` : null, rec);
+  };
+
+  if (rec.accepted || rec.pending) { // Existing generation: fast local checks only, never a source fetch while it is accepted.
     const keep = [rec.pending?.gen, rec.previous].filter((g): g is string => typeof g === "string" && GEN.test(g) && g !== rec.accepted?.gen);
     // No recover when the readback already equals the record with nothing extra; anything else (stale stage too) is recovered.
     const extra = Object.keys(first.readback?.tree ?? {}).some(key => !key.includes("/") && ![".epoch", ".lock", "current", rec.accepted?.gen, ...keep].includes(key));
     const exact = !rec.pending && rec.accepted && rec.distrusted !== rec.accepted.gen && !extra && !treeMismatch(first.readback, rec, rec.accepted, "selected");
     const recovered = exact ? first : await guest.call("recover", [E, first.readback?.selector_token ?? "-", rec.accepted?.gen ?? "-", ...keep.slice(0, 3)]);
-    if (!recovered.ok) {
-      background = rebuildLater(true);
-      return finish(null, `recover:${recovered.error}`, rec);
-    }
     const distrust = async (why: string | null) => { if (why && rec.accepted) { rec.distrusted = rec.accepted.gen; await input.store.save(rec).catch(() => undefined); } };
-    // A changed selected generation is reported even when a verified replacement is waiting; it goes out next run.
-    const live = rec.pending && rec.accepted && rec.distrusted !== rec.accepted.gen
-      ? treeMismatch(recovered.readback, rec, rec.accepted, "selected") : null;
-    if (live) { await distrust(live); background = rebuildLater(false); return finish(null, live, rec); }
-    if (rec.pending) {
-      const why = await publishPending(rec.pending);
+    let why: string | null;
+    if (!recovered.ok) why = `recover:${recovered.error}`;
+    else {
+      // A changed selected generation is reported even when a verified replacement is waiting.
+      const live = rec.pending && rec.accepted && rec.distrusted !== rec.accepted.gen
+        ? treeMismatch(recovered.readback, rec, rec.accepted, "selected") : null;
+      if (live) { await distrust(live); why = live; }
+      else if (rec.pending) why = await publishPending(rec.pending);
+      else {
+        // Only a tree mismatch distrusts a generation, and a distrusted one is never accepted again.
+        why = rec.distrusted === rec.accepted!.gen ? `distrusted:${rec.accepted!.gen}` : await accept(rec.accepted!, recovered.readback, "selected");
+        await distrust(why && treeMismatch(recovered.readback, rec, rec.accepted!, "selected"));
+      }
       if (!why) { background = rebuildLater(false); return finish(rec.accepted, null, rec); }
-      background = rebuildLater(true);
-      return finish(null, why, rec);
     }
-    // Only a tree mismatch distrusts a generation, and a distrusted one is never accepted again.
-    const why = rec.distrusted === rec.accepted!.gen ? `distrusted:${rec.accepted!.gen}` : await accept(rec.accepted!, recovered.readback, "selected");
-    await distrust(why && treeMismatch(recovered.readback, rec, rec.accepted!, "selected"));
-    background = rebuildLater(Boolean(why));
-    return finish(why ? null : rec.accepted, why, rec);
+    // Another writer moved the record on: it owns the selection, so this run changes nothing in the box.
+    if (/^(accept[12]:)?(superseded|unexpected_n)$/.test(why)) { background = rebuildLater(true); return finish(null, why, rec); }
+    // The controller rejected what is (or may be) selected: nothing stays selected, and a fresh generation is published now.
+    // The rejected generations stay on the box, private, until a later cleanup.
+    const rb = await guest.call("readback", [E]);
+    const kept = [...new Set([rec.accepted?.gen, rec.pending?.gen, rec.previous].filter((g): g is string => typeof g === "string" && GEN.test(g)))];
+    const cleared = rb.ok ? await guest.call("recover", [E, rb.readback?.selector_token ?? "-", "-", ...kept.slice(0, 3)]) : rb;
+    if (!cleared.ok) return finish(null, `${why};deselect:${cleared.error}`, rec);
+    receipt.replaced = why;
+    rec.previous = rec.accepted?.gen ?? rec.previous;
+    rec.accepted = null;
+    rec.pending = null;
+    await input.store.save(rec);
+    return publishFresh(`${why};`);
   }
 
   const token = first.readback?.selector_token ?? "-"; // First run on this box for this owner.
@@ -293,12 +317,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     const cleared = await guest.call("recover", [E, token, "-"]);
     if (!cleared.ok) return finish(null, `recover:${cleared.error}`, rec);
   }
-  let fresh: Generation & { pages: Record<string, string> };
-  try { fresh = await derive(); } catch (error) { return finish(null, `source:${reason(error)}`, rec); }
-  const staged = await stage(fresh);
-  if (typeof staged === "string") return finish(null, staged, rec);
-  const why = await publishPending(staged);
-  return finish(why ? null : rec.accepted, why, rec);
+  return publishFresh("");
 }
 
 /** A boundary (no record, another agent or entitlement) takes a new per-box epoch by CAS in the box: kill, wipe, verify. */
@@ -325,14 +344,26 @@ async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRec
 }
 
 /** Before a run's first input: a box that held another agent's or entitlement's pages is retired (wiped) first, so no turn
- * can read another scope's pages. Null when the box is this owner's (or now wiped for it); otherwise why not. */
+ * can read another scope's pages. On this owner's box, a selected generation the record already rejects (expired or
+ * distrusted) is deselected first, so the first input never points at it. Null when the box is ready; otherwise why not. */
 export async function guardHindsightPagesBox(input: { runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
   box: string; leaseId: string; agentId: string; scope: string }): Promise<string | null> {
   const loaded = await input.store.load().catch(() => null);
   if (!loaded) return "record_unreadable";
   const record = loaded.record, lease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
   if (record?.isolated) return `box_isolated:${record.isolated}`;
-  if (record && record.owner.agentId === input.agentId && record.owner.scope === input.scope && typeof record.lease8 === "string") return null;
+  if (record && record.owner.agentId === input.agentId && record.owner.scope === input.scope && typeof record.lease8 === "string") {
+    const accepted = record.accepted;
+    const rejected = !accepted ? null : record.distrusted === accepted.gen ? "distrusted" : Date.now() > accepted.validUntil ? "expired" : null;
+    if (!accepted || !rejected) return null; // the common case: no box call
+    const guest = new Guest(input.runner, input.program);
+    const rb = await guest.call("readback", [record.epoch]);
+    const kept = [...new Set([accepted.gen, record.pending?.gen, record.previous].filter((g): g is string => typeof g === "string" && GEN.test(g)))];
+    const cleared = rb.ok ? await guest.call("recover", [record.epoch, rb.readback?.selector_token ?? "-", "-", ...kept.slice(0, 3)]) : rb;
+    if (!cleared.ok) return `deselect:${cleared.error}`; // no line for this run
+    await input.store.save({ ...record, accepted: null, previous: accepted.gen, deselected: rejected });
+    return null;
+  }
   if (lease8.length !== 8) return "lease_id_unusable";
   const retired = await retireBox(new Guest(input.runner, input.program), input.store, record, loaded.maxEpoch,
     { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope }, input.box, lease8);
@@ -424,7 +455,8 @@ type TreeNode = { id?: string; kind?: string; name?: string; mental_model_id?: s
   is_stale?: boolean | null; last_refresh_failed_at?: string | null; children?: TreeNode[] };
 
 /** Derive the entitled pages through the agent's own assigned gateway (it enforces assignment and token on every call):
- * the tree, at most 12 pages, then the tree again. A stale, failed or mid-derivation refreshed page fails it. */
+ * the tree, at most 12 pages, then the tree again. A page whose last refresh failed, or one refreshed mid-derivation, fails it.
+ * A page flagged is_stale (newer memories since its last refresh) is still Hindsight's current page: published, and listed. */
 export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string },
   toolSets: Array<{ tree: string; page: string }>, now: () => number = Date.now): Promise<PagesSource> {
   const call = async (tool: string, parameters: Record<string, unknown>) => {
@@ -435,7 +467,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
   };
   if (toolSets.length === 0) throw new Error("no_knowledge_tools");
   const listPages = async () => {
-    const found: Array<{ toolSet: { tree: string; page: string }; id: string; path: string; stamp: string; mm: string | null; stale: boolean }> = [];
+    const found: Array<{ toolSet: { tree: string; page: string }; id: string; path: string; stamp: string; mm: string | null; stale: boolean; failed: boolean }> = [];
     for (const toolSet of toolSets) {
       const tree = await call(toolSet.tree, {}) as { roots?: TreeNode[] };
       const walk = (nodes: TreeNode[] | undefined, folders: string[]) => {
@@ -444,7 +476,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
           if (node.kind === "folder" && /^kf-[a-z0-9-]+$/.test(id) && folders.length < 8) walk(node.children, [...folders, `${slug(node.name)}--${id}`]);
           else if (node.kind === "page" && /^kp-[a-z0-9-]+$/.test(id)) {
             found.push({ toolSet, id, path: [...folders, `${slug(node.name)}--${id}.md`].join("/"), stamp: String(node.timestamp ?? ""),
-              mm: node.mental_model_id ?? null, stale: node.is_stale !== false || Boolean(node.last_refresh_failed_at) });
+              mm: node.mental_model_id ?? null, stale: node.is_stale === true, failed: Boolean(node.last_refresh_failed_at) });
           }
         }
       };
@@ -454,7 +486,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
   };
   const listed = await listPages();
   if (listed.length === 0) throw new Error("no_pages");
-  if (listed.some(page => page.stale)) throw new Error("source_stale");
+  if (listed.some(page => page.failed)) throw new Error("source_refresh_failed");
   const pages: Record<string, string> = {};
   for (const page of listed) {
     const body = await call(page.toolSet.page, { page_id: page.id });
@@ -463,10 +495,11 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
     pages[page.path] = text;
   }
   const again = await listPages();
-  const same = again.length === listed.length && again.every((page, i) => page.path === listed[i]!.path && page.stamp === listed[i]!.stamp && !page.stale);
+  const same = again.length === listed.length && again.every((page, i) => page.path === listed[i]!.path && page.stamp === listed[i]!.stamp && !page.failed);
   if (!same) throw new Error("source_changed_during_derivation");
   return { pages, stamps: Object.fromEntries(listed.map(page => [page.path, page.stamp])),
-    mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now() };
+    mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now(),
+    stale: listed.filter((page, i) => page.stale || again[i]!.stale).map(page => page.path) }; // stale on either read
 }
 
 const pagesStartsByBox = new Map<string, Promise<void>>(), pagesGuardsByBox = new Map<string, Promise<unknown>>();
