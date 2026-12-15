@@ -5412,6 +5412,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issueCacheRefs.flatMap((ref) => [
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
         rereadRunHistory(queryClient, ref),
+        invalidateAfterInFlightRead(queryClient, queryKeys.issues.interactions(ref)),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
       ]),
