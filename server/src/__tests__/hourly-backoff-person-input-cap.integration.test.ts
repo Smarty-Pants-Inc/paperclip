@@ -275,4 +275,18 @@ suite("hourly back-off and a person's own input", () => {
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
       .toMatchObject({ kind: "continued" });
   }, 60_000);
+
+  it("keeps a person's message on a shared task out of the isolated continuation's run, as the person's own wake", async () => {
+    // Not a chat: an ordinary task's run would otherwise adopt saved board comments.
+    const f = await failedRun();
+    await backedOff(f, true);
+    const message = await personMessage(f.issueId);
+    await personInputPass();
+    const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    expect(next).toBeDefined();
+    expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).not.toContain(message.id);
+    expect(await db.select({ actor: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)))
+      .toEqual([{ actor: userId }]);
+  }, 60_000);
 });

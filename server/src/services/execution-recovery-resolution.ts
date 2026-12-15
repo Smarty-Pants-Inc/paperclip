@@ -625,6 +625,11 @@ export async function deliverReconciledExecutions(
           payload: withQueuedCommentIdsInWakePayload({ issueId: task.id, recoveryActionId: action.id }, inputIds),
           requestedByActorType: "system",
           requestedByActorId: "execution-recovery",
+          // A continuation a person's input started is Paperclip's run, not the
+          // person's turn: it adopts no saved messages, which run afterwards as
+          // their own authors' wakes.
+          ...((action.evidence.freshContinuation as { personInput?: unknown } | undefined)?.personInput === true
+            ? { allowRunCoalescing: false } : {}),
           contextSnapshot: withQueuedCommentIdsInRunContext({
             issueId: task.id,
             taskId: task.id,
