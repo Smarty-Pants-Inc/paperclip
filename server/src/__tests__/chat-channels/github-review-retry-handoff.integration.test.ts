@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { agents, chatActions, chatEndpointLeases, chatGitHubReviews, companies } from "@paperclipai/db";
+import { agents, chatActions, chatEndpointLeases, chatGitHubReviews, companies, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";
 import { registerServerAdapter, unregisterServerAdapter } from "../../adapters/index.js";
 import { HttpError } from "../../errors.js";
 import { chatChannelService } from "../../services/chat-channels.js";
@@ -11,6 +12,9 @@ import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { instanceSettingsService } from "../../services/instance-settings.js";
+import { nativeRunProjectionWork } from "../../services/native-runtime/native-run-projection-work.js";
+import { settleOwnableKind } from "../../services/recovery/ownership-invariant-report.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
@@ -22,14 +26,13 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
   const gh = createGitHubHarness(h);
   const rev = createGitHubReviewHarness(h, gh);
 
-  async function start(firstStatus: 429 | 404, failAfterClaim = false) {
+  async function start(firstStatus: 429 | 404 | "runner_revision_mismatch", failAfterClaim = false) {
     const db = h.db;
     const f = await rev.reviewBotFixture();
     // Only use the harness for endpoint configuration. The webhook goes to the real heartbeat.
     await f.service.shutdown();
     vi.stubGlobal("fetch", f.providerFetch);
-    const heartbeat = heartbeatService(db);
-    const service = chatChannelService(db, { heartbeat, fetch: f.providerFetch, publicBaseUrl: "https://paperclip.example" });
+    const native = firstStatus === "runner_revision_mismatch";
     const pull = { number: 418, title: "Review", body: "", state: "open", merged: false, draft: false,
       base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "b".repeat(40) },
       user: { id: 42, login: "octocat", type: "User" }, labels: [] };
@@ -37,9 +40,30 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     let release!: () => void;
     const response = new Promise<void>(resolve => { release = resolve; });
     let attempts = 0;
+    // A pre-turn Runner refusal, not a synthetic terminal run. The executor, native finalization
+    // coordinator, heartbeat completion and retry scheduler all run against the same database.
+    const refuseSession = async (): Promise<never> => {
+      attempts++;
+      await response;
+      throw new JsonRpcCallError({ code: -32002, message: "Runner mismatch",
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")) });
+    };
+    if (native) {
+      const settings = instanceSettingsService(db);
+      const { enableNativeRunner } = await settings.getExperimental();
+      await settings.updateExperimental({ enableNativeRunner: true });
+      onTestFinished(async () => { await settings.updateExperimental({ enableNativeRunner }); });
+    }
+    const heartbeat = heartbeatService(db, native ? { nativeSessionBackendFactory: () => ({
+      descriptor: async () => ({ kind: "mock", name: "review", version: "1",
+        capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true },
+        runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }),
+      openSession: refuseSession, recoverSession: refuseSession,
+    }) } : {});
+    const service = chatChannelService(db, { heartbeat, fetch: f.providerFetch, publicBaseUrl: "https://paperclip.example" });
     f.setSupplementalProviderFetch(async input => {
       const url = String(input);
-      if (url.startsWith("https://api.github.com/users/")) return Response.json({ id: 51, login: f.endpoint.botUsername });
+      if (url === "https://api.github.com/user" || url.startsWith("https://api.github.com/users/")) return Response.json({ id: 51, login: f.endpoint.botUsername });
       if (url.endsWith("/pulls/418")) return Response.json(pull);
       if (url.includes("/files?")) return failAfterClaim
         ? Response.json({ message: "Files unavailable" }, { status: 404 })
@@ -50,14 +74,14 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     });
     // The local adapter runs the review tools. Hold the first GitHub response until check exhaustion.
     const reviews = githubChatReviewService(db, async (input, init) => {
-      if (String(input).endsWith("/pulls/418") && ++attempts === 1) {
+      if (!native && String(input).endsWith("/pulls/418") && ++attempts === 1) {
         await response;
         return Response.json({ message: "PR unavailable" }, { status: firstStatus, headers: { "retry-after": "3600" } });
       }
       return f.providerFetch(input, init);
     });
     const adapterType = `github-review-${randomUUID()}`;
-    registerServerAdapter({ type: adapterType, supportsLocalAgentJwt: false,
+    if (!native) registerServerAdapter({ type: adapterType, supportsLocalAgentJwt: false,
       testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }),
       async execute({ runId, context }) {
         const session = { companyId: f.companyId, agentId: f.assignedAgentId, issueId: String(context.issueId), runId };
@@ -89,14 +113,15 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
       await heartbeat.drainActiveRunExecutions();
       await coordinator.stop();
       await service.shutdown();
-      unregisterServerAdapter(adapterType);
+      if (!native) unregisterServerAdapter(adapterType);
       await db.delete(chatGitHubReviews).where(eq(chatGitHubReviews.companyId, f.companyId));
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();
       expect(errors).toEqual([]);
     });
     await db.update(companies).set({ defaultResponsibleUserId: "owner-user" }).where(eq(companies.id, f.companyId));
-    await db.update(agents).set({ adapterType, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
+    await db.update(agents).set({ ...(native ? { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } } : { adapterType }),
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
       .where(eq(agents.id, f.assignedAgentId));
     const request = gh.signedGitHubWebhookRequest({ event: "pull_request", delivery, webhookSecret: f.webhookSecret,
       payload: { action: "opened", installation: { id: 2468 }, sender: { id: 42, login: "octocat" }, pull_request: pull,
@@ -131,9 +156,11 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
     return { db, release, runs, run, receipt, review, read, notices, heartbeat, service, coordinator, promote, project };
   }
 
-  it.each(["settlement first", "retry first", "retry fails after claim"] as const)("holds an unclaimed review: %s", async order => {
+  it.each(["settlement first", "retry first", "retry fails after claim", "ownership recovery", "native repair"] as const)(
+    "holds an unclaimed review: %s", async order => {
+    const native = order === "native repair";
     const { db, release, runs, run, receipt, review, read, notices, heartbeat, promote, project } =
-      await start(429, order === "retry fails after claim");
+      await start(native ? "runner_revision_mismatch" : 429, order === "retry fails after claim");
     if (order !== "retry first") {
       // KEY SHARE lets legacy terminalization take NO KEY UPDATE but queues both settlement and
       // retry (FOR UPDATE). Put settlement first; unlock only once the retry is waiting behind it.
@@ -146,19 +173,38 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
         await expect.poll(() => blocked("%for update of i%"), { timeout: 8000 }).toBeGreaterThan(0);
         release();
         await expect.poll(() => blocked("%select id from issues where company_id%for update%"), { timeout: 10_000 }).toBeGreaterThan(0);
-        expect(await runs()).toMatchObject([{ id: run.id, status: "failed", errorCode: "github_429" }]);
+        expect(await runs()).toMatchObject([{ id: run.id, status: "failed", runtimeMode: native ? "native" : "legacy",
+          errorCode: native ? "runner_revision_mismatch" : "github_429" }]);
+        if (native) {
+          const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+          expect(owner).toMatchObject({ phase: "terminal_failure", resultId: null, failureCode: "runner_revision_mismatch" });
+          // Only a committed result is eligible for native projection repair, not this pre-turn refusal.
+          expect(await nativeRunProjectionWork(db).load({ companyId: run.companyId, runId: run.id })).toEqual([]);
+        }
+        if (order === "ownership recovery" || native) {
+          expect.soft(await settleOwnableKind(db, "wake_request_claimed", { runIds: [run.id] })).toEqual([]);
+        }
         expect.soft(await receipt()).toMatchObject({ runId: run.id, status: "claimed" });
       });
       expect.soft(await pending).not.toBeNull();
     } else release();
     await heartbeat.drainActiveRunExecutions();
     const retry = (await runs()).find(r => r.retryOfRunId === run.id);
-    expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "transient_failure" });
+    expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: native ? "runner_revision_wait" : "transient_failure" });
     expect(await receipt()).toMatchObject({ status: "failed", runId: run.id });
     await settleEndedGitHubReview(db, review.id);
     await project();
     expect.soft((await read()).state).toBe("queued");
     expect.soft(await notices()).toHaveLength(0);
+    if (native) {
+      // A pause can cancel the just-scheduled successor. Its receipt must now unblock one notice.
+      await heartbeat.cancelActiveForAgent(run.agentId);
+      expect(await heartbeat.getRun(retry!.id)).toMatchObject({ status: "cancelled" });
+      expect((await h.readAgentWakeupRequestsById(retry!.wakeupRequestId!))[0]).toMatchObject({ status: "cancelled" });
+      await expect.poll(read, { timeout: 10_000 }).toMatchObject({ state: "error" });
+      expect(await notices()).toHaveLength(1);
+      return;
+    }
     const after = await promote(retry!.id);
     if (order === "retry fails after claim") {
       expect(after).toMatchObject({ status: "failed", resultJson: { githubFailure: "github_404" } });
@@ -169,6 +215,38 @@ describeEmbeddedPostgres("GitHub review check exhaustion during heartbeat retry 
       expect(await read()).toMatchObject({ id: review.id, runId: retry!.id, assessment: { complete: true } });
       expect(await notices()).toHaveLength(0);
     }
+  }, 60_000);
+
+  it.each([429, "runner_revision_mismatch"] as const)("restart recovers a lost retry handoff (%s)", async failure => {
+    const { db, release, run, receipt, review, read, notices, heartbeat, project, runs } = await start(failure);
+    // Reproduce the durable state a crash leaves: commit the real terminal run, but neither of
+    // the later writes (retry and wake settlement). No service or transaction is mocked.
+    await db.transaction(async tx => {
+      await tx.execute(sql`alter table heartbeat_runs add constraint lost_retry check (status <> 'scheduled_retry') not valid`);
+      await tx.execute(sql`alter table agent_wakeup_requests add constraint lost_receipt check (status <> 'failed') not valid`);
+    });
+    try {
+      release();
+      await heartbeat.drainActiveRunExecutions();
+    } finally {
+      await db.execute(sql`alter table heartbeat_runs drop constraint lost_retry`);
+      await db.execute(sql`alter table agent_wakeup_requests drop constraint lost_receipt`);
+    }
+    expect(await runs()).toMatchObject([{ id: run.id, status: "failed", errorCode: failure === 429 ? "github_429" : failure }]);
+    expect(await receipt()).toMatchObject({ status: "claimed", runId: run.id });
+    await project();
+    const replacement = heartbeatService(db);
+    await replacement.recoverNativeRunsAfterRestart();
+    await replacement.reconcileHotRestartAdoption();
+    await replacement.resumeFreshQueuedRunsAtStartup();
+    await replacement.reapOrphanedRuns();
+    await settleOwnableKind(db, "wake_request_claimed", { runIds: [run.id], now: new Date(Date.now() + 120_000) });
+    await replacement.drainActiveRunExecutions();
+    expect(await runs()).toMatchObject([{ id: run.id, status: "failed" }]);
+    expect(await receipt()).toMatchObject({ status: "failed", runId: run.id });
+    await expect.poll(read, { timeout: 5000 }).toMatchObject({ state: "error" });
+    await settleEndedGitHubReview(db, review.id);
+    expect(await notices()).toHaveLength(1);
   }, 60_000);
 
   it("does not reclaim an already settled delivery on a later retry", async () => {
