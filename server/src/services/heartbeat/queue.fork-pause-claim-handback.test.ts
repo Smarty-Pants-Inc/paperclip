@@ -1,0 +1,293 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { deliverConversationComments } from "../agent-conversations.js";
+import { createAgentLifecycle, createAgentLifecycleEffects } from "../agent-lifecycle.js";
+import { AGENT_LIFECYCLE_STOP_REASON } from "../governance-pause-stop.js";
+import { heartbeatService } from "../heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
+import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
+import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
+import { applyAgentPolicyHoldsInTransaction } from "../../modules/agent-lifecycle/index.js";
+import { createLifecycleStore } from "../../modules/agent-lifecycle/adapters/postgres.js";
+
+// An Agent Chat (tracker #26858, tracker #26930): the person sends ORIGINAL, whose run is queued, and pauses
+// the agent before that run starts. A dispatch pass that had already found the agent invokable reads the
+// agent again in claimQueuedRun, finds it paused and cancels the run itself ("Cancelled because the agent
+// is not invokable: paused"), before the Pause route's own stop. Nothing handed ORIGINAL back, so after
+// Resume it was never answered. The Pause is put into that window by holding the chat's task row: the pass
+// then waits in claimQueuedRun's first locked read (the queued input recheck), after its own agent check.
+const support = await getEmbeddedPostgresTestSupport();
+describe.skipIf(!support.supported)("a queued chat run that claimQueuedRun cancels because a Pause landed first", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let heartbeat: ReturnType<typeof heartbeatService>;
+  let lifecycle: ReturnType<typeof createAgentLifecycle>;
+  const effects = createAgentLifecycleEffects();
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("pause-claim-handback-");
+    db = createDb(database.connectionString);
+    heartbeat = heartbeatService(db);
+    lifecycle = createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
+    closeProcessRunAdmission();
+  }, 120_000);
+  afterAll(async () => {
+    resetProcessRunAdmissionForTests();
+    await db?.$client.end({ timeout: 5 });
+    await database?.cleanup();
+  });
+
+  async function seed() {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = `user-${randomUUID()}`;
+    await db.insert(authUsers).values({ id: userId, name: "Chat owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Chat", issuePrefix: `C${companyId.replaceAll("-", "").slice(0, 7)}`,
+      defaultResponsibleUserId: userId, requireBoardApprovalForNewAgents: false });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Chat agent", role: "engineer", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" },
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
+    const [chat] = await db.insert(issues).values({ id: issueId, companyId, title: "Agent chat", status: "in_progress",
+      assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: userId, conversationState: "active",
+      responsibleUserId: userId }).returning();
+    // ORIGINAL through the chat route's own delivery; run admission is closed, so its run stays queued.
+    const [original] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "reply with ORIGINAL", clientRequestId: randomUUID() }).returning();
+    expect(await deliverConversationComments(db, chat!, heartbeat.wakeup)).toBe("delivered");
+    return { companyId, agentId, issueId, userId, chat: chat!, originalId: original!.id };
+  }
+  type Chat = Awaited<ReturnType<typeof seed>>;
+
+  const carries = (context: unknown, commentId: string) =>
+    queuedCommentIdsFromWakePayload({ _paperclipWakeContext: context }).includes(commentId)
+    || ((context as { wakeCommentIds?: unknown[] } | null)?.wakeCommentIds ?? []).includes(commentId);
+  async function liveRunsCarrying(f: Chat, commentId: string) {
+    return (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+      .filter(run => run.status !== "cancelled" && carries(run.contextSnapshot, commentId));
+  }
+  /** Live wakes that carry the comment and are not yet bound to a run: each would start another run. */
+  async function unboundWakesCarrying(f: Chat, commentId: string) {
+    return (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).filter(wake =>
+      !["cancelled", "skipped", "completed", "failed", "coalesced"].includes(wake.status) && !wake.runId
+      && (queuedCommentIdsFromWakePayload(wake.payload).includes(commentId) || (wake.payload as { commentId?: string } | null)?.commentId === commentId));
+  }
+  async function handBacks(f: Chat) {
+    return db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      sql`${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'`));
+  }
+  async function firstRun(f: Chat) {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))
+      .orderBy(heartbeatRuns.createdAt).limit(1);
+    return run!;
+  }
+  async function report(label: string, f: Chat, nextId?: string) {
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)).orderBy(heartbeatRuns.createdAt);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+    const name = (ids: unknown) => (Array.isArray(ids) ? ids : []).map(id => id === f.originalId ? "ORIGINAL" : id === nextId ? "NEXT" : String(id).slice(0, 8));
+    console.info(label, JSON.stringify({
+      runs: runs.map(run => ({ id: run.id.slice(0, 8), status: run.status, error: run.error, wakeReason: (run.contextSnapshot as { wakeReason?: string } | null)?.wakeReason,
+        retryOf: (run.contextSnapshot as { retryOfRunId?: string } | null)?.retryOfRunId?.slice(0, 8) ?? null,
+        pauseStop: (run.resultJson as { pauseStop?: unknown } | null)?.pauseStop ?? null,
+        comments: name((run.contextSnapshot as { wakeCommentIds?: unknown } | null)?.wakeCommentIds) })),
+      wakes: wakes.map(wake => ({ id: wake.id.slice(0, 8), status: wake.status, reason: wake.reason, key: wake.idempotencyKey?.slice(0, 22),
+        runId: wake.runId?.slice(0, 8) ?? null, comments: name(queuedCommentIdsFromWakePayload(wake.payload)) })),
+    }));
+  }
+
+  /** Waits (polling, 10 ms apart) until another session waits on a row lock. */
+  async function untilLockWait() {
+    for (let tries = 0; tries < 1_000; tries += 1) {
+      const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_backend_pid()`);
+      if (Number(row?.waiting) > 0) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw new Error("the dispatch pass never waited on the held task row");
+  }
+  /** A dispatch pass for the agent, with `between` run after the pass's own agent check and before claimQueuedRun
+   * reads the agent again: the chat's task row is held, so the pass waits in the claim's queued input recheck. */
+  async function dispatchWith(f: Chat, between: () => Promise<void>) {
+    let release!: () => void, held!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const holding = new Promise<void>(resolve => { held = resolve; });
+    const holder = db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+      held();
+      await released;
+    });
+    await holding;
+    resetProcessRunAdmissionForTests();
+    try {
+      const pass = heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await untilLockWait();
+      await between();
+      release();
+      await holder;
+      await pass;
+    } finally {
+      release();
+      closeProcessRunAdmission();
+    }
+  }
+
+  /** A person's Pause: the lifecycle's pause (holds `manual`, the cause recorded). */
+  const pausePerson = (f: Chat) => lifecycle.pauseAgent(f.agentId).then(() => undefined);
+  /** The lifecycle worker's steps for one pending operation, after its host step: claim, no plugins, complete. */
+  async function completeLifecycle(f: Chat) {
+    const store = createLifecycleStore(db, effects), owner = randomUUID();
+    const claimed = await store.claim(f.agentId, owner, new Date());
+    expect(claimed).not.toBeNull();
+    expect(await store.setRequiredPlugins(claimed!, owner, [])).toBe(true);
+    expect(await store.completeHost((await store.get(f.agentId))!, owner)).toBe(true);
+    expect(await store.change(f.agentId, "complete", { owner })).not.toBeNull();
+  }
+  /** After the claim's cancel: the Pause route's own stop, then the lifecycle's host stop, and the pause completes. */
+  async function finishPause(f: Chat) {
+    await heartbeat.cancelActiveForAgent(f.agentId);
+    await heartbeat.agentInvocationStopBlocker([f.agentId], AGENT_LIFECYCLE_STOP_REASON, { preservePauseDeferred: true });
+    await completeLifecycle(f);
+  }
+  /** Resume: the lifecycle resumes and completes; then what readiness, stranded recovery and the saved-receipt
+   * worker do (passes 30 s apart). `sweepFirst`: stranded recovery runs before the ready step, as when it wakes
+   * on the agent's status change first. */
+  async function resume(f: Chat, options: { sweepFirst?: boolean; lifecycle?: boolean; retryFirst?: boolean } = {}) {
+    if (options.lifecycle !== false) {
+      await lifecycle.resumeAgent(f.agentId);
+      await completeLifecycle(f);
+    }
+    expect((await db.select({ status: agents.status }).from(agents).where(eq(agents.id, f.agentId)))[0]?.status).toBe("idle");
+    if (options.sweepFirst) await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    // The bounded transient retry that stranded recovery schedules for a cancelled run (scheduleRecoveryRetry).
+    if (options.retryFirst) await heartbeat.scheduleBoundedRetry((await firstRun(f)).id);
+    await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: f.companyId, trigger: "pause_lifted" }));
+    await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+    await heartbeat.resumeAgentPauseTurnStops(f.companyId, f.agentId);
+    for (let pass = 0; pass < 3; pass += 1) {
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      await db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '120 seconds'` })
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    }
+  }
+  async function sendNext(f: Chat) {
+    const [next] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "reply with NEXT", clientRequestId: randomUUID() }).returning();
+    return next!.id;
+  }
+  const GATE_CANCEL = "Cancelled because the agent is not invokable: paused";
+
+  it("answers ORIGINAL exactly once after the claim's own cancel, with NEXT sent while paused", async () => {
+    const f = await seed();
+    await dispatchWith(f, () => pausePerson(f));
+    expect(await firstRun(f)).toMatchObject({ status: "cancelled", error: GATE_CANCEL });
+    await finishPause(f);
+    await report("paused:", f);
+    const nextId = await sendNext(f);
+    expect(await deliverConversationComments(db, f.chat, heartbeat.wakeup)).toBe("deferred");
+    await resume(f);
+    await report("resumed:", f, nextId);
+    const original = await liveRunsCarrying(f, f.originalId);
+    expect(original).toHaveLength(1);
+    expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+    expect(carries(original[0]!.contextSnapshot, nextId)).toBe(false);
+    // NEXT keeps its own single path, behind ORIGINAL's run.
+    expect((await liveRunsCarrying(f, nextId)).length + (await unboundWakesCarrying(f, nextId)).length).toBe(1);
+  }, 60_000);
+
+  // Stranded recovery wakes on the agent's status change, so it can run before the ready step.
+  it("answers ORIGINAL exactly once when stranded recovery runs before the ready step, with NEXT after Resume", async () => {
+    const f = await seed();
+    await dispatchWith(f, () => pausePerson(f));
+    expect(await firstRun(f)).toMatchObject({ status: "cancelled", error: GATE_CANCEL });
+    await finishPause(f);
+    await resume(f, { sweepFirst: true });
+    const nextId = await sendNext(f);
+    await deliverConversationComments(db, f.chat, heartbeat.wakeup);
+    await report("resumed, then NEXT:", f, nextId);
+    expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
+    expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+  }, 60_000);
+
+  // As recorded on a live stack: a transient_failure_retry of the cancelled run, queued at Resume before the ready step.
+  it("answers ORIGINAL exactly once when a transient_failure_retry of the cancelled run is also scheduled", async () => {
+    const f = await seed();
+    await dispatchWith(f, () => pausePerson(f));
+    expect(await firstRun(f)).toMatchObject({ status: "cancelled", error: GATE_CANCEL });
+    await finishPause(f);
+    await resume(f, { retryFirst: true });
+    const nextId = await sendNext(f);
+    await deliverConversationComments(db, f.chat, heartbeat.wakeup);
+    await report("resumed with a retry, then NEXT:", f, nextId);
+    expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
+    expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+  }, 60_000);
+
+  // The other order: the Pause route's own stop reaches the queued run first (tracker #26858's first fix), and the
+  // same transient_failure_retry of the stopped run is scheduled at Resume.
+  it("answers ORIGINAL exactly once when the Pause route's own stop came first and a retry is also scheduled", async () => {
+    const f = await seed();
+    await pausePerson(f);
+    await finishPause(f);
+    expect(await firstRun(f)).toMatchObject({ status: "cancelled", error: "Cancelled due to agent pause" });
+    await resume(f, { retryFirst: true });
+    const nextId = await sendNext(f);
+    await deliverConversationComments(db, f.chat, heartbeat.wakeup);
+    await report("route stop, resumed with a retry, then NEXT:", f, nextId);
+    expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
+    expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+  }, 60_000);
+
+  // The Resume commits with the cancel (a trigger on the run's cancel write), so the agent is no longer paused
+  // when the release hook decides on the hand-back. Only what the claim saw when it cancelled can prove the Pause.
+  it("answers ORIGINAL exactly once when the Resume lands before the hand-back is decided", async () => {
+    const f = await seed();
+    await db.execute(sql.raw(`create or replace function pause_claim_resume_at_cancel() returns trigger language plpgsql as $$
+      begin
+        update agents set status = 'idle', lifecycle_state = 'ready', lifecycle_holds = '[]'::jsonb, pause_reason = null,
+          paused_at = null, lifecycle_operation = coalesce(lifecycle_operation, '{}'::jsonb) - 'pauseCause'
+        where id = new.agent_id;
+        return new;
+      end $$`));
+    await db.execute(sql.raw(`create trigger pause_claim_resume_at_cancel after update of status on heartbeat_runs
+      for each row when (old.status = 'queued' and new.status = 'cancelled' and new.id = '${(await firstRun(f)).id}')
+      execute function pause_claim_resume_at_cancel()`));
+    try {
+      await dispatchWith(f, () => pausePerson(f));
+    } finally {
+      await db.execute(sql.raw("drop trigger if exists pause_claim_resume_at_cancel on heartbeat_runs"));
+    }
+    expect(await firstRun(f)).toMatchObject({ status: "cancelled", error: GATE_CANCEL });
+    expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]).toMatchObject({ status: "idle", lifecycleHolds: [] });
+    await resume(f, { lifecycle: false });
+    const nextId = await sendNext(f);
+    await deliverConversationComments(db, f.chat, heartbeat.wakeup);
+    await report("resumed at the cancel, then NEXT:", f, nextId);
+    expect(await liveRunsCarrying(f, f.originalId)).toHaveLength(1);
+    expect(await unboundWakesCarrying(f, f.originalId)).toEqual([]);
+  }, 60_000);
+
+  // What must still hold: a company or budget pause continues its stopped work through its own owner, and a
+  // terminated agent's work is not handed back. The same claim cancel under those writes no Pause hand-back.
+  it.each([
+    ["a company pause", "paused", { companyStatus: "paused" as const, companyPauseReason: null }],
+    ["a company budget pause", "paused", { companyStatus: "paused" as const, companyPauseReason: "budget" }],
+    ["an agent budget hold", "paused", { budget: true }],
+    ["a termination", "terminated", { terminate: true }],
+  ])("writes no Pause hand-back when the claim cancels under %s", async (label, reason, hold) => {
+    const f = await seed();
+    await dispatchWith(f, async () => {
+      if ("terminate" in hold) {
+        await lifecycle.terminateAgent(f.agentId);
+        return;
+      }
+      if ("companyStatus" in hold) await db.update(companies).set({ status: hold.companyStatus, pauseReason: hold.companyPauseReason,
+        pausedAt: new Date() }).where(eq(companies.id, f.companyId));
+      await db.transaction(tx => applyAgentPolicyHoldsInTransaction(tx as never, effects, f.companyId, f.agentId,
+        "budget" in hold ? { budget: true } : { companyStatus: hold.companyStatus }));
+    });
+    await report(`held (${label}):`, f);
+    expect(await firstRun(f)).toMatchObject({ status: "cancelled", error: `Cancelled because the agent is not invokable: ${reason}` });
+    expect(await handBacks(f)).toEqual([]);
+  }, 60_000);
+});
