@@ -20,6 +20,8 @@ interface WorkFact extends WorkMark {
   compactionId?: string | null;
   /** The provider turn that reported a compaction. */
   turnId?: string | null;
+  /** The stored receipt's own identity, the same one the transcript reads: a replay repeats it. */
+  receiptId?: string | null;
   firstSeq: number;
   execution: number | null;
   completed: number | null;
@@ -46,11 +48,16 @@ function compactMarks(facts: WorkFact[]): WorkMark[] {
   const seenCompactions = new Set<string>();
   const unpaired = new Map<string, { notice: WorkFact[]; item: WorkFact[] }>();
   const oneReceiptPerCompaction = (fact: WorkFact) => {
-    if (fact.compactionId && seenCompactions.has(fact.compactionId)) return false;
-    if (fact.compactionId) seenCompactions.add(fact.compactionId);
+    // A compaction item's id names one compaction, so any repeat of it is a replay. A thread notice
+    // reuses its id for each compaction in its turn: only a repeat of the same stored receipt is a
+    // replay. A receipt without a turn keeps the one-per-id rule.
+    const receipt = fact.turnId && fact.compactionId?.endsWith(`:${fact.turnId}`) ? "notice" : "item";
+    const replayKey = receipt === "notice" ? JSON.stringify([fact.compactionId, fact.receiptId ?? fact.firstSeq])
+      : fact.compactionId ?? null;
+    if (replayKey && seenCompactions.has(replayKey)) return false;
+    if (replayKey) seenCompactions.add(replayKey);
     if (!fact.turnId) return true;
     const turn = unpaired.get(fact.turnId) ?? unpaired.set(fact.turnId, { notice: [], item: [] }).get(fact.turnId)!;
-    const receipt = fact.compactionId?.endsWith(`:${fact.turnId}`) ? "notice" : "item";
     const partner = turn[receipt === "notice" ? "item" : "notice"].shift();
     if (!partner) return Boolean(turn[receipt].push(fact));
     partner.preTokens ??= fact.preTokens;
@@ -133,6 +140,7 @@ export const runWorkPreview = sql<WorkMark[]>`
       'execution', null, 'completed', null, 'bridge', null, 'namespace', null,
       'compactionId', c.payload #>> '{prpEvent,payload,compactionId}',
       'turnId', nullif(trim(c.payload #>> '{prpEvent,turnId}'), ''),
+      'receiptId', coalesce(c.payload #>> '{prpEvent,sequence}', c.source_event_id, c.payload #>> '{prpEvent,emittedAt}', to_jsonb(c.created_at)#>>'{}'),
       'preTokens', case when jsonb_typeof(c.payload #> '{prpEvent,payload,preTokens}') = 'number' then c.payload #> '{prpEvent,payload,preTokens}' end,
       'postTokens', case when jsonb_typeof(c.payload #> '{prpEvent,payload,postTokens}') = 'number' then c.payload #> '{prpEvent,payload,postTokens}' end)
       order by c.seq), '[]'::jsonb)
