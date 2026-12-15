@@ -4,7 +4,7 @@ import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, WAKE_DISPATCH_SLOT, isAutomaticSteeringWake,
-  wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
+  waitedOnSettledHoldSql, wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
@@ -2702,7 +2702,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   async function releaseSettledHoldWakes(scope: DeferredReceiptRecoveryOptions, cutoff: Date | null,
     personQueues: ReadonlySet<string>) {
     const rows = await db.select({ wake: agentWakeupRequests, issue: issues,
-      holdId: issueRecoveryActions.id, holdRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'runId'` })
+      holdId: issueRecoveryActions.id,
+      holdRunId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
       .from(agentWakeupRequests)
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
         sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`,
@@ -2710,11 +2711,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .innerJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId),
         eq(issueRecoveryActions.sourceIssueId, issues.id), inArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
-        or(sql`${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId'`,
-          // The owner's failed-turn retry, saved behind its run's lock before the run's release opened the hold.
-          and(sql`${agentWakeupRequests.payload}->'executionWait' is null`,
-            sql`${agentWakeupRequests.requestedByActorId} like 'native-status-wake-dispatch:%'`,
-            sql`${issueRecoveryActions.createdAt} >= ${agentWakeupRequests.requestedAt}`))))
+        // Its wait names the hold, or it is the owner's failed-turn retry of that hold's own run, saved behind the
+        // run's lock before the run's release opened the hold.
+        waitedOnSettledHoldSql(sql`${issueRecoveryActions.id}`,
+          sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -2735,33 +2735,64 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .orderBy(asc(agentWakeupRequests.updatedAt), asc(agentWakeupRequests.id), desc(issueRecoveryActions.createdAt)).limit(50);
     const seen = new Set<string>(), released = new Set<string>();
     for (const { wake, issue, holdId, holdRunId } of rows) {
-      if (seen.has(wake.id)) continue;
+      // A wake may match more than one settled hold: an open task needs one that names its run.
+      if (seen.has(wake.id) || (issue.status !== "done" && issue.status !== "cancelled" && (!holdRunId || !isUuidLike(holdRunId)))) continue;
       seen.add(wake.id);
       const key = `${wake.companyId}:${issue.id}:${wake.agentId}`;
       try {
-        if (issue.status === "done" || issue.status === "cancelled") {
-          const now = new Date();
-          const [closed] = await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
-            error: TERMINAL_TASK_DEFERRED_WAKE_REASON }).where(and(eq(agentWakeupRequests.companyId, wake.companyId),
-            eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-            isNull(agentWakeupRequests.runId))).returning({ id: agentWakeupRequests.id });
-          if (closed) await upsertParkedAgentMessageNotice(db, { companyId: wake.companyId, issueId: issue.id });
-          continue;
+        // The settled hold's run releases the task's queue once, through the release drain's own rules: order,
+        // adoption, Stop boundaries, blockers (including recovery that has not really settled yet), a later run
+        // owning the next turn, and on a done or cancelled task the drain's own reopen-or-close rule.
+        if (holdRunId && isUuidLike(holdRunId) && !released.has(key) && !personQueues.has(key)) {
+          released.add(key);
+          // Each pass visits the least recently tried saved wake first, as the stranded-queue drain does.
+          await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id),
+            eq(agentWakeupRequests.status, "deferred_issue_execution")));
+          await releaseIssueExecutionAndPromote({ id: holdRunId, companyId: wake.companyId },
+            { suppressImmediateRecovery: true, resumeStrandedQueue: true, settledRecoveryHoldId: holdId });
         }
-        // The settled hold's run releases the task's queue once, through the release drain's own rules (order,
-        // adoption, Stop boundaries, blockers, and a later run owning the next turn).
-        if (released.has(key) || personQueues.has(key) || !holdRunId || !isUuidLike(holdRunId)) continue;
-        released.add(key);
-        // Each pass visits the least recently tried saved wake first, as the stranded-queue drain does.
-        await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id),
-          eq(agentWakeupRequests.status, "deferred_issue_execution")));
-        await releaseIssueExecutionAndPromote({ id: holdRunId, companyId: wake.companyId },
-          { suppressImmediateRecovery: true, resumeStrandedQueue: true, settledRecoveryHoldId: holdId });
+        // A wake on a done or cancelled task that the drain left (a person's Stop of that run, a pending cleanup, a hold
+        // that names no run) can never run: it is closed out once recovery has really settled.
+        if ((issue.status === "done" || issue.status === "cancelled") && await closeOutSettledHoldWake(wake, issue.id, holdId))
+          await upsertParkedAgentMessageNotice(db, { companyId: wake.companyId, issueId: issue.id });
       } catch (err) {
         scope.onError?.(err);
         logger.warn({ err, requestId: wake.id }, "a saved wake could not be released after its hold settled");
       }
     }
+  }
+
+  /** Under the task lock: the task is still done or cancelled and the wake agent's, the exact receipt still waits,
+   * its hold is still settled, no hold is open and nothing (such as a copy-back still in progress) blocks execution, and
+   * the wake carries no person's message (a person's message is never closed out here: its own path owns it). */
+  async function closeOutSettledHoldWake(wake: typeof agentWakeupRequests.$inferSelect, issueId: string, holdId: string) {
+    return db.transaction(async tx => {
+      const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+        .where(and(eq(issues.companyId, wake.companyId), eq(issues.id, issueId))).for("update");
+      if (!task || !["done", "cancelled"].includes(task.status) || task.assigneeAgentId !== wake.agentId) return false;
+      const [receipt] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, wake.companyId),
+        eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        isNull(agentWakeupRequests.runId))).for("update");
+      if (!receipt || receipt.requestedByActorType === "user") return false;
+      const holds = await tx.select({ id: issueRecoveryActions.id, status: issueRecoveryActions.status }).from(issueRecoveryActions)
+        .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+      if (!holds.some(hold => hold.id === holdId && ["resolved", "cancelled"].includes(hold.status))
+        || holds.some(hold => ["active", "escalated"].includes(hold.status))) return false;
+      if (await getExecutionBlocker(tx as unknown as Db, wake.companyId, issueId)) return false;
+      const commentIds = queuedCommentIdsFromWakePayload(receipt.payload).filter(isUuidLike);
+      const [personMessage] = commentIds.length ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, wake.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, commentIds),
+        isNull(issueComments.deletedAt), isNotNull(issueComments.authorUserId), isNull(issueComments.createdByRunId),
+        isNull(issueComments.authorAgentId), isNull(issueComments.derivedAuthorAgentId),
+        sql`coalesce(${issueComments.authorType}, 'user') = 'user'`)).limit(1) : [];
+      if (personMessage) return false;
+      const now = new Date();
+      const closed = await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
+        error: TERMINAL_TASK_DEFERRED_WAKE_REASON }).where(and(eq(agentWakeupRequests.companyId, wake.companyId),
+        eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        isNull(agentWakeupRequests.runId))).returning({ id: agentWakeupRequests.id });
+      return closed.length > 0;
+    });
   }
 
   async function resumeQueuedRuns() {
