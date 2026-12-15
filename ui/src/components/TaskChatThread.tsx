@@ -4666,7 +4666,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ? liveRun.status
     : isTerminalIssueStatus(issueStatus) ? (issueStatus === "cancelled" ? "cancelled" : "succeeded")
     : (observedRuns.find((run) => run.id === settlingRun?.id)?.status ?? "succeeded"));
-  // Answer clocks are per steering slot; a part after one of the run's own notes reads its slot's clock (#26942).
+  // Answer clocks are per steering slot; a part after one of the run's own notes reads its slot's clock.
   const tailClock = tailRunId ? answerClocksByRun.get(tailRunId)?.[tailSlotOf[tailSegmentIndex] ?? tailSegmentIndex] : undefined;
   const tailStartedAtMs = tailClock?.startedAtMs ?? null;
   const tailRunFinishedAtMs = liveRun
