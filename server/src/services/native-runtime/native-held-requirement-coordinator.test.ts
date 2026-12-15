@@ -22,7 +22,7 @@ describe.skipIf(!support.supported)("an early resume-requirement hold settles th
     await database?.cleanup();
   });
 
-  async function runWithCoordinator(coordinator: { phase: "retryable_failure" | "committed"; leased?: boolean }) {
+  async function runWithCoordinator(coordinator: { phase: "retryable_failure" | "committed" | "observed"; leased?: boolean }) {
     const [company] = await db.insert(companies).values({ name: "Held", issuePrefix: `H${Math.floor(Math.random() * 1e6)}` }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Pi agent" }).returning();
     const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Refused chat" }).returning();
@@ -48,8 +48,17 @@ describe.skipIf(!support.supported)("an early resume-requirement hold settles th
       boundProviderSessionId: "p-a" } });
   });
 
-  it("leaves a coordinator another worker holds, and any non-retryable one, untouched", async () => {
-    for (const coordinator of [{ phase: "retryable_failure" as const, leased: true }, { phase: "committed" as const }]) {
+  // Runtime selection inserts the first attempt's coordinator as observed (attempt 0) before execution starts.
+  it("settles a first attempt's unclaimed observed coordinator the same way", async () => {
+    const runId = await runWithCoordinator({ phase: "observed" });
+    await settleHeldResumeRequirement(db, runId, unmet());
+    const [row] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    expect(row).toMatchObject({ phase: "terminal_failure", failureCode: "native_checkpoint_resume_refused", nextAttemptAt: null });
+  });
+
+  it("leaves a coordinator another worker holds, and any settled one, untouched", async () => {
+    for (const coordinator of [{ phase: "retryable_failure" as const, leased: true }, { phase: "observed" as const, leased: true },
+      { phase: "committed" as const }]) {
       const runId = await runWithCoordinator(coordinator);
       const [before] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
       await settleHeldResumeRequirement(db, runId, unmet());

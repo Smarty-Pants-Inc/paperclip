@@ -10057,18 +10057,23 @@ function loadWarmNativeCheckpoint(
   return resumed;
 }
 
-/** An early hold (before this attempt claims the run's coordinator) settles a coordinator an earlier attempt of this
- * run left retryable: terminal native_checkpoint_resume_refused, no next attempt, so no scheduled resume restarts the
- * run. Opens no owner; a leased coordinator is left to its holder. The run row is settled by run completion. */
+/** An early hold (before this attempt claims the run's coordinator) settles the run's unclaimed coordinator, the first
+ * attempt's observed row or one an earlier attempt left retryable: terminal native_checkpoint_resume_refused, no next
+ * attempt, so no scheduled resume restarts the run. Opens no owner; a coordinator another holder leases is left alone.
+ * The run row is settled by run completion. */
 export async function settleHeldResumeRequirement(db: Db, runId: string, error: Error): Promise<Error> {
   const now = new Date();
   await db.update(nativeRunFinalizations).set({
     phase: "terminal_failure", recoveryState: "blocked", failureCode: NATIVE_CHECKPOINT_RESUME_REFUSED, nextAttemptAt: null,
     controlDeadlineAt: null, failureDetail: { message: error.message, originalFailureCode: NATIVE_CHECKPOINT_RESUME_REFUSED,
       recoverable: false, checkpointResumeRefusal: nativeCheckpointResumeRefusalEvidence(error) }, updatedAt: now,
-  }).where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.phase, "retryable_failure"),
-    or(isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.leaseExpiresAt),
-      sql`${nativeRunFinalizations.leaseExpiresAt} <= clock_timestamp()`)));
+  }).where(and(eq(nativeRunFinalizations.runId, runId), isNull(nativeRunFinalizations.resultId), or(
+    // An earlier attempt of this run left it retryable (its lease released or expired).
+    and(eq(nativeRunFinalizations.phase, "retryable_failure"), or(isNull(nativeRunFinalizations.leaseOwner),
+      isNull(nativeRunFinalizations.leaseExpiresAt), sql`${nativeRunFinalizations.leaseExpiresAt} <= clock_timestamp()`)),
+    // Runtime selection's unclaimed row of a first attempt (the guard run completion uses for an unclaimed coordinator).
+    and(eq(nativeRunFinalizations.phase, "observed"), eq(nativeRunFinalizations.attempt, 0), isNull(nativeRunFinalizations.leaseOwner),
+      isNull(nativeRunFinalizations.controllerBootId)))));
   return error;
 }
 
@@ -12774,6 +12779,7 @@ async function executePaperclipNativeSessionAttempt(
     throw await settleHeldResumeRequirement(input.db, input.execution.binding.runId,
       new NativeResumeRequirementUnmetError(resumeRequirement, "no trusted provider session is recorded for it"));
   }
+  let heldByKeptWarmOwner: Error | undefined;
   const supersededWarmOwner = warmNativeSessions.get(restartedOwnerScope);
   if (resumeRequirement && supersededWarmOwner) {
     throw await settleHeldResumeRequirement(input.db, input.execution.binding.runId,
@@ -14231,12 +14237,13 @@ async function executePaperclipNativeSessionAttempt(
   const leaseRenewal = nativeSessionStartups.get(input.execution.binding.runId)?.executionLeaseRenewal;
   if (!leaseRenewal) throw new Error("native_session_renewal_owner_missing");
   if (warmSessionId !== null && warmConfigDigest !== null && canRecoverWarmOwner) {
-    const entry = warmNativeSessions.get(warmSessionId);
-    // A refused conversation never closes, checkpoints, reuses or waits behind a kept warm owner (idle or busy).
-    if (resumeRequirement && entry) {
-      throw await settleHeldResumeRequirement(input.db, input.execution.binding.runId,
-        new NativeResumeRequirementUnmetError(resumeRequirement, "a kept warm session of this conversation is held; it was not closed or attached"));
-    }
+    const keptWarmEntry = warmNativeSessions.get(warmSessionId);
+    // A refused conversation never closes, checkpoints, reuses or waits behind a kept warm owner (idle or busy). This
+    // attempt already claimed its coordinator, so the stop is raised inside the owned failure path below (typed run and
+    // coordinator), with the kept owner left untouched.
+    if (resumeRequirement && keptWarmEntry) heldByKeptWarmOwner = new NativeResumeRequirementUnmetError(resumeRequirement,
+      "a kept warm session of this conversation is held; it was not closed or attached");
+    const entry = heldByKeptWarmOwner ? undefined : keptWarmEntry;
     const releasedSource = entry?.released ? releasedWarmSource(input, entry.pluginTaskId ?? null) : undefined;
     if (entry || remoteWarmRecovery?.releasedSource) {
       if (input.execution.provider.kind === "codex" ||
@@ -14425,6 +14432,7 @@ async function executePaperclipNativeSessionAttempt(
         }
       : input.execution;
   try {
+    if (heldByKeptWarmOwner) throw heldByKeptWarmOwner;
     const usesPluginTask = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox" && !!input.runnerExecutionTarget.runnerTask;
     const prepareRunnerEnvironment = async () => {
       if (needsCoreGitHubAccess(input) && input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8") {
