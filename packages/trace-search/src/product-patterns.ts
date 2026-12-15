@@ -17,15 +17,25 @@ import { createHash } from "node:crypto";
  * that keep some values (they may match more, never less), except the assignment's
  * $-reference and digit-only values, which the product also always keeps.
  *
- * MIRRORED_PRODUCT_SOURCES_SHA256 pins the three source files mirrored here (sha256 of each,
- * in that order, joined by a newline). PRODUCT_PATTERNS_SHA256 covers the sources below;
- * the module refuses to load if they change without it.
+ * MIRRORED_PRODUCT_SOURCES pins the three source files mirrored here, by sha256, and the
+ * parity test compares each with the file in the tree: any change to the product's redaction
+ * fails that test until the mirror is reviewed against it and the pin moved.
+ * MIRRORED_PRODUCT_SOURCES_SHA256 is their digest (sha256 of each, in that order, joined by a
+ * newline) for the ingest report. PRODUCT_PATTERNS_SHA256 covers the sources below; the
+ * module refuses to load if they change without it.
+ *
+ * Not mirrored: the secret VALUES registered for a run (server run-secret-redaction.ts), which
+ * the product masks in run events and logs, and the served tool masks in each hit's text. The
+ * ingest and the CLI search do not know them, so a registered value with no credential shape
+ * is not refused here.
  */
-export const MIRRORED_PRODUCT_SOURCES_SHA256 = createHash("sha256").update([
-  "a3096c85da154021d8dc4b6e8b91f0498f3acc602712adfe51ed7539954dcbd6", // server/src/redaction.ts
-  "500b2162cbf5f42c56ecd1dc8299d31170ff22ce59f1df7ca8312cd8ade4033c", // packages/adapter-utils/src/command-redaction.ts
-  "df3c95d253f4e2c1f437cdf151e609e7ff8b350528cecfdd7db64b6c01602aec", // server/src/middleware/invitation-token-redaction.ts
-].join("\n")).digest("hex");
+export const MIRRORED_PRODUCT_SOURCES: ReadonlyArray<readonly [string, string]> = Object.freeze([
+  ["server/src/redaction.ts", "a3096c85da154021d8dc4b6e8b91f0498f3acc602712adfe51ed7539954dcbd6"],
+  ["packages/adapter-utils/src/command-redaction.ts", "500b2162cbf5f42c56ecd1dc8299d31170ff22ce59f1df7ca8312cd8ade4033c"],
+  ["server/src/middleware/invitation-token-redaction.ts", "df3c95d253f4e2c1f437cdf151e609e7ff8b350528cecfdd7db64b6c01602aec"],
+] as const);
+export const MIRRORED_PRODUCT_SOURCES_SHA256 = createHash("sha256")
+  .update(MIRRORED_PRODUCT_SOURCES.map(([, sha]) => sha).join("\n")).digest("hex");
 
 // packages/adapter-utils/src/command-redaction.ts
 const SECRET_NAME_WORDS = String.raw`(?:api[-_]?key|(?:access[-_]?|auth[-_]?)?token|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|cookie|connectionstring)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary))*`;

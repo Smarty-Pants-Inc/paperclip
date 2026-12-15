@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
@@ -5,7 +6,7 @@ import { createLocalEmbedder, type Embedder } from "./embedder.js";
 import { ingestPassagesAllOrNothing, type Notice, type PutRecord } from "./ingest.js";
 import { lineHash, passageIdHash, type Passage } from "./passage.js";
 import { credentialMatches } from "./credential-check.js";
-import { PRODUCT_PATTERN_NAMES } from "./product-patterns.js";
+import { MIRRORED_PRODUCT_SOURCES, PRODUCT_PATTERN_NAMES } from "./product-patterns.js";
 import { searchFilter } from "./search.js";
 import { SECRET_PATTERN_NAMES } from "./secret-patterns.js";
 import { SECRET_TOOLS_SHA256 } from "./secret-tools.js";
@@ -114,9 +115,11 @@ describe("ingest guards", () => {
       ["product_authorization_continuation", "Authorization: ***REDACTED***\n  " + alnum(12)],
       ["product_json_argv_secret_flag", '["--pass' + 'word", "' + alnum(10) + '"]'],
       ["product_nested_secret_value", '{"apiKey": {"value": "' + alnum(10) + '"}}'],
+      // The product's command-text redaction, run for real.
+      ["product_redact_command_text", "tool --jwt " + alnum(9)],
     ];
     expect(new Set(inText.map(([name]) => name)))
-      .toEqual(new Set([...SECRET_PATTERN_NAMES, ...PRODUCT_PATTERN_NAMES, "product_redact_diagnostic_text"]));
+      .toEqual(new Set([...SECRET_PATTERN_NAMES, ...PRODUCT_PATTERN_NAMES, "product_redact_diagnostic_text", "product_redact_command_text"]));
     // One planted credential per stored field, with clean text; and in fields that are never stored.
     const inField: Array<[string, Record<string, unknown>]> = [
       ["session_id", { session_id: token(1) }], ["agent_id", { agent_id: token(2) }], ["role", { role: token(3) }],
@@ -260,6 +263,11 @@ describe("search tool", () => {
     // Every string literal of the product's redaction test files, enumerated by code.
     const files = ["../../../server/src/__tests__/redaction.test.ts", "../../../server/src/__tests__/remote-mcp-redaction.test.ts",
       "../../adapter-utils/src/command-redaction.test.ts", "../../../server/src/__tests__/invitation-token-redaction.test.ts"];
+    // The mirror is pinned to the product's redaction sources: any change to them fails here until the mirror is
+    // reviewed against it and the pin moved (the parity literals alone cannot show a new shape).
+    for (const [file, sha256] of MIRRORED_PRODUCT_SOURCES) {
+      expect(createHash("sha256").update(readFileSync(new URL(`../../../${file}`, import.meta.url))).digest("hex"), file).toBe(sha256);
+    }
     const literals = files.flatMap(file => stringLiterals(readFileSync(new URL(file, import.meta.url), "utf8")));
     expect(literals.length).toBeGreaterThan(500);
     const changed = literals.filter(text => real(text) !== text);
@@ -292,8 +300,8 @@ describe("search tool", () => {
       ["product_invitation_link", "Open https://app.example.test/in" + "vite/" + alnum(10) + " now"],
       ["product_invitation_token", "token pcp_" + "invite_" + alnum(10)],
     ];
-    // redactCredentialShapes' rules: one case each, named by the mirror. (Where the product predates a rule its real
-    // function leaves the case alone; the mirror flags it anyway: more, never less.)
+    // redactCredentialShapes' rules: one case each, changed by the real function (the pinned sources have them) and
+    // named by the mirror.
     const shapes: Array<[string, string]> = [
       ["product_secret_assignment_anywhere", "SECRET_STORAGE=" + alnum(9)],
       ["product_authorization_other_scheme", "authorizationReason = await " + alnum(9)],
@@ -309,7 +317,10 @@ describe("search tool", () => {
       expect(real(text), name).not.toBe(text);
       expect(credentialMatches(text), name).toContain(name);
     }
-    for (const [name, text] of shapes) expect(credentialMatches(text), name).toContain(name);
+    for (const [name, text] of shapes) {
+      expect(real(text), name).not.toBe(text);
+      expect(credentialMatches(text), name).toContain(name);
+    }
     // The product's public values stay unflagged by the assignment rule (a $-reference, digits only).
     expect(credentialMatches("MAX_TOKENS=4096")).not.toContain("product_secret_assignment_anywhere");
     expect(credentialMatches("TOKEN_FILE=$TOKEN_PATH")).not.toContain("product_secret_assignment_anywhere");
