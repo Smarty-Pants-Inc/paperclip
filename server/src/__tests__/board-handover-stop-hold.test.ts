@@ -738,10 +738,12 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     ["reads it and replies while a later message waits", "consumed"],
     ["reads it and replies, leaving the task waiting for review with no later message", "review"],
     ["reads it and replies, leaving the task waiting for review behind an unfinished blocking task", "review-blocked"],
-    ["ends with the task in progress while another agent's later comment waits", "later-agent"]])(
+    ["ends with the task in progress while another agent's later comment waits", "later-agent"],
+    ["ends with the task in progress, and another agent comments before the answer is re-admitted", "later-agent-window"]])(
     "a parked answer about a note, after the hand-over run %s, is neither lost nor in the way", async (_how, scenario) => {
     const done = scenario.startsWith("done"), unseen = scenario === "done-unseen", between = scenario === "done-between";
     const review = scenario.startsWith("review"), blocked = scenario === "review-blocked", laterAgent = scenario === "later-agent";
+    const laterWindow = scenario === "later-agent-window";
     const consumed = scenario === "consumed" || review, laterFile = scenario === "consumed";
     const f = await seedHandover();
     const { companyId, issueId, receiverId: agentId, userId } = f;
@@ -810,8 +812,8 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       await db.insert(issueRelations).values({ companyId, issueId: blocking!.id, relatedIssueId: issueId, type: "blocks" });
     }
     const laterId = randomUUID();
-    if (laterAgent) {
-      // Another agent comments while the receiver runs: its wake waits behind the run, after the parked answer.
+    /** Another agent's comment to the receiver, exactly as comment delivery wakes it. */
+    const laterAgentComment = async () => {
       await db.insert(issueComments).values({ id: laterId, companyId, issueId, authorType: "agent", authorAgentId: f.senderId,
         body: "One later note." });
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
@@ -820,7 +822,9 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
           wakeCommentId: laterId, wakeCommentIds: [laterId] } });
       expect((await receiverWakes(f)).some(wake => wake.status === "deferred_issue_execution" && wake.requestedByActorType === "agent"),
         "the later comment waits").toBe(true);
-    }
+    };
+    // Another agent comments while the receiver runs: its wake waits behind the run, after the parked answer.
+    if (laterAgent) await laterAgentComment();
     const answer = () => receiverWakes(f).then(wakes => wakes.find(wake => wake.idempotencyKey === key)!);
     // The run ends: the task is done (without reading the answer), waits for review, or stays in progress.
     const end = async (on: typeof db) => {
@@ -847,6 +851,8 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       expect(Boolean(await readQueuedInteractionResponse(db, companyId, issueId, (await answer()).payload)), "the answer is owed").toBe(!consumed);
       await release();
     }
+    // Another agent comments after the release, before any pass re-admits the parked answer: no run holds the task.
+    if (laterWindow) await laterAgentComment();
     for (let i = 0; i < 3; i++) await pass();
 
     const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
@@ -881,7 +887,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       expect((await task()).status, "the task is reopened to continue").toBe("in_progress");
     }
     const saved = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
-    if (laterAgent && !(next[0]!.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(laterId)) {
+    if ((laterAgent || laterWindow) && !(next[0]!.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(laterId)) {
       expect(saved.map(wake => queuedCommentIdsFromWakePayload(wake.payload)), "the later comment waits its turn").toEqual([[laterId]]);
     } else expect(saved, "nothing is left saved").toEqual([]);
   }, 60_000);
@@ -1107,8 +1113,12 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     if (admittedFirst) await pass();
     // The person presses Retry on the run the page shows (the one the gate refused), as the task Retry route does.
     const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: f.userId,
-      idempotencyKey: randomUUID(), observedRunId: queued.id }).catch(() => null);
-    if (receipt?.accepted && receipt.requestId) await heartbeat.resumeTaskRetry(f.companyId, receipt.requestId).catch(() => undefined);
+      idempotencyKey: randomUUID(), observedRunId: queued.id });
+    // Once the parked hand-over has its run, the page's run is no longer the task's latest: the Retry is stale.
+    // Before, the Retry is accepted, and the hand-over waits behind its run.
+    expect(receipt, admittedFirst ? "the Retry is stale" : "the Retry is accepted")
+      .toMatchObject(admittedFirst ? { accepted: false, stale: true } : { accepted: true, stale: false });
+    if (receipt.accepted && receipt.requestId) await heartbeat.resumeTaskRetry(f.companyId, receipt.requestId);
     for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
     const live = (await receiverRuns(f)).filter(run => ["queued", "running", "scheduled_retry"].includes(run.status));
     expect(live, "one run").toHaveLength(1);
