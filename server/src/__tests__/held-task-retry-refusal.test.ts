@@ -43,6 +43,38 @@ describeHeldRetry(() => {
 
   registerDrainOrders("explicit Cancel");
 
+  heldTest("explicit Cancel revokes a Retry admitted after its wake sweep", async ({ databaseUrl }) => {
+    await withFailure(databaseUrl, "exit", async ({ sql, server, task, parent, retry, read, hold, release, finish, runs, gate, waiting, succeeded }) => {
+      const pause = await hold();
+      const first = await retry({ asOriginal: true });
+      await finish();
+      // Cancel's wake sweep commits, then logs each wake it revoked, before
+      // it cancels the task. A second person clicks Retry in that gap.
+      await sql.unsafe(`create trigger retry_release_gate before insert on activity_log
+        for each row when (new.action='issue.tree_hold_wakeup_deferred') execute function held_retry_gate('13680445')`);
+      const sweep = await gate(13680445);
+      const [, late] = await Promise.all([
+        hold(parent.id, "cancel"),
+        waiting(13680445).then(async () => {
+          expect(await read(first)).toMatchObject({ status: "cancelled", run_id: null });
+          const id = await retry();
+          expect(await read(id)).toMatchObject({ status: "deferred_issue_execution", run_id: null });
+          expect((await read(id)).issue).not.toBe("cancelled");
+          await sweep();
+          return id;
+        }),
+      ]);
+      expect(await read(late)).toMatchObject({ status: "cancelled", run_id: null, issue: "cancelled" });
+      await hold(parent.id, "restore");
+      await release(pause, false);
+      const restored = await server.api<{ interruption: unknown }>("GET", `/issues/${task.id}`);
+      expect(restored.interruption).toMatchObject({ canRetry: true, retryWait: { reason: "board_cancelled_retry" } });
+      const fresh = await retry();
+      await succeeded(fresh);
+      expect((await runs()).filter(row => row.retry === late)).toHaveLength(0);
+    });
+  }, 150_000);
+
   for (const where of ["task", "parent"] as const) {
     heldTest(`parks an ordinary Retry under a subtree hold on the ${where} and runs it once after release`, async ({ databaseUrl, expect }) => {
       // The controller lease expires on PostgreSQL time. Don't advance the server clock past it.

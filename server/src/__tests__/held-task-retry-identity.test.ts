@@ -35,6 +35,35 @@ describeHeldRetry(() => {
     });
   }, 150_000);
 
+  heldTest("backoff: a Retry behind Stop's committed fence is refused, not joined", async ({ databaseUrl }) => {
+    await withFailure(databaseUrl, "exit", async ({ sql, server, backoff, click, retry, runs, gate, waiting, succeeded }) => {
+      const scheduledId = await backoff();
+      // Hold Stop's fence write, with the scheduled row locked, until the
+      // click's admission waits on that row. Settlement follows the fence.
+      await sql.unsafe(`create trigger retry_expedite_gate before update on heartbeat_runs
+        for each row when (old.status='scheduled_retry' and new.result_json ? 'startupCancellation'
+          and not coalesce(old.result_json ? 'startupCancellation', false)) execute function held_retry_gate('13680445')`);
+      const fence = await gate(13680445);
+      const stop = server.api<{ status: string }>("POST", `/heartbeat-runs/${scheduledId}/cancel`, {});
+      await waiting(13680445);
+      const [answer] = await Promise.all([
+        click(),
+        until("Retry admission waiting on the fenced run", async () => (await sql`select 1 from pg_stat_activity a
+          join pg_locks b on b.pid = any(pg_blocking_pids(a.pid))
+          where b.locktype='advisory' and b.objid=13680445 and not b.granted
+            and a.query like 'select "heartbeat_runs"."status", "agent_wakeup_requests"."id"%'`).length > 0).then(fence),
+      ]);
+      expect((await stop).status).toBe("cancelled");
+      const stopped = (await runs()).find(row => row.id === scheduledId);
+      // The Stop wins and the person is told: no accepted Retry on a run that never starts.
+      expect({ answer, stopped }).toMatchObject({ answer: { status: 200, receipt: { accepted: false, stale: true, requestId: null } },
+        stopped: { status: "cancelled", started_at: null, retry: null } });
+      const again = await retry({ observedRunId: scheduledId });
+      const rows = await succeeded(again);
+      expect(rows.find(row => row.id === scheduledId)).toMatchObject({ status: "cancelled", started_at: null });
+    });
+  }, 150_000);
+
   heldTest("backoff: replaces a previous generation's inherited Retry with the new request", async ({ databaseUrl }) => {
     await withFailure(databaseUrl, "second bootstrap", async ({ claimAtCompletion, gate, waiting, temporaryCommand,
       hold, retry, finish, release, runs, read, succeeded }) => {

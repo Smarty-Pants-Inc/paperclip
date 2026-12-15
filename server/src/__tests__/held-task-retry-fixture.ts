@@ -219,14 +219,18 @@ async function failProcess(
         and i.id=${task!.id} and i.execution_run_id is distinct from ${source.id}::uuid`).length > 0);
     if (waitForWake) await waitForFailedWake();
   };
-  const retry = async ({ observedRunId = source.id, asOriginal = false, idempotencyKey = randomUUID() }:
-    { observedRunId?: string; asOriginal?: boolean; idempotencyKey?: string } = {}) => {
+  type RetryClick = { observedRunId?: string; asOriginal?: boolean; idempotencyKey?: string };
+  // The answer as given, for a click that may be refused.
+  const click = async ({ observedRunId = source.id, asOriginal = false, idempotencyKey = randomUUID() }: RetryClick = {}) => {
     const response = await fetch(`http://127.0.0.1:${server.port}/api/issues/${task!.id}/retry`, {
       method: "POST", signal: AbortSignal.timeout(30_000), headers: { "Content-Type": "application/json", ...(asOriginal ? {} : { Authorization: `Bearer ${board.token}` }) },
       body: JSON.stringify({ observedRunId, idempotencyKey }),
     });
-    const receipt = await response.json() as { accepted: boolean; requestId: string };
-    expect(response.status, JSON.stringify(receipt)).toBe(202);
+    return { status: response.status, receipt: await response.json() as { accepted: boolean; requestId: string; stale?: boolean } };
+  };
+  const retry = async (options: RetryClick = {}) => {
+    const { status, receipt } = await click(options);
+    expect(status, JSON.stringify(receipt)).toBe(202);
     expect(receipt.accepted).toBe(true);
     return receipt.requestId;
   };
@@ -272,7 +276,7 @@ async function failProcess(
     await until("scheduled successor", async () => Boolean(await scheduled()));
     return (await scheduled())!.id as string;
   };
-  return { db, sql, server, restart, source, parent: parent!, task: task!, retry, read, runs,
+  return { db, sql, server, restart, source, parent: parent!, task: task!, click, retry, read, runs,
     finish, waitForFailedWake, succeeded, hold, release, gate, waiting, backoff, temporaryCommand,
     deferredCommentId, releaseCompletion: open, claimAtCompletion };
 }
