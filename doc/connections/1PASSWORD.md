@@ -39,9 +39,9 @@ credential writer; provider revocation is managed in 1Password.
 | Action | Risk | Result |
 | --- | --- | --- |
 | `onepassword_list_vaults` | Read | Vaults authorized by the service account |
-| `onepassword_list_items` | Read | Item summaries in one vault |
+| `onepassword_list_items` | Read | Item summaries in one vault. With a `title`, at most one: the item whose title is exactly that title (ignoring case and surrounding spaces); none gives an empty list; several give a message to list the vault and use the item id. A blank title is refused |
 | `onepassword_get_item` | Read | An item including its secret fields |
-| `onepassword_resolve_secret` | Read | The value of one `op://vault/item/field` reference |
+| `onepassword_resolve_secret` | Read | The value of one `op://vault/item/field` reference; each part is a name or an ID |
 | `onepassword_create_item` | Write | A new Login, Password, API Credentials, or Secure Note item |
 | `onepassword_update_item` | Write | An item with specified properties updated |
 | `onepassword_archive_item` | Destructive | An archived item |

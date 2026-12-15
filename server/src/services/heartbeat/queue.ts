@@ -22,7 +22,7 @@ import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaiti
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
 import type { processRunDispatch } from "./process-run-dispatch.js";
 import type { RunDispatchScope } from "../run-dispatch-notifications.js";
-import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
@@ -85,9 +85,6 @@ import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { createWorkScheduler } from "../work-scheduler.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
-import {
-  undeliveredLegacyUserCommentIds,
-} from "../explicit-native-continuation.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";

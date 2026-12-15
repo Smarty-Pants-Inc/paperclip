@@ -488,7 +488,7 @@ import {
   NativeSessionSteeringError,
 } from "../services/native-runtime/native-session-executor.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
-import { undeliveredLegacyUserCommentIds } from "../services/explicit-native-continuation.js";
+import { undeliveredLegacyUserCommentIds } from "../services/queued-comment-delivery.js";
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
@@ -11269,7 +11269,9 @@ export function issueRoutes(
         }
 
         if (outcome === "restored" && isNativeWorkspaceExportRepairCause(activeRecoveryAction.cause)) {
-          throw conflict("Repair the retained sandbox, then use Retry workspace export to finish the accepted result without another provider turn.", { code: "workspace_export_retry_required" });
+          // The task's page owns the next step: its file recovery panel, or the task's Retry where the page shows it
+          // (task-retry.ts renews the save). No separate export-retry control exists.
+          throw conflict("This action cannot resolve a workspace save. Open the task and follow its file recovery instructions. If Retry is available, use it to try the save again.", { code: "workspace_export_retry_required" });
         }
 
         // Retrying an exhausted disposition repair is an explicit retry of the

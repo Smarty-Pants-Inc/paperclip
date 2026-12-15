@@ -280,6 +280,11 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     : null;
   const taskPrompt = caseProjectionBootstrapPrefix(input.caseContext) + [
     wakePrompt,
+    // Clarify workspace ownership in the assignment, not in the saved system
+    // prompt: changing that prompt invalidates existing session checkpoints.
+    input.provider === "pi_rpc" && input.issue.workMode === "standard" && !input.conversationMode && !externalChatTurn
+      ? "Ending your turn does not transfer files to a child task. If the assignee needs a file, include the exact text you may share in create_task's description or initialPlan, or cite a task document or pushed commit they can read. A local path alone is not enough. For a missing input from another agent, check the source task's accessible documents and comments before asking a person."
+      : "",
     // Durable task questions must survive the current provider turn.
     // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
     "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with resolverPolicy:human_only and continuationPolicy:wake_assignee. Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.",
