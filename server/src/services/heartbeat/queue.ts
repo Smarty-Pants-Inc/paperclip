@@ -1479,17 +1479,29 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }) === "held");
       if (activePauseHold && (!treeHoldInteractionWake || heldPersonMessage)) {
         const refuse = async () => {
+          const [chat] = heldPersonMessage && run.wakeupRequestId ? await db.select({ agentId: issues.conversationAgentId })
+            .from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId))) : [];
           // Record the covering hold so its release re-dispatches this work once.
           await cancelRunInternal(
             run.id,
             "Cancelled because issue is held by an active subtree pause hold",
             { errorCode: ISSUE_PAUSED_ERROR_CODE, resultJson: pauseSuppressionResult(activePauseHold) },
           );
-          if (heldPersonMessage) await saveUndeliveredUserComments(db, {
+          const heldWait = deferredWorkIntentWait("issue_tree_hold_active", "This task is paused. Your message is saved.",
+            { holdId: activePauseHold.holdId });
+          if (chat?.agentId) {
+            // A chat message keeps its own outbox key, session and place in order: the refused run's wake waits
+            // again, held, and the release sends it once (a chat task has no generic saved-message receipt).
+            const [own] = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+              .where(eq(agentWakeupRequests.id, run.wakeupRequestId!));
+            await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, finishedAt: null,
+              error: null, updatedAt: new Date(), payload: withQueuedCommentIdsInWakePayload({ ...parseObject(own?.payload),
+                issueId, [DEFERRED_WAKE_CONTEXT_KEY]: context, executionWait: heldWait }, queuedCommentIdsFromRunContext(context)) })
+              .where(and(eq(agentWakeupRequests.id, run.wakeupRequestId!), eq(agentWakeupRequests.runId, run.id)));
+          } else if (heldPersonMessage) await saveUndeliveredUserComments(db, {
             companyId: run.companyId, issueId, agentId: run.agentId, commentIds: queuedCommentIdsFromRunContext(context),
             allowedStatuses: ["todo", "in_progress", "in_review", "blocked"], requestedByActorId: requester!.id,
-            executionWait: deferredWorkIntentWait("issue_tree_hold_active", "This task is paused. Your message is saved.",
-              { holdId: activePauseHold.holdId }),
+            executionWait: heldWait,
           });
           await logActivity(db, {
             companyId: run.companyId,

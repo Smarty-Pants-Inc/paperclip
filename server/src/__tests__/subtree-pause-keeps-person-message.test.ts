@@ -767,6 +767,59 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(answered.contextSnapshot?.interruptedRunId, JSON.stringify(answered.contextSnapshot)).toBe(queued!.id);
   }, 90_000);
 
+  it("Agent Chat: a queued chat run for a held message that reaches its claim during the pause: refused, its message kept for the chat, answered once after the release", async () => {
+    const f = await seedTask();
+    await priorRun(f);
+    await db.update(issues).set({ conversationAgentId: f.agentId, conversationUserId: "alice", conversationState: "active" } as never)
+      .where(eq(issues.id, f.taskId));
+    const commentId = randomUUID(), at = new Date(Date.now() - 60_000);
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.taskId, authorType: "user",
+      authorUserId: "alice", body: "A chat message queued just before the pause.", origin: "comment", clientRequestId: randomUUID(),
+      createdAt: at, updatedAt: at } as never);
+    const holdId = await pause(f);
+    // The chat's run, admitted just before the hold committed, which the pause's Stop did not see.
+    const context = { issueId: f.taskId, taskId: f.taskId, taskKey: f.taskId, source: "issue.comment", wakeReason: "issue_commented",
+      commentId, wakeCommentId: commentId, wakeCommentIds: [commentId], conversationSessionGeneration: 0 };
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",
+      triggerDetail: "manual", reason: "issue_commented", status: "queued", requestedByActorType: "user", requestedByActorId: "alice",
+      idempotencyKey: `conversation-comment:${commentId}`, payload: { issueId: f.taskId, commentId } }).returning();
+    const [queued] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued",
+      invocationSource: "on_demand", triggerDetail: "manual", wakeupRequestId: wake!.id, contextSnapshot: context }).returning();
+    await db.update(agentWakeupRequests).set({ runId: queued!.id }).where(eq(agentWakeupRequests.id, wake!.id));
+    resetProcessRunAdmissionForTests();
+    try {
+      await heartbeat.resumeQueuedRunsAfterDrain({ companyId: f.companyId, agentId: f.agentId });
+    } finally {
+      closeProcessRunAdmission();
+    }
+    const [claimed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued!.id));
+    expect(claimed!.status, JSON.stringify([claimed!.status, claimed!.error])).toBe("cancelled");
+    for (let pass = 0; pass < 3; pass += 1) {
+      await settle(f);
+      const { runs, waiting, trace } = await carried(f.companyId, commentId);
+      expect(runs, `pass ${pass + 1} during the pause: ${trace}`).toEqual([]);
+      expect(waiting.length, `pass ${pass + 1} during the pause, still owed: ${trace}`).toBeGreaterThan(0);
+    }
+    await release(f, holdId);
+    await settle(f);
+    // The release restarts the refused run once (as for any run a pause refused); the chat message waits behind that
+    // restart on its own wake, then is answered once.
+    const restarts = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+      .filter(run => run.contextSnapshot?.interruptedRunId === queued!.id && run.status !== "cancelled");
+    expect(restarts.length).toBeLessThanOrEqual(1);
+    for (const restart of restarts) {
+      expect(JSON.stringify(restart.contextSnapshot)).not.toContain(commentId);
+      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, restart.id));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.taskId));
+    }
+    await settle(f, 3);
+    const answered = await expectAnsweredOnceAfterRelease(f, commentId);
+    // The chat's own wake (its outbox key) is the receipt that run answered.
+    const [own] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+    expect(own, JSON.stringify(own)).toMatchObject({ runId: answered.id, idempotencyKey: `conversation-comment:${commentId}` });
+  }, 90_000);
+
   it("the comment route refuses a person's new message while the task is paused; the waiting one is answered once after the release", async () => {
     const f = await seedTask();
     await priorRun(f);
