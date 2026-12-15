@@ -1,4 +1,4 @@
-import { readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { joinedCommentReplyContext, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, isCommentJoiningExecutionStage, readWakeReasons, wakeMustNotJoinActiveRun, withExecutionStageKept, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
@@ -377,7 +377,12 @@ async function runReleaseDrain(
       continue;
     }
 
-    if (wakeOutcome.kind === "cancel_pause_hold") {
+    // Admitted only as the reply to a person's comment that joined it: the
+    // held stage wake goes as that reply, and the stage waits for the pause.
+    const replySeed = wakeOutcome.kind === "promote" && pauseHold.joinedCommentReply
+      ? joinedCommentReplyContext(workingCandidate.deferredContextSeed) : null;
+    if (replySeed) workingCandidate = { ...workingCandidate, deferredContextSeed: replySeed };
+    if (wakeOutcome.kind === "cancel_pause_hold" || (pauseHold.joinedCommentReply && !replySeed)) {
       await ports.transaction.cancelDeferredWake({
         companyId: run.companyId,
         wakeId: workingCandidate.id, agentId: workingCandidate.agentId,

@@ -27,6 +27,7 @@ import { logger } from "../middleware/logger.js";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { isMissingLowTrustBoundaryFailure } from "../services/trust-preset-resolver.js";
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("Send for review on a reviewer-needs-a-boundary stage", () => {
@@ -550,6 +551,37 @@ const support = await getEmbeddedPostgresTestSupport();
         executionStage: expect.objectContaining({ stageId: f.stageId }) });
       expect(queuedCommentIdsFromRunContext(successor!.contextSnapshot)).toEqual([]);
       expect(successor!.contextSnapshot).not.toHaveProperty("commentId");
+    } finally {
+      await live.end();
+    }
+  }, 60_000);
+
+  it("answers a person's comment that joined the held review ask when the task is paused before the ask is released", async () => {
+    const f = await blockedForBoundary();
+    // The reviewer stays on the standard preset its turn runs under, so the reply really runs.
+    const live = await liveReviewerTurn(f);
+    try {
+      // Send for review while the reviewer's turn runs: the ask waits behind it, and a person's comment joins it.
+      expect((await send(f, realWake)).status).toBe(200);
+      const [ask] = await sendWakes(f);
+      expect(ask).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      const commentId = await comment(f, f.board, "Before you review: are the totals right?");
+      expect((await queuedComment(f, commentId)).queueId).toBe(ask!.id);
+      // The person pauses the task; then the reviewer's turn ends and the ask is released.
+      await issueTreeControlService(db).createHold(f.companyId, f.issueId, { mode: "pause",
+        actor: { actorType: "user", actorId: boardUser, userId: boardUser } });
+      await live.end();
+      await vi.waitFor(async () => expect((await sendWakes(f))[0]?.status).not.toBe("deferred_issue_execution"), { timeout: 20_000 });
+      await vi.waitFor(async () => expect((await reviewerRuns(f)).filter(run => ["queued", "running"].includes(run.status)))
+        .toEqual([]), { timeout: 20_000 });
+      await heartbeat.drainActiveRunExecutions();
+      // The comment is answered while the task is paused, as a reply that cannot settle the review.
+      const delivered = (await reviewerRuns(f)).filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(commentId));
+      expect(delivered.map(run => run.status)).toEqual(["succeeded"]);
+      expect(delivered[0]!.contextSnapshot).toMatchObject({ wakeReason: "issue_commented", source: "issue.comment" });
+      for (const key of ["executionStage", "recoveryActionId", "stageAttemptId", "refusedRunId"]) {
+        expect(delivered[0]!.contextSnapshot).not.toHaveProperty(key);
+      }
     } finally {
       await live.end();
     }

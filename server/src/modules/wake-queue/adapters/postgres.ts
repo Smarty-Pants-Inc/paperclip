@@ -78,7 +78,7 @@ import {
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, joinedCommentReplyContext, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
@@ -469,17 +469,23 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           releasePolicy: null,
         };
       }
-      const treeHoldInteractionWake = await isVerifiedIssueTreeControlInteractionWake(tx, {
+      const interaction = (contextSnapshot: Record<string, unknown>) => isVerifiedIssueTreeControlInteractionWake(tx, {
         companyId,
         issueId,
         agentId: wakeAgentId,
-        contextSnapshot: deferredContextSeed,
+        contextSnapshot,
         requestedByActorType,
         requestedByActorId,
       });
+      // A person's comment that joined a held stage wake is answered as a
+      // reply while the task is paused, as at the claim.
+      const reply = joinedCommentReplyContext(deferredContextSeed);
+      const ownInteraction = await interaction(deferredContextSeed);
+      const joinedCommentReply = !ownInteraction && reply !== null && await interaction(reply);
       return {
         activePauseHold: true,
-        treeHoldInteractionWake,
+        treeHoldInteractionWake: ownInteraction || joinedCommentReply,
+        joinedCommentReply,
         holdId: activePauseHold.holdId,
         rootIssueId: activePauseHold.rootIssueId,
         mode: activePauseHold.mode,

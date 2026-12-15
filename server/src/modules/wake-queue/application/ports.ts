@@ -162,6 +162,8 @@ export interface WakeQueueTransaction {
   }): Promise<{
     activePauseHold: boolean;
     treeHoldInteractionWake: boolean;
+    /** The pause admits only the reply to a person's comment that joined this stage wake. */
+    joinedCommentReply?: boolean;
     holdId: string | null;
     rootIssueId: string | null;
     mode: string | null;

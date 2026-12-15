@@ -176,7 +176,8 @@ export function joinedCommentReplyContext(contextSnapshot: unknown): Record<stri
   const wakeReason = readNonEmptyString(joined.wakeReason);
   if (!source || !wakeReason || !deriveCommentId(context)) return null;
   const reply: Record<string, unknown> = { ...context, source, wakeReason };
-  for (const key of [STAGE_JOINED_COMMENT_KEY, "executionStage", "recoveryActionId"]) delete reply[key];
+  // A Send for review ask also binds its stage attempt and the refusal it answered.
+  for (const key of [STAGE_JOINED_COMMENT_KEY, "executionStage", "recoveryActionId", "stageAttemptId", "refusedRunId"]) delete reply[key];
   return reply;
 }
 
