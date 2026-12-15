@@ -297,6 +297,7 @@ function RunnerTurnContent({
   waitSummary = null,
   continuedAfterSteering = false,
   personStopped = false,
+  personStopRequestedAtMs,
   footerNotice,
   footerRetry,
   showHeader = true,
@@ -352,6 +353,8 @@ function RunnerTurnContent({
   /** The visible tail resumes the same native run after an accepted steer. */
   continuedAfterSteering?: boolean;
   personStopped?: boolean;
+  /** When the person pressed Stop on this run, from its saved Stop record. */
+  personStopRequestedAtMs?: number | null;
   footerNotice?: TaskChatAnswerNotice;
   footerRetry?: ReactNode;
   /** The task thread keeps a shared header across native and legacy discovery. */
@@ -371,7 +374,16 @@ function RunnerTurnContent({
   const dockRunId = useTaskChatSessionRun();
   const placeWorkAt = useTaskChatRunItemPlacement(runId, true);
   const crossesAnswer = useTaskChatAnswerBoundary(runId);
-  const { failures: mcpStartupFailures, rest: turnItems } = partitionRunHealthItems(items);
+  const { failures: mcpStartupFailures, rest: runItems } = partitionRunHealthItems(items);
+  // A Stop aborts the tool that is running. The harness ends that tool as a failure with no
+  // exit code, so the turn's last tool reads "Stopped" when it ended that way at or after the Stop.
+  const lastToolIndex = runItems.findLastIndex(item => item.kind === "tool");
+  const lastTool = runItems[lastToolIndex];
+  const turnItems = personStopped && personStopRequestedAtMs != null && lastTool?.kind === "tool" &&
+    lastTool.status === "failed" && lastTool.exitCode == null && lastTool.finishedAtMs != null &&
+    lastTool.finishedAtMs >= personStopRequestedAtMs
+    ? runItems.map((item, index) => index === lastToolIndex ? { ...lastTool, status: "interrupted" as const } : item)
+    : runItems;
   const terminal = isTerminalRunStatus(status);
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, preparationLabel, startedAtMs });
   const waitingLabel = runnerWaitingLabel({ runId, status, execution, preparationLabel, startedAtMs }, waitingToStart);
