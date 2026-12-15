@@ -456,9 +456,11 @@ function RunnerTurnContent({
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
-  // A saved failure receipt is that run's own ending: it keeps the footer even when the recovery or a
-  // retry owns the run's status (the page defers to the receipt). Only the generic ending is dropped.
-  const ownsEnding = !(endingOwnedElsewhere && failed && !personStopped && !footerNotice);
+  // A saved failure receipt (a persisted end-state message, not a generated marker) is that run's own
+  // ending: it keeps the footer even when the recovery or a retry owns the run's status (the page
+  // defers to the receipt). Generated endings give way.
+  const savedReceipt = footerNotice?.kind === "message" && Boolean(footerNotice.endStateRunId);
+  const ownsEnding = !(endingOwnedElsewhere && failed && !personStopped && !savedReceipt);
   const showFooter = ownsEnding && Boolean((terminal || pendingWait) &&
     (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice));
   // Only this segment's timed Stop footer replaces a saved marker. A wait
