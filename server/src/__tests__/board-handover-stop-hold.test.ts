@@ -785,6 +785,34 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
   }, 60_000);
 
+  it("a person's message parked behind a hold that is then cancelled runs once", async () => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Also add a heading to count.md.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, {
+      source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] },
+    });
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")).toHaveLength(1);
+    // Its files are saved, and the hold is then cancelled instead of resolved (as a superseding failure or an
+    // operator records it); no other hold remains.
+    await saveFiles(f, hold);
+    const now = new Date();
+    await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: now, updatedAt: now,
+      resolutionNote: "Cancelled." }).where(eq(issueRecoveryActions.id, hold.id));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId), "nothing else holds the task").toBeNull();
+    for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    const runs = (await receiverRuns(f)).filter(run => run.status === "queued");
+    expect(runs, "the message runs once").toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.wakeCommentIds).toContain(messageId);
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
+  }, 60_000);
+
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
     const f = await seedHandover();
     const queued = await queueReceiverWake(f);
