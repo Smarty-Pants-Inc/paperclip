@@ -111,6 +111,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { redactSensitiveText } from "../redaction.js";
 import { collectSensitiveStringValues } from "../middleware/redact-sensitive.js";
 import { mcpErrorMessage, mcpErrorRequestSecrets } from "./mcp-error-message.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -578,6 +579,10 @@ function scrubbedErrorCopy(error: Error, message: string, stack: string | undefi
 }
 
 const ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for the run's secret values]";
+/** The secret values a native provider's call handed over, for the call being executed: its stored result summary masks them even when the
+ *  session has no run to register them for (an MCP gateway client). Filled by the native-provider branch, read where the summary is made. */
+const secretsHandedOver = new AsyncLocalStorage<string[]>();
+const RESULT_SUMMARY_WITHHELD = "[result summary withheld: it could not be checked for the run's secret values]";
 
 function failedCallEventError(error: unknown, reasonCode: string): { errorCode: string; errorMessage: string } {
   const toolCode = error instanceof ToolGatewayHttpError && typeof error.details.toolCode === "string" ? error.details.toolCode : undefined;
@@ -8553,6 +8558,7 @@ export function createToolGatewayService(
       // run's redaction, so the run's excerpts, result, errors and reads hide them. A provider error is redacted with them.
       const protect = async (value: unknown) => {
         const secrets = (nativeProvider.secretValues?.(entry.toolName, value) ?? []).filter(item => secretOutputForms([item]).length > 0);
+        secretsHandedOver.getStore()?.push(...secrets);
         if (secrets.length === 0 || !session.runId) return;
         try {
           await createRunSecretRedactionRegistry(db).registerToolValues(session.companyId, session.runId, secrets);
@@ -8575,7 +8581,8 @@ export function createToolGatewayService(
         throw (await scrubToolError(session, parameters, error)).error;
       });
       await protect(data);
-      return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
+      // The value is protected above, before any form of the result leaves, so a bare value in `content` is masked like its JSON form was.
+      return { result: { content: nativeProvider.resultText?.(entry.toolName, data) ?? JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     if (isBrowserUseConnection(connection)) {
       const data = await browserUseService(db, options.remoteHttpRequest).execute(session, grant, invocationId!, entry.toolName, parameters);
@@ -10498,13 +10505,13 @@ export function createToolGatewayService(
    * the run's registered values, so a later call that passes one back as an argument stores it masked. It applies to
    * the summary's text before it is cut; the arguments the tool receives, hashes and sizes are unchanged. When the
    * run's values cannot be read, the summary is withheld. */
-  async function runValuesSummaryMask(session: { companyId: string; runId?: string | null }): Promise<((text: string) => string) | undefined> {
+  async function runValuesSummaryMask(session: { companyId: string; runId?: string | null }, withheld = ARGUMENTS_WITHHELD): Promise<((text: string) => string) | undefined> {
     if (!session.runId) return undefined;
     try {
       const redactRun = await createRunSecretRedactionRegistry(db).registeredValuesRedactorForRun(session.companyId, session.runId);
       return (text: string) => redactRun(text);
     } catch {
-      return () => ARGUMENTS_WITHHELD;
+      return () => withheld;
     }
   }
 
@@ -14539,9 +14546,10 @@ export function createToolGatewayService(
             "agent_context_required",
           );
         }
+        const handedOver: string[] = [];
         const connectedMcpExecution =
           (tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest")
-            ? await executeRemoteHttpTool(
+            ? await secretsHandedOver.run(handedOver, () => executeRemoteHttpTool(
                 session,
                 tool,
                 effectiveParameters,
@@ -14556,7 +14564,7 @@ export function createToolGatewayService(
                   caller: input.signal,
                   attachToTaskRecordId: retryingMcpTaskRecordId,
                 },
-              )
+              ))
             : tool.providerType === "mcp_local_stdio"
               ? await executeLocalStdioTool(
                   session,
@@ -14591,6 +14599,12 @@ export function createToolGatewayService(
               ));
 
         const resultValidation = await validateToolContent({
+          // A value a native provider handed over (1Password) is registered for this run (when the session has one) before its result gets here,
+          // and noted for this call either way: the stored summary masks it, whatever shape the result gives it (a bare text, not only a JSON member).
+          maskSummary: await (async () => {
+            const runMask = await runValuesSummaryMask(session, RESULT_SUMMARY_WITHHELD), handedForms = secretOutputForms(handedOver);
+            return runMask || handedForms.length ? (text: string) => redactRegisteredSecretValues(runMask ? runMask(text) : text, handedForms) : undefined;
+          })(),
           value: result,
           direction: "result",
           sensitiveMode: "redact",

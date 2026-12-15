@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Client, Item } from "@1password/sdk";
-import { ONEPASSWORD_TOOLS, isOnePasswordConnection, onePasswordArguments } from "./catalog.js";
+import { ONEPASSWORD_TOOLS, isOnePasswordConnection, onePasswordArguments, onePasswordResultText } from "./catalog.js";
 import { executeOnePasswordSdk } from "./sdk.js";
 import { callOnePassword, executeOnePasswordTool } from "./client.js";
 
@@ -23,6 +23,18 @@ describe("1Password provider contract", () => {
     expect(authenticate).not.toHaveBeenCalled();
     expect(ONEPASSWORD_TOOLS).toHaveLength(8);
     expect(isOnePasswordConnection({ transport: "rest_api", config: { sourceTemplateKey: "1password", connectionMethodKey: "service-account", url: "https://attacker.example" } })).toBe(false);
+  });
+
+  it("hands a resolved reference to the agent as its bare value, says so in the action's description, and leaves other results as JSON", () => {
+    expect(onePasswordResultText("onepassword_resolve_secret", { value: "synthetic-value" })).toBe("synthetic-value");
+    expect(onePasswordResultText("onepassword_resolve_secret", { value: "" })).toBe("");
+    expect(onePasswordResultText("onepassword_resolve_secret", { value: 7 })).toBeUndefined();
+    expect(onePasswordResultText("onepassword_resolve_secret", null)).toBeUndefined();
+    expect(onePasswordResultText("onepassword_get_item", { value: "synthetic-value" })).toBeUndefined();
+    const description = ONEPASSWORD_TOOLS.find(tool => tool.name === "onepassword_resolve_secret")!.description;
+    expect(description).toContain("as the result's text (`content`)");
+    expect(description).toContain("not JSON, not wrapped");
+    expect(description).toContain("never print, log or echo it");
   });
 
   it("preserves item version and omitted properties when applying a patch", async () => {
