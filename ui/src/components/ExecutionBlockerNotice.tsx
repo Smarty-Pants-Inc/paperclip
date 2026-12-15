@@ -289,7 +289,12 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Structured recovery ownership, not reassuring hold wording, means wait.
   const repairSource = (blocker?.workspaceRepairRequired ? blocker.nextAction : repairWait?.message) ?? "";
   const repairStatus = blocker?.workspaceRecovery?.status;
-  const repairStateText = blocker?.workspaceRecovery?.message;
+  // A recovery in progress names when it stops waiting; it is never an open-ended wait.
+  const recoveryStopsAt = repairStatus === "queued" || repairStatus === "recovering"
+    ? formatTaskChatTimestamp(blocker?.workspaceRecovery?.waitUntil) : undefined;
+  const recoveryStopText = recoveryStopsAt ? `It stops waiting by ${recoveryStopsAt} at the latest.` : "";
+  const repairStateText = blocker?.workspaceRecovery?.message
+    ? [blocker.workspaceRecovery.message, recoveryStopText].filter(Boolean).join(" ") : undefined;
   // A recovered receipt supersedes the old progress sentence, not the saved
   // input or other facts that accompanied it.
   const repairText = repairStatus === "recovered" && repairStateText
@@ -445,7 +450,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const addedReason = hasOtherContinuation(failureCopy) && hasRetryInstruction(reasonCopy)
       ? `Alternatively, ${reasonCopy}` : reasonCopy;
     const shownCopy = recovering && !decisive ? calmText : failureCopy;
-    const countdown = recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason))) ? calmText : "";
+    const countdown = recovering && recoveryStopText && !retryTime ? recoveryStopText
+      : recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason))) ? calmText : "";
     const alternative = (savedWait && hasRetryInstruction(addedReason))
       || /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""
       : retryEnabled && (recovering || hasOtherContinuation(failureCopy)) ? retryAlternative

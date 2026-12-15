@@ -17,6 +17,7 @@ import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredic
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, recoveredWorkMessage, savedWorkOffersRetry, verifiedWorkspaceRepairRunIds, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
+import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "./system-recovery-state.js";
 import { nativeManualAdmissionHeldRunIds } from "./native-runtime/native-runner-ownership.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
@@ -547,6 +548,26 @@ async function canRetryStoppedRunIds(db: Db, companyId: string, runs: readonly B
   return retryable;
 }
 
+/** Retry advice belongs only beside an offered Retry: drop each sentence that advises it, keep the facts. */
+function withoutRetryAdvice(text: string): string {
+  return text.replace(EXECUTION_BLOCKER_PERSON_RETRY_ACTION, " ").replace(/\s+/g, " ").trim().split(/(?<=[.!?…])\s+/u)
+    .filter((sentence) => !/\bRetry\b|\bretry\s+to\b/.test(sentence)).join(" ");
+}
+
+/** The fresh-continuation fallback's longest wait (FRESH_CONTINUATION_SAVED_WORK_BOUND_MS); the drain side exports the shared helper. */
+const HELD_RECOVERY_BOUND_MS = 30 * 60_000;
+
+/** When a held saved-work recovery stops waiting, at the latest: the fallback's bound from its first pending check,
+ * else the system recovery's own deadline, else its window from the first failure, else that window from the hold. */
+function recoveryWaitUntil(action: BlockerAction): string {
+  const check = action.evidence?.freshContinuationCheck as { firstPendingAt?: unknown } | null | undefined;
+  const recovery = readSystemRecovery(action.evidence);
+  const at = typeof check?.firstPendingAt === "number" ? check.firstPendingAt + HELD_RECOVERY_BOUND_MS
+    : recovery?.deadlineAt ?? (recovery?.firstFailureAt != null ? recovery.firstFailureAt + SYSTEM_RECOVERY_WINDOW_MS : null)
+      ?? action.createdAt.getTime() + SYSTEM_RECOVERY_WINDOW_MS;
+  return new Date(at).toISOString();
+}
+
 function projectExecutionBlocker(input: {
   action: BlockerAction; restoreHold: BlockerAction | undefined; conversation: BlockerIssue | undefined;
   run: BlockerRun | undefined; runId: string | null; withoutWorkspace: boolean; workspaceRepairRequired: boolean;
@@ -568,12 +589,16 @@ function projectExecutionBlocker(input: {
       ? "Execution was cancelled; its source was not recorded."
       : run?.error ? withoutSqlStatementText(run.error, readRunFailureCause(run.resultJson)) : run?.error);
   const retryOffered = canRetry && (!chatBinding || recoveredFailure) && heldRetryOffersRetry(heldRefusal);
-  const workspaceRecovery = workspaceRecoveryState?.status === "recovered"
+  const recoveryState = workspaceRecoveryState?.status === "recovered"
     ? { ...workspaceRecoveryState, message: recoveredWorkMessage(run?.status, retryOffered) }
-    : workspaceRecoveryState && { ...workspaceRecoveryState, canRetry: workspaceRecoveryState.canRetry && retryOffered };
+    : workspaceRecoveryState && { ...workspaceRecoveryState, canRetry: workspaceRecoveryState.canRetry && retryOffered,
+      ...(workspaceRecoveryState.status === "queued" || workspaceRecoveryState.status === "recovering"
+        ? { waitUntil: recoveryWaitUntil(action) } : {}) };
+  const workspaceRecovery = recoveryState && !recoveryState.canRetry && !retryOffered
+    ? { ...recoveryState, message: withoutRetryAdvice(recoveryState.message) } : recoveryState;
   let nextAction = action.status === "active" && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
     ? EXECUTION_FINALIZATION_DEADLINE_MESSAGE : action.nextAction;
-  if (canRetry && heldRetryOffersRetry(heldRefusal) && !eligibleContinuation) nextAction += ` ${EXECUTION_BLOCKER_PERSON_RETRY_ACTION}`;
+  if (retryOffered && !eligibleContinuation) nextAction += ` ${EXECUTION_BLOCKER_PERSON_RETRY_ACTION}`;
   if (chatBinding && !restoreHold) {
     if (chatBinding.state === "endpoint_removed" || !chatBinding.endpointStatus || chatBinding.endpointStatus === "archived") {
       nextAction = "This chat connection was removed. Inspect the stopped run and create a new task to continue the work.";
@@ -594,9 +619,10 @@ function projectExecutionBlocker(input: {
   if (run?.resultJson?.externalWorkspaceInspection && !restoreHold) {
     nextAction = "Verify the Grok connection, then send a new message to continue. The stopped work will not be replayed.";
   }
+  const shownAction = workspaceRecovery?.message ?? (reconstructionPending ? "Continuation from saved sources is queued and waiting for execution checks." : nextAction);
   return {
     recoveryActionId: action.id, runId, agentId: run?.agentId ?? null, cause: action.cause,
-    nextAction: workspaceRecovery?.message ?? (reconstructionPending ? "Continuation from saved sources is queued and waiting for execution checks." : nextAction),
+    nextAction: retryOffered ? shownAction : withoutRetryAdvice(shownAction),
     ...(workspaceRecovery ? { workspaceRecovery } : {}),
     runStatus: run?.status ?? null, runError: runError?.slice(0, 1024) ?? null,
     canContinue: eligibleContinuation && !chatBinding, canRetry: retryOffered,
