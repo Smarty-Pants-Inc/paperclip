@@ -25,7 +25,8 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
     await database?.cleanup();
   });
 
-  async function parkedRetry(input: { sourceStatus: "succeeded" | "failed"; retryAt: Date; finishedAt: Date }) {
+  async function parkedRetry(input: { sourceStatus: "succeeded" | "failed"; retryAt: Date; finishedAt: Date;
+    payloadExtra?: Record<string, unknown>; coalescedCount?: number }) {
     const [company] = await db.insert(companies).values({ name: "R50 fixture", issuePrefix: `R${Math.floor(Math.random() * 1e6)}`,
       defaultResponsibleUserId: "owner" }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company.id, name: "R50 agent", adapterType: "process",
@@ -39,9 +40,9 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
     const [wake] = await db.insert(agentWakeupRequests).values({
       companyId: company.id, agentId: agent.id, source: "on_demand", triggerDetail: "manual", reason: "task_retry",
       status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "owner",
-      requestedAt: input.retryAt, idempotencyKey: `task-retry:${source.id}`,
+      requestedAt: input.retryAt, idempotencyKey: `task-retry:${source.id}`, coalescedCount: input.coalescedCount ?? 0,
       payload: { issueId: issue.id, taskRetry: { schema: "paperclip.task-retry.v1", strategy: "evaluate",
-        sourceRunId: source.id, actorId: "owner", actorSource: "session" } },
+        sourceRunId: source.id, actorId: "owner", actorSource: "session" }, ...input.payloadExtra },
     }).returning();
     const release = createReleaseIssueExecution({
       issueLock: createPostgresWakeQueueAdapter(db, {
@@ -64,6 +65,22 @@ describe.skipIf(!support.supported)("a Retry whose source run answered after it 
     expect(started).toEqual([]);
     expect(result.outcome.kind).not.toBe("promoted");
     expect(after).toMatchObject({ status: "coalesced", runId: source.id });
+  });
+
+  // A parked Retry can also carry other input (a merged message, an approval, a
+  // coalesced signal). The run that answered never read it, so it must not fold.
+  it.each([
+    ["a merged message", { payloadExtra: { queuedCommentIds: ["00000000-0000-4000-8000-000000000001"] } }],
+    ["a merged wake context", { payloadExtra: { _paperclipWakeContext: { wakeReason: "approval_approved",
+      wakeCommentIds: ["00000000-0000-4000-8000-000000000002"] } } }],
+    ["an approval", { payloadExtra: { approvalId: "00000000-0000-4000-8000-000000000003" } }],
+    ["a coalesced signal", { coalescedCount: 1 }],
+  ])("never folds a parked Retry that also carries %s", async (_label, extra) => {
+    const pressed = new Date(Date.now() - 120_000);
+    const { after, source } = await parkedRetry({ sourceStatus: "succeeded", retryAt: pressed,
+      finishedAt: new Date(pressed.getTime() + 105_000), ...extra });
+    expect(after.status).not.toBe("coalesced");
+    expect(after.runId).not.toBe(source.id);
   });
 
   it("still starts a Retry pressed on a run that had already finished", async () => {

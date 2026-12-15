@@ -100,7 +100,6 @@ function createFakeTransaction(overrides: Partial<WakeQueueTransaction> = {}): W
     findInvokableAgent: vi.fn(async () => AGENT),
     isCompletedOnboardingHandoffWake: vi.fn(async () => false),
     skipAlreadyReportedChatWake: vi.fn(async () => false),
-    foldRetryAnsweredBySourceRun: vi.fn(async () => false),
     findNextDeferredWake: vi.fn(async () => null),
     getQueuedCommentLiveness: vi.fn(async () => ({ liveNonSelfCommentIds: [], containedSelfAuthoredComment: false })),
     cancelDeferredWake: vi.fn(async () => true),

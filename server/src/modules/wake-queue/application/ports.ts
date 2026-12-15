@@ -217,8 +217,9 @@ export interface WakeQueueTransaction {
    * Folds a person's parked Retry of the finishing run into that run when the run
    * succeeded after the Retry was pressed (it resumed by itself and answered).
    * Marks the wake `coalesced` on that run. Returns `false`, with no write, otherwise.
+   * Optional: a transaction without it never folds.
    */
-  foldRetryAnsweredBySourceRun(input: { companyId: string; issueId: string; wake: DeferredWakeCandidate;
+  foldRetryAnsweredBySourceRun?(input: { companyId: string; issueId: string; wake: DeferredWakeCandidate;
     finishingRunId: string; now: Date }): Promise<boolean>;
   /** Verifies a Done onboarding parent's completion wake against its own completed children. */
   isCompletedOnboardingHandoffWake(input: { companyId: string; issueId: string; agentId: string;

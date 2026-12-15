@@ -601,15 +601,19 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async foldRetryAnsweredBySourceRun({ companyId, issueId, wake, finishingRunId, now }) {
       const retry = wake.payload.taskRetry as Record<string, unknown> | undefined;
-      // A chat-bound Retry carries other input (a queued chat request) and keeps its own admission.
-      if (wake.authorizedFailedChatRetry || wake.requestedByActorType !== "user" ||
+      // Fold only a bare Retry. One that carries other input (a chat-bound request, a merged message,
+      // approval or wake context, or a coalesced signal) holds work the answering run never read.
+      const bare = Object.keys(wake.payload).every(key => ["issueId", "taskRetry", "executionWait"].includes(key));
+      if (wake.authorizedFailedChatRetry || wake.requestedByActorType !== "user" || !bare ||
+          wake.queuedCommentIds.length > 0 || wake.deferredCommentIds.length > 0 ||
           retry?.schema !== "paperclip.task-retry.v1" || retry.sourceRunId !== finishingRunId ||
           retry.chatActionId || retry.queuedChatRequestId) return false;
       const rows = await tx.update(agentWakeupRequests)
         .set({ status: "coalesced", runId: finishingRunId, finishedAt: now, updatedAt: now })
         .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.agentId, wake.agentId),
           eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
-          isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+          isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.coalescedCount, 0),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
           sql`exists (select 1 from heartbeat_runs r where r.company_id = ${companyId} and r.id = ${finishingRunId}
             and r.status = 'succeeded' and r.finished_at > ${agentWakeupRequests.requestedAt})`))
         .returning({ id: agentWakeupRequests.id });
