@@ -11,7 +11,7 @@ import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCited
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
-import { isManualOnlyPauseStop, TASK_PAUSE_WAKE_CANCEL_REASON } from "../governance-pause-stop.js";
+import { BUDGET_PAUSE_STOP_REASON, isManualOnlyPauseStop, TASK_PAUSE_WAKE_CANCEL_REASON } from "../governance-pause-stop.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -204,8 +204,9 @@ async function owedPersonInput(tx: Pick<Db, "select" | "selectDistinctOn">, issu
 /**
  * For the bounded retry of a run a person's Pause stopped (retries.ts), under its task and run locks: whether
  * the Pause's hand-back receipt owns the run's input, so a retry would send it twice. A receipt that waits,
- * reached a run, or was consumed owns it. One that a task Pause cancelled before it reached any run was not the
- * person's choice: it is restored with the input still owed and owns that. Any other cancellation (a person's
+ * reached a run, or was consumed owns it. One that a task Pause or a budget stop cancelled before they kept it
+ * (issue-tree-control.ts, run-control.ts), before it reached any run, was not the person's choice: it is restored
+ * with the input still owed and owns that. Any other cancellation (a person's
  * Stop that returned the input, a discard) stands, and the input is not sent again. Input deleted or answered
  * since is never restored.
  */
@@ -215,7 +216,7 @@ export async function pauseHandBackOwnsInput(tx: Pick<Db, "select" | "selectDist
     eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${run.id}`))).orderBy(asc(agentWakeupRequests.id)).for("update");
   if (!receipts.length) return false;
   if (receipts.some(wake => wake.runId || wake.status !== "cancelled")) return true;
-  const held = receipts.find(wake => wake.error === TASK_PAUSE_WAKE_CANCEL_REASON);
+  const held = receipts.find(wake => wake.error === TASK_PAUSE_WAKE_CANCEL_REASON || wake.error === BUDGET_PAUSE_STOP_REASON);
   const issueId = typeof held?.payload?.issueId === "string" ? held.payload.issueId : null;
   const [issue] = issueId ? await tx.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId))) : [];
   if (!held || !issue || issue.assigneeAgentId !== run.agentId || ["done", "cancelled"].includes(issue.status)) return true;

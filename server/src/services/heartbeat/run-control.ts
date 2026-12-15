@@ -1320,6 +1320,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
       isNull(agentWakeupRequests.runId),
       scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
+      // A message a Pause saved waits as a receipt its Resume sends (native-predispatch-input.ts): it is in no
+      // outbox, so a cancel would lose it. Like the agent Pause's own stop, the budget stop keeps it.
+      sql`not coalesce(${agentWakeupRequests.payload}->'executionWait'->'savedAtPauseStop' = 'true'::jsonb, false)`,
     );
     // A routed Stop locks a task's queued wakes in id order (then the run): take them in that order too.
     // Lock only the wakes this pause cancels, and write only those: a wake past the cutoff is not waited for.
