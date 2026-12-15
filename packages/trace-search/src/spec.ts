@@ -39,7 +39,14 @@ export const LIMITS = {
   vectorsPerPut: 500,
   fullTextFieldBytes: 100 * 1024,
   queryTextChars: 1024,
+  /** One page of a single-page search (the CLI and searchTraces). */
   maxTopK: 100,
+  /**
+   * The most candidates one ranked QueryVectors query can return: "Top-K results per QueryVectors request: Up to
+   * 10,000" (s3-vectors-limitations.html, read 2026-12-15). They come page by page: the same request is repeated
+   * with each response's nextToken until there is none (s3-vectors-query.html, read 2026-12-15).
+   */
+  maxCandidates: 10_000,
 } as const;
 
 /** PutVectors bills at least 128 KB per request (S3 pricing page, read 2026-12-15). */
