@@ -41,7 +41,7 @@ const COMMAND_CLI_SECRET_OPTION_RE = new RegExp(
   "gi",
 );
 const COMMAND_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
-  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(?:(\\["'])([\s\S]*?)\2|(["'])([^"'` +
+  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(?:(\\+["'])([\s\S]*?)\2|(["'])([^"'` +
     "`" +
     String.raw`\r\n]*)\4|([^\s"'` +
     "`" +

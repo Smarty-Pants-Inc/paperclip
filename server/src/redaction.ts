@@ -1159,8 +1159,11 @@ export function redactAgentAdapterConfig(
 // Credential shapes the rules above leave in clear: a secret-named assignment, the value after any other
 // Authorization scheme, a URL password, a token-like line that continues a masked Authorization value, the value
 // after a secret flag in a JSON argv, and a secret field's nested {"value": ...}.
+// The value is a complete escaped quoted span first (serialized JSON text: \"...\" at any depth, closed by the same
+// backslashes and quote), then a quoted value, then a bare one; a bare value never ends on the backslash of an escaped
+// quote, so a serialized record keeps both delimiters and stays parseable.
 const ENV_SECRET_ASSIGNMENT_RE =
-  /(?<![A-Za-z0-9_])([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)("[^"]*"|'[^']*'|[^\s"'`;&|)]+)/g;
+  /(?<![A-Za-z0-9_])([A-Z0-9_]{0,64}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]{0,64}[ \t]*=[ \t]*)(?:(\\+)(["'])([^\r\n]{0,4096}?)\2\3|("[^"]*"|'[^']*'|(?:[^\s"'`;&|)\\]|\\(?!["']))+))/g;
 const AUTHORIZATION_OTHER_SCHEME_RE =
   /((?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,64}authorization[A-Za-z0-9_-]{0,64}["']?[ \t]*[:=][ \t]*["']?[A-Za-z][A-Za-z0-9_-]{0,32}[ \t]+)([^\s"'`,;]{6,})/gi;
 // A scheme starts only where no scheme character precedes it, and every part is bounded, so a long run of scheme
@@ -1196,7 +1199,15 @@ function redactCredentialShapes(input: string): string {
   const masked = (value: string) => value.includes(REDACTED_EVENT_VALUE);
   const plainWord = (value: string) => /^[A-Za-z]+[.!?,:;]?$/.test(value); // "denied", "Finished."
   return input
-    .replace(ENV_SECRET_ASSIGNMENT_RE, (whole, name: string, value: string) => {
+    .replace(ENV_SECRET_ASSIGNMENT_RE, (whole, name: string, slashes: string | undefined, escapedQuote: string | undefined,
+      escapedValue: string | undefined, plainValue: string | undefined) => {
+      if (slashes !== undefined && escapedQuote !== undefined && escapedValue !== undefined) {
+        const delimiter = `${slashes}${escapedQuote}`;
+        if (masked(escapedValue) || escapedValue.length === 0 || escapedValue.startsWith("$") || /^[0-9]+$/.test(escapedValue)) return whole;
+        if (isOrdinaryDiagnosticEnvSetting(name.replace(/[ \t]*=[ \t]*$/, ""), escapedValue)) return whole;
+        return `${name}${delimiter}${REDACTED_EVENT_VALUE}${delimiter}`;
+      }
+      const value = plainValue ?? "";
       const bare = value.replace(/^["']|["']$/g, "");
       if (masked(value) || bare.length === 0 || bare.startsWith("$") || /^[0-9]+$/.test(bare)) return whole;
       if (isOrdinaryDiagnosticEnvSetting(name.replace(/[ \t]*=[ \t]*$/, ""), bare)) return whole; // a documented public setting
