@@ -2051,6 +2051,32 @@ export function heartbeatService(
     },
   });
 
+  /** The claim's own executor proves nothing started: it never entered preparation. */
+  async function settleCancelledBeforeExecutorStart(run: typeof heartbeatRuns.$inferSelect) {
+    if (run.runtimeMode !== "legacy" || run.controllerBootId !== legacyControllerBootId || !run.startedAt
+      || run.executionStage !== "preparing" || activeRunExecutions.has(run.id)
+      || run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter
+      || run.nativeIssueId || run.nativeSessionId) return;
+    const settled = await settleCancelledLegacyPreparation(db, { run, providerDispatchStarted: false });
+    const settledIssueId = settled?.issueId ?? settled?.contextSnapshot?.issueId;
+    if (typeof settledIssueId === "string") {
+      await resumePauseInterruptedWork(db, { companyId: settled!.companyId, issueIds: [settledIssueId],
+        actor: { actorType: "system", actorId: "system" }, wakeup: enqueueWakeup,
+      }).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after a released pause"));
+    }
+    const unstarted = and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.runtimeMode, "legacy"),
+      eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
+      isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt));
+    if (parseObject(run.resultJson?.startupCancellation).beforeNativeSelection === true) {
+      await db.update(heartbeatRuns).set({
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+          ${JSON.stringify({ startupPreparationSettledAt: new Date().toISOString() })}::jsonb`,
+      }).where(unstarted);
+    }
+    await db.update(heartbeatRuns).set({ executionStage: "settled", controllerLeaseExpiresAt: null })
+      .where(and(unstarted, eq(heartbeatRuns.executionStage, "preparing")));
+  }
+
   async function executeRunAttempt(
     runId: string,
     runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
@@ -2083,7 +2109,13 @@ export function heartbeatService(
     let persistUsageCaptureFailure: (() => Promise<void>) | undefined;
     let run = await getRun(runId);
     if (!run) return;
-    if (run.status !== "queued" && run.status !== "running") return;
+    if (run.status !== "queued" && run.status !== "running") {
+      // A Stop or Pause can land after the queue committed this boot's claim and
+      // before this executor first read the run. No teardown below will run, so
+      // record the same never-dispatched proof that teardown records.
+      if (run.status === "cancelled") await settleCancelledBeforeExecutorStart(run);
+      return;
+    }
 
     if (run.status === "queued") {
       const claimed = await claimQueuedRun(run);
