@@ -990,6 +990,14 @@ fn terminal_events(
         || (goal_status.is_none()
             && ((event_type == "turn.completed" && state.config.provider != "cursor_cloud")
                 || state.active_provider_result_fingerprint.is_some()));
+    // A Pi turn ended by a Stop or Pause still succeeds, so a paused run's
+    // Resume restarts it, but it did not finish the work.
+    let stopped_turn = succeeded
+        && event_type == "turn.completed"
+        && state.active_provider_result_fingerprint.is_none()
+        && state.stopped_provider_turn_id.is_some()
+        && state.stopped_provider_turn_id == state.completed_provider_turn_id;
+    let finished = succeeded && !stopped_turn;
     let cancelled = matches!(event_type, "turn.cancelled" | "turn.interrupted");
     let disposition = match goal_status {
         Some("blocked") => "blocked",
@@ -998,7 +1006,7 @@ fn terminal_events(
         _ => state
             .active_provider_result_disposition
             .as_deref()
-            .unwrap_or(if succeeded { "done" } else { "needs_review" }),
+            .unwrap_or(if finished { "done" } else { "needs_review" }),
     };
     let provider = state.config.provider.as_str();
     let provider_name = facade_provider_name(provider);
@@ -1018,8 +1026,8 @@ fn terminal_events(
         .map(|criterion_id| {
             json!({
                 "criterionId": criterion_id,
-                "status": if succeeded { "satisfied" } else { "unknown" },
-                "evidenceRefs": if succeeded { vec![evidence_ref.as_str()] } else { Vec::<&str>::new() },
+                "status": if finished { "satisfied" } else { "unknown" },
+                "evidenceRefs": if finished { vec![evidence_ref.as_str()] } else { Vec::<&str>::new() },
             })
         })
         .collect::<Vec<_>>();
@@ -1029,9 +1037,9 @@ fn terminal_events(
         "summary": summary,
         "completionClaim": {
             "contractRevision": contract.revision,
-            "objectiveSatisfied": succeeded,
+            "objectiveSatisfied": finished,
             "criteria": criteria,
-            "remainingWork": if succeeded { Vec::<Value>::new() } else { vec![json!({
+            "remainingWork": if finished { Vec::<Value>::new() } else { vec![json!({
                 "description": if disposition == "yielded" {
                     "Resume the durable Codex goal when execution can continue.".to_owned()
                 } else if disposition == "blocked" {
@@ -1042,9 +1050,9 @@ fn terminal_events(
                 "blocksCompletion": true,
             })] },
         },
-        "evidence": if succeeded { vec![json!({ "ref": evidence_ref })] } else { Vec::<Value>::new() },
+        "evidence": if finished { vec![json!({ "ref": evidence_ref })] } else { Vec::<Value>::new() },
         "verification": [],
-        "attentionRequests": if succeeded { Vec::<Value>::new() } else { vec![json!({
+        "attentionRequests": if finished { Vec::<Value>::new() } else { vec![json!({
             "kind": "review",
             "summary": format!("Review the stopped {provider_name} run before continuing."),
             "ownerClass": "human",
@@ -1390,6 +1398,10 @@ struct CodexProviderState {
     active_terminal_tool_rejected: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     active_terminal_tool_rejection_retryable: bool,
+    /// The Pi turn whose `<turnId>:stopped` message passed: Pi's answer to a
+    /// Stop or Pause interrupt, after which it still reports turn/completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stopped_provider_turn_id: Option<String>,
     last_agent_message: Option<String>,
     #[serde(default)]
     goal_capability: Option<SessionGoalCapability>,
@@ -1483,6 +1495,7 @@ impl CodexProviderState {
             active_provider_result_disposition: None,
             active_terminal_tool_rejected: false,
             active_terminal_tool_rejection_retryable: false,
+            stopped_provider_turn_id: None,
             last_agent_message: None,
             goal_capability: None,
             goal: None,
@@ -1995,6 +2008,12 @@ impl CodexProviderState {
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
                 .map(|text| text.chars().take(1_000_000).collect());
+            let turn_id = params.get("turnId").and_then(Value::as_str);
+            if let ("pi_rpc", Some(turn_id)) = (self.config.provider.as_str(), turn_id) {
+                if item.get("id").and_then(Value::as_str) == Some(&format!("{turn_id}:stopped")) {
+                    self.stopped_provider_turn_id = Some(turn_id.to_owned());
+                }
+            }
         }
     }
 
@@ -9165,6 +9184,7 @@ done
             active_provider_result_disposition: None,
             active_terminal_tool_rejected: false,
             active_terminal_tool_rejection_retryable: false,
+            stopped_provider_turn_id: None,
             last_agent_message: None,
             goal_capability: None,
             goal: None,
