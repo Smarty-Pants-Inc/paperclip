@@ -250,8 +250,10 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
   }
   if (prior.owner.phase !== "committed" || prior.owner.leaseOwner) return deny("owner_unsettled");
-  const liveOwnerRetryAt = await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
-    idleTimeoutMs: previous.session?.lifecyclePolicy?.idleTimeoutMs ?? null });
+  const liveOwnerRetryAt = previous.session?.lifecyclePolicy?.mode === "warm"
+    ? await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
+        idleTimeoutMs: previous.session.lifecyclePolicy.idleTimeoutMs ?? null })
+    : null;
   if (liveOwnerRetryAt) {
     throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });
   }
