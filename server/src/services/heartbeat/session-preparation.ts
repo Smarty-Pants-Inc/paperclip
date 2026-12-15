@@ -322,8 +322,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   );
   // A refused conversation that cannot be resumed as it is (a real workspace, configuration, credential or content change) stops by
   // name; it never becomes a new conversation. The checks themselves are kept, not relaxed.
-  if (refusal && refusedResume && (resetTaskSession || !taskSessionCredentialCompatible || !taskSession)) {
-    throw new NativeSessionResumeBlockedError(refusal, sessionResetReasons.join("; ") || (taskSession ? "credential identity changed" : "no saved session pointer"));
+  if (refusal && refusedResume && (resetTaskSession || !taskSessionCredentialCompatible)) {
+    throw new NativeSessionResumeBlockedError(refusal, sessionResetReasons.join("; ") || "credential identity changed");
   }
   // A real stored identity change must let stock choose a new native session.
   const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
@@ -331,10 +331,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
     taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
-  // The id handed to selection must be the refused conversation's: a pointer row that exists but cannot name it (no session id, a legacy
-  // one, no last run) would otherwise mint a new id unseen. A same-run persisted id counts.
-  if (target && refusedResume && taskResumeSessionId !== target.sessionId && run.nativeSessionId !== target.sessionId) {
-    throw new NativeSessionResumeBlockedError(target.refusal, "the saved task pointer cannot name the refused session");
+  // The id handed to selection must be the refused conversation's, by the same precedence selection uses (a persisted run id first, else the
+  // saved pointer's): a pointer row that exists but cannot name it (no session id, a legacy one, no last run), or a persisted run id of another
+  // session, would otherwise open a different conversation unseen. A same-run persisted id equal to the target proves it with no pointer at all.
+  if (target && refusedResume && (run.nativeSessionId ?? taskResumeSessionId) !== target.sessionId) {
+    throw new NativeSessionResumeBlockedError(target.refusal, "the session this run would continue is not the refused one");
   }
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
