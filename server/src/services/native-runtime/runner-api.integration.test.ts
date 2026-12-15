@@ -594,6 +594,10 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
         { companyId: fixture.companyId, principalType: "agent", principalId: fixture.agentId, permissionKey: "agents:create" },
         { companyId: fixture.companyId, principalType: "user", principalId: fixture.responsibleUserId!, permissionKey: "agents:create" },
       ]);
+      // A native Codex hire that inherits the caller's runtime needs the caller to name its model and reasoning effort.
+      const [caller] = await server.db.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, fixture.agentId));
+      await server.db.update(agents).set({ adapterConfig: { ...caller!.adapterConfig, model: "gpt-6.1-sol", modelReasoningEffort: "high" } })
+        .where(eq(agents.id, fixture.agentId));
     }
     const args = tool === "hire_agent" ? { name: "Recovery teammate", instructions: "Inspect the assigned task." }
       : tool === "comment_on_task" ? { taskId: fixture.issueId, body: "  Persisted comment  " }
