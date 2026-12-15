@@ -11884,12 +11884,17 @@ export function createToolGatewayService(
       typeof signed.arguments === "object" &&
       !Array.isArray(signed.arguments)
     ) {
-      const redacted = maskProviderSecrets((await validateToolContent({
+      const mask = await approvalTextMask({ companyId: invocation.companyId, runId: invocation.runId });
+      const shown = (value: unknown): unknown => typeof value === "string" ? mask(value)
+        : Array.isArray(value) ? value.map(shown)
+          : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, shown(item)])) : value;
+      // Masked like a card's text: credential shapes, then the run's registered values.
+      const redacted = shown(maskProviderSecrets((await validateToolContent({
         value: signed.arguments,
         direction: "arguments",
         sensitiveMode: "redact",
         promptInjectionMode: "ignore",
-      })).value);
+      })).value));
       if (
         redacted &&
         typeof redacted === "object" &&

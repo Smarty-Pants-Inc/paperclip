@@ -445,8 +445,9 @@ export function maskProviderSecrets(value: unknown): unknown {
   if (!value || typeof value !== "object" || value instanceof Date) return value;
   const record = value as Record<string, unknown>, entries = Object.entries(record);
   if (isWithheldProviderItem(record)) {
-    // The item's identity stays reviewable (which vault, which item, its title and category); no field value, notes or tags.
-    const identity = Object.fromEntries(["vaultId", "itemId", "id", "title", "category"].flatMap(key =>
+    // The item's identity stays reviewable (which vault, which item, its category); no title, field value, notes or tags.
+    // A card names the item from the provider's own projection, whose title is masked like an argument summary.
+    const identity = Object.fromEntries(["vaultId", "itemId", "id", "category"].flatMap(key =>
       typeof record[key] === "string" ? [[key, record[key]]] : []));
     return { onePasswordItem: "content withheld", ...identity, keys: Object.keys(record).sort(),
       ...(Array.isArray(record.fields) ? { fieldCount: record.fields.length } : {}),
