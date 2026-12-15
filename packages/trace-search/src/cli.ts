@@ -50,6 +50,12 @@ const hashedStdinLines = () => {
 const region = () => process.env.PAPERCLIP_TRACE_SEARCH_REGION || TRACE_SEARCH_REGION;
 const bucket = () => traceSearchBucket();
 const print = (value: unknown) => process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+/** --top-k as an integer from 1 to 100, or the default; anything else is refused before anything is printed. */
+const topKFlag = (value: string | undefined, fallback: number) => {
+  const topK = value === undefined ? fallback : Number(value);
+  if (!Number.isInteger(topK) || topK < 1 || topK > 100) throw new Error("trace_search_top_k_invalid");
+  return topK;
+};
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
@@ -99,7 +105,7 @@ async function main() {
     const mode = (f.one("mode") ?? "hybrid") as SearchMode;
     if (!["hybrid", "bm25", "vector"].includes(mode)) throw new Error("trace_search_mode_invalid");
     const started = performance.now();
-    const hits = await searchTraces({ companyId: company, query, mode, topK: f.one("top-k") ? Number(f.one("top-k")) : 5 },
+    const hits = await searchTraces({ companyId: company, query, mode, topK: topKFlag(f.one("top-k"), 5) },
       { client: new S3VectorsClient({ region: region() }), embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket() });
     print({ mode, query_sha256: queryHash(query), ms: Math.round(performance.now() - started), hits });
     return;
@@ -125,8 +131,7 @@ async function main() {
     const shown = (value: unknown, valid: (value: string) => boolean) =>
       typeof value === "string" && valid(value) && credentialMatches(value).length === 0 ? value : `sha256:${queryHash(String(value))}`;
     const deps = { client: new S3VectorsClient({ region: region() }), embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket() };
-    const topK = f.one("top-k") ? Number(f.one("top-k")) : 10;
-    if (!Number.isInteger(topK) || topK < 1 || topK > 100) throw new Error("trace_search_top_k_invalid");
+    const topK = topKFlag(f.one("top-k"), 10);
     const rows = [];
     for (const query of spec.queries) {
       const expected = query.expect.split(/\s+or\s+/).map(value => value.trim());
