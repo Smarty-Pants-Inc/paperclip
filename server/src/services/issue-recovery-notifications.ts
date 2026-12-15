@@ -40,6 +40,14 @@ export async function notifyIssueRecovery(transaction: object,
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.managedChannelPools, taskHint);
 }
 
+/** A person's chat message was saved to the conversation outbox. Stranded recovery delivers it if the
+ * sender's own delivery after commit is refused or lost; recovery has no timer, so without this hint a
+ * quiet company waits for an unrelated event. */
+export async function notifyConversationOutbox(transaction: object, scope: { companyId: string; issueId: string }) {
+  await notifyDeliveryWork(transaction, DELIVERY_QUEUES.strandedAssignments,
+    JSON.stringify({ companyId: scope.companyId, issueId: scope.issueId }));
+}
+
 /** An agent status change: the company queues, and on the task queues only
  * the tasks that agent is assigned, reviews or holds a run lock on. */
 export async function notifyAgentRecovery(transaction: object, scope: { companyId: string; agentId: string }) {

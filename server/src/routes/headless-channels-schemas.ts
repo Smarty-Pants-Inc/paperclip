@@ -63,6 +63,7 @@ import {
   type ActivityPublication,
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { notifyConversationOutbox } from "../services/issue-recovery-notifications.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { listIssueDependencyReadinessMap } from "../services/issues.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
@@ -820,6 +821,9 @@ export function headlessChannelsSchemasRoutes(
             actor: { userId: authorUserId },
             commentIds: [inserted.id],
           });
+          if (clientRequestId && targetIssue.conversationAgentId) {
+            await notifyConversationOutbox(tx, { companyId: targetIssue.companyId, issueId: targetIssue.id });
+          }
         }
 
         await touchChannelsLastActivity(tx, [targetIssue.channelId], now);

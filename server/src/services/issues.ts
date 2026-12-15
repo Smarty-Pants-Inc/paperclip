@@ -7,7 +7,7 @@ import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-disp
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
-import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
+import { notifyConversationOutbox, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -14561,6 +14561,7 @@ export function issueService(db: Db) {
 
       if (issue.conversationAgentId && actor.userId) {
         await dbOrTx.update(issues).set({ conversationState: "active" }).where(eq(issues.id, issueId));
+        if (options?.clientRequestId) await notifyConversationOutbox(dbOrTx, { companyId: issue.companyId, issueId });
       }
       if (options?.mirrorToSlack && actor.userId && authorType === "user") {
         await mirrorSlackBoardComment(dbOrTx, comment, { attachmentIds: options.attachmentIds });
