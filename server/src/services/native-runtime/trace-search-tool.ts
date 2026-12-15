@@ -49,15 +49,37 @@ export function traceSearchReady(): Promise<TraceSearch | null> {
 
 /**
  * The search_traces definition when this server offers it to a run of this
- * company, else null. PAPERCLIP_TRACE_SEARCH_COMPANY_IDS (comma-separated
- * company ids), when set, limits it to the listed companies.
+ * company, else null. It is offered only when PAPERCLIP_TRACE_SEARCH_ENABLED
+ * is true AND PAPERCLIP_TRACE_SEARCH_COMPANY_IDS (comma-separated company
+ * ids) lists the company. An absent or empty list admits no company.
  */
 export function traceSearchDefinition(companyId: string): Record<string, unknown> | null {
   if (!traceSearch?.traceSearchEnabled()) return null;
-  const allowed = process.env.PAPERCLIP_TRACE_SEARCH_COMPANY_IDS?.split(",").map(id => id.trim().toLowerCase()).filter(Boolean);
-  if (allowed?.length && !allowed.includes(companyId.toLowerCase())) return null;
+  const allowed = (process.env.PAPERCLIP_TRACE_SEARCH_COMPANY_IDS ?? "").split(",").map(id => id.trim().toLowerCase()).filter(Boolean);
+  if (!allowed.includes(companyId.toLowerCase())) return null;
   return traceSearch.SEARCH_TRACES_DEFINITION;
 }
+
+const UNAVAILABLE = { outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." } as const;
+
+/** What the agent is told for each refusal it can fix. Fixed strings: no input or service text reaches it. */
+const AGENT_REFUSALS: Record<string, string> = {
+  search_traces_arguments_invalid: "The arguments must be one object matching the search_traces schema.",
+  search_traces_argument_unknown: "search_traces does not accept one of these arguments; use only the fields in its schema.",
+  search_traces_query_invalid: "query must be text of 1 to 1,024 characters.",
+  search_traces_mode_invalid: "mode must be bm25, vector or hybrid.",
+  search_traces_limit_invalid: "limit must be a whole number from 1 to 25.",
+  search_traces_since_invalid: "since must be non-empty text.",
+  search_traces_until_invalid: "until must be non-empty text.",
+  search_traces_run_id_invalid: "run_id must be non-empty text.",
+  search_traces_agent_id_invalid: "agent_id must be non-empty text.",
+  search_traces_role_invalid: "role must be non-empty text.",
+  trace_search_query_empty: "query must not be empty.",
+  trace_search_since_invalid: "since must be an ISO-8601 time.",
+  trace_search_until_invalid: "until must be an ISO-8601 time.",
+  trace_search_since_needs_timezone: "since needs a time zone: end it with Z or an offset such as +02:00.",
+  trace_search_until_needs_timezone: "until needs a time zone: end it with Z or an offset such as +02:00.",
+};
 
 /**
  * The hits' runs that the caller may read, with each run's page link and agent
@@ -70,7 +92,7 @@ export function traceSearchDefinition(companyId: string): Record<string, unknown
  * after a passage is indexed. A run missing from the database is denied.
  */
 async function readableRuns(db: Db, actor: AuthorizationActor, companyId: string, runIds: Array<string | null>) {
-  const readable = new Map<string, { link: string | null; agentName: string | null }>();
+  const readable = new Map<string, { link: string | null; agent: string }>();
   const ids = [...new Set(runIds.filter((id): id is string => typeof id === "string" && UUID.test(id)))];
   if (!ids.length) return readable;
   const access = authorizationService(db);
@@ -87,7 +109,7 @@ async function readableRuns(db: Db, actor: AuthorizationActor, companyId: string
   runs.forEach((run, index) => {
     if (allowed[index]) readable.set(run.id, {
       link: run.prefix ? `/${run.prefix}/agents/${run.agentId}/runs/${run.id}` : null,
-      agentName: run.agentName ?? null,
+      agent: run.agentName || run.agentId,
     });
   });
   return readable;
@@ -115,13 +137,15 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
  * own actor (its agent and the person it acts for). The agent's arguments
  * cannot name a company. Hits from runs the actor cannot read are dropped
  * before the agent sees anything; only the count can be smaller. Each kept
- * hit's text is redacted as that run's events are. Argument and
- * search-service errors come back as a failed tool outcome; the service's
- * error (its name and message) is logged on the server only.
+ * hit's text is redacted as that run's events are. Every failure is a failed
+ * tool outcome with a fixed message: an argument the agent can fix gets its
+ * own fixed message; anything else, including the search service's error
+ * (its name and message, logged on the server only), is "Trace search
+ * failed. Try again later."
  */
 export async function callSearchTraces(db: Db, binding: { companyId: string; runId: string }, actor: AuthorizationActor, input: unknown) {
   const search = traceSearch;
-  if (!search) return { outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." };
+  if (!search) return UNAVAILABLE;
   try {
     const args = search.parseSearchTracesArgs(input);
     let hits: Awaited<ReturnType<TraceSearch["searchTraces"]>>;
@@ -142,16 +166,14 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     const texts = await redactHitTexts(db, binding.companyId, kept.map(hit => ({ runId: hit.run_id!, text: hit.text })));
     const results = kept.map((hit, index) => {
       const run = runs.get(hit.run_id!)!;
-      return { text: texts[index]!, link: run.link, run_id: hit.run_id, agent: run.agentName ?? hit.agent,
+      return { text: texts[index]!, link: run.link, run_id: hit.run_id, agent: run.agent,
         role: hit.role, ts: hit.ts, entry_id: hit.key };
     });
     return { mode: args.mode, results };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/^(search_traces|trace_search)_/.test(message)) {
-      return { outcome: "failed", code: message.split(":")[0], message };
-    }
+    const code = (error instanceof Error ? error.message : "").split(":")[0]!;
+    if (Object.hasOwn(AGENT_REFUSALS, code)) return { outcome: "failed", code, message: AGENT_REFUSALS[code] };
     logger.warn({ err: error, runId: binding.runId }, "search_traces failed");
-    return { outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." };
+    return UNAVAILABLE;
   }
 }
