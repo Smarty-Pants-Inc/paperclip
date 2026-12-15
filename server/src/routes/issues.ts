@@ -31,7 +31,7 @@ import { activityService } from "../services/activity.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
-import { hasAdmittedReviewStageRestore, REVIEW_STAGE_RESTORE_KEY_PREFIX, reviewStageRestoreIsCurrent } from "../services/heartbeat/review-stage-restore-admission.js";
+import { hasAdmittedReviewStageRestore, REVIEW_STAGE_RESTORE_KEY_PREFIX, reviewStageRestoreErrorCategory, reviewStageRestoreIsCurrent } from "../services/heartbeat/review-stage-restore-admission.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
@@ -11704,7 +11704,9 @@ export function issueRoutes(
           contextSnapshot: { issueId: restored.id, taskId: restored.id, wakeReason: reason, source: "issue.execution_stage",
             recoveryActionId: actionId, ...binding, executionStage },
         }).catch((err) => {
-          logger.warn({ err, issueId: restored.id, agentId: reviewerId }, "failed to wake the reviewer after a review stage was restored");
+          // Ids and an error class only: the error text can carry the review request.
+          logger.warn({ issueId: restored.id, agentId: reviewerId, recoveryActionId: actionId, ...reviewStageRestoreErrorCategory(err) },
+            "failed to wake the reviewer after a review stage was restored");
           return null;
         });
         const queued = Boolean(run) || await hasAdmittedReviewStageRestore(db, {

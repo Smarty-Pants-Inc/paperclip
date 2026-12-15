@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
 
 /** The wake Send for review queues for a stage whose low-trust reviewer needed a boundary. */
@@ -113,4 +113,19 @@ export async function hasAdmittedReviewStageRestore(db: Tx, input: {
   return (await keyedWakes(db, input)).some((wake) => answersSend(wake, actionId, binding)
     || (wake.requestedAt >= input.since && !["skipped", "cancelled"].includes(wake.status) && !wake.payload?.executionWait
       && sameStageAttempt(bindingOf(wake.payload), binding)));
+}
+
+/**
+ * A loggable summary of why a Send for review wake could not be queued. A
+ * failed insert's error text and driver cause can carry the wake's payload,
+ * which holds the stage's review request, so only the error's class and its
+ * SQLSTATE leave this function.
+ */
+export function reviewStageRestoreErrorCategory(error: unknown): { errorName: string; sqlState?: string } {
+  const errorName = error instanceof Error ? error.name : typeof error;
+  for (let cause = error, depth = 0; cause instanceof Error && depth < 4; cause = cause.cause, depth++) {
+    const code = databaseClientErrorCode(cause);
+    if (code && /^[0-9A-Z]{5}$/.test(code)) return { errorName, sqlState: code };
+  }
+  return { errorName };
 }
