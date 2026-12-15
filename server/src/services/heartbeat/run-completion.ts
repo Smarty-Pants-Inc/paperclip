@@ -1118,10 +1118,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           }
         }
         // A same-run progress note that already says exactly the final answer is that answer: don't post it twice.
-        const sameRunAnswer = !presentationDecisionRecorded && issueId && presentationDecision.commentAction === "create" && resolved.text
+        // Compared as written (sourceText): the text to post is masked, and two secrets mask alike.
+        const sameRunAnswer = !presentationDecisionRecorded && issueId && presentationDecision.commentAction === "create" && resolved.sourceText
           ? (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, livenessRun.companyId),
               eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, livenessRun.id),
-              sql`btrim(${issueComments.body}) = ${resolved.text.trim()}`)).limit(1))[0] ?? null
+              sql`btrim(${issueComments.body}) = ${resolved.sourceText.trim()}`)).limit(1))[0] ?? null
           : null;
         if (sameRunAnswer) presentationDecision = { ...presentationDecision, commentAction: "reuse", commentId: sameRunAnswer.id,
           reasonCodes: [...presentationDecision.reasonCodes, "same_run_comment_is_final_answer"] };

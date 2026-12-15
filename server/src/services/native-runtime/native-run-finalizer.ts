@@ -1363,8 +1363,9 @@ async function recoverCommittedNativeChatResponseInScope(
         // path, over an earlier run comment such as a progress note. A saved
         // copy of the text that answer resolves to, including a deleted one, is
         // reused instead, so recovery never posts the same reply twice.
+        // Compared as written (sourceText): the text to post is masked, and two secrets mask alike.
         const preferredText = externalChatTaskReply || externalChatBlockedReply
-          ? resolveHeartbeatRunResponse({ ...responseInput, existingComment: null, preferFinalResponseOverExistingComment: true }).text
+          ? resolveHeartbeatRunResponse({ ...responseInput, existingComment: null, preferFinalResponseOverExistingComment: true }).sourceText
           : null;
         const resolved = resolveHeartbeatRunResponse({
           ...responseInput,

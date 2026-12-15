@@ -383,13 +383,31 @@ export async function authorizeNativeChatReviewPresentation(
   const stored = record(
     record(decision?.decisionJson).externalChatReviewPresentation,
   );
+  // The proof hashes the accepted result as received. The run keeps a masked copy of it (redactNativeResultText), so
+  // that copy is checked against the accepted result, masked the same way; a copy saved before masking matches as is.
+  const [accepted] = await db
+    .select({ resultJson: nativeRunResults.resultJson })
+    .from(nativeRunResults)
+    .where(and(
+      eq(nativeRunResults.id, coordinator.resultId),
+      eq(nativeRunResults.companyId, input.companyId),
+      eq(nativeRunResults.runId, input.runId),
+      eq(nativeRunResults.schemaStatus, "accepted"),
+    ))
+    .limit(1);
+  const acceptedResult = record(accepted?.resultJson).result;
+  const presentedSha256 = nativeSha256(input.resultJson.nativeResult);
+  const presentedResultMatches =
+    nativeSha256(acceptedResult) === marker.semanticSha256 &&
+    nativeSha256(record(acceptedResult).summary) === marker.summarySha256 &&
+    (presentedSha256 === marker.semanticSha256 ||
+      presentedSha256 === nativeSha256(redactNativeResultText(acceptedResult)));
   if (
     !decision ||
     nativeSha256({ ...stored, decisionId: decision.id }) !==
       nativeSha256(marker) ||
-    nativeSha256(input.resultJson.nativeResult) !== marker.semanticSha256 ||
-    nativeSha256(record(input.resultJson.nativeResult).summary) !==
-      marker.summarySha256 ||
+    !accepted ||
+    !presentedResultMatches ||
     input.resultJson.finalizationPhase !== "committed" ||
     input.resultJson.finalizationReasonCode !== "governed_response_waiting"
   )
