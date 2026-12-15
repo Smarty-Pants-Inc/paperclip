@@ -335,6 +335,11 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                       if (state === "authenticated" || ((state === "reconnecting" || state === "failed") && registrationAuthenticated))
                         input.onTransportState?.(state, failureCode);
                     },
+                    // The episode starts at the authenticated loss itself, before any redial.
+                    onConnectionLost: failureCode => {
+                      if (registrationGeneration === latestRegistration && registrationAuthenticated)
+                        input.onTransportState?.("reconnecting", failureCode);
+                    },
                   });
                 },
                 { parentName: "runner.session.startup" },

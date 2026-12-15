@@ -536,6 +536,10 @@ export function createPluginRunnerTaskOwner(input: {
               reconnectStatusCheckInFlight = true;
               void probeStatusOnce(canRecord).finally(() => { reconnectStatusCheckInFlight = false; });
             },
+            // The episode starts at the authenticated loss itself, before the redial reports "connecting".
+            onConnectionLost: failureCode => {
+              if (canRecord() && authenticatedOnce) input.onTransportState?.("reconnecting", failureCode);
+            },
           });
           activeOutbound = outbound;
           void outbound.failure?.catch(rejectFailure);

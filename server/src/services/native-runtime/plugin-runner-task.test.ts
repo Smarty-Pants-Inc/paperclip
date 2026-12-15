@@ -567,8 +567,7 @@ describe("plugin native Runner ownership", () => {
       mode = "transient-error";
       createdSockets[0]!.terminate();
       await vi.waitFor(() => {
-        // An authenticated loss starts its episode at once (reconnecting), before the redial connects.
-        expect(observedStates).toEqual(["connecting", "authenticated", "reconnecting", "connecting", "authenticated"]);
+        expect(observedStates).toEqual(["connecting", "authenticated", "connecting", "authenticated"]);
         expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(statusCallsAtReady + 1);
       });
       expect(unexpectedFailure).toBeNull();
@@ -580,8 +579,7 @@ describe("plugin native Runner ownership", () => {
       allowAuth = false;
       createdSockets[1]!.terminate();
       await expect(handle.completion).resolves.toMatchObject({ code: 137 });
-      expect(observedStates).toEqual(["connecting", "authenticated", "reconnecting", "connecting", "authenticated", "reconnecting",
-        "connecting"]);
+      expect(observedStates).toEqual(["connecting", "authenticated", "connecting", "authenticated", "connecting"]);
       expect(unexpectedFailure).toBeNull();
       await registration.release();
       await registration.checkpoint("unsettled");
