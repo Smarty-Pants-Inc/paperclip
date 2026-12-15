@@ -103,6 +103,24 @@ function redactSecretLikeConfigKeys(value: Record<string, unknown>): Record<stri
   return result;
 }
 
+const LEASE_METADATA_SECRET_KEY_PATTERN = /^(authorization|cookie|private[-_]?key|setup[-_]?script|env|env[-_]?vars)$/i;
+
+/** A lease's metadata with credential-shaped keys and script/env-map keys removed at every depth. */
+function redactLeaseMetadata(value: Record<string, unknown>): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (SECRET_LIKE_CONFIG_KEY_PATTERN.test(key) || LEASE_METADATA_SECRET_KEY_PATTERN.test(key)) continue;
+    result[key] = redactLeaseMetadataValue(child);
+  }
+  return result;
+}
+
+function redactLeaseMetadataValue(value: unknown): unknown {
+  if (isPlainRecord(value)) return redactLeaseMetadata(value);
+  if (Array.isArray(value)) return value.map(redactLeaseMetadataValue);
+  return value;
+}
+
 /** Objects and arrays at any depth, including arrays nested in arrays. */
 function redactSecretLikeConfigValue(value: unknown): unknown {
   if (isPlainRecord(value)) return redactSecretLikeConfigKeys(value);
@@ -414,6 +432,13 @@ export function environmentRoutes(
     }
   }
 
+  /** The same rule as assertEnvironmentCompanyAccess, as a question: a lease belongs to one company, environments are instance-scoped. */
+  function actorCanAccessCompany(req: Request, companyId: string): boolean {
+    if (req.actor.type !== "board") return false;
+    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+    return (req.actor.companyIds ?? []).includes(companyId);
+  }
+
   function canReadFullInstanceEnvironment(req: Request) {
     return req.actor.type === "board"
       && (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin);
@@ -469,6 +494,18 @@ export function environmentRoutes(
     return canReadFullInstanceEnvironment(req)
       ? environment
       : redactEnvironmentForRestrictedView(environment);
+  }
+
+  /**
+   * A lease row's `metadata` is the environment's STORED config spread whole plus the provider's receipt (`sandboxConfigForLeaseMetadata`,
+   * the workspace sentinel, ...), so it can carry a secret id, an inline credential or a setup script. The lease routes serve it to board
+   * readers of the instance. Same posture as the environment's own restricted view: a reader without instance-admin access gets no
+   * `metadata`; an instance admin gets it with credential-shaped keys (SECRET_LIKE_CONFIG_KEY_PATTERN, at any depth) and the keys that
+   * carry whole scripts or env maps removed. The runtime reads the row through the service, not through these routes.
+   */
+  function presentLeaseForRead<T extends { metadata: Record<string, unknown> | null }>(req: Request, lease: T): T {
+    if (!canReadFullInstanceEnvironment(req)) return { ...lease, metadata: null };
+    return { ...lease, metadata: lease.metadata ? redactLeaseMetadata(lease.metadata) : null };
   }
 
   async function assertCanReadSecretsForDraftProbe(req: Request, companyId: string) {
@@ -1180,17 +1217,19 @@ export function environmentRoutes(
     const leases = await svc.listLeases(environment.id, {
       status: req.query.status as string | undefined,
     });
-    res.json(leases);
+    // Environments are instance-scoped, leases are company-scoped: a member sees only the leases of their own companies, and never a credential.
+    res.json(leases.filter((lease) => actorCanAccessCompany(req, lease.companyId)).map((lease) => presentLeaseForRead(req, lease)));
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
     const lease = await svc.getLeaseById(req.params.leaseId as string);
-    if (!lease) {
+    // Another company's lease answers like a missing one (no existence oracle).
+    if (!lease || !actorCanAccessCompany(req, lease.companyId)) {
       res.status(404).json({ error: "Environment lease not found" });
       return;
     }
-    res.json(lease);
+    res.json(presentLeaseForRead(req, lease));
   });
 
   router.patch("/environments/:id", validate(updateEnvironmentSchema), async (req, res) => {
