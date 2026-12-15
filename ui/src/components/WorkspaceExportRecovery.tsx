@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { IssueRecoveryAction, WorkspaceSourceInspection } from "@paperclipai/shared";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
@@ -305,6 +305,13 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
     void client.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId) });
     void client.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
   };
+  // This panel's own read can see a restore before the task detail does. It does not settle on its own (the task
+  // notice and its Retry still show the detail's state); it refreshes the detail at once, and the restored detail
+  // then settles the panel and the notice in the same paint.
+  const sourceSawRestore = restoredSavedFiles(current);
+  useEffect(() => {
+    if (sourceSawRestore) void client.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) });
+  }, [sourceSawRestore, client, issueId]);
   const request = useMutation({ retry: false, mutationFn: async (restartFailedAttempt: boolean) => { // query-error-ok: recovery requests require an explicit action and receipt reconciliation.
     if (busy.current) return;
     busy.current = true;
@@ -384,8 +391,6 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // `waiting` already excludes a failed accepted request, so the reason stays
   // visible after a failed attempt and hides only while recovery is running.
   const unverified = Boolean(current && !verified && !saved && !waiting);
-  // This panel's own read can see the restore before the task detail does.
-  if (restoredSavedFiles(current)) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
   return <div className={cn("flex flex-col gap-2 text-sm", className)} data-testid="retained-file-recovery">
     <ReportRecoveryControl owns={ownsRecoveryControl} onChange={onRecoveryControlChange} />
     <p role="status">{saved ? "Saved files recovered. Task recovery is still being checked."
