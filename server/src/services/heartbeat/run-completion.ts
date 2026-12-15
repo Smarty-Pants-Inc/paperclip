@@ -1090,6 +1090,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         });
         let presentationDecision = resolved.decision;
+        // The finalizer may already have saved this run's answer from a final and
+        // recorded which native message it came from. Reusing that comment keeps
+        // the recorded source instead of dropping it.
+        if (presentationDecision.chosenSource === "existing_issue_comment" && presentationDecision.commentAction === "reuse" &&
+            presentationDecision.commentId && !presentationDecision.sourceEventId) {
+          const [current] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, livenessRun.companyId), eq(heartbeatRuns.id, livenessRun.id)));
+          const prior = runPresentationDecisionSchema.safeParse(current?.resultJson?.presentationDecision);
+          if (prior.success && prior.data.chosenSource === "final_agent_message" && prior.data.commentId === presentationDecision.commentId &&
+              typeof prior.data.sourceEventId === "string" && prior.data.sourceEventId.trim()) {
+            presentationDecision = { ...presentationDecision, sourceEventId: prior.data.sourceEventId,
+              reasonCodes: [...presentationDecision.reasonCodes, "recorded_presentation_source_kept"] };
+          }
+        }
         const candidate = finalAgentMessage?.stopMarker;
         const stopMarker = candidate && presentationDecision.chosenSource === "final_agent_message" &&
           presentationDecision.sourceEventId === candidate.sourceEventId &&

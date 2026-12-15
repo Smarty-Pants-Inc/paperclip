@@ -497,6 +497,58 @@ function nativeReplyKey(comment: TaskChatThreadProps["comments"][number], knownI
   return { runId, itemId: key.slice(prefix.length, separator), questionIds };
 }
 
+/**
+ * Native final answers of a run that the server's own records prove are not
+ * the source of any of its visible saved replies. A reply's source comes only
+ * from the recorded presentation source, the stop receipt, the Board reply
+ * record, a native reply key or a reply receipt, never from text. A visible
+ * reply of unknown source proves nothing: no answer is returned.
+ */
+function unsavedNativeFinalIds(
+  runId: string,
+  items: readonly TaskChatItem[],
+  entries: readonly TranscriptEntry[],
+  replies: readonly TaskChatThreadProps["comments"][number][],
+  resultJson: Record<string, unknown> | null | undefined,
+  nativeReplyKeysByCommentId: ReadonlyMap<string, { itemId: string }>,
+): string[] {
+  const presentationSource = resultJson?.presentationSource as { commentId?: unknown; sourceEventId?: unknown } | undefined;
+  const stoppedFinalReceipt = resultJson?.stoppedFinalReceipt as { commentId?: unknown; sourceEventId?: unknown } | undefined;
+  const boardResponseReply = resultJson?.boardResponseReply as { commentId?: unknown; sourceEventId?: unknown } | undefined;
+  const continuousReplies = resultJson?.continuousReplies as Record<string, { commentId?: unknown } | null> | undefined;
+  const sources = replies.map(comment => {
+    const itemIds: string[] = [];
+    const key = nativeReplyKeysByCommentId.get(comment.id);
+    if (key) itemIds.push(key.itemId);
+    if (comment.clientRequestId?.startsWith(`native-final:${runId}:`)) itemIds.push(comment.clientRequestId.slice(`native-final:${runId}:`.length));
+    for (const [itemId, reply] of Object.entries(continuousReplies ?? {})) if (reply?.commentId === comment.id) itemIds.push(itemId);
+    const sourceEventId = presentationSource?.commentId === comment.id && typeof presentationSource.sourceEventId === "string"
+      ? presentationSource.sourceEventId
+      : stoppedFinalReceipt?.commentId === comment.id && typeof stoppedFinalReceipt.sourceEventId === "string"
+      ? stoppedFinalReceipt.sourceEventId
+      : boardResponseReply?.commentId === comment.id && typeof boardResponseReply.sourceEventId === "string"
+      ? boardResponseReply.sourceEventId : undefined;
+    // A Board reply made only from the summary carries no native message.
+    const summaryOnly = boardResponseReply?.commentId === comment.id && boardResponseReply.sourceEventId === null;
+    return sourceEventId || itemIds.length > 0 || summaryOnly ? { sourceEventId, itemIds } : null;
+  });
+  if (!sources.every(Boolean)) return [];
+  // The recorded presentation source names its native message even before its comment loads.
+  if (typeof presentationSource?.commentId === "string" && typeof presentationSource.sourceEventId === "string")
+    sources.push({ sourceEventId: presentationSource.sourceEventId, itemIds: [] });
+  return items.flatMap(item => {
+    if (item.kind !== "message" || item.channel !== "final" || item.transcriptIndex == null) return [];
+    const entry = entries[item.transcriptIndex];
+    if (entry?.kind !== "assistant" || entry.channel !== "final" || entry.delta) return [];
+    const eventId = entry.contentVersion?.sourceEventId;
+    const itemId = entry.itemId;
+    const unsaved = sources.every(saved => saved &&
+      (!saved.sourceEventId || (eventId !== undefined && eventId !== saved.sourceEventId)) &&
+      saved.itemIds.every(savedItemId => itemId !== undefined && savedItemId !== itemId && !savedItemId.startsWith(`${itemId}:`)));
+    return unsaved ? [item.id] : [];
+  });
+}
+
 function hasConflictingStopMarkerOwner(
   comment: TaskChatThreadProps["comments"][number],
   runId: string,
@@ -3722,6 +3774,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? messageItemsById.get(receiptId) : undefined) ??
           (keyedReply ? messageItemsById.get(keyedReply.id) : undefined);
       };
+      const unsavedNativeFinalIdsFor = (segmentIndex: number): string[] => sourceIsPaperclipRunner
+        ? unsavedNativeFinalIds(source.id, projectedSegments[segmentIndex]!.parsed, segments[segmentIndex]!.entries,
+          sourceReplies.filter(comment => !progressCommentIds.has(comment.id)), meta?.resultJson, nativeReplyKeysByCommentId)
+        : [];
       let combinedBoardFinalId: string | undefined;
       let combinedBoardCommentAnchor: string | undefined;
       const keepsCommentAnchor = (id: string) => {
@@ -3914,6 +3970,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           finalResponse: finalResponse ?? null,
           savedFinalIsStopMarker,
           nativeStopMarkerId,
+          unsavedNativeFinalIds: unsavedNativeFinalIdsFor(segmentIndex),
           savedStopMarkerId: continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
           // A saved reply drawn here leaves the standalone thread (responseIds
           // below), and with it its comment permalink; the turn keeps the
@@ -4598,6 +4655,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     runId: tailSegmentKey, item: tailFinalResponse,
     isStopMarker: Boolean(nativeStopMarker(tailFinalEntry, transcriptByRun.get(tailRunId ?? "") ?? [])),
   };
+  // The tail draws the run's own transcript. A reply of this run is drawn
+  // beside it only once placed by its native key or reply receipt; an
+  // unplaced reply waits for the settled turn, which applies the full rule.
+  const tailUnsavedNativeFinalIds = useMemo(() => tailRunId && paperclipRunnerTail
+    ? unsavedNativeFinalIds(tailRunId, tailItems, tailEntries,
+      (replyCommentsByRun.get(tailRunId) ?? []).filter(comment =>
+        !semanticProgressCommentIds(linkedRunMetaById.get(tailRunId)?.resultJson).has(comment.id) &&
+        replyPlacementByCommentId.has(comment.id)),
+      linkedRunMetaById.get(tailRunId)?.resultJson, nativeReplyKeysByCommentId)
+    : undefined, [tailRunId, paperclipRunnerTail, tailItems, tailEntries, replyCommentsByRun, replyPlacementByCommentId, linkedRunMetaById, nativeReplyKeysByCommentId]);
   const tailIsStopMarker = !tailFinalStreaming && tailFinalRef.current.isStopMarker === true && isUserStop(tailRunId ?? "");
   const tailHasFinalResponse = Boolean(tailFinalRef.current.item) && !tailFinalStreaming;
   const tailTerminal = tailEntries.findLast((entry) => entry.kind === "run_terminal");
@@ -5939,6 +6006,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       } : undefined}
                                       items={tailItems}
                                       nativeStopMarkerId={tailIsStopMarker ? tailFinalRef.current.item?.id : undefined}
+                                      unsavedNativeFinalIds={tailUnsavedNativeFinalIds}
                                       readReceipt={tailReadReceipt}
                                       startupStage={liveRun?.id === tailRunId && "startupStage" in liveRun ? liveRun.startupStage ?? null : null}
                                       startupSessionResumed={liveRun?.id === tailRunId && "startupSessionResumed" in liveRun && liveRun.startupSessionResumed === true}
