@@ -1585,7 +1585,7 @@ export function deriveTaskKey(
     readNonEmptyString(payload?.taskId) ??
     readNonEmptyString(payload?.issueId) ??
     null;
-  // #26520: chat wakes name an issue's task by its identifier (SMA-123), board wakes by its id. One task then had
+  // Chat wakes name an issue's task by its identifier (ABC-123), board wakes by its id. One task then had
   // two task-session rows, and a board turn after a chat turn (or the reverse) started a new session. An issue-scoped
   // run keys its task session by the issue id; the raw context.taskKey is left as the wake wrote it.
   const issueId = readNonEmptyString(contextSnapshot?.issueId) ?? readNonEmptyString(payload?.issueId);

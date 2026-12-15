@@ -1312,7 +1312,7 @@ export function createHeartbeatRunState(db: Db) {
       .then((rows) => rows[0] ?? null);
     const row = await byKey(taskKey);
     if (!isUuidLike(taskKey)) return row;
-    // #26520: sessions saved before issue-scoped runs were keyed by the issue id may sit under the issue's identifier
+    // Sessions saved before issue-scoped runs were keyed by the issue id may sit under the issue's identifier
     // (chat wakes). Read the newer of the two rows that holds a session, so this change itself starts no new session.
     const [issue] = await reader.select({ identifier: issues.identifier }).from(issues)
       .where(and(eq(issues.id, taskKey), eq(issues.companyId, companyId))).limit(1);
