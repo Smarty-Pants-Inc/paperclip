@@ -1,13 +1,62 @@
-import { useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { Brain, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { TaskChatThinkingItem } from "./task-chat-model";
 import { flattenSelfTalk } from "./transcript-adapter";
 import { TaskChatReasoningSummary } from "./TaskChatReasoningSummary";
-import { latestReasoningHeadline } from "./reasoning-summary";
+import { latestReasoningHeadline, reasoningSummarySections } from "./reasoning-summary";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
+import { useTaskChatExpansion } from "./expansion-state";
+
+/** Reasoning that is only provider headlines ("**Reading task documents**") already reads as progress. */
+function headlinesOnly(text: string) {
+  const sections = reasoningSummarySections(text);
+  return sections.length > 0 && sections.every((section) => section.headline && !section.body);
+}
+
+/**
+ * Reasoning prose is not conversation content: it sits as one line, the model's own
+ * headline or "Thinking", and the person opens it to read the authored text.
+ */
+function InlineReasoningLine({ id, label, active, children }: {
+  id: string;
+  label: string;
+  active: boolean;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useTaskChatExpansion(`${id}:reasoning`, false);
+  const shimmer = useTaskChatShimmer(id);
+  const controls = useId();
+  return (
+    <div className="flex min-w-0 flex-col gap-1" data-testid="task-chat-thinking" data-state={open ? "open" : "collapsed"}>
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={open ? controls : undefined}
+        onClick={() => setOpen((value) => !value)}
+        className="group/thinking flex min-h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span className="flex h-8 min-w-0 flex-1 items-center gap-2 text-xs">
+          <span className="flex size-5 shrink-0 items-center justify-center">
+            <Brain className={cn("size-3.5", active && "text-(--status-agent-running)")} aria-hidden data-testid="task-chat-thinking-icon" />
+          </span>
+          <span className={cn("truncate", active && shimmer && "shimmer-text shimmer-text-muted")} title={label}>{label}</span>
+        </span>
+        <ChevronRight
+          className={cn(
+            "tc-hover-disclosure-caret size-3.5 shrink-0 transition-[opacity,transform] duration-(--motion-duration-fast) ease-(--motion-ease-standard) motion-reduce:transition-none",
+            "group-hover/thinking:opacity-100 group-focus-visible/thinking:opacity-100",
+            open ? "rotate-90 opacity-80" : "opacity-0",
+          )}
+          aria-hidden
+        />
+      </button>
+      {open ? <div id={controls} className="min-w-0">{children}</div> : null}
+    </div>
+  );
+}
 
 /** Provider-authored reasoning summaries and deltas; never reconstructed hidden reasoning. */
 export function TaskChatThinking({
@@ -37,13 +86,20 @@ export function TaskChatThinking({
     ? body ? `${baseLabel}…` : "Thinking…"
     : item.summaryLabel ?? (body ? baseLabel : "Thought");
 
-  // Reasoning is content; the live Thinking label belongs only to the dock.
+  // The live Thinking label belongs only to the dock.
   if (dockRunId && active && !body) return null;
   if ((inline || (dockRunId && active)) && body) {
-    return <div className="task-chat-reasoning-inline min-w-0 px-1 text-sm italic text-muted-foreground"
+    const prose = <div className="task-chat-reasoning-inline min-w-0 px-1 text-sm italic text-muted-foreground"
       data-testid="task-chat-thinking-inline" data-conversation-text="reasoning">
       <MarkdownBody className="task-chat-reasoning-markdown" softBreaks linkIssueReferences>{body}</MarkdownBody>
     </div>;
+    if (headlinesOnly(body)) return prose;
+    const headline = latestReasoningHeadline(body);
+    // The dock already names current reasoning "Thinking"; the block's own line appears once it settles.
+    if (dockRunId && active && !headline) return null;
+    return <InlineReasoningLine id={item.id} label={headline ?? "Thinking"} active={active}>
+      {prose}
+    </InlineReasoningLine>;
   }
 
   if (body && !active) {
