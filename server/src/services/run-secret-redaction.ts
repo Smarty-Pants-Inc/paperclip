@@ -178,7 +178,8 @@ export type PreloadedRunRedactionRow = {
 /**
  * A run row's runner profile keeps the native session checkpoint as the runner sent it: it is the runner's recovery
  * record, compared exactly on restart. Its result, terminal-turn fingerprints and wait result can repeat a command
- * line, so every read that serves a run masks that checkpoint's text as the run's result_json copy is masked.
+ * line, so every read that serves a run masks that checkpoint's text as the run's result_json copy is masked, after
+ * the registered values are redacted, so a pattern mask never splits a registered value first.
  */
 export function withServedSessionCheckpoint<T>(value: T): T {
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
@@ -297,7 +298,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
     })));
     return <T extends { id: string }>(runs: T[]): T[] => runs.map((run) => {
       const disclosure = valuesByRun.get(run.id);
-      return redactRegisteredSecretValues(withServedSessionCheckpoint(withoutSqlRunError(run)), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null);
+      return withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null));
     });
   }
 
@@ -323,11 +324,11 @@ export function createRunSecretRedactionRegistry(db: Db) {
     },
     redactorForRun: async (companyId: string, runId: string, viewerUserId: string | null = null) => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
-      return <T>(value: T): T => redactRegisteredSecretValues(withServedSessionCheckpoint(withoutSqlRunError(value)), disclosure.values, disclosure.credentialConnectionName);
+      return <T>(value: T): T => withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName));
     },
     redactForRun: async <T>(companyId: string, runId: string, value: T, viewerUserId: string | null = null): Promise<T> => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);
-      return redactRegisteredSecretValues(withServedSessionCheckpoint(withoutSqlRunError(value)), disclosure.values, disclosure.credentialConnectionName);
+      return withServedSessionCheckpoint(redactRegisteredSecretValues(withoutSqlRunError(value), disclosure.values, disclosure.credentialConnectionName));
     },
     redactForIssueNotification: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await notificationValuesForIssue(companyId, issueId)),

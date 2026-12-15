@@ -1,4 +1,4 @@
-import { redactNativeResultText } from "../../redaction.js";
+import { redactNativeReplyText } from "../../redaction.js";
 import { and, asc, desc, eq, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
@@ -93,8 +93,8 @@ export async function buildNativeSessionHandoff(input: {
   const excerpt = (body: SQL) => sql<string>`case when length(${body}) > ${ENTRY_MAX_CHARS}
     then left(${body}, 2900) || ${"\n[content omitted]\n"} || right(${body}, 900) else ${body} end`;
   const commentFields = {
-    id: issueComments.id, body: excerpt(sql`${issueComments.body}`),
-    truncated: sql<boolean>`length(${issueComments.body}) > ${ENTRY_MAX_CHARS}`,
+    // The whole comment, masked before it is cut (maskedExcerpt): a comment can repeat a run's command or reply.
+    id: issueComments.id, body: issueComments.body,
     authorAgentId: issueComments.authorAgentId, sourceTrust: issueComments.sourceTrust,
     createdAt: issueComments.createdAt, origin: issueComments.origin,
   };
@@ -178,9 +178,17 @@ export async function buildNativeSessionHandoff(input: {
     const trust = resolveCoreTrustPreset({ companyId, run: { companyId, executionPolicy } });
     return trust.kind === "standard" ? null : buildLowTrustSourceTrust({ issueId, agentId, runId });
   };
-  const addComment = (row: typeof recent[number], kind: string, into: HandoffEntry[] = entries) => {
-    if (addedCommentIds.has(row.id)) return;
-    addedCommentIds.add(row.id);
+  // Text the next model reads, masked as the run's events are and then cut on a code-point boundary.
+  const maskedExcerpt = (body: string) => {
+    const masked = redactNativeReplyText(body);
+    const points = Array.from(masked);
+    const truncated = points.length > ENTRY_MAX_CHARS;
+    return { truncated, body: truncated ? `${points.slice(0, 2900).join("")}\n[content omitted]\n${points.slice(-900).join("")}` : masked };
+  };
+  const addComment = (comment: typeof recent[number], kind: string, into: HandoffEntry[] = entries) => {
+    if (addedCommentIds.has(comment.id)) return;
+    addedCommentIds.add(comment.id);
+    const row = { ...comment, ...maskedExcerpt(comment.body) };
     const safe = sanitizeQuarantinedCommentForHigherTrust(row);
     into.push({ ...safe, body: fastResponseHistoryBody(safe), kind,
       author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId === agentId ? "agent" : row.authorAgentId ? "other_agent" : "user" });
@@ -188,11 +196,6 @@ export async function buildNativeSessionHandoff(input: {
   if (origin[0]) addComment(origin[0], "original_request");
   recent.slice(0, LIMIT).forEach(row => addComment(row, "message"));
   decisions.slice(0, 8).forEach(row => entries.push({ ...row, kind: "resolved_interaction", interactionKind: row.kind }));
-  const maskedExcerpt = (body: string) => {
-    const masked = redactNativeResultText(body);
-    const truncated = masked.length > ENTRY_MAX_CHARS;
-    return { truncated, body: truncated ? `${masked.slice(0, 2900)}\n[content omitted]\n${masked.slice(-900)}` : masked };
-  };
   for (const reply of replies.slice(0, 4)) {
     const row = { ...reply, ...maskedExcerpt(String(reply.body ?? "")) };
     const { executionPolicy, ...entry } = row;

@@ -1,3 +1,4 @@
+import { redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
@@ -661,7 +662,8 @@ export function arbitrateNativeStatus(input: {
       effects: input.assessment.attentionRequests.map((request, index) => ({
         kind: "bind_reviewer",
         requestKey: `attention-${index}`,
-        prompt: request.summary.slice(0, 1_000),
+        // Masked before the cut: a cut through a secret would leave a prefix too short for the masker to know.
+        prompt: redactNativeReplyText(request.summary).slice(0, 1_000),
         detailsMarkdown: input.assessment.summary,
         ownerUserId: request.ownerClass === "agent" ? null : (input.reviewOwnerUserId ?? null),
         ownerAgentId: request.ownerClass === "agent" ? request.targetAgentId : null,
