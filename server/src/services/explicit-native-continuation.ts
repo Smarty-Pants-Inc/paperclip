@@ -6,6 +6,7 @@ import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { canSelectFreshWorkspace, freshReadinessSchema, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAllowed } from "./task-retry.js";
+import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from "./stopped-accepted-confirmation.js";
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
@@ -576,14 +577,34 @@ export async function admitExplicitNativeContinuation(input: {
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
         !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
-    const cancelledConversationTurn = run.runtimeMode === "native" && run.status === "cancelled"
-      && task.conversationAgentId === agentId && task.conversationUserId === actorId
-      && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id
-        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt))
+    const committedCancelledNativeRun = run.runtimeMode === "native" && run.status === "cancelled"
       && coordinator?.phase === "committed" && Boolean(coordinator.resultId)
       && !coordinator.leaseOwner && !coordinator.failureDetail?.successorRunId
       && (!coordinator.leaseExpiresAt || coordinator.leaseExpiresAt <= new Date())
       && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt <= new Date());
+    const cancelledConversationTurn = committedCancelledNativeRun
+      && task.conversationAgentId === agentId && task.conversationUserId === actorId
+      && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id
+        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
+    const boundAcceptedInteractionId = readBoundAcceptedInteractionId(run.contextSnapshot);
+    const cancelledAcceptedConfirmationRetry = Boolean(
+      committedCancelledNativeRun
+      && taskRetry?.sourceRunId === run.id
+      && boundAcceptedInteractionId
+      && taskRetry.acceptedConfirmationOrigin?.interactionId === boundAcceptedInteractionId
+      && (await taskRetryMutationAllowed(db, {
+        companyId,
+        issueId,
+        actorId,
+        actorSource: taskRetry.actorSource,
+      }))
+      && (await readStrandedAcceptedConfirmation(db, {
+        companyId,
+        issueId,
+        interactionId: boundAcceptedInteractionId,
+        requiredResolvedByUserId: taskRetry.acceptedConfirmationOrigin.resolvedByUserId,
+      })),
+    );
     if (retry && run.status === "cancelled" && !canContinueCancelledRun(run) && !cancelledStartup && !cancelledConversationTurn)
       return blocked("cancelled_by_operator", "Inspect the stopped run and send a new message to continue.");
     if (cancelledStartup) cancelledStartupIds.add(run.id);
@@ -593,7 +614,7 @@ export async function admitExplicitNativeContinuation(input: {
     // Only a new user turn may pass this gate; the process/lease stop proofs
     // below remain mandatory and no previous action is automatically replayed.
     const [committedTerminal] = coordinator?.phase === "committed" && coordinator.resultId
-      && (run.status === "failed" || cancelledConversationTurn)
+      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry)
       ? await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
           eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId),
           eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId),
