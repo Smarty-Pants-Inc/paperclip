@@ -151,12 +151,16 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
-    // A Pause's handback runs the stopped request alone: messages saved after it get their own run.
-    const handbackOnly = candidates.some((wake) => wake.id === executionWaitRequestId &&
-      isPauseHandback(wake));
+    // A Pause's handback runs the stopped request alone: messages saved after it get their own run. A task
+    // Retry pressed while the handback waits is that request's retry, so it takes the handback and nothing after it.
+    const handbackOnly = candidates.some((wake) => wake.id === executionWaitRequestId && isPauseHandback(wake));
+    const handbackIndex = candidates.findIndex(isPauseHandback);
+    const handback = handbackIndex < 0 ? undefined : candidates[handbackIndex];
+    const foldable = new Set((handbackIndex < 0 ? candidates : candidates.slice(0, handbackIndex)).map((wake) => wake.id));
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && !handbackOnly && isOrdinaryBoardComment(wake)));
+      wake.id === input.boardRetryReceiptId || (Boolean(input.boardRetryReceiptId) && wake.id === handback?.id) ||
+      (!input.retryOnlySource && !handbackOnly && foldable.has(wake.id) && isOrdinaryBoardComment(wake)));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 

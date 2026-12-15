@@ -5364,6 +5364,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
 
+            // A run admitted for a Pause's handback answers the stopped request alone: nothing is merged into it.
+            const activeSources = parseObject(activeExecutionRun.contextSnapshot).queuedCommentSourceWakeIds;
+            const handbackSourceIds = [...(Array.isArray(activeSources) ? activeSources.filter((id): id is string => typeof id === "string") : []),
+              ...(activeExecutionRun.wakeupRequestId ? [activeExecutionRun.wakeupRequestId] : [])];
+            const [handbackRun] = handbackSourceIds.length ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, issue.companyId), inArray(agentWakeupRequests.id, handbackSourceIds),
+              sql`${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'`,
+              sql`${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb`)).limit(1) : [];
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -5378,7 +5386,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: isConversation(issue) || pendingResumeHold ? false : opts.allowRunCoalescing,
+              allowRunCoalescing: isConversation(issue) || pendingResumeHold || handbackRun ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,
