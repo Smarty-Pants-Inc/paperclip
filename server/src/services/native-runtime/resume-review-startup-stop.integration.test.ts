@@ -28,7 +28,8 @@ describe("Resume review after a person's Stop", () => {
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
   /** A task in review by an agent reviewer whose only run a stop ended in the given shape. */
-  async function reviewStopped(stop: "startup_person" | "startup_system" | "turn_person" | "pause" | "queued_message" | "after_dispatch") {
+  async function reviewStopped(stop: "startup_person" | "startup_system" | "turn_person" | "pause" | "queued_message" | "after_dispatch"
+    | "single_process_startup" | "hold_then_join" | "paused_turn") {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Resume review", issuePrefix: `R${companyId.slice(0, 6)}` });
     const [worker] = await db.insert(agents).values({ companyId, name: "Worker", role: "engineer", adapterType: "process",
@@ -66,10 +67,25 @@ describe("Resume review after a person's Stop", () => {
     }).returning();
     const reviewContext = { issueId, nativeReviewInteractionId: card!.id, nativeReviewDecisionId: decisionId };
     const stopped = new Date(finishedAt.getTime() + 20_000);
-    const press = (target: string) => ({ pressId: randomUUID(), userId: "person-1", pressedAt: stopped.toISOString(),
-      requestId: null, target, attemptId: null });
+    const press = (target: string, userId = "person-1", attemptId: string | null = null, at = stopped) => ({ pressId: randomUUID(),
+      userId, pressedAt: at.toISOString(), requestId: null, target, attemptId });
+    const attemptId = randomUUID();
+    const landed = [{ companyId, turnId: "turn-1", attemptId, state: "acknowledged", settledAt: stopped.toISOString() }];
     const startupCancelled = { stopReason: "cancelled", startupCancellation: { errorCode: "cancelled", beforeNativeSelection: false } };
-    const resultJson = stop === "turn_person"
+    const resultJson = stop === "single_process_startup"
+      // One process (routed Stop delivery off): the route's Stop mark beside the startup cancellation, no press.
+      ? { ...{ stopReason: "cancelled", startupCancellation: { errorCode: "cancelled", beforeNativeSelection: false } },
+          personStop: { requestedAt: stopped.toISOString(), userId: "person-1" },
+          cancellation: requestedRunCancellation({ cancelledByUserId: "person-1" }, "Stopped by a person") }
+      // A pressed Stop before the turn was published (a hold, later bound to the interrupt); B pressed during the live
+      // turn and joined the same interrupt. A's press caused it.
+      : stop === "hold_then_join" ? { personStop: { requestedAt: new Date(stopped.getTime() - 5_000).toISOString(), userId: "person-1" },
+          personStopAttempts: landed, personStopPresses: [press("hold", "person-1", attemptId, new Date(stopped.getTime() - 5_000)),
+            press("turn", "person-2", attemptId)] }
+      // A task pause that stopped the live turn through the person-Stop path.
+      : stop === "paused_turn" ? { personStop: { requestedAt: stopped.toISOString(), userId: "person-1" }, personStopAttempts: landed,
+          personStopPresses: [press("turn", "person-1", attemptId)], treeHoldTurnStop: { holdId: randomUUID(), stoppedAt: stopped.toISOString() } }
+      : stop === "turn_person"
       // A Stop during a turn, as admitPersonStop records it: the mark and the person's turn press.
       ? { personStop: { state: "settled", requestedAt: stopped.toISOString(), userId: "person-1" }, personStopPresses: [press("turn")] }
       // The Stop path's own record of a press before the first turn (native-person-stop-delivery.ts settleStartupStop).
@@ -84,7 +100,8 @@ describe("Resume review after a person's Stop", () => {
           cancellation: requestedRunCancellation({ cancelledByUserId: "person-1" }, "Stopped by a person") }
       : { ...startupCancelled, cancellation: requestedRunCancellation({}, "Stopped by the control plane") };
     await db.insert(heartbeatRuns).values({ companyId, agentId: reviewer!.id, issueId, nativeIssueId: issueId, runtimeMode: "native",
-      status: stop === "turn_person" ? "succeeded" : "cancelled", errorCode: stop === "turn_person" ? null : "cancelled",
+      status: ["turn_person", "hold_then_join", "paused_turn"].includes(stop) ? "succeeded" : "cancelled",
+      errorCode: ["turn_person", "hold_then_join", "paused_turn"].includes(stop) ? null : "cancelled",
       invocationSource: "automation", triggerDetail: "system", startedAt: new Date(stopped.getTime() - 9_000), finishedAt: stopped,
       contextSnapshot: reviewContext, resultJson });
     return { companyId, issueId, interactionId: card!.id };
@@ -104,7 +121,18 @@ describe("Resume review after a person's Stop", () => {
   }, 60_000);
 
   // Only a recorded Stop press before the first turn counts; a cancellation with any other origin does not.
-  it.each(["startup_system", "pause", "queued_message", "after_dispatch"] as const)(
+  it("offers Resume review after a single-process startup Stop, which records the Stop mark but no press", async () => {
+    expect(await offerFor("single_process_startup", "person-1")).not.toBeNull();
+    expect(await offerFor("single_process_startup", "person-2")).toBeNull();
+  }, 60_000);
+
+  // A's hold caused the interrupt that B's press joined: the resume is A's.
+  it("offers the resume to the person whose press caused the interrupt, not to one who joined it", async () => {
+    expect(await offerFor("hold_then_join", "person-1")).not.toBeNull();
+    expect(await offerFor("hold_then_join", "person-2")).toBeNull();
+  }, 60_000);
+
+  it.each(["startup_system", "pause", "queued_message", "after_dispatch", "paused_turn"] as const)(
     "offers no Resume review for a run that %s ended", async stop => {
       expect(await offerFor(stop, "person-1")).toBeNull();
     }, 60_000);
@@ -122,8 +150,9 @@ describe("Resume review after a person's Stop", () => {
   }, 60_000);
 
   // The card as a signed-in board member sees it, and the Resume action, through the real issue routes.
-  it("shows and runs Resume review only for the person who stopped it, and not after their access is revoked", async () => {
-    const review = await reviewStopped("startup_person");
+  it.each(["startup_person", "hold_then_join"] as const)(
+    "shows and runs Resume review only for the person who stopped it (%s), and not after their access is revoked", async stop => {
+    const review = await reviewStopped(stop);
     for (const userId of ["person-1", "person-2"]) await db.insert(companyMemberships).values({ companyId: review.companyId,
       principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
     const app = (userId: string, companyIds: string[]) => {

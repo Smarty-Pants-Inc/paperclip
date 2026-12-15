@@ -76,24 +76,39 @@ function readRecords(result: unknown, runId: string): Records {
 /** A handoff takes the task and source-run locks before asking. In the routed
  * path only a live owner can still settle a turn attempt. Once the source is
  * proven released, an orphaned attempt must not pin the handoff forever. */
-/** The person who stopped this run before its first provider turn: the user of its startup press. Null for a run
- * any other press stopped (a turn, hold or finalization press), for a run with no Stop press (a pause or another
- * cancellation), and for a press without a user. */
+/** The person who stopped this run before its first provider turn. With routed Stop delivery that is the user of
+ * its startup press; a single process records only the person's Stop mark beside the startup cancellation. Null
+ * for a run any other press stopped (a turn, hold or finalization press), for a run with no person's Stop (a pause
+ * or another cancellation), and for a Stop without a user. */
 export function startupPersonStopUserId(result: unknown, runId: string): string | null {
-  const { presses } = readRecords(result, runId);
+  const run = object(result);
+  if (run.treeHoldTurnStop) return null; // A task pause owns its own resume.
+  const { mark, attempts, presses } = readRecords(result, runId);
   const startup = presses.find(press => press.target === "startup");
-  if (!startup || presses.some(press => press.target !== "startup" && press.target !== "no_op")) return null;
-  return typeof startup.userId === "string" && startup.userId ? startup.userId : null;
+  if (startup) {
+    if (presses.some(press => press.target !== "startup" && press.target !== "no_op")) return null;
+    return typeof startup.userId === "string" && startup.userId ? startup.userId : null;
+  }
+  const recordedPresses = Array.isArray(run.personStopPresses) || Array.isArray(mark?.presses);
+  return run.startupCancellation && mark && !recordedPresses && !mark.interrupt && !attempts.length && !run.personStopHeld
+    && typeof mark.userId === "string" && mark.userId ? mark.userId : null;
 }
 
-/** The person whose Stop ended this run: the user of its startup press, else of the turn press that stopped it
- * (or the Stop mark of an older record). Null when no person's press is recorded. */
+/** The person whose Stop ended this run: the startup Stop's user, else the first press (a bound hold included) of
+ * the first attempt that interrupted the turn, else the Stop mark of a record that keeps no attempts. Null when no
+ * person's Stop is recorded, when only missed attempts are, and for a task pause. */
 export function personStopUserId(result: unknown, runId: string): string | null {
+  if (object(result).treeHoldTurnStop) return null;
   const startup = startupPersonStopUserId(result, runId);
   if (startup) return startup;
-  const { mark, presses } = readRecords(result, runId);
-  const turn = presses.find(press => press.target === "turn" && typeof press.userId === "string" && press.userId);
-  return turn?.userId ?? (typeof mark?.userId === "string" && mark.userId ? mark.userId : null);
+  const { mark, attempts, presses } = readRecords(result, runId);
+  const user = (value: unknown) => typeof value === "string" && value ? value : null;
+  if (!attempts.length) return user(mark?.userId);
+  const landed = attempts.find(attempt => attempt.state === "acknowledged");
+  if (!landed) return null;
+  const causal = presses.filter(press => press.attemptId === landed.attemptId && (press.target === "turn" || press.target === "hold"))
+    .sort((left, right) => Date.parse(left.pressedAt) - Date.parse(right.pressedAt))[0];
+  return user(causal?.userId);
 }
 
 export async function caseHandoffWaitsForPersonStop(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId" | "resultJson">) {
