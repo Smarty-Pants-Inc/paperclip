@@ -152,6 +152,10 @@ describe("search", () => {
     const hybrid = queryInput({ companyId: COMPANY, query: "lease expired", mode: "hybrid", since: "2026-12-14T00:00:00Z", runId: RUN, topK: 500 }, vector!, BUCKET);
     expect(hybrid).toMatchObject({ topK: LIMITS.maxTopK, filter: { $and: [{ ts_end: { $gte: Date.parse("2026-12-14T00:00:00Z") } }, { run_id: { $eq: RUN } }] } });
     expect(hybrid.queryVector && hybrid.queryTexts).toBeTruthy();
+    // A time without a zone would be read as server-local time, so it is refused.
+    expect(() => queryInput({ companyId: COMPANY, query: "x", mode: "bm25", since: "2026-12-15T03:00:00" }, null, BUCKET)).toThrow(/needs_timezone/);
+    expect(queryInput({ companyId: COMPANY, query: "x", mode: "bm25", until: "2026-12-15T03:00:00+01:00" }, null, BUCKET).filter)
+      .toEqual({ ts_start: { $lte: Date.parse("2026-12-15T02:00:00Z") } });
   });
 
   it("returns passage, run id, agent and scores; bm25 embeds nothing", async () => {

@@ -42,6 +42,8 @@ export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "r
   const clauses: Record<string, unknown>[] = [];
   const epoch = (value: string | undefined, name: string) => {
     if (value === undefined) return undefined;
+    // Require an explicit zone: without one, Date.parse reads the server's local time and the cutoff shifts.
+    if (!/(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(value.trim())) throw new Error(`trace_search_${name}_needs_timezone`);
     const ms = Date.parse(value);
     if (!Number.isFinite(ms)) throw new Error(`trace_search_${name}_invalid`);
     return ms;
