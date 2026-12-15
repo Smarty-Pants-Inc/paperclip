@@ -242,4 +242,44 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
     await resume(f);
     expect(await runsCarrying(f, message!.id), "the kept message is sent exactly once").toHaveLength(1);
   }, 120_000);
+
+  /** A person's comment wake, queued with no run, written while the agent shows Pausing. */
+  async function personCommentWake(f: Held, issueId: string | null, reason: string, extra: Record<string, unknown> = {}) {
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: issueId ?? f.task.id, authorType: "user",
+      authorUserId: f.userId, body: `@Worker ${reason}` }).returning();
+    const context = { ...(issueId ? { issueId, taskId: issueId } : {}), commentId: comment!.id, wakeCommentId: comment!.id,
+      wakeCommentIds: [comment!.id], source: reason === "issue_comment_mentioned" ? "comment.mention" : "issue.comment", wakeReason: reason };
+    const [row] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",
+      triggerDetail: "manual", reason, status: "queued", requestedByActorType: "user", requestedByActorId: f.userId,
+      payload: { ...(issueId ? { issueId } : {}), commentId: comment!.id, _paperclipWakeContext: context, ...extra } }).returning();
+    return { wakeId: row!.id, commentId: comment!.id };
+  }
+  /** Each wake ends cancelled by this stop, as one made before the Pause, and stays so after two Resumes. */
+  async function cancelledAsBefore(f: Held, wakes: { wakeId: string; commentId?: string }[]) {
+    await retryPass(f);
+    for (const { wakeId } of wakes) {
+      expect(await wake(wakeId), "handled as a wake made before the Pause: cancelled, not saved").toMatchObject({
+        status: "cancelled", runId: null });
+    }
+    expect(await wake(f.earlyWakeId)).toMatchObject({ status: "cancelled", error: "Agent lifecycle stop requested" });
+    await settlePause(f);
+    await resume(f);
+    await resume(f);
+    for (const { wakeId, commentId } of wakes) {
+      expect((await wake(wakeId)).status, "never left waiting after the pause lifts").toBe("cancelled");
+      if (commentId) expect(await runsCarrying(f, commentId)).toEqual([]);
+    }
+  }
+
+  it("cancels a person's mention on a task not assigned to the agent, and one naming no task, never leaving them waiting", async () => {
+    const f = await pausingAgent();
+    // Another task, not the agent's: a person mentions the agent there while it shows Pausing.
+    const [elsewhere] = await db.insert(issues).values({ companyId: f.companyId, title: "Someone else's task", status: "todo",
+      responsibleUserId: f.userId }).returning();
+    const mention = await personCommentWake(f, elsewhere!.id, "issue_comment_mentioned");
+    // A person's comment wake that names no task: the pause-lifted pass joins on the task, so it could never be sent.
+    const noTask = await personCommentWake(f, null, "issue_commented");
+    await cancelledAsBefore(f, [mention, noTask]);
+    expect((await wake(mention.wakeId)).error).toBe("Agent lifecycle stop requested");
+  }, 120_000);
 });
