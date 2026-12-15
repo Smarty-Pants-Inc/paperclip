@@ -265,7 +265,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // A person's own explicit start-fresh lifts the hold only if it was aimed at THIS session and THIS refusal (recorded when the request
   // was created) and this run is the one that request created; anything newer or different is held.
   const personFresh = target !== null
-    && await isPersonExplicitStartFresh(db, agent.companyId, run.id, context, { sessionId: target.sessionId, refusedRunId: target.refusal.runId });
+    && await isPersonExplicitStartFresh(db, agent.companyId, run.id, context, { sessionId: target.sessionId, refusedRunId: target.refusal.runId, pointerSessionId: isNativeSessionId(savedSessionId) ? savedSessionId : null });
   // A start-fresh that was aimed at a refusal which no longer stands (the pointer moved, or the conversation repaired) is stale, not
   // permission to reset whatever is saved now: its forced-fresh flag is ignored.
   const intent = context.explicitStartFresh as { refusedRunId?: unknown } | null | undefined;

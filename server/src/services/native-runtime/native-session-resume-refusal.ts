@@ -1,5 +1,5 @@
 import { and, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
-import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 
 /**
@@ -107,6 +107,10 @@ export async function refusalTargetForTask(db: Db | Parameters<Parameters<Db["tr
         ...(isSessionUuid(issueId) ? [eq(heartbeatRuns.nativeIssueId, issueId)] : []),
         isNotNull(heartbeatRuns.nativeSessionId), ne(heartbeatRuns.nativeSessionId, sessionId), isNull(heartbeatRuns.retryOfRunId),
         eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.source, "on_demand"),
+        // The same guards the live check applies, and a CONSUMED transition: the run actually opened its session, not merely had one selected.
+        sql`${agentWakeupRequests.reason} is distinct from 'task_retry'`,
+        sql`${heartbeatRuns.contextSnapshot}->'taskRetryRequestId' is null and ${heartbeatRuns.contextSnapshot}->'previousRunId' is null and ${heartbeatRuns.contextSnapshot}->'retryOfRunId' is null`,
+        sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${heartbeatRuns.id} and ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.eventType} in ('session.started', 'session.resumed'))`,
         sql`${agentWakeupRequests.requestedByActorId} = ${heartbeatRuns.contextSnapshot}#>>'{explicitStartFresh,actorId}'`,
         sql`${heartbeatRuns.contextSnapshot}#>>'{explicitStartFresh,sessionId}' = ${sessionId}`,
         sql`${heartbeatRuns.contextSnapshot}#>>'{explicitStartFresh,refusedRunId}' = ${refusal.runId}`)).limit(1);
@@ -129,11 +133,11 @@ export class NativeSessionResumeBlockedError extends Error {
 
 /** What a person's explicit start-fresh request is aimed at, read when the request is CREATED (the wakeup route, under the same
  * authenticated actor): the task's saved session id and the refusal standing on it. Both null when nothing was refused. */
-export type ExplicitStartFreshIntent = { actorId: string; sessionId: string | null; refusedRunId: string | null };
+export type ExplicitStartFreshIntent = { actorId: string; sessionId: string | null; refusedRunId: string | null; pointerSessionId: string | null };
 
 export async function explicitStartFreshIntent(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], agent: { id: string; companyId: string; adapterType: string },
   taskKey: string | null, issueId: string | null, actorId: string): Promise<ExplicitStartFreshIntent> {
-  const none = { actorId, sessionId: null, refusedRunId: null };
+  const none = { actorId, sessionId: null, refusedRunId: null, pointerSessionId: null };
   if (!taskKey) return none;
   const [saved] = await db.select({ params: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions).where(and(
     eq(agentTaskSessions.companyId, agent.companyId), eq(agentTaskSessions.agentId, agent.id),
@@ -141,7 +145,9 @@ export async function explicitStartFreshIntent(db: Db | Parameters<Parameters<Db
   const savedId = typeof saved?.params?.sessionId === "string" ? saved.params.sessionId : null;
   // The task key is opaque text; only the canonical issue UUID may reach a uuid column.
   const target = await refusalTargetForTask(db, agent, issueId, savedId);
-  return target ? { actorId, sessionId: target.sessionId, refusedRunId: target.refusal.runId } : none;
+  // The saved pointer's own session id at request time is part of the target: a pointer that changes before dispatch makes the request stale.
+  const pointerSessionId = isSessionUuid(savedId) ? savedId : null;
+  return target ? { actorId, sessionId: target.sessionId, refusedRunId: target.refusal.runId, pointerSessionId } : { ...none, pointerSessionId };
 }
 
 /**
@@ -152,11 +158,12 @@ export async function explicitStartFreshIntent(db: Db | Parameters<Parameters<Db
  * while that same refusal on that same session still stands: a different session id or a newer refusal is held.
  */
 export async function isPersonExplicitStartFresh(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string, runId: string,
-  context: Record<string, unknown>, current: { sessionId: string; refusedRunId: string }): Promise<boolean> {
+  context: Record<string, unknown>, current: { sessionId: string; refusedRunId: string; pointerSessionId: string | null }): Promise<boolean> {
   const intent = context.explicitStartFresh as Partial<ExplicitStartFreshIntent> | null | undefined;
   const actorId = intent && typeof intent === "object" && typeof intent.actorId === "string" ? intent.actorId : null;
   if (!actorId || context.forceFreshSession !== true || context.taskRetryRequestId || context.retryOfRunId || context.previousRunId) return false;
   if (intent!.sessionId !== current.sessionId || intent!.refusedRunId !== current.refusedRunId) return false;
+  if ((intent!.pointerSessionId ?? null) !== current.pointerSessionId) return false;
   const [row] = await db.select({ retryOfRunId: heartbeatRuns.retryOfRunId, actorType: agentWakeupRequests.requestedByActorType,
     actorId: agentWakeupRequests.requestedByActorId, source: agentWakeupRequests.source, reason: agentWakeupRequests.reason })
     .from(heartbeatRuns).innerJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId))
