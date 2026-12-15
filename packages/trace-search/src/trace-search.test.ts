@@ -45,10 +45,12 @@ describe("passages", () => {
     expect(parsePassageLine(line(passage(7, "hello")))).toMatchObject({ kind: "passage", passage: { seq: 7, run_id: RUN } });
   });
 
-  it("maps filterable and non-filterable metadata, with a numeric ts_epoch", () => {
+  it("maps filterable and non-filterable metadata, with numeric ts_start and ts_end", () => {
     const metadata = passageMetadata(passage(3, "the lease expired"));
     expect(metadata).toMatchObject({ run_id: RUN, agent_id: "agent-1", role: "assistant", text: "the lease expired",
-      ts_epoch: Date.UTC(2026, 11, 14, 21, 29, 3), seq: 3, agent_name: "A1" });
+      ts_start: Date.UTC(2026, 11, 14, 21, 29, 3), ts_end: Date.UTC(2026, 11, 14, 21, 29, 3), seq: 3, agent_name: "A1" });
+    expect(passageMetadata({ ...passage(3, "packed"), ts_start: "2026-12-14T21:00:00Z", ts_end: "2026-12-14T21:05:00Z" }))
+      .toMatchObject({ ts_start: Date.parse("2026-12-14T21:00:00Z"), ts_end: Date.parse("2026-12-14T21:05:00Z") });
     expect(typeof metadata.source).toBe("string");
     for (const key of Object.keys(metadata)) {
       if (!(NON_FILTERABLE_KEYS as readonly string[]).includes(key)) expect(Buffer.byteLength(String(metadata[key]))).toBeLessThanOrEqual(LIMITS.filterableStringBytes);
@@ -143,7 +145,7 @@ describe("search", () => {
     expect(onlyVector.queryTexts).toBeUndefined();
     expect(onlyVector.queryVector?.float32?.length).toBe(384);
     const hybrid = queryInput({ companyId: COMPANY, query: "lease expired", mode: "hybrid", since: "2026-12-14T00:00:00Z", runId: RUN, topK: 500 }, vector!, BUCKET);
-    expect(hybrid).toMatchObject({ topK: LIMITS.maxTopK, filter: { $and: [{ ts_epoch: { $gte: Date.parse("2026-12-14T00:00:00Z") } }, { run_id: { $eq: RUN } }] } });
+    expect(hybrid).toMatchObject({ topK: LIMITS.maxTopK, filter: { $and: [{ ts_end: { $gte: Date.parse("2026-12-14T00:00:00Z") } }, { run_id: { $eq: RUN } }] } });
     expect(hybrid.queryVector && hybrid.queryTexts).toBeTruthy();
   });
 

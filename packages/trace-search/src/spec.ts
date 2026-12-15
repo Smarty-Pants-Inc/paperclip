@@ -25,7 +25,8 @@ export const TOKENIZER_SHA256 = "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050a
 /** The BM25 field. Standard analyzer (no language): identifiers are not stemmed. */
 export const TEXT_FIELD = "text";
 export const NON_FILTERABLE_KEYS = ["text", "link", "source", "ts", "agent_name", "seq", "part_index"] as const;
-export const FILTERABLE_KEYS = ["run_id", "session_id", "agent_id", "role", "tool", "entry_type", "ts_epoch", "seq_end"] as const;
+/** ts_start and ts_end are epoch milliseconds (numbers), for since/until filters. */
+export const FILTERABLE_KEYS = ["run_id", "session_id", "agent_id", "role", "tool", "entry_type", "ts_start", "ts_end", "seq_end"] as const;
 
 /** Limits (s3-vectors-limitations.html). */
 export const LIMITS = {

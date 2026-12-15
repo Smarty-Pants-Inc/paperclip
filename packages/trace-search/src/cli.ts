@@ -11,6 +11,7 @@
  * come from the default chain (for example AWS_PROFILE with a role_arn chained from
  * the instance role). Nothing secret is printed. Reports go to stdout as JSON.
  */
+import { statfs } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
 import { createLocalEmbedder } from "./embedder.js";
@@ -49,6 +50,10 @@ async function main() {
     return;
   }
   if (command === "ingest") {
+    // Disk guard: ingest streams stdin and keeps no large local state, and refuses to start on a nearly full disk.
+    const minFreeBytes = Number(process.env.PAPERCLIP_TRACE_SEARCH_MIN_FREE_BYTES || 10 * 1024 ** 3);
+    const disk = await statfs(cacheDir ?? process.cwd());
+    if (disk.bavail * disk.bsize < minFreeBytes) throw new Error(`trace_search_disk_low: ${Math.floor(disk.bavail * disk.bsize / 1024 ** 3)} GiB free, need ${Math.ceil(minFreeBytes / 1024 ** 3)} GiB`);
     const execute = f.has("execute");
     const report = await ingestPassageLines(stdinLines(), {
       embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket(), dryRun: !execute,

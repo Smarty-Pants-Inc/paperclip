@@ -47,8 +47,9 @@ export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "r
     return ms;
   };
   const since = epoch(request.since, "since"), until = epoch(request.until, "until");
-  if (since !== undefined) clauses.push({ ts_epoch: { $gte: since } });
-  if (until !== undefined) clauses.push({ ts_epoch: { $lte: until } });
+  // A passage overlaps [since, until] when it ends at or after since and starts at or before until.
+  if (since !== undefined) clauses.push({ ts_end: { $gte: since } });
+  if (until !== undefined) clauses.push({ ts_start: { $lte: until } });
   for (const [key, value] of [["run_id", request.runId], ["agent_id", request.agentId], ["role", request.role], ["tool", request.tool]] as const) {
     if (value !== undefined) clauses.push({ [key]: { $eq: value } });
   }

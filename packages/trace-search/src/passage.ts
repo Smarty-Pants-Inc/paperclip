@@ -16,6 +16,9 @@ export type Passage = {
   part_index?: number | null;
   entry_type?: string | null;
   ts?: string | null;
+  /** First and last entry times of a packed passage (ISO-8601); ts when absent. */
+  ts_start?: string | null;
+  ts_end?: string | null;
   role?: string | null;
   tool?: string | null;
   text: string;
@@ -79,7 +82,8 @@ const filterable = (value: unknown) => {
 
 /** Metadata for one vector. Keys must match the index's non-filterable list (spec.ts). */
 export function passageMetadata(passage: Passage): Record<string, string | number> {
-  const tsMs = passage.ts ? Date.parse(passage.ts) : Number.NaN;
+  const epoch = (value: string | null | undefined) => value ? Date.parse(value) : Number.NaN;
+  const start = epoch(passage.ts_start ?? passage.ts), end = epoch(passage.ts_end ?? passage.ts_start ?? passage.ts);
   const metadata: Record<string, string | number | undefined> = {
     // Filterable.
     run_id: filterable(passage.run_id),
@@ -89,7 +93,8 @@ export function passageMetadata(passage: Passage): Record<string, string | numbe
     tool: filterable(passage.tool),
     entry_type: filterable(passage.entry_type),
     // Epoch milliseconds, filterable for since/until.
-    ts_epoch: Number.isFinite(tsMs) ? tsMs : undefined,
+    ts_start: Number.isFinite(start) ? start : undefined,
+    ts_end: Number.isFinite(end) ? end : undefined,
     // Non-filterable (text is the BM25 field).
     text: truncateUtf8(passage.text, LIMITS.fullTextFieldBytes),
     link: str(passage.link) ?? undefined,
