@@ -182,11 +182,24 @@ async function assertOnlyChatExists(page: Page, companyName: string) {
   expect(await agentsRes.json()).toEqual([
     expect.objectContaining({ id: chats[0].conversationAgentId, name: fixtureAgentName }),
   ]);
+  // The onboarding chat opens alone: an "All chats" breadcrumb leads back to
+  // the list, and the list beside the chat stays behind its opt-in toggle.
   const contacts = page.getByRole("navigation", { name: "Agent conversations" });
   const chatLinks = contacts.getByRole("link", { name: /^Open chat with / });
+  await expect(page.getByRole("link", { name: "All chats", exact: true })).toHaveAttribute("href", /\/chats$/);
+  await expect(contacts).toHaveCount(0);
+  const showList = page.getByRole("button", { name: "Show chat list", exact: true });
+  await expect(showList).toHaveAttribute("aria-pressed", "false");
+  await showList.click();
+  const hideList = page.getByRole("button", { name: "Hide chat list", exact: true });
+  await expect(hideList).toHaveAttribute("aria-pressed", "true");
   await expect(chatLinks).toHaveCount(1);
   await expect(contacts.getByText(fixtureAgentName, { exact: true })).toBeVisible();
   await expect(chatLinks).toHaveAttribute("aria-current", "page");
+  await expect(page.getByTestId("task-chat-composer-add")).toBeVisible();
+  // Restore the default layout for the checks that follow.
+  await hideList.click();
+  await expect(contacts).toHaveCount(0);
   await expect(page.getByTestId("task-chat-composer-add")).toBeVisible();
 }
 
