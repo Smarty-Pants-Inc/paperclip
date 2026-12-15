@@ -8,6 +8,7 @@ import { credentialMatches } from "./credential-check.js";
 import { PRODUCT_PATTERN_NAMES } from "./product-patterns.js";
 import { searchFilter } from "./search.js";
 import { SECRET_PATTERN_NAMES } from "./secret-patterns.js";
+import { SECRET_TOOLS_SHA256 } from "./secret-tools.js";
 import { executeSearchTraces, parseSearchTracesArgs, SEARCH_TRACES_DEFINITION } from "./tool.js";
 
 const COMPANY = "0b7e2c1a-4d3f-4a8e-9c21-5f6a7b8c9d0e";
@@ -168,13 +169,17 @@ describe("ingest guards", () => {
       line(passage(3, `items: ${vault}`, { role: "tool_result", tool: "mcp__paperclip__app_mcp_app_gallery_1pas_list_vaults_ab12cd34" })),
       line(passage(4, `await tools.mcp__paperclip__app_mcp_app_gallery_onep_get_item_ab12({ item: "${vault}" })`, { role: "tool_call", tool: "codemode" })),
       line(passage(5, `$ op item get ${vault} --fields notes`, { role: "tool_result", tool: "bash" })),
-      // Prose that only mentions the product is not a 1Password tool.
+      // The reader's terms on a tool call's text: here a delegated call's arguments.
+      line(passage(7, `{"tool": "vault_reveal", "item": "${vault}"}`, { role: "tool_call", tool: "paperclip_call_assigned_tool" })),
+      // Prose that only mentions the product, or a term outside a tool call, is not a 1Password tool.
       line(passage(6, "Connect 1Password with a service account", { role: "assistant" })),
+      line(passage(8, "the list_items helper returned three rows", { role: "assistant" })),
     ], { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => puts.push(put), onRefused: notice => notices.push(notice) });
-    expect(puts.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#1`, `${RUN}#6`]);
-    expect(report).toMatchObject({ refusedSecret: 4, vectors: 2 });
-    expect(notices.map(notice => notice.reason)).toEqual(["secret_tool:onepassword_tool", "secret_tool:onepassword_tool",
-      "secret_tool:onepassword_tool_in_text", "secret_tool:onepassword_cli"]);
+    expect(puts.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#1`, `${RUN}#6`, `${RUN}#8`]);
+    expect(report).toMatchObject({ refusedSecret: 5, vectors: 3, secretPatterns: { mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 } });
+    expect(notices.map(notice => notice.reason)).toEqual([
+      "secret_tool:secret_tool_name", "secret_tool:secret_tool_name+onepassword_app_tool",
+      "secret_tool:secret_tool_call+onepassword_tool_in_text", "secret_tool:onepassword_cli", "secret_tool:secret_tool_call"]);
     expect(JSON.stringify({ notices, report })).not.toContain(vault);
   });
 
