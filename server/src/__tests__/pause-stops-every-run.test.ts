@@ -10,6 +10,7 @@ import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { adapterExecutionControls, createAdapterExecutionControl, registerAdapterExecutionControl } from "../services/adapter-execution-control.js";
+import { notifyNativeCancellation } from "../services/native-runtime/native-cancellation-delivery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -19,8 +20,8 @@ const suite = support.supported ? describe : describe.skip;
 // - held: its native runner ownership could not be verified, so the native Stop
 //   refuses at once (NativeRunnerOwnershipUnverifiedError);
 // - pending: another controller owns its live native session and does not
-//   acknowledge, so the Stop is recorded and answered 409 native_stop_pending
-//   after the 20 s acknowledgement wait;
+//   acknowledge, so the Stop is recorded and stays pending after the shared
+//   acknowledgement wait (409 native_stop_pending);
 // - live: an ordinary live run the same Stop can end.
 // The stop loop reads runs with no ORDER BY, so no case depends on their order.
 suite("a Stop that fails on one run still reaches the agent's other runs", () => {
@@ -120,6 +121,65 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
       expect(pause.body.error).toContain(stuckRunId);
       expect(pause.body.error).not.toContain(liveRunId);
     }
+  }, 90_000);
+
+  it("a Pause of an agent with two unacknowledged native runs answers within one acknowledgement wait, and both Stops stay recorded", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const companyId = await newCompany();
+    const { agentId, runIds } = await agentWithRuns(companyId, ["pending", "pending", "live"]);
+    const [firstPending, secondPending, liveRunId] = runIds as [string, string, string];
+
+    const startedAt = Date.now();
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+    const elapsedMs = Date.now() - startedAt;
+
+    // A runner's API client gives up at 30 s; the Stops share one 20 s wait.
+    expect(elapsedMs).toBeLessThan(28_000);
+    expect(pause.status).toBe(202);
+    expect(sorted(pause.body.stop.runIds)).toEqual(sorted([firstPending, secondPending]));
+    expect(await runStatus(liveRunId)).toBe("cancelled");
+    // Every Stop intent is on its run for the owning controller to honour later.
+    const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(inArray(heartbeatRuns.id, [firstPending, secondPending]));
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.status).toBe("running");
+      expect((row.result as { nativeCancellation?: Record<string, unknown> }).nativeCancellation)
+        .toMatchObject({ dispatchState: "pending", intentId: expect.any(String) });
+    }
+    const paused = await pausedRecords(companyId, agentId);
+    expect(paused).toHaveLength(1);
+    expect(sorted(stopOf(paused[0]!.details)!.runs!.map(run => `${run.runId}:${run.reason}`)))
+      .toEqual(sorted([`${firstPending}:pending`, `${secondPending}:pending`]));
+  }, 90_000);
+
+  it("a native run whose owner acknowledges during the shared wait is stopped, the other stays pending", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const companyId = await newCompany();
+    const { agentId, runIds } = await agentWithRuns(companyId, ["pending", "pending"]);
+    const [acknowledging, silent] = runIds as [string, string];
+
+    // The owning controller of one run takes its Stop once the intent is recorded.
+    const owner = (async () => {
+      for (let i = 0; i < 200; i++) {
+        const [row] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, acknowledging));
+        if ((row?.result as { nativeCancellation?: { intentId?: string } } | null)?.nativeCancellation?.intentId) break;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      await db.transaction(async tx => {
+        await notifyNativeCancellation(tx, acknowledging);
+        await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{nativeCancellation}',
+          ${heartbeatRuns.resultJson}->'nativeCancellation' || ${JSON.stringify({ dispatchState: "acknowledged", dispatched: true,
+            acknowledgementAuditId: randomUUID() })}::jsonb)` }).where(eq(heartbeatRuns.id, acknowledging));
+      });
+    })();
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+    await owner;
+
+    expect(pause.status).toBe(202);
+    expect(pause.body.stop.runIds).toEqual([silent]);
+    expect(await runStatus(acknowledging)).toBe("cancelled");
+    expect(await runStatus(silent)).toBe("running");
   }, 90_000);
 
   it("a Pause names only the runs whose Stop failed when a stopped run's wake update fails after it was cancelled", async () => {

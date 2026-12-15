@@ -149,6 +149,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { resumePreservedResultFinalization } from "../preserved-result-finalization.js";
 import { isNativeRunnerOwnershipHeld, nativeManualAdmissionOwnerColumns, nativeRunnerOwnershipNotHeldCondition,
   NativeRunnerOwnershipUnverifiedError, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "../native-runtime/native-runner-ownership.js";
+import { NATIVE_STOP_ACK_WAIT_MS, waitForRecordedNativeCancellation } from "../native-runtime/native-cancellation-delivery.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readNativeStartupCleanup, acknowledgeNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { prepareNativeStartupRequeue } from "../native-runtime/native-startup-requeue.js";
@@ -367,10 +368,12 @@ export async function cancelHeartbeatNativeRun(input: {
   cancellationRequestId?: string;
   /** See CancelRunOptions.nativeStopRecovery. */
   localExecutorExitedBeforeDispatch?: boolean;
+  /** See CancelRunOptions.nativeAckWaitMs. */
+  ackWaitMs?: number;
   cancel?: (
     runId: string,
     reason: string,
-    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean },
+    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean; ackWaitMs?: number },
   ) => Promise<{ decision: unknown | null; auditId: string | null }>;
 }) {
   if (input.runtimeMode !== "native") {
@@ -381,6 +384,7 @@ export async function cancelHeartbeatNativeRun(input: {
     scope: "run" as const,
     ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
     ...(input.localExecutorExitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+    ...(input.ackWaitMs !== undefined ? { ackWaitMs: input.ackWaitMs } : {}),
   };
   const cancellation = input.cancel
     ? await input.cancel(input.runId, input.reason, options)
@@ -413,6 +417,9 @@ export type CancelRunOptions = {
     /** Settle a durable Stop. Only a fresh executor that exited before dispatch
      * can acknowledge it without waiting for another controller. */
     nativeStopRecovery?: { exitedBeforeDispatch: boolean };
+    /** How long a native Stop waits for another controller's acknowledgement
+     * (default 20 s). An agent stop records every run's intent with 0, then waits once. */
+    nativeAckWaitMs?: number;
     /** The caller starts the agent's next queued run itself, after all its Stops. */
     deferNextRunStart?: boolean;
     /** Takes a failure of the cleanup after this run's terminal commit, which
@@ -1856,6 +1863,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   runtimeMode: run.runtimeMode,
                   ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
                   ...(options.nativeStopRecovery?.exitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+                  ...(options.nativeAckWaitMs !== undefined ? { ackWaitMs: options.nativeAckWaitMs } : {}),
                 });
               } catch (error) {
                 // The durable Stop intent is recorded, but its owner (a native
@@ -2102,9 +2110,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   }
 
   /** Stop every live run of these agents. One run that cannot take its Stop does
-   * not keep the others working. Each run's own outcome is kept apart from the
-   * work after the Stops (a stopped run's cleanup, the agent's next run, its
-   * wakes), and all of them are reported together. */
+   * not keep the others working, and a slow native owner does not hold up the
+   * rest: every run's Stop (with its native Stop intent) is delivered first, then
+   * all unacknowledged native Stops share one acknowledgement wait, so the call
+   * answers within it. Each run's own outcome is kept apart from the work after
+   * the Stops (a stopped run's cleanup, the agent's next run, its wakes), and all
+   * of them are reported together. */
   async function stopAgentRuns(agentIds: string[], reason: string, errorCode: string, stop: StopInvocationOptions, cancelWakeups: boolean) {
     // A nested sweep of an agent this call chain is already stopping leaves it to
     // that sweep. Work detached from the sweep keeps its context after it ends;
@@ -2118,6 +2129,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const cleanup: StopCleanupFailure[] = [];
       const promote = new Set<string>();
       let runsSelected = 0;
+      /** Null when the run stopped, or was kept by a pause; otherwise why its Stop did not complete. */
+      const attempt = async (runId: string, agentId: string, checkKeeps: boolean): Promise<{ error: unknown } | null> => {
+        try {
+          if (checkKeeps && (await deferManualPauseForAcceptedResult(db, runId, reason) || await keepQueuedRunForCompanyPause(db, runId, reason, stop))) return null;
+          // A run's status alone is no proof of its Stop: only an error after
+          // cancelRun's terminal commit (made with that proof) is cleanup.
+          await cancelRunInternal(runId, reason, { errorCode, nativeAckWaitMs: 0, deferNextRunStart: true,
+            onSettlementError: error => cleanup.push({ stage: "settlement", agentId, runId, error }) });
+          promote.add(agentId);
+          return null;
+        } catch (error) {
+          return { error };
+        }
+      };
+
+      // Deliver every Stop. A native Stop records its intent and notifies its owner without waiting.
+      const pending: RunStopFailure[] = [];
       for (const agentId of owned) {
         let runs: { id: string }[];
         try {
@@ -2129,16 +2157,22 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
         runsSelected += runs.length;
         for (const run of runs) {
-          try {
-            if (await deferManualPauseForAcceptedResult(db, run.id, reason) || await keepQueuedRunForCompanyPause(db, run.id, reason, stop)) continue;
-            // A run's status alone is no proof of its Stop: only an error after
-            // cancelRun's terminal commit (made with that proof) is cleanup.
-            await cancelRunInternal(run.id, reason, { errorCode, deferNextRunStart: true,
-              onSettlementError: error => cleanup.push({ stage: "settlement", agentId, runId: run.id, error }) });
-            promote.add(agentId);
-          } catch (error) {
-            failures.push({ runId: run.id, agentId, ...classifyRunStopFailure(error), error });
-          }
+          const result = await attempt(run.id, agentId, true);
+          if (!result) continue;
+          const failure = { runId: run.id, agentId, ...classifyRunStopFailure(result.error), error: result.error };
+          (failure.reason === "pending" ? pending : failures).push(failure);
+        }
+      }
+
+      // One shared wait for every owner that has not acknowledged yet; then finish the runs that were.
+      if (pending.length) {
+        const deadline = Date.now() + NATIVE_STOP_ACK_WAIT_MS;
+        const acknowledged = await Promise.all(pending.map(({ runId }) =>
+          waitForRecordedNativeCancellation(db, runId, deadline - Date.now()).catch((error: unknown) => ({ error }))));
+        for (const [index, failure] of pending.entries()) {
+          const waited = acknowledged[index]!;
+          const result = waited === true ? await attempt(failure.runId, failure.agentId, false) : waited === false ? failure : waited;
+          if (result) failures.push({ ...failure, ...classifyRunStopFailure(result.error), error: result.error });
         }
       }
 
