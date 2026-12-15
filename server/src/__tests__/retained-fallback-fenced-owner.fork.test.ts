@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentWakeupRequests, agents, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
+  agentWakeupRequests, agents, companies, controllerInstances, createDb, issueComments, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { settleExhaustedRetainedHold } from "../services/workspace-recovery-fallback.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { SUPERSEDED_REVIEW_REPLACEMENT_KEY } from "../services/superseded-review-replacement.js";
 
 // A native run's remote workspace is held by a retained-file hold whose source can never be verified, and its
 // saved-work recovery is exhausted. The fallback continues the task from the last committed save. The run's
@@ -37,7 +40,8 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     const providerLeaseId = `bx_${runId.slice(0, 8)}`, bootId = `boot-${randomUUID()}`;
     const remoteCwd = `/home/user/paperclip-workspace/.paperclip-workspaces/${workspaceId}-3-${leaseId}`;
     const finishedAt = new Date(Date.now() - 2 * 3_600_000);
-    await db.insert(companies).values({ id: companyId, name: "Dead owner", issuePrefix: `D${companyId.replaceAll("-", "").slice(0, 7)}` });
+    await db.insert(companies).values({ id: companyId, name: "Dead owner", issuePrefix: `D${companyId.replaceAll("-", "").slice(0, 7)}`,
+      defaultResponsibleUserId: "responsible-user" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", adapterType: "paperclip_runner", status: "idle",
       runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
     await db.insert(issues).values({ id: issueId, companyId, title: "Review the change", status: "blocked", assigneeAgentId: agentId,
@@ -117,22 +121,59 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
   }, 60_000);
 
   // A GitHub review the system stopped as superseded is never continued automatically, with or without its
-  // replacement: a continuation could carry the old review's GitHub delivery. The hold is settled with no continuation,
-  // and the task keeps its block; a person's message continues it.
-  it.each(["no replacement", "replacement waiting"])("settles a superseded review's hold without a continuation: %s", async variant => {
+  // replacement: a continuation could carry the old review's GitHub delivery. Its hold is settled with no continuation.
+  const runsAfter = async (f: Awaited<ReturnType<typeof seed>>) => {
+    closeProcessRunAdmission();
+    try {
+      const heartbeat = heartbeatService(db);
+      for (let i = 0; i < 2; i++) {
+        await heartbeat.resumeDeferredExecutionReceipts({});
+        await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      }
+    } finally { resetProcessRunAdmissionForTests(); }
+    return db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued"),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`));
+  };
+
+  it("lifts a superseded review's own block for its waiting replacement, which runs once", async () => {
     const f = await seed("fenced");
-    if (variant === "replacement waiting") {
-      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-      await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: run!.agentId, source: "automation",
-        triggerDetail: "system", reason: "github_review_requested", status: "deferred_issue_execution",
-        requestedByActorType: "system", payload: { issueId: f.issueId, replacesSupersededReviewRunId: f.runId } });
-    }
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    // The exact wake the Stop bound to the stopped review: the replacement review, waiting behind the hold.
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: run!.agentId, source: "assignment",
+      triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: f.issueId, [SUPERSEDED_REVIEW_REPLACEMENT_KEY]: f.runId,
+        _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_assigned" } } });
     expect(await settle(f), "the hold is settled").toBe(true);
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
     expect(hold!.evidence.continuationDelivery, "the stopped review is not continued").toBe("not_requested");
+    expect(task!.status, "nothing blocks the replacement review").toBe("todo");
+    expect((await runsAfter(f)).map(queued => queued.contextSnapshot?.wakeReason), "the replacement review runs once").toHaveLength(1);
+  }, 60_000);
+
+  it("keeps a superseded review with no replacement blocked for a person, names the message route, and a message continues it", async () => {
+    const f = await seed("fenced");
+    expect(await settle(f), "the hold is settled").toBe(true);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(hold!.evidence.continuationDelivery, "the stopped review is not continued").toBe("not_requested");
     expect(task!.status, "the task keeps its block").toBe("blocked");
+    expect(task!.unblockDescriptor, "the person sees the route").toMatchObject({ owner: "board", action: expect.stringMatching(/send a message/i) });
+    expect(await runsAfter(f), "nothing runs by itself").toEqual([]);
+    // The person's message continues the task.
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: "responsible-user", body: "Please review the latest head.", createdAt: new Date() });
+    closeProcessRunAdmission();
+    try {
+      await heartbeatService(db).wakeup(run!.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: "responsible-user",
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } });
+    } finally { resetProcessRunAdmissionForTests(); }
+    expect((await runsAfter(f)).map(queued => queued.contextSnapshot?.wakeReason), "the message starts one run").toEqual(["issue_commented"]);
   }, 60_000);
 
   it("guard: an owner boot whose lease is still live keeps the hold waiting", async () => {
