@@ -699,6 +699,8 @@ export interface TaskChatTurnItem {
   continuedAfterSteering?: boolean;
   /** The posted reply owns this segment’s final text. */
   hasSavedReply?: boolean;
+  /** Only this attempt's work: its status belongs to the recovery or retry that followed it. */
+  workOnly?: boolean;
   /** Inspect the full activity of a compact, saved reply on demand. */
   workHistory?: TaskChatWorkHistory;
   /** Durable response shown after the ordered Paperclip Runner timeline. */
