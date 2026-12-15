@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
@@ -119,6 +119,13 @@ const support = await getEmbeddedPostgresTestSupport();
     const after = await seed({ kiwiAfterMs: 90_000, replyAfterMs: 80_000 });
     const afterBoard = await readBoardQueuedComments({ executor: db, issue: after.issue, activeRun: after.run, actor });
     expect(afterBoard.entries.find(entry => entry.comment.id === after.kiwiId)?.automaticHold).toBeUndefined();
+    // Parked input left out of the opening keeps its steer, so the board does not call it held either.
+    const parked = await seed({ kiwiAfterMs: 70_000 });
+    await db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} || '{"preDispatchInputOnly": true}'::jsonb` })
+      .where(eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${parked.kiwiId}`));
+    const parkedBoard = await readBoardQueuedComments({ executor: db, issue: parked.issue, activeRun: parked.run, actor });
+    expect(parkedBoard.entries.find(entry => entry.comment.id === parked.kiwiId)?.automaticHold).toBeUndefined();
+    expect(await findAutomaticSteeringHead(db, parked.issue, parked.run, false)).toMatchObject({ commentId: parked.kiwiId });
   }, 60_000);
 
   it("still steers a task's message sent while its run was starting", async () => {

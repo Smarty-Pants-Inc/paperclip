@@ -552,7 +552,9 @@ export async function readBoardQueuedComments(input: {
   if (group) queue.revision = group.revision;
   // A chat message automatic delivery holds until this run's first reply (findAutomaticSteeringHead) says so, so
   // a plain Send is not shown as joining this reply. A person's Steer of it is still offered.
-  if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running" && input.issue.conversationAgentId) {
+  if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running" && input.issue.conversationAgentId
+    // Parked input left out of the run's opening keeps its steer (findAutomaticSteeringHead), so it is not held.
+    && parseObject(wake.payload).preDispatchInputOnly !== true) {
     const [run] = await input.executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId,
       createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.activeRun.id), eq(heartbeatRuns.companyId, input.issue.companyId)));
