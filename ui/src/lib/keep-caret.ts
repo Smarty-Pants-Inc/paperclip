@@ -12,7 +12,8 @@ export const lexicalHandlePlugin = realmPlugin<{ handle: MutableRefObject<Lexica
   },
 });
 
-export interface Caret { text: string; before: number }
+/** `atStart`: the caret begins a text node, so at a boundary it stays on the later side. */
+export interface Caret { text: string; before: number; atStart: boolean }
 
 const textOf = (nodes: TextNode[]) => nodes.map(node => node.getTextContent()).join("");
 
@@ -29,14 +30,15 @@ export function readCaret(editor: LexicalEditor): Caret | null {
     const child = $isElementNode(point) ? point.getChildAtIndex(focus.offset) : null;
     let index = nodes.findIndex(node => node.is(point) || (child !== null && (child.is(node) || ($isElementNode(child) && child.isParentOf(node)))));
     const offset = index >= 0 && nodes[index].is(point) ? focus.offset : 0;
+    const atStart = index >= 0 && offset === 0;
     if (index < 0) index = nodes.filter(node => node.isBefore(point)).length;
-    return { text: textOf(nodes), before: textOf(nodes.slice(0, index)).length + offset };
+    return { text: textOf(nodes), before: textOf(nodes.slice(0, index)).length + offset, atStart };
   });
 }
 
 /** Put the caret back with the text around it after the editor's content was replaced. Text
  * added above the caret (a returned message) or below it leaves the caret where it was. */
-export function $restoreCaret({ text, before }: Caret) {
+export function $restoreCaret({ text, before, atStart }: Caret) {
   const nodes = $getRoot().getAllTextNodes();
   const next = textOf(nodes);
   let suffix = 0;
@@ -47,7 +49,7 @@ export function $restoreCaret({ text, before }: Caret) {
   let left = fromEnd ? next.length - (text.length - before) : before <= prefix ? before : next.length - suffix;
   for (let i = 0; i < nodes.length; i++) {
     const size = nodes[i].getTextContentSize();
-    if (left < size || (left === size && !(fromEnd && i + 1 < nodes.length))) {
+    if (left < size || (left === size && !(atStart && i + 1 < nodes.length))) {
       nodes[i].select(left, left);
       return;
     }
