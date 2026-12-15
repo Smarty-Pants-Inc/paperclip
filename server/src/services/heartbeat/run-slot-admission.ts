@@ -12,6 +12,10 @@ export class AgentRunSlotsFull extends Error {
 
 export class ServerRunSlotsFull extends Error {}
 
+/** The server has room, but the claim's company already runs as many runs as the
+ * server lets one company run. Only that company's claims are refused. */
+export class CompanyRunSlotsFull extends ServerRunSlotsFull {}
+
 export function serverRunLimit(): number | null {
   const value = process.env.PAPERCLIP_SERVER_MAX_RUNNING_RUNS;
   if (value === undefined) return null;
@@ -21,6 +25,25 @@ export function serverRunLimit(): number | null {
   if (process.env.HEARTBEAT_SCHEDULER_ENABLED === "false")
     throw new Error("PAPERCLIP_SERVER_MAX_RUNNING_RUNS requires the heartbeat scheduler; enable it or unset the limit.");
   return limit;
+}
+
+/** Most runs one company may run at once under the server limit, so that no single
+ * company can hold the whole server pool. Unset means no company limit. */
+export function companyRunLimit(): number | null {
+  const value = process.env.PAPERCLIP_SERVER_MAX_RUNNING_RUNS_PER_COMPANY;
+  if (value === undefined) return null;
+  const limit = Number(value);
+  if (/[^0-9]/.test(value) || !Number.isSafeInteger(limit) || limit < 1)
+    throw new Error("PAPERCLIP_SERVER_MAX_RUNNING_RUNS_PER_COMPANY must be a positive safe decimal integer or unset.");
+  if (serverRunLimit() === null)
+    throw new Error("PAPERCLIP_SERVER_MAX_RUNNING_RUNS_PER_COMPANY requires PAPERCLIP_SERVER_MAX_RUNNING_RUNS; set it or unset the company limit.");
+  return limit;
+}
+
+/** Uncorrelated: the ids of companies that already run `limit` runs or more. */
+export function companiesAtRunLimitSql(limit: number) {
+  return sql`(select ${heartbeatRuns.companyId} from ${heartbeatRuns} where ${heartbeatRuns.status} = 'running'
+    group by ${heartbeatRuns.companyId} having count(*) >= ${limit}::bigint)`;
 }
 
 export function serverRunHasRoomSql(limit: number) {
@@ -121,10 +144,19 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">,
   if (await assertAgentLocalRunSlotFree(tx, run)) await assertServerRunSlotFree(tx, run);
 }
 
-export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id">) {
-  if (serverRunLimit() === null) return;
+export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id" | "companyId">) {
+  const limit = serverRunLimit();
+  if (limit === null) return;
+  const companyLimit = companyRunLimit();
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
   // A separate READ COMMITTED statement sees claims committed while we waited.
-  if (await serverRunAtCapacity(tx) && !(await readOwnerChatRunIds(tx, [run.id])).has(run.id))
-    throw new ServerRunSlotsFull("The server has no free run slots.");
+  const [row] = await tx.execute<{ server_full: boolean; company_full: boolean }>(sql`select
+    not ${serverRunHasRoomSql(limit)} as server_full,
+    ${companyLimit === null ? sql`false` : sql`(select count(*) >= ${companyLimit}::bigint from (
+      select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${run.companyId}::uuid
+        and ${heartbeatRuns.status} = 'running' limit ${companyLimit}::bigint) as company_running)`} as company_full`);
+  if (!row.server_full && !row.company_full) return;
+  if ((await readOwnerChatRunIds(tx, [run.id])).has(run.id)) return;
+  if (row.server_full) throw new ServerRunSlotsFull("The server has no free run slots.");
+  throw new CompanyRunSlotsFull("The company already runs as many runs at once as the server allows one company.");
 }
