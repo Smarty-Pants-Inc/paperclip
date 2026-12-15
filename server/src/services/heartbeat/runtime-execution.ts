@@ -1185,9 +1185,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       await completeWorkspace();
     }
   } catch (thrown) {
-    // An error's text can hold the run's output; without the masks keep only the fixed one.
-    const withheld = await addRunToolSecrets().then(() => null, (error: unknown) => error);
-    const adapterErr = withheld && !(thrown instanceof NativeCancellationPendingRecoveryError) ? withheld : thrown;
+    // Control-only signals hand the run to another owner and publish nothing; keep them as they are.
+    // Any other error's text can hold the run's output: without the masks keep only the fixed one.
+    const controlOnly = [NativeCancellationPendingRecoveryError, NativeWorkspaceFinalizationBusyError, NativeWorkspaceFinalizationOwnershipLostError,
+      NativeControllerDetachedForRestartError, NativeControllerRecoveryWaitingError, NativeRunnerOwnershipUnverifiedError,
+      NativeStartupCleanupPendingError].some(type => thrown instanceof type);
+    const withheld = controlOnly ? null : await addRunToolSecrets().then(() => null, (error: unknown) => error);
+    const adapterErr = withheld ?? thrown;
     if (adapterErr instanceof NativeCancellationPendingRecoveryError) {
       // Durable cancellation is settled by the outer recovery handler;
       // it does not imply a failed workspace or a persisted run result.
