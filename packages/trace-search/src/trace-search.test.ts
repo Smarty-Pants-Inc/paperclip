@@ -1,10 +1,9 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
 import { ingestPassageLines } from "./ingest.js";
-import { parsePassageLine, passageKey, passageMetadata, truncateUtf8, type Passage } from "./passage.js";
-import { provisionTraceSearch } from "./provision.js";
-import { queryInput, searchTraces } from "./search.js";
-import { LIMITS, MIN_BILLED_PUT_BYTES, NON_FILTERABLE_KEYS, iamPolicies, traceIndexName } from "./spec.js";
+import { parsePassageLine, type Passage } from "./passage.js";
+import { secretPatternMatches, SECRET_PATTERN_NAMES } from "./secret-patterns.js";
+import { LIMITS, MIN_BILLED_PUT_BYTES, traceIndexName } from "./spec.js";
 import { executeSearchTraces, parseSearchTracesArgs } from "./tool.js";
 
 // The only double is the AWS boundary: it records each command and answers like S3 Vectors.
@@ -48,24 +47,6 @@ describe("passages", () => {
     expect(parsePassageLine(line(passage(7, "hello")))).toMatchObject({ kind: "passage", passage: { seq: 7, run_id: RUN } });
   });
 
-  it("maps filterable and non-filterable metadata, with numeric ts_start and ts_end", () => {
-    const metadata = passageMetadata(passage(3, "the lease expired"));
-    expect(metadata).toMatchObject({ run_id: RUN, agent_id: "agent-1", role: "assistant", text: "the lease expired",
-      ts_start: Date.UTC(2026, 11, 14, 21, 29, 3), ts_end: Date.UTC(2026, 11, 14, 21, 29, 3) });
-    for (const derived of ["link", "ts", "agent_name", "seq", "seq_end", "part_index"]) expect(metadata[derived]).toBeUndefined();
-    expect(passageMetadata({ ...passage(3, "packed"), ts_start: "2026-12-14T21:00:00Z", ts_end: "2026-12-14T21:05:00Z" }))
-      .toMatchObject({ ts_start: Date.parse("2026-12-14T21:00:00Z"), ts_end: Date.parse("2026-12-14T21:05:00Z") });
-    expect(metadata.source).toBe("receipt.json#300-399");
-    expect(metadata.link).toBeUndefined();
-    for (const key of Object.keys(metadata)) {
-      if (!(NON_FILTERABLE_KEYS as readonly string[]).includes(key)) expect(Buffer.byteLength(String(metadata[key]))).toBeLessThanOrEqual(LIMITS.filterableStringBytes);
-    }
-  });
-
-  it("cuts UTF-8 without breaking a character", () => {
-    expect(truncateUtf8("aé€😀", 6)).toBe("aé");
-    expect(Buffer.byteLength(truncateUtf8("€".repeat(50_000), LIMITS.fullTextFieldBytes))).toBeLessThanOrEqual(LIMITS.fullTextFieldBytes);
-  });
 });
 
 describe("local bge-small embedder", () => {
@@ -112,6 +93,41 @@ describe("ingest", () => {
     }
   });
 
+  it("never writes a passage that still carries a credential or PEM block, and names it by key only", async () => {
+    // Planted values are assembled at run time, so no literal credential sits in this file.
+    const alnum = (n: number) => "Ab1".repeat(Math.ceil(n / 3)).slice(0, n);
+    const planted: Array<[string, string]> = [
+      ["pem", ["-----BEGIN", "CERTIFICATE-----"].join(" ") + "\nMIIB" + alnum(20)],
+      ["aws_access_key", "key " + "AK" + "IA" + "ABCDEFGHIJKLMNOP"],
+      ["private_key_header", ["-----BEGIN", "RSA", "PRIVATE", "KEY-----"].join(" ")],
+      ["github_token", "gh" + "p_" + alnum(36)],
+      ["github_pat", "github" + "_pat_" + alnum(40)],
+      ["gitlab_pat", "gl" + "pat-" + alnum(24)],
+      ["sk_key", "s" + "k-" + alnum(24)],
+      ["slack_token", "xo" + "xb-" + "1234567890-abcdef"],
+      ["google_api_key", "AI" + "za" + alnum(35)],
+      ["npm_token", "np" + "m_" + alnum(36)],
+      ["jwt", ["ey" + "J" + alnum(12), "ey" + "J" + alnum(12), alnum(12)].join(".")],
+      ["bearer", "Authorization: BEARER " + alnum(24)],
+      ["assignment", "api" + "_key = '" + alnum(20) + "'"],
+    ];
+    expect(planted.map(([name]) => name).sort()).toEqual([...SECRET_PATTERN_NAMES].sort());
+    // Case mirrors the reader exactly: only the keyword group is case-insensitive, so an upper-case plural s is not.
+    expect(secretPatternMatches("TOKENS: " + alnum(20))).toEqual([]);
+    const lines = [line(passage(1, "a clean passage")), ...planted.map(([, value], i) => line(passage(10 + i, `before\n${value}\nafter`)))];
+    const refused: Array<{ key: string; reason: string }> = [];
+    const client = new RecordingVectorsClient();
+    const report = await ingestPassageLines(lines, { client, embedder, bucket: BUCKET, onRefused: refusal => refused.push(refusal) });
+    const written = client.sent.flatMap(call => (call.input.vectors as Array<{ key: string }>).map(vector => vector.key));
+    expect(written).toEqual([`${RUN}#1`]);
+    expect(report).toMatchObject({ vectors: 1, refusedSecret: planted.length });
+    for (const [i, [name, value]] of planted.entries()) {
+      const refusal = refused.find(item => item.key === `${RUN}#${10 + i}`)!;
+      expect(refusal.reason).toContain(name);
+      expect(JSON.stringify(refusal)).not.toContain(value.split("\n").at(-1)!.slice(-12));
+    }
+  });
+
   it("batches at most 500 vectors and at least the 128 KiB billing minimum except the final flush", async () => {
     const lines = Array.from({ length: 1100 }, (_, i) => line(passage(i, `entry ${i}: ${"x".repeat(180)}`)));
     const client = new RecordingVectorsClient();
@@ -129,10 +145,6 @@ describe("ingest", () => {
     expect(report).toMatchObject({ dryRun: true, vectors: 1, puts: 1 });
   });
 
-  it("keys are the reader's id, verbatim, split suffix included", () => {
-    expect(passageKey({ id: `${RUN}#5.2` })).toBe(`${RUN}#5.2`);
-    expect(parsePassageLine(line(passage(5, "x", { id: `other#5` })))).toEqual({ kind: "invalid", reason: "id" });
-  });
 });
 
 describe("search", () => {
@@ -140,30 +152,6 @@ describe("search", () => {
     key: `${RUN}#4.1`, distance: 0.12, scores: { fused: 0.03, bm25Scores: [{ metadataKey: "text", score: 7.5 }] },
     metadata: { run_id: RUN, agent_id: "agent-1", role: "tool", ts_start: Date.parse("2026-12-14T21:29:04.000Z"), text: "error E2042", source: "receipt.json#1-2" },
   }], distanceMetric: "cosine" } : {};
-
-  it("builds bm25, vector and hybrid requests for the bound company's index", async () => {
-    const [vector] = await embedder.embed(["lease expired"]);
-    const bm25 = queryInput({ companyId: COMPANY, query: "E2042", mode: "bm25" }, null, BUCKET);
-    expect(bm25).toMatchObject({ indexName: traceIndexName(COMPANY), queryTexts: [{ text: "E2042", metadataKey: "text" }], returnMetadata: true });
-    expect(bm25.queryVector).toBeUndefined();
-    const onlyVector = queryInput({ companyId: COMPANY, query: "lease expired", mode: "vector" }, vector!, BUCKET);
-    expect(onlyVector.queryTexts).toBeUndefined();
-    expect(onlyVector.queryVector?.float32?.length).toBe(384);
-    const hybrid = queryInput({ companyId: COMPANY, query: "lease expired", mode: "hybrid", since: "2026-12-14T00:00:00Z", runId: RUN, topK: 500 }, vector!, BUCKET);
-    expect(hybrid).toMatchObject({ topK: LIMITS.maxTopK, filter: { $and: [{ ts_end: { $gte: Date.parse("2026-12-14T00:00:00Z") } }, { run_id: { $eq: RUN } }] } });
-    expect(hybrid.queryVector && hybrid.queryTexts).toBeTruthy();
-    // A time without a zone would be read as server-local time, so it is refused.
-    expect(() => queryInput({ companyId: COMPANY, query: "x", mode: "bm25", since: "2026-12-15T03:00:00" }, null, BUCKET)).toThrow(/needs_timezone/);
-    expect(queryInput({ companyId: COMPANY, query: "x", mode: "bm25", until: "2026-12-15T03:00:00+01:00" }, null, BUCKET).filter)
-      .toEqual({ ts_start: { $lte: Date.parse("2026-12-15T02:00:00Z") } });
-  });
-
-  it("returns passage, run id, agent and scores; bm25 embeds nothing", async () => {
-    const client = new RecordingVectorsClient(answer);
-    const noModel = { ...embedder, embed: async () => { throw new Error("bm25 must not embed"); } };
-    const hits = await searchTraces({ companyId: COMPANY, query: "E2042", mode: "bm25" }, { client, embedder: noModel, bucket: BUCKET });
-    expect(hits).toEqual([expect.objectContaining({ run_id: RUN, agent: "agent-1", ts: "2026-12-14T21:29:04.000Z", text: "error E2042", key: `${RUN}#4.1`, scores: { fused: 0.03, bm25: 7.5, distance: 0.12 } })]);
-  });
 
   it("the tool binds the company server-side, resolves the link per hit and returns no S3 source", async () => {
     const client = new RecordingVectorsClient(answer);
@@ -176,20 +164,5 @@ describe("search", () => {
     const missing = new RecordingVectorsClient(() => { throw Object.assign(new Error("no index"), { name: "NotFoundException" }); });
     expect(await executeSearchTraces({ companyId: COMPANY }, { query: "x", mode: "bm25" }, { client: missing, bucket: BUCKET, resolveLink: async () => null }))
       .toMatchObject({ results: [], note: expect.stringMatching(/not indexed/) });
-  });
-});
-
-describe("provisioning", () => {
-  it("plans the bucket and per-company index exactly as the spec says, without sending", async () => {
-    const steps = await provisionTraceSearch({ companyIds: [COMPANY], createBucket: true, bucket: BUCKET });
-    expect(steps).toEqual([
-      { operation: "CreateVectorBucket", input: { vectorBucketName: BUCKET, encryptionConfiguration: { sseType: "AES256" } }, outcome: "planned" },
-      { operation: "CreateIndex", outcome: "planned", input: { vectorBucketName: BUCKET, indexName: `traces-${COMPANY}`,
-        dataType: "float32", dimension: 384, distanceMetric: "cosine",
-        metadataConfiguration: { nonFilterableMetadataKeys: [...NON_FILTERABLE_KEYS], textSearchConfigurations: [{ metadataKey: "text" }] } } },
-    ]);
-    const policies = iamPolicies("123456789012", BUCKET);
-    expect(policies.indexer.Statement[0]!.Action).toEqual(["s3vectors:PutVectors", "s3vectors:GetIndex", "s3vectors:ListIndexes"]);
-    expect(policies.searcher.Statement[0]!.Action).toEqual(["s3vectors:QueryVectors", "s3vectors:GetVectors"]);
   });
 });

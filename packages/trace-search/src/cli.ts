@@ -4,7 +4,8 @@
  *
  *   provision --company <uuid>... [--create-bucket] [--execute]   (dry run unless --execute)
  *   ingest [--execute] [--threads N] [--batch-bytes N] < passages.ndjson
- *     exit 3: disk guard (nothing read or written); exit 4: a passage was refused (over 512 tokens)
+ *     exit 3: disk guard (nothing read or written); exit 4: a passage was refused (over 512 tokens);
+ *     exit 5: a passage still matched a credential or PEM pattern (never written; named by key only)
  *   search --company <uuid> --query "..." [--mode hybrid|bm25|vector] [--top-k N] [--json]
  *   measure [--session-prefix p]... < passages.ndjson   (tokens, over-limit, bytes per vector; no AWS)
  *   eval --company <uuid> --queries queries.json [--passages passages.ndjson] [--top-k 10]
@@ -68,10 +69,13 @@ async function main() {
       client: execute ? new S3VectorsClient({ region: region() }) : undefined,
       onPut: put => process.stderr.write(`put ${put.indexName} vectors=${put.vectors} bytes=${put.logicalBytes} sent=${put.sent} putMs=${put.putMs}\n`),
       onRefused: refusal => process.stderr.write(`REFUSED ${refusal.key} ${refusal.reason} tokens=${refusal.tokens ?? "?"}\n`),
+      onWarning: warning => process.stderr.write(`WARN ${warning.key} ${warning.reason} tokens=${warning.tokens ?? "?"}\n`),
     });
     print(report);
     // Loud: a passage the reader did not fit is an error for the job runner, never a silent truncation.
     if (report.overTokenLimit > 0) process.exitCode = 4;
+    // A passage that still carries a credential is never written, and fails the batch.
+    if (report.refusedSecret > 0) process.exitCode = 5;
     return;
   }
   if (command === "search") {

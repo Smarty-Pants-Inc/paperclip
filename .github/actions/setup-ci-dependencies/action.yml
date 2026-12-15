@@ -119,6 +119,10 @@ runs:
       id: install
       shell: bash
       working-directory: ${{ inputs.working-directory }}
+      env:
+        # onnxruntime-node's postinstall otherwise fetches ~236 MB of GPU providers from
+        # api.nuget.org (and fails the install if that fails). The CPU runtime is in its package.
+        ONNXRUNTIME_NODE_INSTALL: skip
       run: |
         if pnpm install --frozen-lockfile --prefer-offline; then
           echo 'frozen=true' >> "$GITHUB_OUTPUT"
@@ -132,6 +136,8 @@ runs:
       if: steps.installed.outputs.cache-hit == 'true'
       shell: bash
       working-directory: ${{ inputs.working-directory }}
+      env:
+        ONNXRUNTIME_NODE_INSTALL: skip
       run: |
         if [ -f scripts/replay-workspace-postinstall.mjs ]; then
           node scripts/replay-workspace-postinstall.mjs

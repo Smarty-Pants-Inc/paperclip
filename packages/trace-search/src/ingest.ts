@@ -1,6 +1,7 @@
 import { PutVectorsCommand } from "@aws-sdk/client-s3vectors";
 import type { Embedder } from "./embedder.js";
 import { metadataLogicalBytes, parsePassageLine, passageKey, passageMetadata, type Passage } from "./passage.js";
+import { secretPatternMatches } from "./secret-patterns.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, LIMITS, MIN_BILLED_PUT_BYTES, traceIndexName, traceSearchBucket } from "./spec.js";
 
 /** The AWS boundary: an S3VectorsClient, or a recording double in tests. */
@@ -15,8 +16,10 @@ export type IngestOptions = {
   /** Flush a batch once its logical size reaches this many bytes (at least the 128 KiB PUT minimum). */
   batchBytes?: number;
   onPut?: (put: PutRecord) => void;
-  /** Called for every passage that is refused (for example over the token limit). */
+  /** Called for every passage that is refused and not written (for example over the token limit). */
   onRefused?: (refusal: { key: string; reason: string; tokens?: number }) => void;
+  /** Called for a passage that is written but differs from the reader (its token count). */
+  onWarning?: (warning: { key: string; reason: string; tokens?: number }) => void;
 };
 
 export type PutRecord = { indexName: string; vectors: number; logicalBytes: number; keys: string[]; sent: boolean; putMs: number };
@@ -29,6 +32,8 @@ export type IngestReport = {
   overTokenLimit: number;
   /** Passages whose reader-side token count differs from this tokenizer's count (indexed, but reported). */
   tokenCountMismatch: number;
+  /** Passages that still match a credential or PEM pattern: never written, named by key only. */
+  refusedSecret: number;
   droppedClientLines: number;
   emptyLines: number;
   invalid: Record<string, number>;
@@ -68,7 +73,7 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
   const target = Math.max(options.batchBytes ?? 1024 * 1024, MIN_BILLED_PUT_BYTES);
   if (!options.dryRun && !options.client) throw new Error("trace_search_client_required");
   const report: IngestReport = {
-    lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, droppedClientLines: 0, emptyLines: 0, invalid: {},
+    lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, refusedSecret: 0, droppedClientLines: 0, emptyLines: 0, invalid: {},
     puts: 0, logicalBytes: 0, textBytes: 0, putsBelowMinimum: 0, batchBytes: { min: 0, mean: 0, max: 0 }, perIndex: {},
     embedSeconds: 0, vectorsPerSecond: 0, putSeconds: { total: 0, min: 0, mean: 0, max: 0 },
     wallSeconds: 0, wallVectorsPerSecond: 0, dryRun: options.dryRun === true,
@@ -109,10 +114,17 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
     report.passages += 1;
     const metadata = passageMetadata(passage);
     const text = String(metadata.text);
+    // Masked-only: the reader masks credentials; a passage that still matches is never written.
+    const secrets = secretPatternMatches(passage.text);
+    if (secrets.length) {
+      report.refusedSecret += 1;
+      options.onRefused?.({ key, reason: `secret_pattern:${secrets.join(",")}` });
+      return;
+    }
     const tokens = await options.embedder.countTokens(text);
     if (typeof passage.tokens === "number" && passage.tokens !== tokens) {
       report.tokenCountMismatch += 1;
-      options.onRefused?.({ key, reason: "token_count_mismatch", tokens });
+      options.onWarning?.({ key, reason: "token_count_mismatch", tokens });
     }
     if (tokens > EMBEDDING_MAX_TOKENS || text.length !== passage.text.length) {
       report.overTokenLimit += 1;
