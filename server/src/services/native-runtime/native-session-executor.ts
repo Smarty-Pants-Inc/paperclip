@@ -28,7 +28,7 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
-import { providerFailureFromError, providerStartupFailedStage } from "../../vendor/paperclip-runner/index.js";
+import { NativeResumeRequirementUnmetError, providerFailureFromError, providerStartupFailedStage } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
@@ -14684,8 +14684,20 @@ async function executePaperclipNativeSessionAttempt(
           // and the runtime refuses any replacement, fresh open or other identity it would admit.
           const resumeRequirement = await nativeSessionResumeRequirement(input.db, input.execution.binding.companyId,
             nativeSessionKey(input.execution));
-          if (resumeRequirement?.providerSessionId && persistedWarmSession
-              && persistedWarmSession.providerSessionId !== resumeRequirement.providerSessionId) persistedWarmSession = null;
+          // An unknown required identity holds: nothing kept can be proven to be the refused session.
+          if (resumeRequirement && persistedWarmSession
+              && (!resumeRequirement.providerSessionId || persistedWarmSession.providerSessionId !== resumeRequirement.providerSessionId)) {
+            persistedWarmSession = null;
+          }
+          // A kept live session is checked BEFORE the runtime attaches it: another, unknown or unreadable identity stops
+          // the run by name with nothing attached.
+          if (resumeRequirement && existingWarmSession) {
+            const held = await existingWarmSession.snapshot().then(snapshot => snapshot.providerSessionId ?? null, () => undefined);
+            if (!resumeRequirement.providerSessionId || held !== resumeRequirement.providerSessionId) {
+              throw new NativeResumeRequirementUnmetError(resumeRequirement, held === undefined
+                ? "the kept session's identity could not be read" : "the kept session is not the refused provider session");
+            }
+          }
           const stateLossCheckpoint = priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;

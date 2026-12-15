@@ -1354,6 +1354,8 @@ const recoveryFakeCodex = resolve(
             .toBe(previousRunId);
           expect(await findNativeSessionResumeRun(db, { ...selection, requiredProviderSessionId: "a-replacement-provider-session" }))
             .toBeNull();
+          // Refused with no established identity: nothing is selected (hold), never any session.
+          expect(await findNativeSessionResumeRun(db, { ...selection, requiredProviderSessionId: null })).toBeNull();
           const rebound = rebindNativeSessionCheckpoint({ previousRun: selected!, currentExecution: execution(currentRunId) });
           if (outcome === "accepted") {
             expect(after.runnerProfileJson).toMatchObject({ ...source.runnerProfileJson,
