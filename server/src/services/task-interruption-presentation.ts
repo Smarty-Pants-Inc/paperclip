@@ -6,7 +6,7 @@ import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavai
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
 import { and, desc, eq, gte, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, type TaskRetryHold } from "./task-retry-hold.js";
+import { TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
@@ -990,9 +990,11 @@ export async function taskInterruptionPresentations(
   const holdRootIds = [...new Set(holdGates.map(row => row.rootIssueId))];
   const holdRoots = holdRootIds.length ? new Map((await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
     .where(and(eq(issues.companyId, companyId), inArray(issues.id, holdRootIds)))).map(row => [row.id, row.identifier])) : new Map();
-  const treeHoldByIssue = new Map(holdGates.map(row => [row.issueId, { kind: "tree_hold" as const, holdId: row.holdId,
-    rootIssueId: row.rootIssueId, rootIdentifier: holdRoots.get(row.rootIssueId) ?? null, ownTask: row.rootIssueId === row.issueId,
-    reason: row.reason ?? null, placedBy: holdPlacers.get(row.holdId) ?? null }]));
+  // A parent's hold keeps only its ids: its reason, placer and identifier belong to
+  // that task, which this task's reader may not see (visibleTaskRetryHold).
+  const treeHoldByIssue = new Map(holdGates.map(row => [row.issueId, visibleTaskRetryHold({ kind: "tree_hold" as const,
+    holdId: row.holdId, rootIssueId: row.rootIssueId, rootIdentifier: holdRoots.get(row.rootIssueId) ?? null,
+    ownTask: row.rootIssueId === row.issueId, reason: row.reason ?? null, placedBy: holdPlacers.get(row.holdId) ?? null })]));
   const admissionWaitMap = byIssue(admissionWaits);
   const confirmableLaunches = new Set(launchWaits.filter(entry => launchRefusals.get(entry.run.id) === null).map(entry => entry.issueId));
   // A null agent rules out a conversation. Sparse projections still need the lookup.

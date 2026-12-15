@@ -307,9 +307,9 @@ function isTaskRetryContention(error: unknown) {
  * refuses every Retry by code, a click or an automatic one, and names the hold: Retry never
  * touches work the hold keeps stopped. The page shows the same words (task-interruption-presentation). */
 export async function assertTaskNotHeld(db: Db, issue: { id: string; companyId: string }) {
-  const { readTaskRetryHold, taskRetryHoldMessage, TASK_RETRY_HELD_CODE } = await import("./task-retry-hold.js");
+  const { readTaskRetryHold, taskRetryHoldMessage, TASK_RETRY_HELD_CODE, visibleTaskRetryHold } = await import("./task-retry-hold.js");
   const hold = await readTaskRetryHold(db, issue);
-  if (hold) throw conflict(taskRetryHoldMessage(hold), { code: TASK_RETRY_HELD_CODE, hold });
+  if (hold) throw conflict(taskRetryHoldMessage(hold), { code: TASK_RETRY_HELD_CODE, hold: visibleTaskRetryHold(hold) });
 }
 
 /** Persist a deliberate click under dispatch's issue-first lock order. This
