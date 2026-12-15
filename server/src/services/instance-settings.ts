@@ -695,8 +695,10 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
         .where(eq(instanceSettings.id, current.id))
         .returning();
       await announceInstanceSettingsChange(runner);
-      // Feedback held while sharing was not allowed resumes once it is, without a new vote.
-      if (nextGeneral.feedbackDataSharingPreference === "allowed" && storedGeneral.feedbackDataSharingPreference !== "allowed") {
+      // Feedback held while sharing was not allowed resumes once it is, without a new vote. Compared as the effective
+      // values the feedback export reads (operator defaults applied), so a change back to the default wakes it too.
+      if (toGeneralView(nextGeneral).feedbackDataSharingPreference === "allowed"
+        && toGeneralView(storedGeneral).feedbackDataSharingPreference !== "allowed") {
         // As the settings change itself is announced: locally, and to other server processes (the controller).
         publishDatabaseWorkSettled(runner, DELIVERY_QUEUES.feedback);
         if (!is(runner, PgTransaction)) await publishDatabaseWorkHint(runner, DELIVERY_QUEUES.feedback).catch(() => undefined);
