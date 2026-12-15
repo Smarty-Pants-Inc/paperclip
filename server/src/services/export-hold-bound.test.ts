@@ -10,12 +10,13 @@ import type { EnvironmentLease } from "@paperclipai/shared";
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "./environment-runtime.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { HELD_RECOVERY_BOUND_MS, heldRecoveryStopAt } from "./held-recovery-stop-at.js";
+import { requestTaskRetry } from "./task-retry.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
 import { exhaustedSystemRecoveryAction, readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "./system-recovery-state.js";
 import { nextWorkspaceRecoveryAt } from "./system-recovery.js";
 import { RETAINED_SOURCE_FALLBACK_OUTCOME } from "./workspace-recovery-fallback.js";
 import { reconcileRetainedWorkspaces } from "./workspace-recovery.js";
-import { acceptedRemoteExport, action, connectionString, db, run, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
+import { acceptedRemoteExport, action, connectionString, db, recoverRunHolds, run, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
 
 // The fixture's local sandbox targets, by lease: they run the sandbox's commands in its local directory.
 const targets = new Map<string, AdapterSandboxExecutionTarget>();
@@ -168,6 +169,26 @@ describe("an export-repair hold whose saving gave up", () => {
     expect(held.evidence.executionReconciliation, "not continued").toBeUndefined();
     expect(held.evidence.retainedSourceFallbackCheck, "checked again later").toMatchObject({
       reason: decision === "question" ? "question_pending" : "in_review", nextCheckAt: expect.any(Number) });
+  }, 60_000);
+
+  it("a person's Retry after the bound starts a new budget: while its save keeps failing, the hold is not settled on the old bound", async () => {
+    const f = await exhaustedExportHold(Date.now() - 60_000, "transient");
+    expect(heldRecoveryStopAt((await action(f.actionId)).evidence)).toBeLessThanOrEqual(Date.now());
+    // The copy-back keeps failing on the new attempt too.
+    targets.get(f.lease.id)!.runner!.syncOut = async () => { throw new Error("sandbox file transfer failed: connection reset"); };
+    const before = readSystemRecovery((await action(f.actionId)).evidence)!;
+    await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "board", observedRunId: f.runId,
+      idempotencyKey: randomUUID() });
+    const environmentRuntime = await sandboxRuntime(f);
+    for (let i = 0; i < 4; i++) { await recoverRunHolds({ ...f.input, environmentRuntime }); await worker(f); }
+    const held = await action(f.actionId);
+    expect(held.resolutionNote, "not continued from the last save on the old bound").not.toBe(RETAINED_SOURCE_FALLBACK_OUTCOME);
+    expect(held.status).toBe("active");
+    const state = readSystemRecovery(held.evidence)!;
+    expect(state.generationId, "the Retry started a new generation").not.toBe(before.generationId);
+    // Its stop, if any, is the new generation's own: never the old bound.
+    const stopAt = heldRecoveryStopAt(held.evidence);
+    expect(stopAt === null || stopAt > Date.now() + 25 * 60_000, JSON.stringify({ stopAt, state })).toBe(true);
   }, 60_000);
 
   it("keeps waiting before its bound, and the worker is due again exactly at the bound", async () => {
