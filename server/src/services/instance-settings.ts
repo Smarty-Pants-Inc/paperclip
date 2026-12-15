@@ -21,7 +21,8 @@ import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+import { publishDatabaseWorkHint, publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { setResolvedCloudTrialInferenceEnabled } from "./cloud-posthog-cohort.js";
 import type { Db } from "@paperclipai/db";
 import { companies, instanceSettings } from "@paperclipai/db";
@@ -57,7 +58,7 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq } from "drizzle-orm";
+import { eq, is } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
@@ -696,7 +697,9 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
       await announceInstanceSettingsChange(runner);
       // Feedback held while sharing was not allowed resumes once it is, without a new vote.
       if (nextGeneral.feedbackDataSharingPreference === "allowed" && storedGeneral.feedbackDataSharingPreference !== "allowed") {
+        // As the settings change itself is announced: locally, and to other server processes (the controller).
         publishDatabaseWorkSettled(runner, DELIVERY_QUEUES.feedback);
+        if (!is(runner, PgTransaction)) await publishDatabaseWorkHint(runner, DELIVERY_QUEUES.feedback).catch(() => undefined);
       }
       const settings = toInstanceSettings(updated ?? current);
       if (Object.hasOwn(patch, "executionMode")) {
