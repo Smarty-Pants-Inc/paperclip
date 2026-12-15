@@ -68,6 +68,20 @@ describe("saved-work recovery stop time", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("switches to the overdue line at the stop time on an open page also when an automatic retry is scheduled, and keeps that retry's time", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const waitUntil = new Date(Date.now() + 60_000).toISOString(), nextRetryAt = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
+      const scheduled: TaskInterruptionPresentation = { ...pausedConversation, state: "retry_scheduled", nextRetryAt };
+      await render({ conversationMode: true, observedStatus: "failed", blocker: recovering(waitUntil), presentation: scheduled });
+      expect(status()).toContain(`its retry window ends at ${formatTaskChatTimestamp(new Date(waitUntil))}.`);
+      await act(async () => { vi.advanceTimersByTime(61_000); });
+      expect(status(), "the open page turns overdue").toContain("This is taking longer than expected.");
+      expect(status()).not.toContain("retry window ends");
+      expect(status(), "the scheduled retry is still named").toContain(`Trying again at ${formatTaskChatTimestamp(new Date(nextRetryAt))}`);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("shows the server's overdue state without the open-ended calm line", async () => {
     const overdue = "Still recovering saved work; this is taking longer than expected.";
     await render({ conversationMode: true, observedStatus: "failed", presentation: pausedConversation,
