@@ -4025,9 +4025,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // A completion reply is saved after its run ends, seconds after
               // its final was drawn: keep it where the final was authored, not
               // below a question sent in that gap.
+              // A loaded transcript's authored time is the truth; only without it is the save capped.
               savedFinal && !replyPlacementByCommentId.has(finalResponse.id)
-                ? Math.min(beforeNextRunInput(source.id, toMs(finalResponse.createdAtIso)), finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown
-                  ? toMs(finalEntry.firstSeenAt ?? finalEntry.ts) || Infinity : Infinity) : 0)
+                ? finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown && toMs(finalEntry.firstSeenAt ?? finalEntry.ts)
+                  ? Math.min(toMs(finalResponse.createdAtIso), toMs(finalEntry.firstSeenAt ?? finalEntry.ts))
+                  : beforeNextRunInput(source.id, toMs(finalResponse.createdAtIso)) : 0)
             : segment.startMs,
         });
       }
