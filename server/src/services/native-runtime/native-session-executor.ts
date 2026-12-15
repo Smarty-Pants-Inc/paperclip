@@ -17841,9 +17841,9 @@ export async function retryTransientRemoteCheckpointRead<T>(
  * Some provider homes contain process-local scratch trees (for example Codex's
  * `tmp/arg0` executable aliases). Those aliases can point outside the directory
  * and are neither portable nor required to resume a provider session. When a
- * provider supplies a native syncOut implementation, create a sibling snapshot
- * first so the live runtime remains untouched and the provider's archive safety
- * checks still apply to every persisted entry.
+ * provider supplies a native syncOut implementation, normally create a sibling
+ * snapshot first. For a stopped writer the provider can take the snapshot
+ * itself with literal root-relative exclusions and the same archive checks.
  *
  * The snapshot needs free sandbox disk. When the disk is full, the provider
  * applies the exclusions itself: its transfer can stream the directory without
@@ -17859,6 +17859,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
   targetPath: string;
   mode: number;
   excludeEntries?: readonly string[];
+  providerSnapshot?: boolean;
 }): Promise<void> {
   if (
     !(await remoteRunnerPathExists({
@@ -17876,8 +17877,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
   if (input.runner.syncOut) {
     let syncSourcePath = input.sourcePath;
     let snapshotPath: string | null = null;
-    let providerExclude: string[] | null = null;
-    if (excluded.length > 0) {
+    let providerExclude: string[] | null = input.providerSnapshot ? [...excluded] : null;
+    if (!input.providerSnapshot && excluded.length > 0) {
       const checkpointId = randomUUID();
       snapshotPath = posix.join(
         posix.dirname(input.sourcePath),
@@ -17909,7 +17910,12 @@ export async function syncRemoteRunnerDirectoryOut(input: {
             `${snapshotResult.stderr}\n${snapshotResult.stdout}`,
           )
         ) {
-          throw new Error("runner_remote_checkpoint_snapshot_failed");
+          const first = snapshotResult.stderr.split("\n", 1)[0] ?? "";
+          const reason = snapshotResult.timedOut ? "timeout"
+            : first.includes("file changed as we read it") ? "source_changed"
+            : first.includes("Permission denied") ? "permission_denied"
+            : first.includes("Read-only file system") ? "read_only" : "unknown";
+          throw new Error(`runner_remote_checkpoint_snapshot_failed: ${reason}`);
         }
         providerExclude = [...excluded];
       } else {
@@ -17927,6 +17933,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
               kind: "directory",
               mode: input.mode,
               ...(providerExclude ? { exclude: providerExclude } : {}),
+              ...(input.providerSnapshot ? { preserveSourceEntries: true } : {}),
             },
           ],
         },
@@ -21431,7 +21438,7 @@ async function createRunnerdBackendWithinSessionClaim(
     settlement: "settled" | "unsettled",
     // custody: only the flag-gated warm release capture saves custody. The exited-predecessor proof never does:
     // it runs before exitedIdlePredecessor is known, so its stamp would land on this run's lease.
-    warm?: { runId: string; isIdle: () => boolean; custody?: true },
+    warm?: { runId: string; isIdle: () => boolean; custody: boolean },
   ): Promise<boolean> => {
     if (
       !remoteCommandRunner ||
@@ -21538,6 +21545,11 @@ async function createRunnerdBackendWithinSessionClaim(
                     targetPath,
                     mode: 0o700,
                     excludeEntries: directory.excludeEntries,
+                    // After the idle writer has exited, let Boat archive the runner tree once.
+                    // A preliminary tar can fail as restored files hydrate on first read.
+                    // The live and copied journal comparisons below still fence the save.
+                    providerSnapshot: warm?.custody === false && input.execution.provider.kind === "pi_rpc"
+                      && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat",
                   });
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
@@ -21940,7 +21952,7 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       // The warm capture reads both journals, accepts only idle_ready state that is settled at the acknowledged
       // cut (idleReadyHarnessStateIsSettled) for this exact run, and keeps a private copy of the owed checkpoint.
-      if (!await persistRemoteRunnerCheckpoint("settled", { runId: identity.runId, isIdle: () => true })) {
+      if (!await persistRemoteRunnerCheckpoint("settled", { runId: identity.runId, isIdle: () => true, custody: false })) {
         return await refuse("journals_not_idle_settled");
       }
       return leases[0]!.id;
