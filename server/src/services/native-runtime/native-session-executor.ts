@@ -10067,7 +10067,8 @@ export async function settleHeldResumeRequirement(db: Db, runId: string, error: 
   // The run row's receipt (checkpointResumeRefusal with the bound owner) is written by run completion's failure write.
   await db.update(nativeRunFinalizations).set({
     phase: "terminal_failure", recoveryState: "blocked", failureCode: NATIVE_CHECKPOINT_RESUME_REFUSED, nextAttemptAt: null,
-    controlDeadlineAt: null, failureDetail: { message: error.message, originalFailureCode: NATIVE_CHECKPOINT_RESUME_REFUSED,
+    // Only a matching row is updated (see where); its claim ends here, as a normal failure releases it.
+    leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, failureDetail: { message: error.message, originalFailureCode: NATIVE_CHECKPOINT_RESUME_REFUSED,
       recoverable: false, checkpointResumeRefusal: nativeCheckpointResumeRefusalEvidence(error) }, updatedAt: now,
   }).where(and(eq(nativeRunFinalizations.runId, runId), isNull(nativeRunFinalizations.resultId), or(
     // An earlier attempt of this run left it retryable (its lease released or expired).

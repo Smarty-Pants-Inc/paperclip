@@ -65,7 +65,7 @@ describe.skipIf(!support.supported)("an early resume-requirement hold settles th
     const own = await runWithCoordinator({ phase: "observed", attempt: 2, lease: { owner: "runner-1:resume:abc", bootId: "boot-1" } });
     await settleHeldResumeRequirement(db, own, unmet(), { leaseOwner: "runner-1:resume:abc" });
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, own)))[0])
-      .toMatchObject({ phase: "terminal_failure", failureCode: "native_checkpoint_resume_refused" });
+      .toMatchObject({ phase: "terminal_failure", failureCode: "native_checkpoint_resume_refused", leaseOwner: null, leaseExpiresAt: null });
     // Another claim of the same runner in the same process (a different generation) is not this execution's.
     const foreign = await runWithCoordinator({ phase: "observed", attempt: 2, lease: { owner: "runner-1:resume:other", bootId: "boot-1" } });
     const [before] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, foreign));
