@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql as sqlTag } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
   issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
-import { recoveryService } from "../services/recovery/service.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -33,20 +33,6 @@ describePostgres("a person's Stop and the assigned-work sweep", () => {
     await temporary?.cleanup();
   });
 
-  /** A wake queue stand-in that records each wake as a durable pending row. */
-  function wakeQueue() {
-    const calls: Array<{ agentId: string; issueId: string; source: unknown }> = [];
-    const enqueueWakeup = vi.fn(async (agentId: string, opts?: { payload?: Record<string, unknown> | null; contextSnapshot?: Record<string, unknown>; reason?: string | null }) => {
-      const issueId = String(opts?.payload?.issueId);
-      const [issue] = await db.select({ companyId: issues.companyId }).from(issues).where(eq(issues.id, issueId));
-      const [wake] = await db.insert(agentWakeupRequests).values({ companyId: issue.companyId, agentId, source: "automation",
-        triggerDetail: "system", reason: opts?.reason ?? null, payload: opts?.payload ?? null, status: "queued" }).returning();
-      calls.push({ agentId, issueId, source: opts?.contextSnapshot?.source });
-      return { id: wake.id } as never;
-    });
-    return { calls, enqueueWakeup };
-  }
-
   async function seedCompany() {
     const companyId = randomUUID(), agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Invariant fixture", issuePrefix: `I${companyId.slice(0, 7)}` });
@@ -70,39 +56,41 @@ describePostgres("a person's Stop and the assigned-work sweep", () => {
     return { companyId, agentId, issue, run };
   }
 
+  /** The real wake queue (no stand-in): what the sweep admits is read back as runs on the task. */
+  async function sweep(f: Awaited<ReturnType<typeof seedCompany>>, issueId: string) {
+    const heartbeat = heartbeatService(db);
+    try {
+      const check = await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId });
+      const runs = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        sqlTag`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
+      return { check, runs };
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+    }
+  }
+
   it.each([
     ["a turn-only Stop whose run then failed", { personStop: { requestedAt: new Date().toISOString() } }],
     ["a person's cancel of the run", { cancelledByActorType: "user", cancelledByUserId: "operator" }],
     ["a Stop of the run before its turn started (the person's own request)", { startupCancellation: { requestedAt: new Date().toISOString(), requestedBy: { type: "board", userId: "operator" } } }],
   ])("a person's Stop is not undone by the sweep: %s", async (_name, resultJson) => {
     const f = await seedCompany();
-    const issueId = await f.issue();
+    const issueId = await f.issue({ responsibleUserId: "owner-user" });
     await f.run(issueId, { status: "failed", errorCode: "native_restart_recovery_blocked", resultJson });
-    const queue = wakeQueue();
-    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup, scheduleRecoveryRetry: async () => null });
-    expect(await recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId }))
-      .toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "user_stop" } });
-    expect(queue.calls).toHaveLength(0);
-  }, 60_000);
+    const { check, runs } = await sweep(f, issueId);
+    expect(check).toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "user_stop" } });
+    expect(runs).toHaveLength(1);
+  }, 120_000);
 
-  it("the same stranded task, with nobody having stopped it, is still continued once", async () => {
+  it.each([
+    ["nobody having stopped it", undefined],
+    ["a SYSTEM startup cancellation (not a person's Stop)", { startupCancellation: { requestedAt: new Date().toISOString() } }],
+  ])("the same stranded task, with %s, is still continued", async (_name, resultJson) => {
     const f = await seedCompany();
-    const issueId = await f.issue();
-    await f.run(issueId, { status: "failed", errorCode: "native_restart_recovery_blocked" });
-    const queue = wakeQueue();
-    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup, scheduleRecoveryRetry: async () => null });
-    expect(await recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "repaired" });
-    expect(queue.calls).toHaveLength(1);
-  }, 60_000);
-
-  it("a system startup cancellation is not a person's Stop: the stranded task is still continued", async () => {
-    const f = await seedCompany();
-    const issueId = await f.issue();
-    await f.run(issueId, { status: "failed", errorCode: "native_restart_recovery_blocked",
-      resultJson: { startupCancellation: { requestedAt: new Date().toISOString() } } });
-    const queue = wakeQueue();
-    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup, scheduleRecoveryRetry: async () => null });
-    expect(await recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "repaired" });
-    expect(queue.calls).toHaveLength(1);
-  }, 60_000);
+    const issueId = await f.issue({ responsibleUserId: "owner-user" });
+    await f.run(issueId, { status: "failed", errorCode: "native_restart_recovery_blocked", ...(resultJson ? { resultJson } : {}) });
+    const { check, runs } = await sweep(f, issueId);
+    expect(check).toMatchObject({ outcome: "repaired" });
+    expect(runs).toHaveLength(2);
+  }, 120_000);
 });

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   agents,
@@ -111,5 +111,28 @@ describe("a person's Stop ends a failed native run's wait for its own resume", (
     const { runId } = await failed({ personStop: { requestedAt: new Date().toISOString(), pending: [{ id: "press" }] } });
     expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toHaveLength(0);
     expect(await coordinator(runId)).toMatchObject({ phase: "retryable_failure" });
+  });
+
+  // A RUNNING run put in retryable_failure by a retained-owner wait (no process of its own) with a person's Stop must end, or it stays due and first
+  // in the oldest-first scan for ever and holds the task.
+  it.each([
+    ["a confirmed turn-only Stop", { personStop: { requestedAt: new Date().toISOString() } }],
+    ["a held Stop", { personStopHeld: { requestedAt: new Date().toISOString() } }],
+    ["a person's startup cancellation", { startupCancellation: { requestedAt: new Date().toISOString(), requestedBy: { type: "board", userId: "operator" } } }],
+  ])("a running run waiting for its owner, with %s, ends instead of holding the task", async (_name, resultJson) => {
+    const { runId } = await nativeRun({ status: "running",
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } });
+    await db.update(heartbeatRuns).set({ resultJson }).where(eq(heartbeatRuns.id, runId));
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toHaveLength(0);
+    expect(await coordinator(runId)).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0])
+      .toMatchObject({ status: "cancelled", nativePhase: "terminal_failure" });
+    expect(await nativePendingResumeHoldsExecution(db, { companyId, runId })).toBe(false);
+  });
+
+  it("a running run waiting for its owner that nobody stopped is still claimed", async () => {
+    const { runId } = await nativeRun({ status: "running",
+      coordinator: { phase: "retryable_failure", nextAttemptAt: new Date(0), recoveryState: "resuming_session" } });
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toHaveLength(1);
   });
 });

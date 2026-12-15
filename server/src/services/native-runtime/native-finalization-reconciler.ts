@@ -208,19 +208,30 @@ export async function claimNativeSessionResumptions(input: {
         !["running", "failed"].includes(row.run.status)
       )
         return false;
-      // A person's Stop of this run (a held or turn-only Stop leaves it running or failed) is never undone by a resume. A FAILED run
-      // that waits for its resume still owns the task (it defers every new message and Retry behind it), so the Stop ends that wait:
-      // the coordinator settles as terminal, and the task waits for the person's next message.
+      // A person's Stop of this run (a held or turn-only Stop leaves it running or failed) is never undone by a resume. The Stop also ends the run's
+      // wait for that resume: a FAILED run that waits for its resume still owns the task (it defers every new message and Retry behind it), and a RUNNING
+      // one in retryable_failure (a retained-owner wait, no process of its own) would stay due and first in the oldest-first scan for ever. A press still
+      // settling is decided again by the Stop route if it finds no turn (the run-end seam marks it deferred): only a confirmed Stop ends the wait.
       if (runStoppedByPerson(row.run)) {
-        // A press still settling is decided again by the Stop route if it finds no turn (the run-end seam marks it deferred): only a confirmed Stop ends the wait.
-        if (row.run.status === "failed" && personStopOutcome(row.run.resultJson) !== "pending") {
+        if (personStopOutcome(row.run.resultJson) !== "pending") {
+          const wasRunning = row.run.status === "running";
           await notifyExecutionRunWork(tx as unknown as Db, { companyId: row.run.companyId, runId: row.run.id });
           await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
             nextAttemptAt: null, controlDeadlineAt: null, recoveryState: "blocked",
             failureDetail: { ...record(row.coordinator.failureDetail), reason: "stopped_by_person" }, updatedAt: now,
           }).where(eq(nativeRunFinalizations.runId, row.run.id));
-          await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now })
-            .where(eq(heartbeatRuns.id, row.run.id));
+          if (wasRunning) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, row.run.companyId);
+            await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
+            await notifyQueuedRunDispatch(tx, { companyId: row.run.companyId });
+            await notifyExternalAgentSettlement(tx, { companyId: row.run.companyId, runId: row.run.id });
+            await notifyInstructionCollection(tx, { companyId: row.run.companyId, runId: row.run.id });
+            await notifyCancelledWorkspacePreservation(tx, { companyId: row.run.companyId, runId: row.run.id });
+            await notifyUnsafeWorkspaceExportRunChange(tx, row.run);
+          }
+          await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now,
+            ...(wasRunning ? { status: "cancelled", errorCode: "cancelled", finishedAt: now } : {}),
+          }).where(eq(heartbeatRuns.id, row.run.id));
         }
         return false;
       }
