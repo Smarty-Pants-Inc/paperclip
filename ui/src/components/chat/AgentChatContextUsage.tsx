@@ -55,7 +55,9 @@ export function AgentChatContextUsage({
   const reportingRunView = useQueryView(reportingRun);
   const current = reading && (sessionGeneration === 0 || reportingRunView.data === sessionGeneration) ? reading : null;
 
-  if (!current || current.usedTokens < NEAR_LIMIT_SHARE * current.windowTokens) return null;
+  // A missing, zero or non-finite window or usage is no reading: show nothing.
+  if (!current || !Number.isFinite(current.windowTokens) || current.windowTokens <= 0
+    || !Number.isFinite(current.usedTokens) || current.usedTokens / current.windowTokens < NEAR_LIMIT_SHARE) return null;
   const figure = `${formatFullContextTokens(current.usedTokens)} / ${formatFullContextTokens(current.windowTokens)} tokens of context used`;
   return (
     <p className="px-1 text-xs text-muted-foreground" title={figure} data-testid="agent-chat-context-near-limit">
