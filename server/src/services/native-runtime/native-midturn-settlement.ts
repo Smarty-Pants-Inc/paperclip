@@ -8,6 +8,7 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
+  issueRecoveryActions,
   type Db,
 } from "@paperclipai/db";
 import {
@@ -526,6 +527,25 @@ export async function materializeMidTurnReselectedSuccessorRun(
       errorCode: NATIVE_LOSS_CANDIDATE_UNUSABLE,
       contextSnapshot,
     });
+
+    // Resolve any active recovery action recorded for C's candidate-unusable exit so C2 dispatches
+    // immediately without being held behind a blocker.
+    await tx
+      .update(issueRecoveryActions)
+      .set({
+        status: "resolved",
+        resolutionNote: "midturn_reselected_successor_scheduled",
+        resolvedAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, input.companyId),
+          eq(issueRecoveryActions.sourceIssueId, input.issueId),
+          eq(issueRecoveryActions.cause, NATIVE_LOSS_CANDIDATE_UNUSABLE),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        ),
+      );
 
     return { successorRunId, alreadyScheduled: false };
   });

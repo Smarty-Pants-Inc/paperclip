@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import {
+  agentWakeupRequests,
   environmentLeases,
   environments,
   executionWorkspaces,
@@ -11,6 +12,8 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
+  issueRecoveryActions,
+  issues,
   nativeHarnessBackups,
   nativeRunFinalizations,
   workspaceOperations,
@@ -39,6 +42,7 @@ import {
   nativeHarnessBackupCursorConflict,
   nativeSessionFailureDisposition,
   nativeSessionFailureSourceCode,
+  nativeSessionRecoveryProjection,
 } from "./native-session-executor.js";
 import { retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 import {
@@ -852,14 +856,38 @@ describeEmbeddedPostgres("Slice 3: end-to-end RED->GREEN across §1, §4.1-§4.5
     const bindingC = buildPiHistoryBranchBinding({ disposition: initial.disposition, successorRunId: runCId });
     await persistPiHistoryBranchBinding(db, bindingC!);
 
-    // 2. NativeLossCandidateUnusableError MUST be classified as non-retryable terminal on C (no same-run retry).
+    // 2. NativeLossCandidateUnusableError MUST be classified as non-retryable terminal on C (no same-run retry),
+    //    AND its recovery projection MUST keep the issue unblocked and agent-owned so C2 can dispatch immediately.
     const err = new NativeLossCandidateUnusableError(runR1Id, "backup_bytes", "durable_backup_integrity_failed");
     const sourceCode = nativeSessionFailureSourceCode(err);
     expect(sourceCode).toBe(NATIVE_LOSS_CANDIDATE_UNUSABLE);
-    expect(nativeSessionFailureDisposition(1, new Date(now), sourceCode)).toEqual({
+    const disp = nativeSessionFailureDisposition(1, new Date(now), sourceCode);
+    expect(disp).toEqual({
       phase: "terminal_failure",
       failureCode: NATIVE_LOSS_CANDIDATE_UNUSABLE,
       nextAttemptAt: null,
+    });
+    expect(nativeSessionRecoveryProjection({
+      phase: disp.phase,
+      failureCode: disp.failureCode,
+      agentId,
+    })).toMatchObject({
+      exhausted: true,
+      issueStatus: null,
+      recoveryOwner: { kind: "agent", agentId },
+      recoveryActionOwnerType: "agent",
+      recoveryActionOwnerAgentId: agentId,
+    });
+
+    // Seed an active recovery action for C to prove materializing C2 also resolves it cleanly.
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+    await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active",
+      ownerType: "agent", ownerAgentId: agentId, returnOwnerAgentId: agentId,
+      cause: NATIVE_LOSS_CANDIDATE_UNUSABLE,
+      fingerprint: createHash("sha256").update(`${runCId}:${NATIVE_LOSS_CANDIDATE_UNUSABLE}`).digest("hex"),
+      evidence: { runId: runCId },
+      nextAction: "Retrying with newly elected save.",
     });
 
     // 3. Reselection advances to rewind(R2), and materializeMidTurnReselectedSuccessorRun schedules a NEW run C2.
@@ -888,13 +916,27 @@ describeEmbeddedPostgres("Slice 3: end-to-end RED->GREEN across §1, §4.1-§4.5
       companyId, issueId, agentId, failedRunId: runCId, lostRunId: runBId,
     })).toEqual({ successorRunId: runC2Id, alreadyScheduled: true });
 
-    // 4. Verify C2 preserves the saved input without forceFreshSession, and gets a fresh binding for R2
+    // 4. Verify the issue is NOT blocked, C's recovery action is resolved, C2's wakeup is queued for dispatch,
+    //    C2 preserves the saved input without forceFreshSession, and gets a fresh binding for R2
     //    while C retains its immutable write-once binding for R1!
+    const [issueAfter] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+    expect(issueAfter!.status).toBe("in_progress");
+    const openBlockers = await db
+      .select({ id: issueRecoveryActions.id, status: issueRecoveryActions.status })
+      .from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+    expect(openBlockers.every(r => r.status === "resolved")).toBe(true);
+
     const [rowC2] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runC2Id));
     expect(rowC2!.status).toBe("scheduled_retry");
     expect(rowC2!.retryOfRunId).toBe(runCId);
     expect((rowC2!.contextSnapshot as Record<string, unknown>).wakeCommentId).toBe("cmt-c-saved");
     expect((rowC2!.contextSnapshot as Record<string, unknown>).forceFreshSession).toBeUndefined();
+    const [wakeC2] = await db
+      .select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, rowC2!.wakeupRequestId!));
+    expect(wakeC2).toEqual({ status: "queued", runId: runC2Id });
 
     const decisionForC2 = await resolveResumeAfterLoss(db, {
       companyId, issueId, agentId, conversationSessionGeneration: 0, currentRunId: runC2Id,

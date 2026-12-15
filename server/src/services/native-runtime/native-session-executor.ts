@@ -10364,20 +10364,25 @@ export function nativeSessionRecoveryProjection(input: {
   agentId: string;
 }) {
   const exhausted = input.phase === "terminal_failure";
+  // Candidate-unusable is terminal for this run C (preventing same-run retries against C's
+  // write-once branch binding) while runtime-execution materializes successor run C2; it must
+  // never block the issue or hand ownership to the board.
+  const nonBlockingReselect = input.failureCode === NATIVE_LOSS_CANDIDATE_UNUSABLE;
+  const blocksBoard = exhausted && !nonBlockingReselect;
   return {
     exhausted,
     issueStatus:
-      exhausted &&
+      blocksBoard &&
       input.failureCode !== NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT
         ? ("blocked" as const)
         : null,
-    recoveryOwner: exhausted
+    recoveryOwner: blocksBoard
       ? { kind: "board" as const }
       : { kind: "agent" as const, agentId: input.agentId },
-    recoveryActionOwnerType: exhausted
+    recoveryActionOwnerType: blocksBoard
       ? ("board" as const)
       : ("agent" as const),
-    recoveryActionOwnerAgentId: exhausted ? null : input.agentId,
+    recoveryActionOwnerAgentId: blocksBoard ? null : input.agentId,
     recoveryActionCause: input.failureCode,
     supersedeOnIdentityChange: true as const,
   };
