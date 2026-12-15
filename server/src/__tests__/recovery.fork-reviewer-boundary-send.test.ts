@@ -528,6 +528,33 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   }, 60_000);
 
+  it("asks a reviewer who ended the review silently for its comment without sending the delivered comment again", async () => {
+    const f = await blockedForBoundary();
+    // The reviewer stays on the standard preset its turn runs under, so the ask really runs to the end.
+    const live = await liveReviewerTurn(f);
+    try {
+      expect((await send(f, realWake)).status).toBe(200);
+      const [ask] = await sendWakes(f);
+      const commentId = await comment(f, f.board, "Please also check the totals.");
+      expect((await queuedComment(f, commentId)).queueId).toBe(ask!.id);
+      await live.end();
+      // The review run delivers the comment and ends without a comment or a verdict.
+      await vi.waitFor(async () => expect((await promotedAsk(f)).run.status).toBe("succeeded"), { timeout: 30_000 });
+      const { run } = await promotedAsk(f);
+      expect(queuedCommentIdsFromRunContext(run.contextSnapshot)).toEqual([commentId]);
+      // The reviewer is asked again for its comment on the stage; the comment it already received is not new input.
+      await vi.waitFor(async () => expect((await reviewerRuns(f)).filter(row => row.contextSnapshot?.missingIssueCommentForRunId === run.id))
+        .toHaveLength(1), { timeout: 20_000 });
+      const [successor] = (await reviewerRuns(f)).filter(row => row.contextSnapshot?.missingIssueCommentForRunId === run.id);
+      expect(successor!.contextSnapshot).toMatchObject({ retryReason: "missing_issue_comment",
+        executionStage: expect.objectContaining({ stageId: f.stageId }) });
+      expect(queuedCommentIdsFromRunContext(successor!.contextSnapshot)).toEqual([]);
+      expect(successor!.contextSnapshot).not.toHaveProperty("commentId");
+    } finally {
+      await live.end();
+    }
+  }, 60_000);
+
   it("delivers a second person's comment that joins the ask in the review run, leaving nothing to ask again", async () => {
     const f = await blockedForBoundary();
     const secondUser = `second-board-user-${randomUUID()}`;
