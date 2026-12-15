@@ -958,7 +958,7 @@ function AttemptMeter({ lineage }: { lineage: RecoveryRetryLineage }) {
  * so the fix is the boundary, then Send for review. */
 export function isReviewerBoundaryRecovery(action: Pick<IssueRecoveryAction, "cause" | "fingerprint">): boolean {
   return action.cause === "execution_review_participant_recovery"
-    && (action.fingerprint ?? "").endsWith(":missing_low_trust_boundary");
+    && (action.fingerprint ?? "").includes(":missing_low_trust_boundary:");
 }
 
 const RESOLVE_OPTIONS: Array<{

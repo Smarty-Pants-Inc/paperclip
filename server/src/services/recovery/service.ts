@@ -2849,14 +2849,19 @@ export function recoveryService(
     }
     // A reviewer refused for want of a low-trust boundary needs a different
     // fix than a reviewer that did not finish, so each keeps its own notice.
+    // It is bound to the refused stage, so a later or replaced stage never
+    // inherits its remedy.
     const reviewerNeedsBoundary = input.recoveryCause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON
       && input.latestRun !== null && isMissingLowTrustBoundaryFailure(input.latestRun);
+    const refusedContext = parseObject(input.latestRun?.contextSnapshot);
+    const refusedStageId = readNonEmptyString(parseObject(refusedContext.executionStage).stageId)
+      ?? readNonEmptyString(refusedContext.currentStageId) ?? "unknown_stage";
     return [
       "source_scoped_recovery",
       input.issue.companyId,
       input.issue.id,
       input.recoveryCause,
-      ...(reviewerNeedsBoundary ? ["missing_low_trust_boundary"] : []),
+      ...(reviewerNeedsBoundary ? ["missing_low_trust_boundary", refusedStageId] : []),
     ].join(":");
   }
 

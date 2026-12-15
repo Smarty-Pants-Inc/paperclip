@@ -11728,8 +11728,10 @@ export function issueRoutes(
       if (!result.chatRetry && !executionReconciliation && outcome === "restored" && sourceIssueStatus === "in_review"
         && existing.status !== "in_review" && result.issue.status === "in_review"
         && result.recoveryAction?.cause === "execution_review_participant_recovery"
-        && (result.recoveryAction.fingerprint ?? "").endsWith(":missing_low_trust_boundary")
-        && restoredStage?.status === "pending" && restoredReviewerId) {
+        && restoredStage?.status === "pending" && restoredReviewerId
+        // Only the refused stage and reviewer: a replaced stage gets no wake.
+        && (result.recoveryAction.fingerprint ?? "").endsWith(`:missing_low_trust_boundary:${restoredStage.currentStageId}`)
+        && result.recoveryAction.previousOwnerAgentId === restoredReviewerId) {
         // The same wake and stage context an ordinary stage hand-off sends, so
         // the reviewer gets its role, decision directions and review request.
         const approval = restoredStage.currentStageType === "approval";

@@ -26,6 +26,7 @@ import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
+import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 
 export function boundedJsonString(value: SQL, limit: number) {
   return sql<string | null>`case when jsonb_typeof(${value}) = 'string' then left(${value} #>> '{}', ${limit}) else null end`;
@@ -173,6 +174,8 @@ export async function loadLatestInterruptionRuns(
       agentAdapter: agents.adapterType,
       error: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'setup_failed'
         and ${heartbeatRuns.error} = 'Project is outside this low-trust boundary.'
+        or ${heartbeatRuns.errorCode} = 'setup_failed'
+          and ${heartbeatRuns.error} = ${MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL}
         or ${heartbeatRuns.errorCode} = 'workspace_validation_failed'
         -- A setup command failure recorded before setupCommandFailure existed: only its fixed message shape.
         or ${heartbeatRuns.errorCode} = 'setup_failed'

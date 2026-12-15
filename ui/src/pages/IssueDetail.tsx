@@ -9019,9 +9019,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // would not restore the stage. Other review stalls keep the usual controls.
   const reviewStageRecovery = !issue.conversationAgentId && issue.status === "blocked"
     && activeRecoveryAction && isReviewerBoundaryRecovery(activeRecoveryAction) && activeRecoveryAction.ownerType === "board"
-    // Only while the refusal it records is still the task's latest attempt: a
-    // later run that failed differently keeps the usual controls.
-    && (!issue.interruption?.observedRunId || activeRecoveryAction.evidence?.latestRunId === issue.interruption.observedRunId)
+    // Only for the refused stage, still current, and while the latest attempt
+    // is that refusal (or the same refusal again): a replaced stage or a run
+    // that failed differently keeps the usual controls.
+    && !!issue.executionState?.currentStageId
+    && activeRecoveryAction.fingerprint.endsWith(`:missing_low_trust_boundary:${issue.executionState.currentStageId}`)
+    && (!issue.interruption?.observedRunId || activeRecoveryAction.evidence?.latestRunId === issue.interruption.observedRunId
+      || issue.interruption.retryWait?.reason === "missing_low_trust_boundary_scope")
     && (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") ? activeRecoveryAction : null;
   const reviewStageRecoveryCard = reviewStageRecovery ? (
     <IssueRecoveryActionCard key={reviewStageRecovery.id} variant="compact" action={reviewStageRecovery} agentMap={agentMap}

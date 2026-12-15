@@ -558,7 +558,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       canRetry: true,
       retryWait: {
         reason: "missing_low_trust_boundary_scope",
-        message: "This agent uses low-trust review without a project or task boundary. Set a boundary or switch it to Standard in agent settings, then retry.",
+        // No "retry" here: for a blocked review stage the page offers Send for
+        // review instead, and elsewhere the Retry control speaks for itself.
+        message: "This agent uses low-trust review without a project or task boundary. Set a boundary or switch it to Standard in agent settings.",
       },
     };
   }
