@@ -585,7 +585,11 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
   }
 
   // The task's chat is linked after it changed hands (a task bound to a channel cannot be reassigned).
-  it.each([["saved behind a hold recorded first", true], ["refused at the gate", false]])("a linked person's chat message to the new owner, %s, runs once the files are saved", async (_order, holdFirst) => {
+  it.each([["saved behind a hold recorded first", true, false], ["refused at the gate", false, false],
+    ["saved behind a hold recorded first, on a task cancelled before the files are saved", true, true],
+    ["refused at the gate, on a task cancelled before the files are saved", false, true]])(
+    "a linked person's chat message to the new owner, %s, runs once the files are saved unless the task is cancelled",
+    async (_order, holdFirst, cancelled) => {
     const f = await seedHandover();
     const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
     try {
@@ -595,9 +599,17 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       if (!hold) hold = await openFileHold(f);
       for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
       const refused = new Set((await receiverRuns(f)).map(run => run.id));
+      if (cancelled) await issueService(db).updateForCompany(f.issueId, f.companyId, { status: "cancelled", actorUserId: f.userId });
       await saveFiles(f, hold);
       for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
       const live = (await receiverRuns(f)).filter(run => !refused.has(run.id) && ["queued", "scheduled_retry"].includes(run.status));
+      if (cancelled) {
+        // Cancelled withdraws it: the chat's own reauthorization never reopens the task, and nothing is left saved.
+        expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status, "the task stays cancelled").toBe("cancelled");
+        expect(live, "no run").toEqual([]);
+        expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
+        return;
+      }
       expect(live, "the new owner runs once").toHaveLength(1);
       expect(live[0]!.contextSnapshot?.wakeCommentIds ?? [live[0]!.contextSnapshot?.wakeCommentId],
         "with the person's chat message").toContain(f.commentId);
@@ -985,10 +997,10 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status, "the task stays cancelled").toBe("cancelled");
   }, 60_000);
 
-  it.each([["completed by the receiver's own run", "agent", "done"], ["completed by a person after the message", "user", "done"],
-    ["cancelled by a person", "user", "cancelled"]] as const)(
+  it.each([["completed by the receiver's own run", "agent", "done", false], ["completed by a person after the message", "user", "done", false],
+    ["cancelled by a person", "user", "cancelled", false], ["cancelled by a person while the receiver is paused", "user", "cancelled", true]] as const)(
     "a person's message parked behind a hold, on a task %s before the files are saved: done reopens it once, cancelled never revives it",
-    async (_how, actorType, closed) => {
+    async (_how, actorType, closed, paused) => {
     const f = await seedHandover();
     const hold = await openFileHold(f);
     const messageId = randomUUID();
@@ -1018,6 +1030,8 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       agentWakeId = (await receiverWakes(f)).find(wake => wake.status === "deferred_issue_execution" && wake.requestedByActorType === "agent")?.id;
       expect(agentWakeId, "the sender's comment is saved behind the hold").toBeDefined();
     }
+    // The receiver is paused (its saved input waits for the Resume), then the task is cancelled: no Resume is needed.
+    if (paused) await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.receiverId));
     const runsBefore = (await receiverRuns(f)).map(run => run.id);
     // The task is closed through the task service, by the receiver or by a person.
     await issueService(db).updateForCompany(f.issueId, f.companyId, { status: closed,
