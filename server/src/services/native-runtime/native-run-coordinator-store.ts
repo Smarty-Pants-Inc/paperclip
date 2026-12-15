@@ -11,6 +11,7 @@ import { and, desc, eq, inArray, lt } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
+import { redactNativeResultText } from "../../redaction.js";
 import {
   heartbeatRunEvents,
   heartbeatRuns,
@@ -350,7 +351,8 @@ export class NativeRunCoordinatorStore {
     readonly disposition: "committed" | "duplicate";
     readonly resultId: string;
   }> {
-    const validated = validateBoundCompletion(this.#binding, input.result, input.terminal);
+    // Stored and hashed as the control-plane port stores them: text masked as the run's events are.
+    const validated = validateBoundCompletion(this.#binding, redactNativeResultText(input.result), redactNativeResultText(input.terminal));
     const canonical = {
       result: validated.result,
       terminal: validated.terminal,

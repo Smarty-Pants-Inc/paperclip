@@ -351,6 +351,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
     snapshot = redactRunnerApiPayloads(this.#identityRedactor.redact(snapshot, undefined, protectedCheckpointExemptions(snapshot)));
+    // The same projection completeRun stores and hashes, so a publication compares like with like.
+    if ("semanticResult" in snapshot) snapshot = { ...snapshot, semanticResult: redactNativeResultText(snapshot.semanticResult) };
+    if ("terminal" in snapshot) snapshot = { ...snapshot, terminal: redactNativeResultText(snapshot.terminal) };
     const identity = snapshot.identity;
     if (
       identity.companyId !== this.#binding.companyId

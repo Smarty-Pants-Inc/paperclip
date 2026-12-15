@@ -3823,7 +3823,8 @@ export function retainedNativeCleanupJournalMatches(input: {
   const event = submissions[0]!;
   const semantic = record(record(event.payload).semantic_tool);
   const correlation = record(semantic.correlation);
-  const result = validatePrpStructuredRunResult(semantic.input);
+  // boundRaw checks the raw receipt; the accepted result is stored masked, so compare the same masked projection.
+  const result = validatePrpStructuredRunResult(redactNativeResultText(semantic.input));
   if (
     !boundRaw(event) ||
     !result.ok ||
