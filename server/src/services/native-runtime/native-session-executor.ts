@@ -322,7 +322,7 @@ import {
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
-import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence } from "./native-idle-turn-launch.js";
+import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
 import { savedPiHistory } from "./native-harness-session-export.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
@@ -14502,6 +14502,7 @@ async function executePaperclipNativeSessionAttempt(
     const expectedCurrentWakeComments = await (executionContext ? executionContext.wait(resolveWake) : resolveWake());
     let remoteWarmRecoveryPending = remoteWarmRecovery !== undefined;
     let exitedIdlePredecessorRelaunched = false;
+    let retainedPiTurn: SavedPiTurn | undefined;
     const beginRetainedRunAttachment = (session: NativeSession) => () => {
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
@@ -14542,7 +14543,8 @@ async function executePaperclipNativeSessionAttempt(
         },
         // #24487 part (1): a gone but idle, settled predecessor is relaunched only to be suspended and saved, so
         // never reuse that process: take the close-first branch below, then resume the saved conversation.
-        onExitedIdlePredecessor: () => {
+        onExitedIdlePredecessor: saved => {
+          retainedPiTurn = saved;
           recovery.reuseProcess = false;
           exitedIdlePredecessorRelaunched = true;
         },
@@ -14639,6 +14641,7 @@ async function executePaperclipNativeSessionAttempt(
         persistedWarmSession = loadWarmNativeCheckpoint(input.execution, verifiedConfigDigest, "remote");
         runnerdBackend = await createRunnerdBackend({
           ...input,
+          retainedPiTurn,
           pluginTaskDescription: undefined,
           onDiagnosticLease: ownDiagnosticLease,
           providerPackAdmissionSource,
@@ -18357,8 +18360,9 @@ export function parseRemoteRunnerProcessIdentity(
 
 // The Runner's parked-checkpoint settlement list, plus the provider's idle
 // event/tool queues. Only the opt-in warm capture and its promotion use it.
-function idleReadyHarnessStateIsSettled(runner: Record<string, unknown>, provider: Record<string, unknown>): boolean {
-  return runner.schema === RUNNERD_STATE_SCHEMA && runner.lifecycle === "ready"
+function idleReadyHarnessStateIsSettled(runner: Record<string, unknown>, provider: Record<string, unknown>,
+  lifecycle: "ready" | "suspended" = "ready"): boolean {
+  return runner.schema === RUNNERD_STATE_SCHEMA && runner.lifecycle === lifecycle
     && Number.isSafeInteger(runner.nextSourceSeq) && (runner.nextSourceSeq as number) > 0
     && runner.ackedSourceSeq === (runner.nextSourceSeq as number) - 1
     && Array.isArray(runner.outbox) && runner.outbox.length === 0
@@ -19248,7 +19252,8 @@ export async function createRunnerdBackend(input: {
   remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void>;
     launchOwner?: { leaseOwner: string; bootId: string; generation: number };
     /** The adopted warm Runner proved gone but idle and settled: it is relaunched only to be suspended and saved. */
-    onExitedIdlePredecessor?: () => void };
+    onExitedIdlePredecessor?: (saved?: SavedPiTurn) => void };
+  retainedPiTurn?: SavedPiTurn;
   retainedPluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
   relaunchReleased?: { source: DurableRecoveryIdentity; runner: { version: string; digest: string } };
   onPluginTaskOwner?: (owner: ReturnType<typeof createPluginRunnerTaskOwner>) => void;
@@ -20645,7 +20650,7 @@ async function createRunnerdBackendWithinSessionClaim(
   let transientResumeProviderStateReadFailure: Error | undefined;
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
-    accept: "suspended" | "idle_ready" = "suspended",
+    accept: "suspended" | "idle_ready" | "idle_suspended" = "suspended",
   ): Promise<{
     complete: boolean;
     runnerState: Record<string, unknown> | null;
@@ -20684,7 +20689,7 @@ async function createRunnerdBackendWithinSessionClaim(
       command: "sh",
       args: [
         "-c",
-        `${requirements.join(" && ")} && test -f '${escapedProviderState}' && ` + (accept === "idle_ready"
+        `${requirements.join(" && ")} && test -f '${escapedProviderState}' && ` + (accept !== "suspended"
           ? `(base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`
           : `base64 < '${escapedRunnerState}'`),
       ],
@@ -20735,7 +20740,7 @@ async function createRunnerdBackendWithinSessionClaim(
         incompleteReason: "unavailable",
       };
     }
-    const warmBytes = accept === "idle_ready" ? inspected.stdout.trim().split("\n") : undefined;
+    const warmBytes = accept !== "suspended" ? inspected.stdout.trim().split("\n") : undefined;
     const runnerBytes = Buffer.from((warmBytes?.[0] ?? inspected.stdout).replace(/\s+/g, ""), "base64").toString("utf8");
     let runnerState: Record<string, unknown>;
     try {
@@ -20796,7 +20801,8 @@ async function createRunnerdBackendWithinSessionClaim(
       if (transientReadRefused) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
-    if (accept === "idle_ready" && !idleReadyHarnessStateIsSettled(runnerState, providerState)) {
+    if (accept !== "suspended" && !idleReadyHarnessStateIsSettled(runnerState, providerState,
+        accept === "idle_ready" ? "ready" : "suspended")) {
       return { complete: false, runnerState: null, providerSessionIdentity: null, incompleteReason: "not_suspended" };
     }
     // Only the in-place resume hands an ambiguous turn start to the restored
@@ -20846,7 +20852,7 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerState,
       providerSessionIdentity,
       incompleteReason: null,
-      ...(accept === "idle_ready" ? { runnerBytes, providerBytes } : {}),
+      ...(accept !== "suspended" ? { runnerBytes, providerBytes } : {}),
     };
   };
 
@@ -20898,10 +20904,12 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   type InspectedHarness = Awaited<ReturnType<typeof inspectRemoteHarnessState>>;
+  let idleCaptureRefusal = "idle_checkpoint_capture_failed";
   let savedIdleProof: {
     leaseId: string;
     dispatch: IdleTurnLaunchFence;
-    verifySuccessor: (pendingRoot: string, provider: Record<string, unknown>) => Promise<void>;
+    history: SavedPiTurn;
+    verifySuspension: () => Promise<void>;
   } | undefined;
 
   // A completed warm turn can already have a published custody copy. After a failed transfer, use it
@@ -20909,10 +20917,11 @@ async function createRunnerdBackendWithinSessionClaim(
   // the existing suspend-only relaunch reads its settled journals in place, not a previous generation.
   const usePublishedIdleTurn = async (before: InspectedHarness): Promise<boolean> => {
     const recovery = input.remoteWarmRecovery;
+    const refuse = (reason: string) => { idleCaptureRefusal = reason; return false; };
     if (!recovery?.onExitedIdlePredecessor || !recovery.launchOwner || input.execution.provider.kind !== "pi_rpc" ||
         remoteTarget?.transport !== "sandbox" || remoteTarget.providerKey !== "boat" || !remoteTarget.environmentId ||
         !remoteTarget.leaseId || !remoteStateDirectory || !remoteCommandRunner || !input.execution.binding.issueId ||
-        !before.complete || !before.runnerState || !before.runnerBytes || !before.providerBytes) return false;
+        !before.complete || !before.runnerState || !before.runnerBytes || !before.providerBytes) return refuse("idle_save_not_eligible");
     const { identity, checkpoint, remote, previousExecution } = recovery;
     const { environmentId, providerKey, leaseId } = remoteTarget;
     const owner = { ...input.execution.binding, ...recovery.launchOwner, issueId: input.execution.binding.issueId,
@@ -20922,7 +20931,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const providerSessionId = checkpoint.providerSessionId;
     if (!providerSessionId || REMOTE_RUNNER_IDENTITY_FIELDS.some(key => runner[key] !== identity[key]) ||
         before.providerSessionIdentity?.providerSessionId !== providerSessionId ||
-        (before.providerSessionIdentity.providerBackendSessionId != null && before.providerSessionIdentity.providerBackendSessionId !== providerSessionId)) return false;
+        (before.providerSessionIdentity.providerBackendSessionId != null && before.providerSessionIdentity.providerBackendSessionId !== providerSessionId)) return refuse("idle_save_identity_mismatch");
 
     // A same-box handoff can carry the stamp through other leases. Read the original producer's row.
     const readLease = async () => {
@@ -20941,7 +20950,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const stamp = readNativeHarnessBackupStamp(lease?.metadata?.nativeHarnessBackup, remote.providerLeaseId);
     if (!lease || !stamp || stamp.sessionScopeSha256 !== createHash("sha256").update(sessionScopeId).digest("hex") ||
         stamp.sourceProviderLeaseId !== remote.providerLeaseId || stamp.normalizedSessionId !== identity.normalizedSessionId ||
-        stamp.runnerInstanceId !== identity.runnerInstanceId) return false;
+        stamp.runnerInstanceId !== identity.runnerInstanceId) return refuse(lease ? "idle_save_stamp_unavailable" : "idle_save_lease_unavailable");
     const current = resolve(harnessBackupRoot(root), "current");
     const signal = input.executionContext?.signal ?? new AbortController().signal;
 
@@ -20954,26 +20963,36 @@ async function createRunnerdBackendWithinSessionClaim(
     const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
     const cut = { sessionHash: hash(identity.normalizedSessionId), history: history.sha256,
       runner: hash(before.runnerBytes), provider: hash(before.providerBytes) };
+    const checkLive = async (expected: IdleTurnCut, prefixBytes?: number) => {
+      const live = await remoteCommandRunner.execute({ command: "sh", bypassSession: true, timeoutMs: 10_000,
+        args: ["-c", `set -eu; state_dir=$1; ${idleTurnCheck(expected, prefixBytes)}`, "paperclip-runner-idle-cut", remoteStateDirectory] });
+      return live.exitCode === 0 && !live.timedOut;
+    };
     const recheck = async () => {
-      if (!await verifyNativeHarnessBackupStampAsync(stamp, remote.providerLeaseId, signal, current)) return false;
+      if (!await verifyNativeHarnessBackupStampAsync(stamp, remote.providerLeaseId, signal, current)) return refuse("idle_save_archive_mismatch");
       const [saved] = compatibleNativeHarnessBackupManifests({ root, execution: input.execution,
         runnerInstanceId: identity.runnerInstanceId }, [current]);
       if (!saved || saved.manifest.completedAt !== stamp.completedAt ||
-          canonicalJson(saved.manifest.providerSessionIdentity) !== canonicalJson(before.providerSessionIdentity)) return false;
-      if ((await savedPiHistory({ ...historyInput, root: current })).sha256 !== cut.history) return false;
-      const live = await remoteCommandRunner.execute({ command: "sh", bypassSession: true, timeoutMs: 10_000,
-        args: ["-c", `set -eu; state_dir=$1; ${idleTurnCheck(cut)}`, "paperclip-runner-idle-cut", remoteStateDirectory] });
-      if (live.exitCode !== 0 || live.timedOut) return false;
+          canonicalJson(saved.manifest.providerSessionIdentity) !== canonicalJson(before.providerSessionIdentity)) return refuse("idle_save_manifest_mismatch");
+      if ((await savedPiHistory({ ...historyInput, root: current })).sha256 !== cut.history ||
+          !await checkLive(cut)) return refuse("idle_save_live_cut_mismatch");
       const control = runnerControlPlane ? record(runnerControlPlane.store.state) : readRunnerdControlPlaneState(root);
-      return control.ackedSourceSeq === runner.ackedSourceSeq &&
-        isSettledRemoteWarmControlState(withoutOwedRunnerClose(control), identity, conversation) &&
-        nativeHarnessBackupManifestSha256(readFileSync(resolve(current, "manifest.json"))) === stamp.manifestSha256 &&
-        readBoundedNativeFile(runnerPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8") === savedRunner &&
-        readBoundedNativeFile(providerPath, REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") === before.providerBytes;
+      if (control.ackedSourceSeq !== runner.ackedSourceSeq ||
+          !isSettledRemoteWarmControlState(withoutOwedRunnerClose(control), identity, conversation)) return refuse("idle_save_controller_mismatch");
+      if (nativeHarnessBackupManifestSha256(readFileSync(resolve(current, "manifest.json"))) !== stamp.manifestSha256 ||
+          readBoundedNativeFile(runnerPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8") !== savedRunner ||
+          readBoundedNativeFile(providerPath, REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") !== before.providerBytes) {
+        return refuse("idle_save_journal_mismatch");
+      }
+      return true;
     };
-    const latest = await readLease();
-    if (latest?.id !== lease.id || canonicalJson(latest.metadata?.nativeHarnessBackup) !== canonicalJson(stamp) ||
-        await hasWorkSinceIdleSave(input.db, owner.companyId, stamp) || !await recheck()) return false;
+    const stampCurrent = async () => {
+      const latest = await readLease();
+      return latest?.id === lease.id && canonicalJson(latest.metadata?.nativeHarnessBackup) === canonicalJson(stamp);
+    };
+    if (!await stampCurrent()) return refuse("idle_save_lease_changed");
+    if (await hasWorkSinceIdleSave(input.db, owner.companyId, stamp)) return refuse("idle_save_newer_work");
+    if (!await recheck()) return false;
     await recovery.revalidate();
     savedIdleProof = {
       leaseId: lease.id,
@@ -20982,12 +21001,19 @@ async function createRunnerdBackendWithinSessionClaim(
         return dispatchVerifiedIdleTurn({ db: input.db, owner, stamp, signal, recheck, durable: !!durableNativeHarnessStorage(),
           environmentId, leaseId, remoteCwd: remote.remoteCwd, priorRunId: identity.runId, priorLeaseId: lease.id }, () => start(cut));
       },
-      verifySuccessor: async (pendingRoot, provider) => {
-        if (provider.providerSessionId !== providerSessionId ||
-            (provider.providerBackendSessionId != null && provider.providerBackendSessionId !== providerSessionId)) {
-          throw new Error("runner_harness_state_mismatch: exited_idle_provider_changed");
+      history: { normalizedSessionId: identity.normalizedSessionId, providerSessionId, prefix: history },
+      verifySuspension: async () => {
+        await recovery.revalidate();
+        const stopped = await inspectRemoteHarnessState("live", "idle_suspended");
+        if (!stopped.complete || !stopped.runnerBytes || !stopped.providerBytes || !stopped.runnerState ||
+            REMOTE_RUNNER_IDENTITY_FIELDS.some(key => stopped.runnerState?.[key] !== identity[key]) ||
+            Number(stopped.runnerState.ackedSourceSeq) < Number(runner.ackedSourceSeq) ||
+            canonicalJson(stopped.providerSessionIdentity) !== canonicalJson(before.providerSessionIdentity) ||
+            !await stampCurrent() || nativeHarnessBackupManifestSha256(readFileSync(resolve(current, "manifest.json"))) !== stamp.manifestSha256 ||
+            (await savedPiHistory({ ...historyInput, root: current })).sha256 !== history.sha256 ||
+            !await checkLive({ ...cut, runner: hash(stopped.runnerBytes), provider: hash(stopped.providerBytes) }, history.bytes)) {
+          throw new Error("runner_harness_state_mismatch: exited_idle_suspension_unproven");
         }
-        await savedPiHistory({ ...historyInput, root: pendingRoot, prefix: history });
       },
     };
     await input.onLog?.("stdout", "[paperclip-runner] Verified the saved idle turn against both journals after the checkpoint transfer failed.\n");
@@ -21525,6 +21551,15 @@ async function createRunnerdBackendWithinSessionClaim(
   const checkpointRemoteRunner = async (
     settlement: "settled" | "unsettled",
   ) => {
+    // The recovered predecessor received no turn. Keep its verified save current rather than
+    // repeat a failing archive after switching the on-box journals to suspended. The next backend
+    // resumes in place and must prove the complete history before it can replace this save.
+    if (savedIdleProof) {
+      if (settlement !== "settled") throw new Error("runner_harness_state_mismatch: exited_idle_suspension_unsettled");
+      await savedIdleProof.verifySuspension();
+      await input.onLog?.("stdout", "[paperclip-runner] Verified the suspended Runner and kept its saved idle turn.\n");
+      return;
+    }
     let saved: boolean;
     checkpointBackupStored = false;
     try {
@@ -21727,8 +21762,15 @@ async function createRunnerdBackendWithinSessionClaim(
                     sourceProviderLeaseId: manifest.sourceProviderLeaseId, completedAt: manifest.completedAt, providerArtifacts });
                 }
                 // A failed recopy never licenses retiring the last complete conversation. Check the
-                // newly captured suspension before either durable or local publication can rotate it.
-                if (savedIdleProof && !warm) await savedIdleProof.verifySuccessor(pendingRoot, providerSessionIdentity);
+                // follow-up's history before either durable or local publication can rotate the save.
+                if (input.retainedPiTurn) {
+                  const saved = input.retainedPiTurn;
+                  if (providerSessionIdentity.providerSessionId !== saved.providerSessionId ||
+                      (providerSessionIdentity.providerBackendSessionId != null && providerSessionIdentity.providerBackendSessionId !== saved.providerSessionId)) {
+                    throw new Error("runner_harness_state_mismatch: exited_idle_provider_changed");
+                  }
+                  await savedPiHistory({ ...saved, root: custodyRoot ?? pendingRoot, signal: new AbortController().signal });
+                }
                 if (durableStorage && backupOwner) {
                   await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
@@ -21794,7 +21836,9 @@ async function createRunnerdBackendWithinSessionClaim(
         `[paperclip-runner] remote checkpoint failed: ${detail || "unknown failure"}\n`,
       );
       if (!warm) throw error;
-      return failedTransfer !== undefined && failedTransfer.error === error && await usePublishedIdleTurn(failedTransfer.state);
+      if (failedTransfer !== undefined && failedTransfer.error === error && await usePublishedIdleTurn(failedTransfer.state)) return true;
+      if (!warm.custody) throw new Error(idleCaptureRefusal);
+      return false;
     }
     return true;
   };
@@ -22106,7 +22150,7 @@ async function createRunnerdBackendWithinSessionClaim(
             exitedIdlePredecessor = { runId: recovery.identity.runId, leaseId: predecessorLeaseId,
               runnerInstanceId: recovery.identity.runnerInstanceId, normalizedSessionId: recovery.identity.normalizedSessionId };
             relaunchesSettledRemoteRunner = true;
-            recovery.onExitedIdlePredecessor();
+            recovery.onExitedIdlePredecessor(savedIdleProof?.history);
             await input.onLog?.("stdout", "[paperclip-runner] This conversation's warm Runner stopped while idle, before its "
               + "idle save, and its box was kept. Starting it once only to suspend and save it, then resuming the conversation.\n");
             return undefined;

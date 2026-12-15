@@ -7,16 +7,22 @@ import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 export type IdleTurnCut = { sessionHash: string; history: string; runner: string; provider: string };
 export type IdleTurnLaunchFence = <T>(start: (cut: IdleTurnCut) => Promise<T>) => Promise<T>;
+export type SavedPiTurn = { normalizedSessionId: string; providerSessionId: string; prefix: { bytes: number; sha256: string } };
 
 // The same read-only test runs in the proof and in the detached child after the state-holder fence.
 // Only fixed names and hex digests enter the script. No journal or transcript contents leave the box.
-export function idleTurnCheck(cut: IdleTurnCut): string {
-  if (!Object.values(cut).every(value => /^[0-9a-f]{64}$/.test(value))) throw new Error("runner_idle_cut_invalid");
+export function idleTurnCheck(cut: IdleTurnCut, suspendedPrefixBytes?: number): string {
+  if (!Object.values(cut).every(value => /^[0-9a-f]{64}$/.test(value)) ||
+      (suspendedPrefixBytes !== undefined && (!Number.isSafeInteger(suspendedPrefixBytes) || suspendedPrefixBytes < 1))) {
+    throw new Error("runner_idle_cut_invalid");
+  }
   const dir = `pi-sessions/${cut.sessionHash}`;
-  const check = (file: string, digest: string) =>
-    `p="$state_dir/${file}"; test -f "$p" && test ! -L "$p" && sum=$(sha256sum < "$p") && test "$sum" = "${digest}  -" || exit 74; `;
+  const check = (file: string, digest: string, prefix?: number) => {
+    const hash = prefix === undefined ? 'sha256sum < "$p"' : `head -c ${prefix} < "$p" | sha256sum`;
+    return `p="$state_dir/${file}"; test -f "$p" && test ! -L "$p" && sum=$(${hash}) && test "$sum" = "${digest}  -" || exit 74; `;
+  };
   return `test -n "$state_dir" && test ! -L "$state_dir" && test ! -L "$state_dir/pi-sessions" && test ! -L "$state_dir/${dir}" || exit 74; ` +
-    check("runner-state.json", cut.runner) + check("codex-provider-state.json", cut.provider) + check(`${dir}/session.jsonl`, cut.history);
+    check("runner-state.json", cut.runner) + check("codex-provider-state.json", cut.provider) + check(`${dir}/session.jsonl`, cut.history, suspendedPrefixBytes);
 }
 
 // A tie cannot prove that work preceded the save. Check the source too if a run lost its binding.

@@ -43,7 +43,8 @@ suite("published idle turn after a failed transfer", () => {
   const environment = nativeRestartFixture();
 
   it.each(["exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
-    "changed transcript", "truncated transcript", "foreign header", "local setup error"])(
+    "changed transcript", "truncated transcript", "foreign header", "one turn behind", "local setup error",
+    "generation changed after admission"])(
     "admits only the matching predecessor: %s", async fault => {
       const { companyId, agentId, runtimeRoot } = environment.current;
       const { db, issueId, runId: priorId, native } = await environment.seedRun(randomUUID());
@@ -119,12 +120,18 @@ suite("published idle turn after a failed transfer", () => {
       await put(join(stateDir, "codex-provider-state.json"), providerState);
       const transcript = join("pi-sessions", hash(normalizedSessionId), "session.jsonl");
       const header = JSON.stringify({ type: "session", version: 3, id: fault === "foreign header" ? randomUUID() : thread });
-      const history = `${header}\n${JSON.stringify({ type: "message", message: { role: "assistant", content: "First" } })}\n`;
+      const previousHistory = `${header}\n${JSON.stringify({ type: "message", message: { role: "assistant", content: "Previous" } })}\n`;
+      const history = `${previousHistory}${JSON.stringify({ type: "message", message: { role: "assistant", content: "First" } })}\n`;
       const liveHistory = fault === "changed transcript" ? history.replace("First", "Other")
         : fault === "truncated transcript" ? `${header}\n` : history;
       await put(join(stateDir, transcript), history);
       const backupRoot = join(root, "failover-backups", "current"), captureRoot = join(root, "failover-backups", "warm", "current");
       await cp(stateDir, join(captureRoot, "runner"), { recursive: true });
+      if (fault === "one turn behind") {
+        // A valid archive and receipt for this provider session, but for its previous turn.
+        await put(join(captureRoot, "runner", transcript), previousHistory);
+        await put(join(captureRoot, "runner", "codex-provider-state.json"), { ...providerState, completedProviderTurnId: randomUUID() });
+      }
       const manifest = await stageWarmCustodyBackup({ captureRoot, backupRoot, execution: prior, runnerInstanceId,
         providerSessionIdentity: providerSessionIdentityFromDurableProviderState({ execution: prior, providerState }),
         sourceProviderLeaseId: providerLeaseId, completedAt: new Date(+finishedAt + 100).toISOString() });
@@ -160,15 +167,25 @@ suite("published idle turn after a failed transfer", () => {
         runnerArtifact: artifact, binding: { companyId, agentId, workspaceId: environmentLeaseId, sessionId: normalizedSessionId,
           runnerInstanceId, environmentLeaseId, remoteCwd, providerDigest: nativeSha256(execution.provider) } });
 
-      let verifiedExit = false, transfers = 0, relaunches = 0;
+      let verifiedExit = false, transfers = 0, admissions = 0, launches = 0, changedGeneration = false;
       let transferError: string | undefined;
       const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", remoteCwd, environmentId, leaseId,
         providerKey: "boat", sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId },
         effectiveCapabilities: { reusableLeases: true, nativeSyncIn: true, nativeSyncOut: true, persistentProcessSessions: false,
           independentControlCommands: true, incrementalSessionOutput: false, concurrentSyncOperations: false, duplexCommandStream: false,
           runnerWebSocketIngress: true },
+        async getRunnerIngressEndpoint({ path }) {
+          await db.update(nativeRunFinalizations).set({ controllerGeneration: 1 }).where(eq(nativeRunFinalizations.runId, runId));
+          changedGeneration = true;
+          return { kind: "authenticated_websocket", websocketUrl: `wss://example.invalid${path}`, generation: randomUUID(),
+            secretHeaders: [], refresh: async () => { throw new Error("unexpected connection"); }, close: async () => {} };
+        },
         runner: {
           async execute({ command, args = [], timeoutMs }) {
+            if (args[2] === "paperclip-runner-launch") {
+              launches++;
+              throw new Error("unexpected dispatch");
+            }
             if (command !== "sh" && !command.startsWith(`${runtime}/`)) throw new Error("unexpected executable");
             const startedAt = new Date().toISOString();
             const result = spawnSync(command, args, { cwd: remoteCwd, timeout: timeoutMs, encoding: "utf8" });
@@ -211,14 +228,21 @@ suite("published idle turn after a failed transfer", () => {
         runnerRemoteBinaryPath: binary, runnerRemoteProviderPackPath: pack, runnerExecutionTarget: target,
         remoteWarmRecovery: { ...recovery!, checkpoint: fault === "provider" ? { ...checkpoint, providerSessionId: randomUUID() } : checkpoint,
           launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
-          revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => { relaunches++; } } });
-      if (fault === "exact") await expect(prepare).resolves.toHaveProperty("recoverSession");
+          revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => { admissions++; } } });
+      if (fault === "generation changed after admission") {
+        const backend = await prepare;
+        const result = await backend.recoverSession!(checkpoint, { signal: new AbortController().signal });
+        expect(changedGeneration).toBe(true);
+        expect(result.recovered).toBe(false);
+        expect(String(result.cause)).toContain("native_runner_checkpoint_owner_lost");
+        expect(launches).toBe(0);
+      } else if (fault === "exact") await expect(prepare).resolves.toHaveProperty("recoverSession");
       else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
       expect(verifiedExit).toBe(true);
       expect(transfers).toBe(1);
       expect(transferError).toBe(fault === "local setup error" ? "ENOTDIR" : "Boat sync command failed (exit 2, timedOut false)");
-      expect(relaunches).toBe(fault === "exact" ? 1 : 0);
-      expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe(history);
+      expect(admissions).toBe(fault === "exact" || fault === "generation changed after admission" ? 1 : 0);
+      expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe(fault === "one turn behind" ? previousHistory : history);
       expect(await readFile(join(stateDir, transcript), "utf8")).toBe(liveHistory);
     }, 30_000);
 });
