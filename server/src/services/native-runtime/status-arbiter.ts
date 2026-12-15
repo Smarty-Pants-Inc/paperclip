@@ -231,6 +231,11 @@ export function arbitrateNativeStatus(input: {
    * checkout is intentionally gated until the dependency resolves.
    */
   hasUnresolvedIssueBlockers?: boolean;
+  /**
+   * True when the issue has durable dependency edges and every one is resolved now. An accepted
+   * report that waits on another agent's dependency task is stale once that task is done.
+   */
+  allIssueBlockersResolved?: boolean;
   /** A newer native child result still has an undelivered parent wake. */
   hasPendingChildCompletion?: boolean;
   /** A governance interaction created by this run was accepted before the run settled. */
@@ -741,6 +746,23 @@ export function arbitrateNativeStatus(input: {
       blockerOwnerKind: input.assessment.blocker.ownerKind,
       unblockDescriptor: { owner: "board", action },
       effects: [{ kind: "bind_blocker", owner: "board", action }],
+    };
+  }
+  if (
+    input.assessment.reportedDisposition === "blocked" &&
+    blocker?.scope === "current_track" && blocker.ownerKind === "agent" && namedOtherAgent &&
+    input.allIssueBlockersResolved === true && !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold
+  ) {
+    // A turn's first report is final, so a wait reported while a dependency task was open stays the turn's
+    // result even when that task finished before the turn ended. Its dependency edges are all resolved now:
+    // do not mark the task blocked on finished work. The dependency's own completion wake continues it.
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "in_progress",
+      toStatus: "in_progress",
+      reasonCode: "current_track_dependency_resolved",
+      unblockDescriptor: null,
+      effects: [{ kind: "release_checkout" }],
     };
   }
   if (

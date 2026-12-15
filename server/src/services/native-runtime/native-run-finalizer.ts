@@ -2005,6 +2005,8 @@ export async function finalizeNativeRun(input: {
         contractRow.completionAuthority === "agent_claim_policy",
       hasUnresolvedIssueBlockers:
         dependencyReadiness.unresolvedBlockerCount > 0,
+      allIssueBlockersResolved:
+        dependencyReadiness.blockerIssueIds.length > 0 && dependencyReadiness.unresolvedBlockerCount === 0,
       governanceResolvedForRun: resolvedInteraction !== null,
       externalChatResponseWaitAuthorization,
       hasUnprovenPreservedResultStatus: preservedResultFinalization?.statusRestoration === "unproven",
