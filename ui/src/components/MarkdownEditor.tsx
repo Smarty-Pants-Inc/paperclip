@@ -1085,7 +1085,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         echoIgnoreMarkdownRef.current = editorValue;
         // Replacing the content moves the caret to the start; while the person
         // is typing, keep it with their text (a Stop can return text mid-word).
-        const lexical = lexicalRef.current, caret = lexical ? readCaret(lexical) : null;
+        // MDXEditor skips a value whose trimmed markdown is unchanged.
+        const lexical = lexicalRef.current;
+        const caret = lexical && editorValue.trim() !== ref.current.getMarkdown().trim() ? readCaret(lexical) : null;
         ref.current.setMarkdown(editorValue);
         if (lexical && caret) lexical.update(() => $restoreCaret(caret));
         latestValueRef.current = editorValue;
