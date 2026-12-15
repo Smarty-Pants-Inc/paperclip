@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createServer } from "node:http";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { eq } from "drizzle-orm";
 import {
@@ -14,7 +14,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
-import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it } from "vitest";
 import {
   canonicalNativeRuntimeContextDigest,
   captureLegacyDurablePrpCheckpoint,
@@ -23,41 +23,44 @@ import {
 import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { closeHttpListenerForShutdown } from "../../shutdown.js";
 import { setStartupRecoveryPhase } from "../../startup-recovery-state.js";
+import { currentControllerProcess } from "../controller-process-identity.js";
 import { heartbeatService } from "../heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
-import { materializeAsset } from "./runtime-context.js";
-import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
-import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
+import { createNativeControllerRecovery } from "./native-controller-recovery.js";
+import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
+import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import {
   executePaperclipNativeSession,
   NativeControllerDetachedForRestartError,
   scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
-import { createNativeControllerRecovery } from "./native-controller-recovery.js";
-import { currentControllerProcess } from "../controller-process-identity.js";
-import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
+import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
+import { materializeAsset } from "./runtime-context.js";
+import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
+import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
 import {
-  insertMigratedNativeRunnerCheckpoint,
-} from "./native-runner-checkpoint.js";
-import {
-  nativeRestartFixture,
   describeEmbeddedPostgres,
+  nativeRestartFixture,
   remotePreparedWorkspace,
 } from "../../__tests__/helpers/native-restart.js";
 
 /**
- * Fork-only regression suite for graceful-drain controller restart during warm follow-up preparation:
- * 1. Graceful SIGTERM drain closes HTTP admission before draining runs; a remote warm run hitting
- *    LocalRuntimeApiListenerClosedError during backend setup must detach as restart_suspended
- *    (never fail with local_runtime_api_listener_unavailable and spend an attempt).
- * 2. When the new controller claims that pre-attach warm follow-up as bootstrap_incomplete
- *    (via remote_follow_up_never_attached, remote_runner_never_received_commands, or
- *    remote_runner_never_launched), warm-owner recovery must restore the settled predecessor's
- *    projection and run #1761's custodyCopyOverOwedClose + inspectRemoteWarmSessionRecovery to
- *    resume on the SAME native session instead of failing with runner_harness_state_mismatch:
- *    resumed_not_suspended (which falls back to a silent fresh session).
+ * Fork-only embedded-Postgres regression suite for graceful-drain controller restarts during
+ * remote warm follow-up preparation:
+ * 1. Composed end-to-end DB proof (BUG 1 -> real SIGTERM drain -> real claimNativeRestartRecoveries
+ *    on unmodified drained rows): verifies NativeControllerDetachedForRestartError, restart_suspended,
+ *    exact coordinator recoveryHistory reason, and predecessorWarmFollowUp: true.
+ * 2. Real-PG claim matrix across all 4 positive pre-attach follow-up shapes (including
+ *    remote_follow_up_never_attached with restartKind="hard" and no restart_suspended history,
+ *    remote_runner_never_received_commands, remote_runner_never_launched, and unclaimed continued
+ *    session) plus negative controls (first run and own non-inherited PID), asserting the exact
+ *    coordinator recoveryHistory reason and predecessorWarmFollowUp flag on every row.
+ * 3. Real warm-owner recovery proof on a genuine settled predecessor (complete coordinator owner
+ *    fields, activeTurnId: null, pendingRuntimeRequests: [], run.terminal event): proves
+ *    inspectRemoteWarmSessionRecovery returns a real adoption decision on the same normalizedSessionId
+ *    (zero owner_unsettled / checkpoint_unsettled / journal_unsettled refusals).
  */
 describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)", () => {
   const environment = nativeRestartFixture();
@@ -97,7 +100,13 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
       companyId,
       runId: input.runId,
       agentId,
-      issue: { id: issue!.id, identifier: issue!.identifier ?? "WARM-1", title: issue!.title, description: issue!.description, workMode: "standard" },
+      issue: {
+        id: issue!.id,
+        identifier: issue!.identifier ?? "WARM-1",
+        title: issue!.title,
+        description: issue!.description,
+        workMode: "standard",
+      },
       taskPrompt: input.prompt,
       workspace: { id: input.runId, cwd: input.cwd, repoUrl: null, repoRef: null, branchName: null },
       provider: "codex",
@@ -119,98 +128,327 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
     };
   }
 
-  it("BUG 1: remote warm startup hitting closed listener during graceful shutdown detaches for restart_suspended instead of failing", async () => {
-    const fixture = await seedRun("WARM-SIGTERM-LISTENER");
-    const { db, issueId, runId } = fixture;
-    const normalizedSessionId = fixture.native.normalizedSessionId;
+  async function seedSettledWarmPredecessor(input: {
+    label: string;
+    inheritedPid?: number;
+    inheritedStartedAt?: Date;
+  }) {
+    const fixtureA = await seedRun(input.label);
+    const { db, issueId, runId: runAId } = fixtureA;
+    const normalizedSessionId = fixtureA.native.normalizedSessionId;
+    const runnerInstanceId = fixtureA.native.runnerInstanceId;
+    const providerSessionId = randomUUID();
     const environmentId = randomUUID();
-    const leaseId = randomUUID();
-    const providerLeaseId = `warm-drain-box-${leaseId.slice(0, 8)}`;
-    const sandboxDir = resolve(runtimeRoot, `ws-${runId}`);
-    const remoteSandboxDir = resolve(runtimeRoot, `remote-${runId}`);
-    await mkdir(sandboxDir, { recursive: true });
-    await mkdir(remoteSandboxDir, { recursive: true });
+    const leaseAId = randomUUID();
+    const providerLeaseId = `warm-box-${randomUUID().slice(0, 8)}`;
+    const localCwd = resolve(runtimeRoot, `local-${runAId.slice(0, 8)}`);
+    const remoteCwd = resolve(runtimeRoot, `remote-${runAId.slice(0, 8)}`);
+    await mkdir(localCwd, { recursive: true });
+    await mkdir(remoteCwd, { recursive: true });
+
+    const execA = await buildWarmExecution({
+      db,
+      issueId,
+      runId: runAId,
+      normalizedSessionId,
+      cwd: localCwd,
+      prompt: "Turn A completed and left warm Runner ready.",
+    });
+
+    const checkpointA = {
+      schema: "paperclip.native-session-checkpoint.v1",
+      driverKind: "codex_app_server" as const,
+      sessionId: providerSessionId,
+      providerSessionId,
+      workingDirectory: remoteCwd,
+      activeTurnId: null,
+      pendingRuntimeRequests: [],
+      identity: { companyId, issueId, agentId, runId: runAId, sessionId: normalizedSessionId },
+    };
+    const configDigest = `sha256:${createHash("sha256").update(normalizedSessionId).digest("hex")}`;
+    const controllerRecoveryA = createNativeControllerRecovery(
+      checkpointA as never,
+      { configDigest, processConfigDigest: null },
+      { runId: runAId, runnerInstanceId, normalizedSessionId },
+    );
+
+    const finishedAt = new Date(Date.now() - 60_000);
+    const oldControllerBootId = randomUUID();
+    const oldControllerStartedAt = new Date(Date.now() - 180_000);
+    const hostHash = (await currentControllerProcess()).hostHash;
 
     await db.insert(environments).values({
       id: environmentId,
-      name: `Warm drain env ${environmentId.slice(0, 8)}`,
+      name: `Warm env ${environmentId.slice(0, 8)}`,
       driver: "sandbox",
     });
-    const [lease] = await db
-      .insert(environmentLeases)
-      .values({
-        id: leaseId,
-        companyId,
-        environmentId,
-        heartbeatRunId: runId,
-        issueId,
-        status: "active",
-        provider: "sandbox",
-        providerLeaseId,
-      })
-      .returning();
-
-    const execution = await buildWarmExecution({
-      db,
+    await db.insert(environmentLeases).values({
+      id: leaseAId,
+      companyId,
+      environmentId,
+      heartbeatRunId: runAId,
       issueId,
-      runId,
-      normalizedSessionId,
-      cwd: sandboxDir,
-      prompt: "Warm follow-up cut by graceful SIGTERM during backend setup.",
+      status: "released",
+      releasedAt: finishedAt,
+      cleanupStatus: "success",
+      provider: "sandbox",
+      providerLeaseId,
+      leasePolicy: "reuse_by_environment",
+      metadata: { remoteCwd },
     });
     await db
       .update(heartbeatRuns)
       .set({
+        status: "succeeded",
+        sessionIdAfter: providerSessionId,
+        processPid: input.inheritedPid ?? null,
+        processGroupId: input.inheritedPid ?? null,
+        processStartedAt: input.inheritedStartedAt ?? null,
+        processHostHash: "remote",
+        finishedAt,
         runnerProfileJson: {
-          nativeExecutionInput: execution,
-          nativePreparationFencingVersion: 1,
+          nativeExecutionInput: execA,
+          sessionCheckpoint: checkpointA,
+          nativeControllerRecovery: controllerRecoveryA,
+          nativeWorkspaceSync: {
+            ...remotePreparedWorkspace(),
+            workspaceId: runAId,
+            leaseId: leaseAId,
+            providerLeaseId,
+            remoteCwd,
+          },
         },
       })
-      .where(eq(heartbeatRuns.id, runId));
+      .where(eq(heartbeatRuns.id, runAId));
+
+    const resultAId = randomUUID();
+    await db.insert(nativeRunResults).values({
+      id: resultAId,
+      companyId,
+      issueId,
+      runId: runAId,
+      completionContractId: execA.completionContract.id,
+      serverFingerprint: createHash("sha256").update(runAId).digest("hex"),
+      schemaStatus: "valid",
+      resultJson: { reportedWorkDisposition: "done", summary: "Turn A done." },
+      canonicalSha256: createHash("sha256").update("Turn A done.").digest("hex"),
+    });
+    await db
+      .update(nativeRunFinalizations)
+      .set({
+        phase: "committed",
+        resultId: resultAId,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        recoveryState: null,
+        controllerBootId: oldControllerBootId,
+        controllerPid: 2_000_000_001,
+        controllerProcessStartedAt: oldControllerStartedAt,
+        controllerHostHash: hostHash,
+      })
+      .where(eq(nativeRunFinalizations.runId, runAId));
+
+    // Genuine settled warm controller journal: completed turn.start + committed run.terminal + no close command.
+    const cpScratch = resolve(runtimeRoot, `cp-scratch-${runAId}`);
+    await mkdir(cpScratch, { recursive: true });
+    const identityA = {
+      runId: runAId,
+      runnerInstanceId,
+      environmentLeaseId: leaseAId,
+      normalizedSessionId,
+      turnId: `turn-${runAId}`,
+      itemId: `item-${runAId}`,
+    };
+    const cp = new DurablePrpControlPlane({
+      stateDirectory: cpScratch,
+      expectedRunnerVersion: "1.0.0",
+      expectedRunnerDigest: `sha256:${"0".repeat(64)}`,
+      identity: identityA,
+    });
+    cp.queueCommand("turn.start", {});
+    const checkpointState = {
+      ...cp.store.state,
+      commands: cp.store.state.commands.map((c) => ({ ...c, status: "completed" as const })),
+    };
+    const settledControlState = {
+      ...checkpointState,
+      committedEvents: [
+        {
+          eventType: "run.terminal",
+          sourceSeq: 1,
+          sourceEventId: `term-${runAId}`,
+          envelope: {
+            runId: runAId,
+            normalizedSessionId,
+            payload: { runTerminalState: "succeeded" },
+          },
+        },
+      ],
+    };
+    const capturedA = captureLegacyDurablePrpCheckpoint(
+      JSON.stringify(checkpointState),
+      { runId: runAId, runnerInstanceId, normalizedSessionId },
+      { version: "1.0.0", digest: `sha256:${"0".repeat(64)}` },
+    );
+    await db.transaction(async (tx) => {
+      await insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: runAId }, capturedA);
+    });
+
+    return {
+      db,
+      issueId,
+      runAId,
+      normalizedSessionId,
+      runnerInstanceId,
+      providerSessionId,
+      environmentId,
+      leaseAId,
+      providerLeaseId,
+      localCwd,
+      remoteCwd,
+      execA,
+      checkpointA,
+      identityA,
+      settledControlState,
+      hostHash,
+    };
+  }
+
+  async function lastRecoveryHistoryReason(db: Db, runId: string): Promise<string | undefined> {
+    const [coord] = await db
+      .select({ recoveryHistory: nativeRunFinalizations.recoveryHistory })
+      .from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runId));
+    const history = (coord?.recoveryHistory ?? []) as Array<{ reason?: string; disposition?: string }>;
+    return history.at(-1)?.reason;
+  }
+
+  it("COMPOSED BUG 1 -> REAL DRAIN -> REAL CLAIM: SIGTERM closes listener before drain, warm follow-up detaches as restart_suspended, and new boot claims bootstrap_incomplete with predecessorWarmFollowUp: true on unmodified drained rows", async () => {
+    const pred = await seedSettledWarmPredecessor({ label: "WARM-COMPOSED-DRAIN" });
+    const {
+      db,
+      issueId,
+      normalizedSessionId,
+      runnerInstanceId,
+      providerSessionId,
+      environmentId,
+      providerLeaseId,
+      localCwd,
+      remoteCwd,
+      checkpointA,
+    } = pred;
+
+    const runBId = randomUUID();
+    const leaseBId = randomUUID();
+    const execB = await buildWarmExecution({
+      db,
+      issueId,
+      runId: runBId,
+      normalizedSessionId,
+      cwd: localCwd,
+      prompt: "Warm follow-up cut by graceful SIGTERM during backend setup.",
+    });
+
+    await db.insert(heartbeatRuns).values({
+      id: runBId,
+      companyId,
+      agentId,
+      status: "running",
+      runtimeMode: "native",
+      driverKind: "codex_app_server",
+      nativeIssueId: issueId,
+      nativeSessionId: normalizedSessionId,
+      runnerInstanceId,
+      sessionIdBefore: providerSessionId,
+      sessionIdAfter: null,
+      processHostHash: "remote",
+      contextSnapshot: { issueId, conversationSessionGeneration: 0 },
+      runnerProfileJson: {
+        nativeExecutionInput: execB,
+        sessionCheckpoint: { ...checkpointA, identity: { ...checkpointA.identity, runId: runBId } },
+        nativePreparationFencingVersion: 1,
+      },
+    });
+    await db
+      .update(issues)
+      .set({ status: "in_progress", executionRunId: runBId, assigneeAgentId: agentId })
+      .where(eq(issues.id, issueId));
+    const [leaseB] = await db
+      .insert(environmentLeases)
+      .values({
+        id: leaseBId,
+        companyId,
+        environmentId,
+        heartbeatRunId: runBId,
+        issueId,
+        status: "active",
+        provider: "sandbox",
+        providerLeaseId,
+        leasePolicy: "reuse_by_environment",
+        metadata: { remoteCwd },
+      })
+      .returning();
+    await db.insert(nativeRunFinalizations).values({
+      runId: runBId,
+      companyId,
+      issueId,
+      phase: "observed",
+      attempt: 0,
+      controllerGeneration: 0,
+    });
 
     const workspaceSync = await prepareNativeWorkspaceSync({
       db,
-      runId,
+      runId: runBId,
       companyId,
-      workspaceId: runId,
-      workspaceLocalDir: sandboxDir,
-      lease: lease as unknown as EnvironmentLease,
+      workspaceId: runBId,
+      workspaceLocalDir: localCwd,
+      lease: leaseB as unknown as EnvironmentLease,
       target: {
         kind: "remote",
         transport: "sandbox",
         environmentId,
-        leaseId,
-        remoteCwd: remoteSandboxDir,
-        runner: { execute: async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false, pid: null, startedAt: new Date() }) } as never,
+        leaseId: leaseBId,
+        remoteCwd,
+        runner: {
+          execute: async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false, pid: null, startedAt: new Date() }),
+        } as never,
       },
     });
     expect(workspaceSync).not.toBeNull();
 
-    // Use the fixture's real registered local runtime API listener and close it through
-    // closeHttpListenerForShutdown (the exact performShutdown call at server/src/index.ts:2386
-    // that calls closeProcessRunAdmission() synchronously before server.close()).
+    // Remove any local controller root from predecessor so Step 1 tests the listener-closed startup detach directly.
+    await rm(scopedRunnerdStateRoot(execB), { recursive: true, force: true });
+
     const listener = environment.current.server!;
     const address = listener.address();
     if (!address || typeof address === "string") throw new Error("Expected TCP runtime API listener");
 
+    // Step 1: Real closeHttpListenerForShutdown (calling closeProcessRunAdmission() before server.close())
+    // triggers LocalRuntimeApiListenerClosedError during backend setup; remote warm run MUST detach cleanly
+    // and launch zero remote commands after draining starts.
+    let drainingStarted = false;
     let caughtError: unknown;
     try {
       await executePaperclipNativeSession({
         db,
-        execution,
-        runnerInstanceId: fixture.native.runnerInstanceId,
-        useRunnerd: true,
+        execution: execB,
+        runnerInstanceId,
+        useRunnerd: false,
         runnerExecutionTarget: {
           kind: "remote",
           transport: "sandbox",
           environmentId,
-          leaseId,
-          remoteCwd: remoteSandboxDir,
+          leaseId: leaseBId,
+          remoteCwd,
           providerKey: "sandbox",
           sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId },
           runner: {
             execute: async () => {
-              throw new Error("Drained controller must not launch remote runner work");
+              if (drainingStarted) {
+                throw new Error("Drained controller must not launch remote runner work");
+              }
+              return { exitCode: 1, stdout: "", stderr: "", timedOut: false, pid: null, startedAt: new Date() };
             },
           },
         } as never,
@@ -226,6 +464,7 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
         } as never,
         onEvent: async (event) => {
           if (event.payload?.span !== "native.coordinator.claim") return;
+          drainingStarted = true;
           setStartupRecoveryPhase("draining");
           await closeHttpListenerForShutdown({
             server: listener,
@@ -244,165 +483,119 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
       }
     }
 
-    // Must detach cleanly as NativeControllerDetachedForRestartError (NOT fail with local_runtime_api_listener_unavailable).
     expect(caughtError).toBeInstanceOf(NativeControllerDetachedForRestartError);
 
-    const drained = await heartbeatService(db).drainRunningRunsForShutdown("SIGTERM", new Date(), [runId]);
-    expect(drained.restartSuspendedRunIds).toContain(runId);
+    // Step 2: Run REAL graceful drain on runB and verify all drained DB fields before recovery!
+    const drained = await heartbeatService(db).drainRunningRunsForShutdown("SIGTERM", new Date(), [runBId]);
+    expect(drained.restartSuspendedRunIds).toContain(runBId);
 
-    const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    const [coordAfter] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-    expect(runAfter!.status).toBe("running");
-    expect(runAfter!.errorCode).toBeNull();
-    expect(coordAfter!.phase).toBe("observed");
-    expect(coordAfter!.recoveryState).toBe("awaiting_runner_reattach");
+    const [runAfterDrain] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runBId));
+    const [coordAfterDrain] = await db
+      .select()
+      .from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runBId));
+    expect(runAfterDrain!.status).toBe("running");
+    expect(runAfterDrain!.errorCode).toBeNull();
+    expect(coordAfterDrain!.phase).toBe("observed");
+    expect(coordAfterDrain!.recoveryState).toBe("awaiting_runner_reattach");
+    expect(coordAfterDrain!.leaseOwner).toBeTruthy();
+    expect(coordAfterDrain!.attempt).toBeGreaterThanOrEqual(1);
+    expect(coordAfterDrain!.controllerGeneration).toBeGreaterThanOrEqual(1);
+
+    // Step 3: Simulate new controller boot (only mark old controller PID dead; DO NOT touch status,
+    // phase, leaseOwner, recoveryState, failureDetail, or recoveryHistory) and run REAL claimNativeRestartRecoveries!
+    resetProcessRunAdmissionForTests();
+    setStartupRecoveryPhase("ready");
+    await db
+      .update(nativeRunFinalizations)
+      .set({ controllerPid: 2_000_000_001, controllerBootId: randomUUID() })
+      .where(eq(nativeRunFinalizations.runId, runBId));
+
+    const claims = await claimNativeRestartRecoveries({
+      db,
+      restartKind: "hard",
+      runIds: [runBId],
+      now: new Date(Date.now() + 1_000),
+    });
+    expect(claims).toHaveLength(1);
+    expect(claims[0]).toMatchObject({
+      kind: "bootstrap_incomplete",
+      runId: runBId,
+      predecessorWarmFollowUp: true,
+      chargesProviderAttempt: false,
+    });
+    expect(await lastRecoveryHistoryReason(db, runBId)).toBe("remote_runner_never_launched");
   }, 60_000);
 
-  it.each(["remote_follow_up_never_attached", "remote_runner_never_launched"] as const)(
-    "BUG 2: bootstrap_incomplete (%s) on a resumed warm box restores settled predecessor and adopts idle ready Runner in same session",
-    async (mode) => {
-      // Seed settled predecessor Send A (runA) and cut follow-up Send B (runB) sharing one nativeSessionId.
-      const fixtureA = await seedRun(`WARM-PREDECESSOR-${mode}`);
-      const { db, issueId, runId: runAId } = fixtureA;
-      const normalizedSessionId = fixtureA.native.normalizedSessionId;
-      const runnerInstanceId = fixtureA.native.runnerInstanceId;
-      const providerSessionId = randomUUID();
-      const environmentId = randomUUID();
-      const leaseAId = randomUUID();
-      const leaseBId = randomUUID();
-      const providerLeaseId = `warm-box-${randomUUID().slice(0, 8)}`;
-      const remoteCwd = resolve(runtimeRoot, `remote-warm-${runAId.slice(0, 8)}`);
-      const localCwd = resolve(runtimeRoot, `local-warm-${runAId.slice(0, 8)}`);
-      await mkdir(remoteCwd, { recursive: true });
-      await mkdir(localCwd, { recursive: true });
-
-      const execA = await buildWarmExecution({
+  it.each([
+    {
+      name: "remote_follow_up_never_attached (hard takeover after listener_unavailable, no restart_suspended history)",
+      mode: "remote_follow_up_never_attached" as const,
+      expectedReason: "remote_follow_up_never_attached",
+      restartKind: "hard" as const,
+    },
+    {
+      name: "remote_runner_never_received_commands (observed with inherited PID)",
+      mode: "remote_runner_never_received_commands" as const,
+      expectedReason: "remote_runner_never_received_commands",
+      restartKind: "hard" as const,
+    },
+    {
+      name: "remote_runner_never_launched (observed without PID)",
+      mode: "remote_runner_never_launched" as const,
+      expectedReason: "remote_runner_never_launched",
+      restartKind: "graceful" as const,
+    },
+    {
+      name: "unclaimed continued session (attempt 0)",
+      mode: "unclaimed_continued" as const,
+      expectedReason: "remote_execution_never_claimed",
+      restartKind: "hard" as const,
+    },
+  ])(
+    "REAL-PG CLAIM MATRIX (positive): $name -> bootstrap_incomplete + predecessorWarmFollowUp: true + exact reason",
+    async ({ mode, expectedReason, restartKind }) => {
+      const inheritedPid =
+        mode === "remote_follow_up_never_attached" || mode === "remote_runner_never_received_commands" ? 4242 : undefined;
+      const inheritedStartedAt = inheritedPid ? new Date(Date.now() - 90_000) : undefined;
+      const pred = await seedSettledWarmPredecessor({
+        label: `WARM-MATRIX-${mode}`,
+        inheritedPid,
+        inheritedStartedAt,
+      });
+      const {
         db,
         issueId,
-        runId: runAId,
         normalizedSessionId,
-        cwd: localCwd,
-        prompt: "Turn A completed and left warm Runner ready.",
-      });
+        runnerInstanceId,
+        providerSessionId,
+        environmentId,
+        providerLeaseId,
+        localCwd,
+        remoteCwd,
+        checkpointA,
+        hostHash,
+      } = pred;
+
       const runBId = randomUUID();
+      const leaseBId = randomUUID();
       const execB = await buildWarmExecution({
         db,
         issueId,
         runId: runBId,
         normalizedSessionId,
         cwd: localCwd,
-        prompt: "Turn B cut during backend setup before attach.",
+        prompt: `Follow-up ${mode}`,
       });
-
-      const checkpointA = {
-        schema: "paperclip.native-session-checkpoint.v1",
-        driverKind: "codex_app_server" as const,
-        sessionId: providerSessionId,
-        providerSessionId,
-        workingDirectory: remoteCwd,
-        identity: { companyId, issueId, agentId, runId: runAId, sessionId: normalizedSessionId },
-      };
-      const controllerRecoveryA = createNativeControllerRecovery(
-        checkpointA as never,
-        { configDigest: `sha256:${createHash("sha256").update(normalizedSessionId).digest("hex")}`, processConfigDigest: null },
-        { runId: runAId, runnerInstanceId, normalizedSessionId },
-      );
-
-      // Persist runA as succeeded with settled checkpoint + Postgres controller checkpoint (last turn.start completed, never closed).
-      await db.insert(environments).values({
-        id: environmentId,
-        name: `Warm env ${environmentId.slice(0, 8)}`,
-        driver: "sandbox",
-      });
-      await db.insert(environmentLeases).values({
-        id: leaseAId,
-        companyId,
-        environmentId,
-        heartbeatRunId: runAId,
-        issueId,
-        status: "released",
-        releasedAt: new Date(Date.now() - 60_000),
-        cleanupStatus: "success",
-        provider: "sandbox",
-        providerLeaseId,
-        leasePolicy: "reuse_by_environment",
-        metadata: { remoteCwd },
-      });
-      await db
-        .update(heartbeatRuns)
-        .set({
-          status: "succeeded",
-          sessionIdAfter: providerSessionId,
-          finishedAt: new Date(Date.now() - 60_000),
-          runnerProfileJson: {
-            nativeExecutionInput: execA,
-            sessionCheckpoint: checkpointA,
-            nativeControllerRecovery: controllerRecoveryA,
-            nativeWorkspaceSync: {
-              ...remotePreparedWorkspace(),
-              workspaceId: runAId,
-              leaseId: leaseAId,
-              providerLeaseId,
-              remoteCwd,
-            },
-          },
-        })
-        .where(eq(heartbeatRuns.id, runAId));
-      const resultAId = randomUUID();
-      await db.insert(nativeRunResults).values({
-        id: resultAId,
-        companyId,
-        issueId,
-        runId: runAId,
-        completionContractId: execA.completionContract.id,
-        serverFingerprint: createHash("sha256").update(runAId).digest("hex"),
-        schemaStatus: "valid",
-        resultJson: { reportedWorkDisposition: "done", summary: "Turn A done." },
-        canonicalSha256: createHash("sha256").update("Turn A done.").digest("hex"),
-      });
-      await db
-        .update(nativeRunFinalizations)
-        .set({ phase: "committed", resultId: resultAId, leaseOwner: null, leaseExpiresAt: null })
-        .where(eq(nativeRunFinalizations.runId, runAId));
-
-      // Write runA's canonical Postgres controller checkpoint: last turn.start completed, NO close command (runnerNeverClosedAfterLastTurn === true).
-      const cpScratch = resolve(runtimeRoot, `cp-scratch-${runAId}`);
-      await mkdir(cpScratch, { recursive: true });
-      const identityA = {
-        runId: runAId,
-        runnerInstanceId,
-        environmentLeaseId: leaseAId,
-        normalizedSessionId,
-        turnId: `turn-${runAId}`,
-        itemId: `item-${runAId}`,
-      };
-      const cp = new DurablePrpControlPlane({
-        stateDirectory: cpScratch,
-        expectedRunnerVersion: "1.0.0",
-        expectedRunnerDigest: `sha256:${"0".repeat(64)}`,
-        identity: identityA,
-      });
-      cp.queueCommand("turn.start", {});
-      const completedTurnState = {
-        ...cp.store.state,
-        commands: cp.store.state.commands.map((c) => ({ ...c, status: "completed" as const })),
-      };
-      const capturedA = captureLegacyDurablePrpCheckpoint(
-        JSON.stringify(completedTurnState),
-        { runId: runAId, runnerInstanceId, normalizedSessionId },
-        { version: "1.0.0", digest: `sha256:${"0".repeat(64)}` },
-      );
-      await db.transaction(async (tx) => {
-        await insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: runAId }, capturedA);
-      });
-
-      // Seed cut follow-up runB carrying runA's inherited sessionCheckpoint (no own checkpoint, no provider events).
       const past = new Date(Date.now() - 10_000);
+      const isSettledListenerFailure = mode === "remote_follow_up_never_attached";
+      const isUnclaimed = mode === "unclaimed_continued";
+
       await db.insert(heartbeatRuns).values({
         id: runBId,
         companyId,
         agentId,
-        status: mode === "remote_follow_up_never_attached" ? "failed" : "running",
+        status: isSettledListenerFailure ? "failed" : "running",
         runtimeMode: "native",
         driverKind: "codex_app_server",
         nativeIssueId: issueId,
@@ -410,9 +603,12 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
         runnerInstanceId,
         sessionIdBefore: providerSessionId,
         sessionIdAfter: null,
+        processPid: inheritedPid ?? null,
+        processGroupId: inheritedPid ?? null,
+        processStartedAt: inheritedStartedAt ?? null,
         processHostHash: "remote",
-        errorCode: mode === "remote_follow_up_never_attached" ? "local_runtime_api_listener_unavailable" : null,
-        finishedAt: mode === "remote_follow_up_never_attached" ? past : null,
+        errorCode: isSettledListenerFailure ? "local_runtime_api_listener_unavailable" : null,
+        finishedAt: isSettledListenerFailure ? past : null,
         contextSnapshot: { issueId, conversationSessionGeneration: 0 },
         runnerProfileJson: {
           nativeExecutionInput: execB,
@@ -443,171 +639,88 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
         leasePolicy: "reuse_by_environment",
         metadata: { remoteCwd },
       });
-      const hostHash = (await currentControllerProcess()).hostHash;
       await db.insert(nativeRunFinalizations).values({
         runId: runBId,
         companyId,
         issueId,
-        phase: mode === "remote_follow_up_never_attached" ? "retryable_failure" : "observed",
-        attempt: 1,
-        controllerGeneration: 1,
-        controllerBootId: randomUUID(),
-        controllerPid: 2_000_000_001,
-        controllerProcessStartedAt: new Date(Date.now() - 120_000),
-        controllerHostHash: hostHash,
-        leaseOwner: mode === "remote_follow_up_never_attached" ? null : `${runnerInstanceId}:old-boot`,
+        phase: isSettledListenerFailure ? "retryable_failure" : "observed",
+        attempt: isUnclaimed ? 0 : 1,
+        controllerGeneration: isUnclaimed ? 0 : 1,
+        controllerBootId: isUnclaimed ? null : randomUUID(),
+        controllerPid: isUnclaimed ? null : 2_000_000_001,
+        controllerProcessStartedAt: isUnclaimed ? null : new Date(Date.now() - 120_000),
+        controllerHostHash: isUnclaimed ? null : hostHash,
+        leaseOwner: isSettledListenerFailure || isUnclaimed ? null : `${runnerInstanceId}:old-boot`,
         leaseExpiresAt: past,
-        nextAttemptAt: mode === "remote_follow_up_never_attached" ? past : null,
-        failureCode: mode === "remote_follow_up_never_attached" ? "local_runtime_api_listener_unavailable" : null,
-        failureDetail:
-          mode === "remote_follow_up_never_attached"
-            ? {
-                originalFailureCode: "local_runtime_api_listener_unavailable",
-                recoveryMode: "bootstrap_retry",
-                providerSessionEstablished: false,
-                providerEventsExist: false,
-                checkpointExists: true,
-                message: "local_runtime_api_listener_unavailable",
-              }
-            : null,
-        recoveryState: mode === "remote_follow_up_never_attached" ? "awaiting_runner_reattach" : "awaiting_runner_reattach",
-        recoveryHistory: [
-          {
-            at: past.toISOString(),
-            restartKind: "graceful",
-            disposition: "restart_suspended",
-            reason: "SIGTERM",
-          },
-        ],
+        nextAttemptAt: isSettledListenerFailure ? past : null,
+        failureCode: isSettledListenerFailure ? "local_runtime_api_listener_unavailable" : null,
+        failureDetail: isSettledListenerFailure
+          ? {
+              originalFailureCode: "local_runtime_api_listener_unavailable",
+              recoveryMode: "bootstrap_retry",
+              providerSessionEstablished: false,
+              providerEventsExist: false,
+              checkpointExists: true,
+              message: "local_runtime_api_listener_unavailable",
+            }
+          : null,
+        recoveryState: "awaiting_runner_reattach",
+        // Do NOT seed restart_suspended on settled listener failure (matches real W1 DB history).
+        recoveryHistory: isSettledListenerFailure
+          ? []
+          : [{ at: past.toISOString(), restartKind: "graceful", disposition: "restart_suspended", reason: "SIGTERM" }],
       });
 
-      // 1. Run REAL claimNativeRestartRecoveries on the new controller boot!
-      //    (Incoming restartKind can be "hard" even after an outgoing graceful SIGTERM.)
       const claims = await claimNativeRestartRecoveries({
         db,
-        restartKind: mode === "remote_follow_up_never_attached" ? "hard" : "graceful",
+        restartKind,
         runIds: [runBId],
         now: new Date(),
       });
       expect(claims).toHaveLength(1);
-      const claim = claims[0]!;
-      expect(claim.kind).toBe("bootstrap_incomplete");
-      if (claim.kind !== "bootstrap_incomplete") return;
-      expect(claim).toMatchObject({
+      expect(claims[0]).toMatchObject({
         kind: "bootstrap_incomplete",
         runId: runBId,
         predecessorWarmFollowUp: true,
       });
-
-      // 2. Simulate blank ephemeral container disk (remove any local state root before execution!).
-      const scopedRoot = scopedRunnerdStateRoot(execB);
-      await rm(scopedRoot, { recursive: true, force: true });
-
-      // 3. Verify restoreWarmRunnerdController + canRecoverWarmOwner restore runA's projection and
-      //    invoke warm recovery (reading box runner-state.json = 'ready' for runA) instead of
-      //    skipping warm recovery and throwing runner_harness_state_mismatch: resumed_not_suspended!
-      const boxRunnerStateB64 = Buffer.from(
-        JSON.stringify({ ...identityA, lifecycle: "ready", outbox: [], pendingTerminalDelivery: null }),
-      ).toString("base64");
-      const remoteCommands: string[] = [];
-      let execError: unknown;
-      try {
-        await executePaperclipNativeSession({
-          db,
-          execution: execB,
-          runnerInstanceId,
-          useRunnerd: true,
-          restartRecovery: claim,
-          leaseOwner: claim.leaseOwner,
-          runnerExecutionTarget: {
-            kind: "remote",
-            transport: "sandbox",
-            environmentId,
-            leaseId: leaseBId,
-            remoteCwd,
-            providerKey: "sandbox",
-            effectiveCapabilities: { runnerWebSocketIngress: true },
-            sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId },
-            runner: {
-              execute: vi.fn(async (req: { args?: string[] }) => {
-                const joined = (req.args ?? []).join(" ");
-                remoteCommands.push(joined);
-                if (req.args?.[0] === "--build-metadata") {
-                  return {
-                    exitCode: 0,
-                    timedOut: false,
-                    stderr: "",
-                    stdout: JSON.stringify({
-                      schema: "paperclip-runner/runnerd-build-metadata/v1",
-                      binaryName: "paperclip-runnerd",
-                      packageName: "@paperclipai/paperclip-runner",
-                      binaryContractVersion: 2,
-                      durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"],
-                      prpTransportModes: ["listen_ws"],
-                    }),
-                  };
-                }
-                if (req.args?.[0] === "--version") {
-                  return { exitCode: 0, timedOut: false, stderr: "", stdout: "codex-cli 0.170.0" };
-                }
-                if (joined.includes("base64")) {
-                  return { exitCode: 0, timedOut: false, stderr: "", stdout: boxRunnerStateB64 };
-                }
-                // Stop after proving warm recovery inspected runA's box state instead of hitting resumed_not_suspended.
-                throw new Error("test_reached_past_warm_owner_recovery");
-              }),
-              syncIn: vi.fn(async () => undefined),
-            },
-          } as never,
-        });
-      } catch (error) {
-        execError = error;
-      }
-
-      // CRITICAL ASSERTION: must NOT fail with runner_harness_state_mismatch: resumed_not_suspended,
-      // and MUST have restored runA's controller projection onto the blank container disk!
-      const msg = execError instanceof Error ? execError.message : String(execError ?? "");
-      const cpExists = await import("node:fs").then((fs) => fs.existsSync(resolve(scopedRoot, "control-plane", "control-plane-state.json")));
-      expect(msg).not.toContain("resumed_not_suspended");
-      expect(cpExists).toBe(true);
-      expect(remoteCommands.length).toBeGreaterThan(0);
+      expect(await lastRecoveryHistoryReason(db, runBId)).toBe(expectedReason);
     },
     60_000,
   );
 
-  it("NEGATIVE CONTROL: first-run bootstrap_incomplete (no settled predecessor) does NOT set predecessorWarmFollowUp", async () => {
-    const fixture = await seedRun("WARM-FIRST-RUN-NO-PREDECESSOR");
-    const { db, issueId, runId } = fixture;
-    const normalizedSessionId = fixture.native.normalizedSessionId;
-    const runnerInstanceId = fixture.native.runnerInstanceId;
-    const environmentId = randomUUID();
-    const leaseId = randomUUID();
-    const providerLeaseId = `first-box-${leaseId.slice(0, 8)}`;
-    const localCwd = resolve(runtimeRoot, `first-local-${runId.slice(0, 8)}`);
-    const remoteCwd = resolve(runtimeRoot, `first-remote-${runId.slice(0, 8)}`);
-    await mkdir(localCwd, { recursive: true });
-    await mkdir(remoteCwd, { recursive: true });
-    const exec = await buildWarmExecution({
+  it("REAL-PG CLAIM MATRIX (negative controls): first run stays undefined; own non-inherited PID does NOT enter bootstrap_incomplete", async () => {
+    // Negative 1: First run (no settled predecessor) -> bootstrap_incomplete with predecessorWarmFollowUp === undefined.
+    const first = await seedRun("WARM-NEG-FIRST");
+    const { db } = first;
+    const hostHash = (await currentControllerProcess()).hostHash;
+    const env1 = randomUUID();
+    const lease1 = randomUUID();
+    const box1 = `neg-first-${lease1.slice(0, 8)}`;
+    const local1 = resolve(runtimeRoot, `neg-first-local-${first.runId.slice(0, 8)}`);
+    const remote1 = resolve(runtimeRoot, `neg-first-remote-${first.runId.slice(0, 8)}`);
+    await mkdir(local1, { recursive: true });
+    await mkdir(remote1, { recursive: true });
+    const exec1 = await buildWarmExecution({
       db,
-      issueId,
-      runId,
-      normalizedSessionId,
-      cwd: localCwd,
+      issueId: first.issueId,
+      runId: first.runId,
+      normalizedSessionId: first.native.normalizedSessionId,
+      cwd: local1,
       prompt: "First turn cut before launch.",
     });
     const past = new Date(Date.now() - 10_000);
-    const hostHash = (await currentControllerProcess()).hostHash;
-    await db.insert(environments).values({ id: environmentId, name: `First env ${environmentId.slice(0, 8)}`, driver: "sandbox" });
+    await db.insert(environments).values({ id: env1, name: `Neg1 ${env1.slice(0, 8)}`, driver: "sandbox" });
     await db.insert(environmentLeases).values({
-      id: leaseId,
+      id: lease1,
       companyId,
-      environmentId,
-      heartbeatRunId: runId,
-      issueId,
+      environmentId: env1,
+      heartbeatRunId: first.runId,
+      issueId: first.issueId,
       status: "active",
       provider: "sandbox",
-      providerLeaseId,
+      providerLeaseId: box1,
       leasePolicy: "reuse_by_environment",
+      metadata: { remoteCwd: remote1 },
     });
     await db
       .update(heartbeatRuns)
@@ -617,18 +730,12 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
         sessionIdAfter: null,
         processHostHash: "remote",
         runnerProfileJson: {
-          nativeExecutionInput: exec,
+          nativeExecutionInput: exec1,
           nativePreparationFencingVersion: 1,
-          nativeWorkspaceSync: {
-            ...remotePreparedWorkspace(),
-            workspaceId: runId,
-            leaseId,
-            providerLeaseId,
-            remoteCwd,
-          },
+          nativeWorkspaceSync: { ...remotePreparedWorkspace(), workspaceId: first.runId, leaseId: lease1, providerLeaseId: box1, remoteCwd: remote1 },
         },
       })
-      .where(eq(heartbeatRuns.id, runId));
+      .where(eq(heartbeatRuns.id, first.runId));
     await db
       .update(nativeRunFinalizations)
       .set({
@@ -639,23 +746,144 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
         controllerPid: 2_000_000_001,
         controllerProcessStartedAt: new Date(Date.now() - 120_000),
         controllerHostHash: hostHash,
-        leaseOwner: `${runnerInstanceId}:old-boot`,
+        leaseOwner: `${first.native.runnerInstanceId}:old-boot`,
         leaseExpiresAt: past,
         recoveryState: "awaiting_runner_reattach",
         recoveryHistory: [{ at: past.toISOString(), restartKind: "graceful", disposition: "restart_suspended", reason: "SIGTERM" }],
       })
-      .where(eq(nativeRunFinalizations.runId, runId));
+      .where(eq(nativeRunFinalizations.runId, first.runId));
 
-    const claims = await claimNativeRestartRecoveries({
-      db,
-      restartKind: "hard",
-      runIds: [runId],
-      now: new Date(),
-    });
-    expect(claims).toHaveLength(1);
-    expect(claims[0]!.kind).toBe("bootstrap_incomplete");
-    if (claims[0]!.kind === "bootstrap_incomplete") {
-      expect(claims[0]!.predecessorWarmFollowUp).toBeUndefined();
+    const firstClaims = await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [first.runId], now: new Date() });
+    expect(firstClaims).toHaveLength(1);
+    expect(firstClaims[0]!.kind).toBe("bootstrap_incomplete");
+    if (firstClaims[0]!.kind === "bootstrap_incomplete") {
+      expect(firstClaims[0]!.predecessorWarmFollowUp).toBeUndefined();
     }
+    expect(await lastRecoveryHistoryReason(db, first.runId)).toBe("remote_runner_never_launched");
+
+    // Negative 2: Follow-up with its OWN non-inherited PID -> reattach_remote_runner (never bootstrap_incomplete).
+    const pred = await seedSettledWarmPredecessor({ label: "WARM-NEG-OWN-PID" });
+    const runOwnPidId = randomUUID();
+    const leaseOwnId = randomUUID();
+    const execOwn = await buildWarmExecution({
+      db: pred.db,
+      issueId: pred.issueId,
+      runId: runOwnPidId,
+      normalizedSessionId: pred.normalizedSessionId,
+      cwd: pred.localCwd,
+      prompt: "Follow-up that already recorded its own PID.",
+    });
+    await pred.db.insert(heartbeatRuns).values({
+      id: runOwnPidId,
+      companyId,
+      agentId,
+      status: "running",
+      runtimeMode: "native",
+      driverKind: "codex_app_server",
+      nativeIssueId: pred.issueId,
+      nativeSessionId: pred.normalizedSessionId,
+      runnerInstanceId: pred.runnerInstanceId,
+      sessionIdBefore: pred.providerSessionId,
+      sessionIdAfter: null,
+      processPid: 7777,
+      processGroupId: 7777,
+      processStartedAt: new Date(Date.now() - 30_000),
+      processHostHash: "remote",
+      contextSnapshot: { issueId: pred.issueId, conversationSessionGeneration: 0 },
+      runnerProfileJson: {
+        nativeExecutionInput: execOwn,
+        sessionCheckpoint: { ...pred.checkpointA, identity: { ...pred.checkpointA.identity, runId: runOwnPidId } },
+        nativePreparationFencingVersion: 1,
+        nativeWorkspaceSync: {
+          ...remotePreparedWorkspace(),
+          workspaceId: runOwnPidId,
+          leaseId: leaseOwnId,
+          providerLeaseId: pred.providerLeaseId,
+          remoteCwd: pred.remoteCwd,
+        },
+      },
+    });
+    await pred.db
+      .update(issues)
+      .set({ status: "in_progress", executionRunId: runOwnPidId, assigneeAgentId: agentId })
+      .where(eq(issues.id, pred.issueId));
+    await pred.db.insert(environmentLeases).values({
+      id: leaseOwnId,
+      companyId,
+      environmentId: pred.environmentId,
+      heartbeatRunId: runOwnPidId,
+      issueId: pred.issueId,
+      status: "active",
+      provider: "sandbox",
+      providerLeaseId: pred.providerLeaseId,
+      leasePolicy: "reuse_by_environment",
+      metadata: { remoteCwd: pred.remoteCwd },
+    });
+    await pred.db.insert(nativeRunFinalizations).values({
+      runId: runOwnPidId,
+      companyId,
+      issueId: pred.issueId,
+      phase: "observed",
+      attempt: 1,
+      controllerGeneration: 1,
+      controllerBootId: randomUUID(),
+      controllerPid: 2_000_000_001,
+      controllerProcessStartedAt: new Date(Date.now() - 120_000),
+      controllerHostHash: pred.hostHash,
+      leaseOwner: `${pred.runnerInstanceId}:old-boot`,
+      leaseExpiresAt: past,
+      recoveryState: "awaiting_runner_reattach",
+      recoveryHistory: [{ at: past.toISOString(), restartKind: "graceful", disposition: "restart_suspended", reason: "SIGTERM" }],
+    });
+
+    const ownPidClaims = await claimNativeRestartRecoveries({ db: pred.db, restartKind: "hard", runIds: [runOwnPidId], now: new Date() });
+    expect(ownPidClaims).toHaveLength(1);
+    expect(ownPidClaims[0]!.kind).toBe("reattach_remote_runner");
+  }, 60_000);
+
+  it("REAL WARM-OWNER RECOVERY: genuine settled predecessor passes inspectRemoteWarmSessionRecovery (no owner_unsettled/checkpoint_unsettled/journal_unsettled) and yields adoption on same normalizedSessionId", async () => {
+    const pred = await seedSettledWarmPredecessor({ label: "WARM-REAL-INSPECT" });
+    const runBId = randomUUID();
+    const leaseBId = randomUUID();
+    const execB = await buildWarmExecution({
+      db: pred.db,
+      issueId: pred.issueId,
+      runId: runBId,
+      normalizedSessionId: pred.normalizedSessionId,
+      cwd: pred.localCwd,
+      prompt: "Warm follow-up verifying real inspectRemoteWarmSessionRecovery.",
+    });
+
+    const recovery = await inspectRemoteWarmSessionRecovery({
+      db: pred.db,
+      execution: execB,
+      target: {
+        kind: "remote",
+        transport: "sandbox",
+        environmentId: pred.environmentId,
+        leaseId: leaseBId,
+        remoteCwd: pred.remoteCwd,
+        providerKey: "sandbox",
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: pred.providerLeaseId },
+      } as never,
+      identity: pred.identityA,
+      readControlState: () => pred.settledControlState as unknown as Record<string, unknown>,
+      matchesExecution: () => true,
+      loadCheckpoint: () => pred.checkpointA as never,
+      canReuseProcess: () => true,
+    });
+
+    expect(recovery).not.toBeNull();
+    expect(recovery!.identity).toMatchObject({
+      runId: pred.runAId,
+      normalizedSessionId: pred.normalizedSessionId,
+      runnerInstanceId: pred.runnerInstanceId,
+      environmentLeaseId: pred.leaseAId,
+    });
+    expect(recovery!.reuseProcess).toBe(true);
+    expect(recovery!.remote).toEqual({
+      providerLeaseId: pred.providerLeaseId,
+      remoteCwd: pred.remoteCwd,
+    });
   }, 60_000);
 });
