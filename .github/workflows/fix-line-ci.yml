@@ -703,6 +703,11 @@ jobs:
       PAPERCLIP_CI_SELECTION_HASH: ${{ matrix.selection && fromJSON(needs.test_selection.outputs.plan).testSelection.hash || '' }}
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
       PAPERCLIP_CI_PROFILE_JOB: General tests (${{ matrix.group_label }})
+      # The "vitest native server" Runner lane runs the native-Runner server
+      # suites with Runner binaries. The PR workflow keeps them out of these
+      # shards by its name ("PR"); this copy has another name, so it says so
+      # here (scripts/run-vitest-stable.mjs).
+      PAPERCLIP_CI_NATIVE_RUNNER_LANE: '1'
       # The reporting-lock policy test skips a Dependabot lockfile, which the
       # policy job verifies and the lockfile refresh admits after merge.
       PAPERCLIP_CI_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
