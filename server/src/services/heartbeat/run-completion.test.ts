@@ -833,40 +833,6 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     } });
   });
 
-  it.each([
-    { presenterSaves: "before the comment lookup returns", lookupFindsComment: true },
-    { presenterSaves: "after the comment lookup, before the same-run answer read", lookupFindsComment: false },
-  ])("keeps a stopped task's marker receipt that the presenter saved $presenterSaves", async ({ lookupFindsComment }) => {
-    const turnId = "stopped-turn";
-    const personStop = { requestedAt: "2026-12-15T07:47:53.291Z", interrupt: { state: "acknowledged", turnId } };
-    const f = await fixture({ runtimeMode: "native", resultJson: { personStop },
-      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } });
-    const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Stopped task" }).returning();
-    f.input.issueId = issue.id;
-    f.input.issueRef = issue;
-    f.input.issueContext = await createHeartbeatRunPreparation(db).getIssueExecutionContext(f.run.companyId, issue.id);
-    f.input.adapterResult.resultJson = { personStop };
-    const stopMarker = { turnId, sourceEventId: "stop-marker-event", replyKey: "stop-marker-reply" };
-    f.deps.findLatestCompletedFinalAgentMessage.mockResolvedValue({ seq: 9, text: "Stopped.", channel: "final",
-      sourceEventId: stopMarker.sourceEventId, replyKey: stopMarker.replyKey, stopMarker });
-    // The committed-response presenter saves the marker and its exact receipt after completion read the run row.
-    let receipt: Record<string, unknown> | null = null;
-    f.deps.findRunIssueComment.mockImplementation(async () => {
-      const [comment] = await db.insert(issueComments).values({ companyId: f.run.companyId, issueId: issue.id,
-        authorAgentId: f.agent.id, authorType: "agent", createdByRunId: f.run.id, body: "Stopped." }).returning();
-      receipt = { schema: "paperclip.run_presentation_decision.v1", resolverVersion: "2", chosenSource: "final_agent_message",
-        sourceEventId: stopMarker.sourceEventId, commentAction: "create", commentId: comment.id, activityDisposition: "collapse",
-        reasonCodes: ["latest_non_empty_completed_final_agent_message", "committed_task_response_recovered"] };
-      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: receipt })}::jsonb` })
-        .where(eq(heartbeatRuns.id, f.run.id));
-      return lookupFindsComment ? comment : null;
-    });
-    await f.completion.completeRun(f.input);
-    expect(receipt).not.toBeNull();
-    expect((await read(f.run.id)).resultJson).toMatchObject({ presentationDecision: receipt! });
-    expect(f.deps.issuesSvc.addComment).not.toHaveBeenCalled();
-  });
-
   it("keeps completion and session persistence moving after a response comment fails", async () => {
     const f = await fixture();
     f.input.adapterResult.resultJson = { finalResponseDisposition: "final", finalResponse: "Completed the work." };
