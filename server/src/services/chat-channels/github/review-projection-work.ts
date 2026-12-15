@@ -3,9 +3,11 @@ import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns, type Db 
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
+import { endedGitHubReviewCondition, settleEndedGitHubReviews } from "./review-run-settlement.js";
 
-type Scope = { companyId: string; endpointId: string };
-type Entry = Scope & { id: string; dueAt: number };
+/** A company-only scope (a run milestone) re-reads every endpoint of the company. */
+type Scope = { companyId: string; endpointId?: string };
+type Entry = { companyId: string; endpointId: string; id: string; dueAt: number };
 
 export async function notifyGitHubReviewProjection(tx: object, scope: Scope) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubReviewProjection, JSON.stringify(scope));
@@ -53,16 +55,19 @@ function cancelledAsStaleHead() {
 }
 
 function pendingProjection() {
-  return and(
+  return or(and(
     sql`${chatGitHubReviews.state} in ('queued', 'running')`,
     isNull(chatGitHubReviews.assessment),
     or(cancelledAsStaleHead(), supersededByNewerReview()),
-  );
+  ), endedGitHubReviewCondition());
 }
 
 export async function repairSupersededGitHubReviews(db: Db, id?: string) {
   await db.update(chatGitHubReviews).set({ state: "superseded", updatedAt: new Date() })
-    .where(and(id ? eq(chatGitHubReviews.id, id) : undefined, pendingProjection()));
+    .where(and(id ? eq(chatGitHubReviews.id, id) : undefined, sql`${chatGitHubReviews.state} in ('queued', 'running')`,
+      isNull(chatGitHubReviews.assessment), or(cancelledAsStaleHead(), supersededByNewerReview())));
+  // Then a row nothing will write again (its check ended, its own run ended): settled locally, the person told.
+  await settleEndedGitHubReviews(db, id ? { id } : {});
 }
 
 export function registerGitHubReviewProjectionWork(
@@ -74,7 +79,7 @@ export function registerGitHubReviewProjectionWork(
     queue: DELIVERY_QUEUES.chatGitHubReviewProjection,
     decodeScope: (hint: string): Scope | undefined => hint === "*" ? undefined : JSON.parse(hint),
     matches: (entry: Entry, scope?: Scope) => !scope ||
-      (entry.companyId === scope.companyId && entry.endpointId === scope.endpointId),
+      (entry.companyId === scope.companyId && (!scope.endpointId || entry.endpointId === scope.endpointId)),
     load: async (scope?: Scope, signal?: AbortSignal) => {
       const entries: Entry[] = [];
       let cursor: string | undefined;
@@ -82,7 +87,7 @@ export function registerGitHubReviewProjectionWork(
         const rows = await db.select({ id: chatGitHubReviews.id, companyId: chatGitHubReviews.companyId,
           endpointId: chatGitHubReviews.endpointId }).from(chatGitHubReviews).where(and(pendingProjection(),
           scope ? eq(chatGitHubReviews.companyId, scope.companyId) : undefined,
-          scope ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
+          scope?.endpointId ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
           cursor ? gt(chatGitHubReviews.id, cursor) : undefined,
         )).orderBy(asc(chatGitHubReviews.id)).limit(100);
         entries.push(...rows.map(row => ({ ...row, dueAt: 0 })));

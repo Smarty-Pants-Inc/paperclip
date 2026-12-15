@@ -116,6 +116,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           .from(chatActions)
           .where(eq(chatActions.id, id));
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
+        // An exhausted check is final: a stale dequeue never makes a ninth attempt.
+        if (fresh.status === "failed" && fresh.result?.retryable !== true) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
         // A head claimed by another open PR refuses this PR's check writes.
         const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
@@ -311,6 +313,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           }
           attempts++;
           await lease.commit(async (tx) => {
+            // The last attempt ends the only writer of this delivery's review row: the projection settles it locally.
+            if (attempts >= 8) await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
             await tx
               .update(chatActions)
               .set({
