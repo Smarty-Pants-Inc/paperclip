@@ -3921,10 +3921,11 @@ impl CodexCommandExecutor {
             ));
             // A pending tool call is a side effect without a recorded result.
             // The controller must not replace this session to get past it.
+            // Otherwise nothing has changed yet: the controller may wait and attach again.
             return Err(if blockers.contains(&"durable_pending_tool_calls") {
                 error.with_classification(PROVIDER_SIDE_EFFECT_PENDING)
             } else {
-                error
+                error.with_classification(crate::durable::RUN_ATTACH_UNSETTLED)
             });
         }
         let runtime_launch_args: Option<Vec<String>> = payload
