@@ -135,11 +135,14 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     if (!row) return;
     const cursor = sequence(runId);
     const envelope = row.payload?.prpEvent;
-    const hasTranscriptBody = envelope !== null && typeof envelope === "object" && !Array.isArray(envelope);
+    const runnerConnection = row.eventType === "native.runner_connection";
+    const hasTranscriptBody = runnerConnection
+      ? typeof row.payload?.state === "string"
+      : envelope !== null && typeof envelope === "object" && !Array.isArray(envelope);
     // Only the publisher can distinguish a stored lifecycle row from a
     // canonical row whose body was stripped. Unknown/older publishers retain
     // the history requirement; every row still participates in gap detection.
-    const hasNoTranscriptBody = event.payload.transcriptBody === false;
+    const hasNoTranscriptBody = !runnerConnection && event.payload.transcriptBody === false;
     if (!hasTranscriptBody && !hasNoTranscriptBody) cursor.requireHistory(row.seq);
     cursor.observe(row.seq);
     const ready: HeartbeatRunEvent[] = [];
