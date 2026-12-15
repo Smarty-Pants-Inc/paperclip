@@ -2491,7 +2491,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // another blocker, or to none. Admission below still rechecks every blocker.
         sql`${issueRecoveryActions.id}::text = coalesce(${agentWakeupRequests.payload}->>${PARKED_BEHIND_RECOVERY_HOLD_KEY},
           ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId')`,
-        eq(issueRecoveryActions.status, "resolved")))
+        // A cancelled hold is settled too: nothing else would ever re-admit what waited behind it.
+        inArray(issueRecoveryActions.status, ["resolved", "cancelled"])))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
