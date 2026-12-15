@@ -731,6 +731,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         eq(agentWakeupRequests.companyId, companyId),
         eq(agentWakeupRequests.agentId, agentId ?? run.agentId),
         sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+        sql`${agentWakeupRequests.payload} #>> '{taskRetry,sourceRunId}' = ${excludeRunId}`,
         eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
         isNull(agentWakeupRequests.runId),
         canonicalTaskRetryReceipt(),
