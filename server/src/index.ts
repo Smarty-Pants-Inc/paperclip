@@ -117,6 +117,7 @@ import { reconcileAbandonedExecutionControl } from "./services/execution-control
 import { acknowledgeNativeStartupCleanup } from "./services/native-runtime/native-startup-cleanup.js";
 import { NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON } from "./services/native-runtime/native-startup-requeue.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./services/execution-control-work.js";
+import { PERSON_INPUT_PASS_SPACING_MS } from "./services/execution-control-deadline.js";
 import { connectionIntentDeliveryService } from "./services/connection-intent-delivery.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import type { Server, RequestListener } from "node:http";
@@ -1623,6 +1624,13 @@ async function startServerWithDatabaseTeardown(
         await deliverBudgetResumeContinuations(db, { ...budgetResumeDelivery,
           resumeTaskRetry: (companyId, requestId) => heartbeat.resumeTaskRetry(companyId, requestId) });
       }, next: executionSchedule.continuation },
+      // A person's input during a recovery back-off: settle and deliver now.
+      // It runs only when a person's input asks, so it keeps a 1-second floor
+      // instead of the system passes' 15-second spacing.
+      { queue: DELIVERY_QUEUES.executionPersonInput, run: async () => {
+        await settleUnrecoverableExecutions(db);
+        await deliverReconciledExecutions(db, heartbeat.wakeup);
+      }, next: async () => null, spacingMs: PERSON_INPUT_PASS_SPACING_MS },
     ] : []),
   ], () => !heartbeatSchedulerStopped);
 

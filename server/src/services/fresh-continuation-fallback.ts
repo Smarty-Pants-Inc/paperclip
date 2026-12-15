@@ -38,6 +38,7 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
+import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 
@@ -139,6 +140,13 @@ type Input = {
    * task in the same transaction, and that wake is the continuation.
    */
   delivery?: "record" | "caller_owns";
+  /**
+   * Continue only when the person's saved wake itself carries the input, in the
+   * task's own workspace. A continuation that would need isolation (the failed
+   * turn's end cannot be proven from here) is left to the owning controller's
+   * disposition pass, and nothing is recorded here.
+   */
+  savedInputOnly?: boolean;
   assignedWorkClaim?: true;
 };
 
@@ -682,35 +690,44 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
   }
 
-  // (c) Bounded per task: the restart lane's hourly cap, then back off.
-  const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
-  if (attempts.length >= FRESH_CONTINUATIONS_PER_HOUR) {
-    return { kind: "backoff", retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) };
-  }
-
   // Saved user input (a message or a Retry the person pressed) continues the
   // task through normal admission once nothing blocks it; a second, automatic
   // continuation would run after it.
-  const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+  const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
+    personOwn: sql<boolean>`${personOwnWake()}` }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(5);
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`))
+    // Read past receipts whose input was already delivered: those are skipped below, not counted against a limit.
+    .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(50);
   // Saved input continues the task only while it still holds something the
   // agent has not received: a message the cut-off run already took into its
   // turn is settled as delivered when promoted, and then nothing would run.
   let savedInput: { id: string } | undefined;
+  // A person's own message or Retry, not a receipt the system saved for them.
+  let personInput = false;
   for (const wake of savedWakes) {
     const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
     if (refused && !commentIds.length && object(wake.payload).taskRetry) continue;
     // A Git-state Retry restores the last saved files and starts no turn by itself:
     // only a person's undelivered message is input for a new turn (R53).
     if (gitStateRetry && !commentIds.length) continue;
-    if (!commentIds.length || (await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds)).length) {
-      savedInput = wake;
-      break;
+    const undelivered = commentIds.length ? await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds) : [];
+    if (!commentIds.length || undelivered.length) {
+      savedInput ??= wake;
+      // Only a message not yet delivered, or a Retry, is a person's request;
+      // other saved wakes (an annotation reply, a status change) are not.
+      personInput ||= wake.personOwn === true && (undelivered.length > 0 || Boolean(object(wake.payload).taskRetry));
     }
   }
+
+  // (c) Only a person's saved wake can bypass the cap, and only for this turn.
+  // Count every continuation when deciding whether the next system run is due.
   let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
     : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
+  const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
+  const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
+    ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
+  if (hourlyBackoff && (!personInput || delivery !== "saved_input")) return hourlyBackoff;
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
@@ -724,10 +741,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const unverified = [...new Set([...await unverifiedActions(tx, run),
     ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
   if (preservedAfterCompanyPause && unverified.length) return { kind: "person_owned", reason: "execution_reconciliation_required" };
-  const fenced = await fenceSourceWorkspace(tx, run);
   const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
   const workspaceBindingInvalidated = workspaceProviderFailure?.retryable === false
     && workspaceProviderFailure.reason === "binding_mismatch";
+  if (input.savedInputOnly && (delivery !== "saved_input"
+    || (!remoteSource && !(writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated)))) {
+    return { kind: "not_applicable", reason: "controller_continues" };
+  }
+  const fenced = await fenceSourceWorkspace(tx, run);
   // Never claim a stop that was not proven: record what isolates the successor.
   // Only a workspace binding mismatch forces a fresh isolated workspace; other
   // non-retryable operator/provider errors (e.g. credential_unavailable,
@@ -736,7 +757,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     : writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated
       ? "writer_ended"
       : "fresh_isolated_workspace";
-  if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
+  if (isolation === "fresh_isolated_workspace") {
+    // Even a commentless Retry can pick up another person's message while
+    // pending or queued. The isolated run inherits the previous run's identity.
+    if (hourlyBackoff) return hourlyBackoff;
+    if (delivery === "saved_input") delivery = "recorded";
+  }
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -755,7 +781,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
           : `The previous writer of run ${run.id} is not proven stopped, so the continuation starts in a new isolated workspace; no unverified files are applied.`
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
-    failureCode: run.errorCode ?? null, delivery, recordedAt: now.toISOString(), isolation,
+    failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
+    recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
   const reconciliation = { ...decision, actorId: FRESH_CONTINUATION_ACTOR, recordedAt: now.toISOString() };
@@ -783,7 +810,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id });
-  if (delivery === "saved_input") await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
+  if (delivery === "saved_input") {
+    // The recovery hold these saved wakes waited on is settled here. The wait
+    // stays as it was; it is marked due now, so the person's input resumes at
+    // once instead of after the saved-wake spacing (one pass: a later refusal
+    // updates the wake and the spacing applies again).
+    await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: sql`jsonb_set(${agentWakeupRequests.payload},
+      '{executionWait,expediteAt}', to_jsonb(${now.getTime()}::bigint))` })
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        personOwnWake(), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+        sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`));
+    await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
+  }
 
   let primaryId: string;
   const continuationDelivery = delivery === "recorded" ? "pending" : "not_requested";
@@ -965,6 +1003,36 @@ export async function expediteFreshContinuationChecks(tx: Db, input: { companyId
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`));
 }
 
+/** A person's saved message is not paced by the hourly back-off. Bring the
+ * task's backed-off checks forward to now, and continue the held run in this
+ * transaction so the saved input starts without waiting for a worker pass.
+ * Call after the person's wake is saved as deferred. */
+export async function continueBackedOffTaskForPersonInput(tx: Db, input: { companyId: string; issueId: string },
+  now = new Date()): Promise<void> {
+  const [person] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`, personOwnWake())).limit(1);
+  if (!person) return;
+  const expedited = await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+    '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))` }).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    inArray(issueRecoveryActions.status, ["active", "escalated", "resolved"]),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'`,
+    sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`))
+    .returning({ status: issueRecoveryActions.status,
+      runId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` });
+  if (!expedited.length) return;
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+  // Settled or replay-blocked holds are continued by the disposition pass; the
+  // person-input pass runs it on the owning controller once this commits.
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionPersonInput);
+  for (const runId of new Set(expedited.filter(hold => hold.status !== "resolved" && hold.runId).map(hold => hold.runId!))) {
+    const result = await continueFreshInTransaction(tx, { companyId: input.companyId, runId, trigger: "continuation_wake",
+      delivery: "record", savedInputOnly: true, now });
+    if (result.kind === "continued" || result.kind === "already_continued") return;
+  }
+}
+
 /** Not yet checked, or due for another check. */
 export function freshContinuationCheckDue(now: Date) {
   return sql`(${issueRecoveryActions.evidence}->${FRESH_CONTINUATION_CHECK_KEY} is null
@@ -1100,4 +1168,11 @@ export async function listFreshContinuations(db: Db, input: { companyId: string;
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
     gt(sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`, "")))
     .orderBy(desc(issueRecoveryActions.updatedAt));
+}
+
+/** The person's own wake (person-own-wake.ts provenance), on the agent wakeup requests table. */
+function personOwnWake() {
+  return isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`, companyId: sql`${agentWakeupRequests.companyId}`,
+    requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`, payload: sql`${agentWakeupRequests.payload}`,
+    idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` });
 }
