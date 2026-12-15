@@ -23,6 +23,7 @@ import {
   hasConversationContinuationPolicy,
 } from "../conversation-continuation.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
+import { readNativeMidTurnBoxLoss } from "../native-runtime/native-midturn-loss.js";
 import {
   executionFailureRetryCount,
   executionRetryAttemptCount,
@@ -819,7 +820,15 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       }
     }
     const taskKey = deriveTaskKeyWithHeartbeatFallback(contextSnapshot, null);
-    const sessionBefore = opts?.forceFreshSession ? null : await resolveSessionBeforeForWakeup(agent, taskKey);
+    const activeMidTurnLoss = readNativeMidTurnBoxLoss(run.runnerProfileJson);
+    const lossKeepsSession = Boolean(
+      activeMidTurnLoss
+      && !activeMidTurnLoss.consumedByRunId
+      && (activeMidTurnLoss.outcome.kind === "exact" || activeMidTurnLoss.outcome.kind === "rewind"),
+    );
+    const sessionBefore = opts?.forceFreshSession && !lossKeepsSession
+      ? null
+      : await resolveSessionBeforeForWakeup(agent, taskKey);
     const interactionRunnerWait = isPreparationWaitRetryReason(retryReason)
       && isResolvedInteractionContinuationWakeContext(run.contextSnapshot);
     const interactionContinuationPayload =

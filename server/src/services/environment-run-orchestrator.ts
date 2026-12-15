@@ -752,6 +752,8 @@ export function environmentRunOrchestrator(
      * target. Absent keeps the safe no-op default in the bridge.
      */
     duplexObservabilityRecorder?: DuplexObservabilityRecorder | null;
+    /** Mid-turn sandbox loss recovery §2: exact/rewind mid-turn restore pins R's canonical root and optional historical snapshotId. */
+    midTurnLossRestore?: { canonicalRemoteRoot: string; targetSnapshotId?: string | null };
   }): Promise<EnvironmentRealizationResult> {
     const {
       environment,
@@ -788,6 +790,7 @@ export function environmentRunOrchestrator(
         assertOwned: input.assertOwned,
         provisionCommand: persistedExecutionWorkspace.config?.provisionCommand,
         runtimeProvisionCommand: persistedExecutionWorkspace.config?.runtimeProvisionCommand,
+        ...(input.midTurnLossRestore ? { midTurnLossRestore: input.midTurnLossRestore } : {}),
       });
       lease = prepared.lease;
       const workspaceRealization = {

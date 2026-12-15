@@ -22,6 +22,11 @@ import { nativePostResultFailureCategory, nativePostResultFailureEventCodes, typ
 import { logger } from "../../middleware/logger.js";
 import { canRestoreMigratedNativeSession } from "./native-workspace-migration.js";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
+import { consumeMidTurnBoxLossOnHandoff, NativeLossCandidateUnusableError } from "./native-midturn-loss.js";
+import {
+  quarantineRetiredMidTurnControllerRoot,
+  settleMidTurnBoxLoss,
+} from "./native-midturn-settlement.js";
 import { restoredHarnessClaim, restoredHarnessMarker, type RestoredHarnessClaim } from "./native-restored-harness-marker.js";
 import { nativeBackupTipLease } from "./native-backup-tip-lease.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED,
@@ -40,7 +45,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
-  nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+  nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup, restorePinnedNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { restoreNativeProviderArtifacts, retainNativeProviderArtifacts, retainExistingNativeProviderArtifacts,
   retainReadyNativeProviderArtifacts, NativeProviderArtifactTransferTimeoutError, nativeProviderArtifactTransferBounds,
   type NativeProviderArtifactReceipt } from "./native-provider-artifacts.js";
@@ -8582,10 +8587,24 @@ function idleWarmNativeSessionOwnerRunId(input: {
     : undefined;
 }
 
+export type NativeMidTurnLossExecutionBinding = {
+  lostRunId: string;
+  targetRunId?: string;
+  excludedRunIds: readonly string[];
+  /** K1(c) + §4.2: set for rewind(R) so the executor restores R's exact retained backup into a private dir. */
+  pinnedBackup?: {
+    backupId: string;
+    runId: string;
+    scopeDigest: string;
+    manifestSha256: string;
+  };
+};
+
 async function restorePerTurnRunnerdController(input: {
   db: Db; execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   restartRecovery?: NativeRestartRecoveryClaim;
+  midTurnLoss?: NativeMidTurnLossExecutionBinding;
 }): Promise<void> {
   if ((input.restartRecovery && input.restartRecovery.kind !== "bootstrap_incomplete") ||
       input.runnerExecutionTarget?.kind !== "remote" ||
@@ -8597,7 +8616,15 @@ async function restorePerTurnRunnerdController(input: {
   }
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
   if (!retiredContinuityBreak) {
-    await restoreDurableHarnessForExecution(input.db, input.execution, root);
+    await restoreDurableHarnessForExecution(input.db, input.execution, root, input.midTurnLoss);
+  }
+  // K1(b) + §4.3: if a hot controller root still carries retired lost run B's state, quarantine it
+  // out of active `root` (preserving raw evidence untouched) BEFORE rehydrating R's DB checkpoint.
+  if (input.midTurnLoss) {
+    const existingRef = readRunnerdDurableIdentity(root) ?? readRunnerdDurableIdentity(root, true);
+    if (existingRef?.runId === input.midTurnLoss.lostRunId) {
+      await quarantineRetiredMidTurnControllerRoot(root, input.midTurnLoss.lostRunId);
+    }
   }
   const identity = readRunnerdDurableIdentity(root);
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
@@ -9560,7 +9587,20 @@ function harnessBackupRoot(root: string): string {
   return resolve(root, "failover-backups");
 }
 
-async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecutionInput, root: string) {
+const HARNESS_BACKUP_INTEGRITY_ERROR_PATTERN =
+  /\b(manifest_mismatch|key_invalid|decrypt|auth_tag|checksum|sha256|corrupt|invalid_archive|invalid_manifest|no_such_key|not_found|backup_missing|unsupported_state)\b/i;
+
+function isHarnessBackupIntegrityError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return HARNESS_BACKUP_INTEGRITY_ERROR_PATTERN.test(message);
+}
+
+async function restoreDurableHarnessForExecution(
+  db: Db,
+  execution: NativeExecutionInput,
+  root: string,
+  midTurnLoss?: NativeMidTurnLossExecutionBinding,
+) {
   const storage = durableNativeHarnessStorage();
   if (!storage) return;
   // Stop or lease loss during startup aborts this source, including before this
@@ -9569,10 +9609,69 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
   const completed = startupSignal?.aborted && startupSignal.reason instanceof Error
     && startupSignal.reason.message === "native_execution_startup_completed";
   const stop = completed ? undefined : startupSignal;
-  await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId,
-    scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"),
-    backupRoot: harnessBackupRoot(root), signal: stop,
-    downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS });
+  // On rewind(R), restore R's exact pinned retained backup into a private dir without flipping global 'current'.
+  // For both exact(A) and rewind(R), map integrity/missing-artifact defects to NativeLossCandidateUnusableError
+  // (reselection runs once in runtime-execution.ts); keep transient storage/network errors retryable.
+  const pinnedBackup = midTurnLoss?.pinnedBackup;
+  if (pinnedBackup) {
+    const targetDir = pinnedMidTurnBackupDir(root, pinnedBackup.backupId);
+    if (!existsSync(resolve(targetDir, "manifest.json"))) {
+      let ok = false;
+      try {
+        ok = await restorePinnedNativeHarnessBackup({
+          db,
+          storage,
+          companyId: execution.binding.companyId,
+          issueId: execution.binding.issueId,
+          runId: pinnedBackup.runId,
+          backupId: pinnedBackup.backupId,
+          scopeDigest: pinnedBackup.scopeDigest,
+          manifestSha256: pinnedBackup.manifestSha256,
+          targetDir,
+          signal: stop,
+          downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS,
+        });
+      } catch (error) {
+        if (isHarnessBackupIntegrityError(error)) {
+          throw new NativeLossCandidateUnusableError(
+            pinnedBackup.runId,
+            "backup_bytes",
+            "pinned_backup_integrity_failed",
+            { cause: error },
+          );
+        }
+        throw error;
+      }
+      if (!ok) {
+        throw new NativeLossCandidateUnusableError(
+          pinnedBackup.runId,
+          "backup_bytes",
+          "pinned_backup_row_missing",
+        );
+      }
+    }
+    return;
+  }
+  try {
+    await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId,
+      scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"),
+      backupRoot: harnessBackupRoot(root), signal: stop,
+      downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS });
+  } catch (error) {
+    if (midTurnLoss?.targetRunId && isHarnessBackupIntegrityError(error)) {
+      throw new NativeLossCandidateUnusableError(
+        midTurnLoss.targetRunId,
+        "backup_bytes",
+        "durable_backup_integrity_failed",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
+function pinnedMidTurnBackupDir(root: string, backupId: string): string {
+  return resolve(harnessBackupRoot(root), "midturn-pinned", backupId);
 }
 
 async function recordedSessionProviderArtifacts(db: Db, execution: NativeExecutionInput,
@@ -9584,9 +9683,13 @@ async function recordedSessionProviderArtifacts(db: Db, execution: NativeExecuti
   return receipt?.schema === "paperclip.native-provider-artifacts.v1" ? receipt : undefined;
 }
 
-function harnessBackupCandidates(root: string): string[] {
+function harnessBackupCandidates(root: string, pinnedBackupId?: string): string[] {
   const backupRoot = harnessBackupRoot(root);
-  return [resolve(backupRoot, "current"), resolve(backupRoot, "previous")];
+  return [
+    ...(pinnedBackupId ? [pinnedMidTurnBackupDir(root, pinnedBackupId)] : []),
+    resolve(backupRoot, "current"),
+    resolve(backupRoot, "previous"),
+  ];
 }
 
 type VerifiedHarnessBackup = {
@@ -9663,9 +9766,9 @@ function compatibleNativeHarnessBackupManifests(input: {
 /** Await the run warning before state classification can archive this backup. */
 async function recordedCompatibleNativeHarnessBackupManifests(input: {
   db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string;
-}) {
+}, candidateRoots?: string[]) {
   const mismatchedFields = new Set<string>();
-  const compatible = compatibleNativeHarnessBackupManifests({ ...input, mismatchedFields });
+  const compatible = compatibleNativeHarnessBackupManifests({ ...input, mismatchedFields }, candidateRoots);
   if (mismatchedFields.size) {
     const fields = [...mismatchedFields].sort();
     const { binding } = input.execution;
@@ -9748,7 +9851,7 @@ export async function verifyNativeHarnessBackupStreamed(input: {
   db?: Db;
 }, candidateRoots?: string[]): Promise<VerifiedHarnessBackup | null> {
   const candidates = input.db
-    ? await recordedCompatibleNativeHarnessBackupManifests({ ...input, db: input.db })
+    ? await recordedCompatibleNativeHarnessBackupManifests({ ...input, db: input.db }, candidateRoots)
     : compatibleNativeHarnessBackupManifests(input, candidateRoots);
   for (const {
     root: candidateRoot,
@@ -12042,6 +12145,10 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   toolRefreshOnResume?: boolean;
   db: Db;
   execution: NativeExecutionInput;
+  /** N1(a)+N5: #1745's single Runner resumeRequirement veto (set by refusal fence or mid-turn loss resolver). */
+  resumeRequirement?: { normalizedSessionId: string; providerSessionId: string | null; refusedRunId: string };
+  /** Bound mid-turn loss fact consumed on confirmed authority + pinned rewind backup + retired-source exclusions. */
+  midTurnLoss?: NativeMidTurnLossExecutionBinding;
   /** Private server preparation proof; never persisted or accepted from a tool. */
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
   runnerInstanceId: string;
@@ -13709,6 +13816,7 @@ async function executePaperclipNativeSessionAttempt(
   let fallbackUsageRecorder: ReturnType<typeof createRunUsageRecorder> | undefined;
   const producerOwnsUsage = usesNativeUsageDelivery({ runnerd: input.useRunnerd === true,
     remote: input.runnerExecutionTarget?.kind === "remote", provider: input.execution.provider });
+  let midTurnLossConsumed = false;
   const producerUsage = producerOwnsUsage ? await createNativeUsageDelivery(input.db, {
     companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
     runnerInstanceId: effectiveRunnerInstanceId, provider: input.execution.provider,
@@ -13926,6 +14034,23 @@ async function executePaperclipNativeSessionAttempt(
           noteRunStartupSessionResumed(input.execution.binding.runId);
           await emitStartupReuse(input.onEvent, "provider_session", { state: "reused", reason: "verified_reuse" });
           trace.setBudgetStart("warm");
+        }
+        // K3 (§3.4): consume the mid-turn loss fact ONLY once C achieves confirmed provider authority
+        // (session.resumed or turn.accepted), NEVER at PROCESS_START_REQUESTED before open succeeds.
+        if (
+          input.midTurnLoss &&
+          !midTurnLossConsumed &&
+          (event.eventType === "session.resumed" || event.eventType === "turn.accepted")
+        ) {
+          midTurnLossConsumed = true;
+          await consumeMidTurnBoxLossOnHandoff(input.db, {
+            companyId: input.execution.binding.companyId,
+            lostRunId: input.midTurnLoss.lostRunId,
+            consumedByRunId: input.execution.binding.runId,
+          }).catch(error => {
+            midTurnLossConsumed = false;
+            logger.warn({ err: error, runId: input.execution.binding.runId }, "mid-turn loss handoff consumption failed");
+          });
         }
         if (
           event.eventType === "turn.submitted" &&
@@ -14671,6 +14796,7 @@ async function executePaperclipNativeSessionAttempt(
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
           return executeNativeSession({
+            ...(input.resumeRequirement ? { resumeRequirement: input.resumeRequirement } : {}),
             ...(clippedChatWakeComment && !input.restartRecovery && !scheduledResumeContinuation
               ? { clippedChatWakeComment } : {}),
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
@@ -16270,6 +16396,15 @@ async function executePaperclipNativeSessionAttempt(
       // the identity redactor applied to the persisted message above.
       if (terminalRunToReport) {
         emitTerminalRunFailure(input.db, terminalRunToReport, { failureReport: { nativeCloseFailure: error } });
+        // M2 + M6: On terminal failure of a native pi_rpc run, attempt mid-turn box loss settlement
+        // immediately so the person notice posts even when no next message C ever arrives.
+        if (input.execution.provider.kind === "pi_rpc") {
+          await settleMidTurnBoxLoss(input.db, {
+            companyId,
+            issueId: input.execution.binding.issueId,
+            lostRunId: runId,
+          }).catch(() => undefined);
+        }
       }
       await boundedExecutionCleanup(async () => {
         await stoppedLeaseRenewal;
@@ -19090,6 +19225,8 @@ export async function createRunnerdBackend(input: {
   casesEnabled?: boolean;
   responsibilitiesEnabled?: boolean;
   toolRefreshOnResume?: boolean;
+  /** Bound mid-turn loss context (pinned rewind backup + retired-source exclusions). */
+  midTurnLoss?: NativeMidTurnLossExecutionBinding;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
@@ -20870,8 +21007,13 @@ async function createRunnerdBackendWithinSessionClaim(
   // checkpoint. The verified backup is reused by the restore, so files are
   // hashed once.
   let retiredSourceBackup: VerifiedHarnessBackup | null = null;
+  const pinnedMidTurnBackupId = input.midTurnLoss?.pinnedBackup?.backupId;
+  const pinnedCandidateRoots = pinnedMidTurnBackupId ? harnessBackupCandidates(root, pinnedMidTurnBackupId) : undefined;
   const retiredSourceBackupAuthorized = async (): Promise<boolean> => {
-    const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId });
+    const backup = await verifyNativeHarnessBackupStreamed(
+      { db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId },
+      pinnedCandidateRoots,
+    );
     const sessionId = nativeSessionKey(input.execution);
     if (!backup || !sessionId) return false;
     retiredSourceBackup = backup;
@@ -20880,6 +21022,7 @@ async function createRunnerdBackendWithinSessionClaim(
       normalizedSessionId: sessionId, manifest: backup.manifest,
       manifestSha256: nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json"))),
       targetProviderLeaseId: sandboxLeaseAcquisition?.providerLeaseId ?? null,
+      ...(input.midTurnLoss ? { midTurnLossExcludedRunIds: input.midTurnLoss.excludedRunIds } : {}),
     });
   };
 
@@ -20892,7 +21035,7 @@ async function createRunnerdBackendWithinSessionClaim(
       root,
       execution: input.execution,
       runnerInstanceId: input.runnerInstanceId,
-    });
+    }, pinnedCandidateRoots);
     if (!backup) throw new Error("runner_harness_backup_unavailable");
     const cursorConflict = nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root,
       controllerState: runnerControlPlane?.store.state });
@@ -20983,7 +21126,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   remoteCommandRunner
                 ) {
                   const acquisitionRecordedAtMs = Date.now();
-                  const backupAvailable = harnessBackupCandidates(root).some(
+                  const backupAvailable = harnessBackupCandidates(root, pinnedMidTurnBackupId).some(
                     (candidate) =>
                       existsSync(resolve(candidate, "manifest.json")),
                   );

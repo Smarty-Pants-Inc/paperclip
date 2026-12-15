@@ -16,6 +16,7 @@ import { hasNativeExecutionStartEvidence } from "./native-execution-start-eviden
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { NATIVE_MIDTURN_BOX_LOSS_KEY, readNativeMidTurnBoxLoss } from "./native-midturn-loss.js";
 
 export type NativeToolExecutionTargetKind = "local" | "remote";
 
@@ -321,6 +322,32 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     return null;
   }
   const barrier = await selectNativeSessionResumeBarrier(db, input, []);
+  // Mid-turn sandbox loss recovery §4.1 & §4.3 (Gates 1, 4, 9):
+  // When the newest progress barrier B carries a verified, unconsumed mid-turn box loss
+  // disposition electing exact(A) or rewind(R), cross ONLY the enumerated excluded L/W set
+  // directly to R so both session resume and controller projection use R's matched checkpoint.
+  if (barrier) {
+    const loss = readNativeMidTurnBoxLoss(barrier.runnerProfileJson);
+    if (
+      loss &&
+      loss.lostRunId === barrier.id &&
+      (!loss.consumedByRunId || loss.consumedByRunId === input.currentRunId) &&
+      (loss.outcome.kind === "exact" || loss.outcome.kind === "rewind") &&
+      loss.outcome.sessionId === input.normalizedSessionId
+    ) {
+      const targetOutcome = loss.outcome;
+      const skippedIds = [
+        ...new Set([
+          barrier.id,
+          ...loss.excludedLostRunIds,
+          ...loss.excludedNoWorkRunIds,
+          ...(targetOutcome.kind === "rewind" ? targetOutcome.skippedCompletedRunIds : []),
+        ]),
+      ].filter(id => id !== targetOutcome.targetRunId);
+      const target = await selectNativeSessionResumeBarrier(db, input, skippedIds);
+      if (target?.id === targetOutcome.targetRunId) return target;
+    }
+  }
   // A failed follow-up may have started a process/controller without a turn.
   // Select its inherited source only when every skipped run has no own
   // checkpoint, result or provider progress and inherited that exact session.
@@ -519,12 +546,14 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         sessionCheckpoint: unknown;
         nativeControllerRecovery: unknown;
         nativeProviderStateUnsaved?: unknown;
+        nativeMidTurnBoxLoss?: unknown;
       }>`jsonb_build_object(
         'nativeToolContractFingerprint', ${heartbeatRuns.runnerProfileJson}->'nativeToolContractFingerprint',
         'nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput',
         'sessionCheckpoint', ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint',
         'nativeControllerRecovery', ${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery',
-        '${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}', ${heartbeatRuns.runnerProfileJson}->'${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}'
+        '${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}', ${heartbeatRuns.runnerProfileJson}->'${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}',
+        '${sql.raw(NATIVE_MIDTURN_BOX_LOSS_KEY)}', ${heartbeatRuns.runnerProfileJson}->'${sql.raw(NATIVE_MIDTURN_BOX_LOSS_KEY)}'
       )`,
       contextSnapshot: sql<{
         paperclipWake: unknown;

@@ -63,6 +63,10 @@ import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
 import { reserveLiveNativeFinalization } from "../native-runtime/live-native-finalization.js";
+import { NATIVE_LOSS_CANDIDATE_UNUSABLE } from "../native-runtime/native-midturn-loss.js";
+import { reselectMidTurnLossAfterCandidateUnusable } from "../native-runtime/native-midturn-settlement.js";
+import { isNativeLossCandidateUnusableProviderFailure } from "../native-runtime/native-provider-failure.js";
+import type { NativeMidTurnLossExecutionBinding } from "../native-runtime/native-session-executor.js";
 import {
   buildNativeProviderEnvironment,
   executePaperclipNativeSession,
@@ -193,6 +197,10 @@ export interface HeartbeatRuntimeExecutionInput {
     configuredModel: string | null;
     sessionConfigMetadata: EffectiveRunSessionConfigMetadata;
     goalCheckpointSession: { current: { params: Record<string, unknown>; displayId: string } | null };
+    /** N1(a)+N5: #1745's single Runner resumeRequirement veto. */
+    resumeRequirement?: { normalizedSessionId: string; providerSessionId: string | null; refusedRunId: string };
+    /** Mid-turn sandbox loss recovery §3.4, §4.2, §4.3, §4.5: bound mid-turn loss context. */
+    midTurnLoss?: NativeMidTurnLossExecutionBinding;
   };
   instructions: {
     // Instruction callbacks can replace the copy and receipt while a provider is running.
@@ -718,6 +726,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           (markDispatchStarted) => {
             const clippedChatWakeComment = readClippedChatWakeComment(input, nativeExecution.provider);
             return executePaperclipNativeSession({
+              ...(input.session.resumeRequirement ? { resumeRequirement: input.session.resumeRequirement } : {}),
+              ...(input.session.midTurnLoss ? { midTurnLoss: input.session.midTurnLoss } : {}),
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
               casesEnabled: context.paperclipCasesEnabled === true,
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
@@ -1195,6 +1205,33 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     if (adapterErr instanceof NativeRunnerOwnershipUnverifiedError) {
       input.effects.onNativeOwnershipHeld();
       throw adapterErr;
+    }
+    // M5: If restore or provider open proved the elected candidate R's bytes unusable
+    // (`native_loss_candidate_unusable`), record R in previouslyRejected and re-elect a strictly
+    // older candidate (or history/first) + update the person notice so retries never loop on R.
+    if (
+      issueRef &&
+      input.session.midTurnLoss?.targetRunId &&
+      (isNativeLossCandidateUnusableProviderFailure(adapterErr) ||
+        (adapterErr instanceof Error && adapterErr.message.includes(NATIVE_LOSS_CANDIDATE_UNUSABLE)))
+    ) {
+      const msg = adapterErr instanceof Error ? adapterErr.message : String(adapterErr ?? "");
+      const component = msg.includes("history_store")
+        ? "history_store"
+        : msg.includes("workspace_snapshot")
+          ? "workspace_snapshot"
+          : msg.includes("checkpoint")
+            ? "checkpoint"
+            : "backup_bytes";
+      await reselectMidTurnLossAfterCandidateUnusable(db, {
+        companyId: run.companyId,
+        issueId: issueRef.id,
+        lostRunId: input.session.midTurnLoss.lostRunId,
+        failedCandidateRunId: input.session.midTurnLoss.targetRunId,
+        component,
+        reason: "corrupt",
+        nextMessageAlreadySaved: true,
+      }).catch(() => undefined);
     }
     if (nativeRuntimeResolution.kind === "native" && (nativeWorkspaceSync?.reference.state === "prepared" || remoteWorkspaceAuthority?.dirty)
       && !(nativeExecution && "access" in nativeExecution.workspace && nativeExecution.workspace.access === "none")) {

@@ -427,11 +427,41 @@ async function isRetiredOwnAllocation(db: Db, workspace: Workspace, lease: Envir
   return Boolean(snapshot && !["pending", "uploaded"].includes(snapshot.status));
 }
 
+/**
+ * Mid-turn sandbox loss recovery §2 (Gate 15): validates R's canonical absolute remoteRoot on a
+ * brand-new empty allocation. Requires full absolute path equality under the approved base
+ * `<targetBaseCwd>/.paperclip-workspaces/<published-basename>` — never merely equal basenames
+ * and never weakening the cwd guard when the target base actually moved.
+ */
+export function resolveMidTurnCanonicalRemoteRoot(
+  workspaceId: string,
+  targetBaseCwd: string,
+  canonicalRemoteRoot: string,
+): string {
+  if (!path.posix.isAbsolute(targetBaseCwd) || !path.posix.isAbsolute(canonicalRemoteRoot)) {
+    throw new Error("remote_workspace_midturn_root_mismatch");
+  }
+  const expectedParent = path.posix.join(targetBaseCwd, ".paperclip-workspaces");
+  const directory = path.posix.basename(canonicalRemoteRoot);
+  const suffix = directory.slice(workspaceId.length);
+  if (
+    path.posix.dirname(canonicalRemoteRoot) !== expectedParent ||
+    !directory.startsWith(workspaceId) ||
+    (suffix !== "" && !/^-[1-9][0-9]*-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(suffix)) ||
+    path.posix.join(expectedParent, directory) !== canonicalRemoteRoot
+  ) {
+    throw new Error("remote_workspace_midturn_root_mismatch");
+  }
+  return canonicalRemoteRoot;
+}
+
 export async function prepareRemoteWorkspace(input: {
   db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
   runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   source?: RemoteWorkspaceSource; assertOwned?: () => Promise<void>;
   provisionCommand?: string | null; runtimeProvisionCommand?: string | null; storage?: StorageService;
+  /** §2 (Gates 3 & 15): exact/rewind mid-turn restore pins R's canonical absolute root and optional historical snapshotId. */
+  midTurnLossRestore?: { canonicalRemoteRoot: string; targetSnapshotId?: string | null };
 }) {
   const target = requireRemoteWorkspaceTarget(input.target);
   const initial = readRemoteWorkspaceAuthority(input.workspace.metadata);
@@ -451,8 +481,19 @@ export async function prepareRemoteWorkspace(input: {
   const migration = input.workspace.metadata?.nativeWorkspaceMigration
     ? await readNativeWorkspaceMigration(input.db, input.workspace) : null;
   if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
-  const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
-    publishedWorkspaceDirectory(input.workspace, initial) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
+  const midTurnRestore = !sameAllocation ? input.midTurnLossRestore : undefined;
+  const remoteRoot = sameAllocation
+    ? initial.location!.remoteCwd
+    : migration?.remoteCwd ?? (
+      midTurnRestore
+        ? resolveMidTurnCanonicalRemoteRoot(input.workspace.id, target.remoteCwd, midTurnRestore.canonicalRemoteRoot)
+        : path.posix.join(target.remoteCwd, ".paperclip-workspaces",
+            publishedWorkspaceDirectory(input.workspace, initial) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`)
+    );
+  const restoreSnapshotId = midTurnRestore?.targetSnapshotId ?? initial.snapshotId;
+  const restoringHistoricalSnapshot = Boolean(
+    midTurnRestore?.targetSnapshotId && midTurnRestore.targetSnapshotId !== initial.snapshotId,
+  );
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
   let restoredExport: Awaited<ReturnType<typeof restoreRemoteWorkspaceDirectory>> | null = null;
@@ -464,12 +505,12 @@ export async function prepareRemoteWorkspace(input: {
     workspaceId: input.workspace.id, location: initial.location!, target,
     assertOwned: input.assertOwned ?? (async () => undefined) })) throw new Error("remote_workspace_export_cleanup_pending");
   if (!sameAllocation) {
-    if (initial.snapshotId) {
+    if (restoreSnapshotId) {
       let step: RemoteWorkspaceRestoreStep = "snapshot_lookup";
       try {
-        const snapshot = await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: initial.snapshotId });
+        const snapshot = await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: restoreSnapshotId });
         if (!snapshot) throw new Error("remote_workspace_snapshot_missing");
-        const replaceRetiredRoot = migration === null && !initial.dirty
+        const replaceRetiredRoot = migration === null && !initial.dirty && !restoringHistoricalSnapshot
           && await isRetiredOwnAllocation(input.db, input.workspace, input.lease, remoteRoot, initial.epoch);
         const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-restore-"));
         try {
@@ -600,6 +641,7 @@ export async function prepareRemoteWorkspace(input: {
     // started from a clean saved version and added nothing to it. Later writes
     // (provisioning, runner commands, saves) leave their own durable records.
     const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && !initial.dirty && migration === null
+      && !restoringHistoricalSnapshot
       && current.snapshotId === initial.snapshotId && recoveredFiles.length === 0
       && ((input.source ?? initial.source).repositories ?? []).every(repository => isSavedWorkspaceRepository(input.workspace, initial, repository))
       ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: authority.epoch, runId: input.runId, snapshotId: initial.snapshotId } : undefined;
@@ -624,7 +666,7 @@ export async function prepareRemoteWorkspace(input: {
       const [existing] = await tx.select().from(workspaceOperations).where(eq(workspaceOperations.id, restoredExport.operationId)).for("update");
       if (existing && (existing.companyId !== workspace.companyId || existing.executionWorkspaceId !== workspace.id
         || existing.heartbeatRunId !== input.runId || existing.phase !== "remote_workspace_restore")) throw new Error("remote_workspace_restore_receipt_changed");
-      const metadata = { epoch: authority.epoch, snapshotId: initial.snapshotId,
+      const metadata = { epoch: authority.epoch, snapshotId: restoreSnapshotId,
         exportCleanup: { ...authority.location, stagingRoot: restoredExport.stagingRoot,
           state: restoredExport.cleanupPending ? "pending" : "cleaned" },
         restoreTiming: { schema: "paperclip.remote-workspace-restore-timing.v1", ...restoreTiming } };

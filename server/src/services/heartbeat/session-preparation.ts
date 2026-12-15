@@ -7,6 +7,12 @@ import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { isConnectedTaskRetry, isPersonExplicitStartFresh, NativeSessionResumeBlockedError, refusalTargetForTask } from "../native-runtime/native-session-resume-refusal.js";
+import { NativeControllerRecoveryWaitingError } from "../native-runtime/native-controller-recovery.js";
+import {
+  readConversationGeneration,
+  resolveResumeAfterLoss,
+  type ResumeAfterLossDecision,
+} from "../native-runtime/native-midturn-loss.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -259,6 +265,30 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Its newest settled run says so (native-session-resume-refusal.ts), on the control plane, whichever box saw the refusal.
   // A real change of the session's config fingerprint, credential or workspace is not a wake and still resets. A person's own
   // explicit start-fresh, /new and a reset session are not held.
+  // Mid-turn sandbox loss recovery §3 + N1(a)/N5: resolve the server-owned mid-turn loss fact once.
+  // When a loss fact exists, #1745's refusal fence takes the resolver's recorded outcome as authority:
+  // exact/rewind sets resumeRequirement = {S, P_R, B}; recorded history/first lifts the fence for this claim only.
+  const resumeAfterLoss: ResumeAfterLossDecision =
+    agent.adapterType === "paperclip_runner" && issueRef
+      ? await resolveResumeAfterLoss(db, {
+          companyId: agent.companyId,
+          issueId: issueRef.id,
+          agentId: agent.id,
+          conversationSessionGeneration: readConversationGeneration(context),
+          currentRunId: run.id,
+        })
+      : { kind: "ordinary" };
+  // G1 + K2: pending MUST NOT fall through to ordinary or fail as an ordinary run error;
+  // reuse NativeControllerRecoveryWaitingError with a bounded deadline so the run waits cleanly.
+  if (resumeAfterLoss.kind === "pending") {
+    throw new NativeControllerRecoveryWaitingError(new Date(Date.now() + 15_000));
+  }
+  const lossRequiresExactResume =
+    (resumeAfterLoss.kind === "exact" || resumeAfterLoss.kind === "rewind")
+    && (resumeAfterLoss.outcome.kind === "exact" || resumeAfterLoss.outcome.kind === "rewind");
+  const lossLiftsRefusalFence =
+    (resumeAfterLoss.kind === "history" || resumeAfterLoss.kind === "first")
+    && resumeAfterLoss.resumeRequirement.kind === "lift_fence_for_claim";
   const savedSessionId = taskSession ? readNonEmptyString(taskSessionDecodedParams?.sessionId) : null;
   const target = await refusalTargetForTask(db, agent, issueRef?.id, savedSessionId);
   const refusal = target?.refusal ?? null;
@@ -270,10 +300,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // permission to reset whatever is saved now: its forced-fresh flag is ignored.
   const intent = context.explicitStartFresh as { refusedRunId?: unknown } | null | undefined;
   const staleStartFresh = !personFresh && typeof intent?.refusedRunId === "string";
-  const refusedResume = refusal !== null && !personFresh
+  const refusedResume = refusal !== null && !personFresh && !lossLiftsRefusalFence
     && !await isConnectedTaskRetry(db, agent.companyId, issueRef?.id, context);
-  const holdWake = refusedResume || staleStartFresh;
-  const wakeSessionResetReason = holdWake ? null : describeSessionResetReason(context);
+  const holdWake = refusedResume || staleStartFresh || lossRequiresExactResume;
+  const wakeSessionResetReason = holdWake ? null : describeSessionResetReason(context, resumeAfterLoss);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
     && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
     && canSwitchPiSessionModel(runtimeConfig, issueAssigneeOverrides);
@@ -295,8 +325,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleChangedCategories: piSession ? PI_SESSION_CARRIED_CATEGORIES : undefined,
   });
   const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
-  const resetForWake = !holdWake && shouldResetTaskSessionForWake(context);
-  let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset;
+  const resetForWake = !holdWake && shouldResetTaskSessionForWake(context, resumeAfterLoss);
+  let resetTaskSession = lossLiftsRefusalFence
+    || (!lossRequiresExactResume && (workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset));
   const sessionResetReasons = [...sessionConfigFreshness.reasons];
   if (workspaceSelectionChanged) sessionResetReasons.push(WORKSPACE_SELECTION_RESET_REASON);
   // The fingerprint check omits wake reasons when there is no saved task session.
@@ -329,12 +360,37 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
     !taskSessionCredentialCompatible ? run.id : null;
   const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
-  const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
-    taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
+  const lossBoundSessionId =
+    lossRequiresExactResume
+      && (resumeAfterLoss.outcome.kind === "exact" || resumeAfterLoss.outcome.kind === "rewind")
+      && isNativeSessionId(resumeAfterLoss.outcome.sessionId)
+      ? resumeAfterLoss.outcome.sessionId
+      : null;
+  const taskResumeSessionId = lossLiftsRefusalFence
+    ? null
+    : lossBoundSessionId
+      ?? (taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
+        taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null);
+  // N1(a)+N5+#1745 aab18411: exact/rewind drives #1745's resumeRequirement directly (explicit null for unknown boundProviderSessionId).
+  const resumeRequirement =
+    lossRequiresExactResume && resumeAfterLoss.resumeRequirement.kind === "require_exact_session"
+      ? {
+          normalizedSessionId: resumeAfterLoss.resumeRequirement.normalizedSessionId,
+          providerSessionId: resumeAfterLoss.resumeRequirement.boundProviderSessionId,
+          refusedRunId: resumeAfterLoss.resumeRequirement.refusedRunId,
+        }
+      : target && refusedResume
+        ? {
+            normalizedSessionId: target.sessionId,
+            providerSessionId: target.refusal.providerSessionId ?? null,
+            refusedRunId: target.refusal.runId,
+          }
+        : undefined;
   // The id handed to selection must be the refused conversation's, by the same precedence selection uses (a persisted run id first, else the
   // saved pointer's): a pointer row that exists but cannot name it (no session id, a legacy one, no last run), or a persisted run id of another
   // session, would otherwise open a different conversation unseen. A same-run persisted id equal to the target proves it with no pointer at all.
-  if (target && refusedResume && (run.nativeSessionId ?? taskResumeSessionId) !== target.sessionId) {
+  // When a loss fact selects an exact/rewind target R, R's bound session id is the authoritative requirement (N1a).
+  if (target && refusedResume && !lossRequiresExactResume && (run.nativeSessionId ?? taskResumeSessionId) !== target.sessionId) {
     throw new NativeSessionResumeBlockedError(target.refusal, "the session this run would continue is not the refused one");
   }
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
@@ -367,7 +423,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (handoff) context.paperclipFreshSessionHandoffMarkdown = handoff;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
-    skillVersionsReplayed, instructionsReplayed, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
+    skillVersionsReplayed, instructionsReplayed, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams, resumeAfterLoss, resumeRequirement };
 }
 
 export interface HeartbeatAdapterSessionInput {
