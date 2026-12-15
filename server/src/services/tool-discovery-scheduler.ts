@@ -5,11 +5,17 @@ export class ToolDiscoveryBusyError extends Error {
   }
 }
 
+/** Fork: `wait` joins the FIFO queue past its limit; for bounded in-process callers such as session bootstraps. */
+export type ToolDiscoveryAdmission = { wait?: boolean };
+
 /** Limits whole listings, including catalog reads, across gateway service instances. */
 export function createToolDiscoveryScheduler(concurrency = 2, queueLimit = 32) {
-  if (!Number.isInteger(concurrency) || concurrency < 1 || !Number.isInteger(queueLimit) || queueLimit < 0) {
-    throw new Error("Invalid tool discovery scheduler limits");
+  function assertLimits(concurrency: number, queueLimit: number) {
+    if (!Number.isInteger(concurrency) || concurrency < 1 || !Number.isInteger(queueLimit) || queueLimit < 0) {
+      throw new Error("Invalid tool discovery scheduler limits");
+    }
   }
+  assertLimits(concurrency, queueLimit);
   let active = 0;
   const queue: Array<{ start: () => void }> = [];
   function drain() {
@@ -18,9 +24,9 @@ export function createToolDiscoveryScheduler(concurrency = 2, queueLimit = 32) {
       queue.shift()!.start();
     }
   }
-  function run<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  function run<T>(work: () => Promise<T>, signal?: AbortSignal, admission?: ToolDiscoveryAdmission): Promise<T> {
     if (signal?.aborted) return Promise.reject(signal.reason);
-    if (active >= concurrency && queue.length >= queueLimit) {
+    if (admission?.wait !== true && active >= concurrency && queue.length >= queueLimit) {
       return Promise.reject(new ToolDiscoveryBusyError());
     }
     return new Promise<T>((resolve, reject) => {
@@ -48,7 +54,13 @@ export function createToolDiscoveryScheduler(concurrency = 2, queueLimit = 32) {
       drain();
     });
   }
-  return { run };
+  /** Fork: apply the server's startup settings to the process scheduler. */
+  function configure(limits: { concurrency: number; queueLimit: number }) {
+    assertLimits(limits.concurrency, limits.queueLimit);
+    ({ concurrency, queueLimit } = limits);
+    drain();
+  }
+  return { run, configure };
 }
 
 export const toolDiscoveryScheduler = createToolDiscoveryScheduler();

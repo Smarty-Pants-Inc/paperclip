@@ -255,6 +255,7 @@ import { migrateCloudConfiguration } from "./services/cloud-configuration-migrat
 import { qualifyCloudConfigurationForCurrentImage } from "./services/cloud-configuration-qualification.js";
 import { systemdNotify } from "./services/systemd-notify.js";
 import { flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { toolDiscoveryScheduler } from "./services/tool-discovery-scheduler.js";
 import {
   createEmbeddedPostgresSupervisor,
   type EmbeddedPostgresSupervisor,
@@ -837,6 +838,7 @@ async function startServerWithDatabaseTeardown(
   const restoredCloudRuntimeIdentity = await initializeCloudRuntimeIdentity(db as any);
   if (restoredCloudRuntimeIdentity) config = loadConfig();
   if (isCloudManagedInstance()) initializeRuntimeConfigConsumers(config);
+  toolDiscoveryScheduler.configure({ concurrency: config.toolDiscoveryConcurrency, queueLimit: config.toolDiscoveryQueueLimit });
 
   // The volume-free data gate can refuse to start. Its inputs are the migrated
   // database and the owner marker claimed above, so it runs here: before the

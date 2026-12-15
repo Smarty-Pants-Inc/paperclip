@@ -19489,6 +19489,10 @@ async function createRunnerdBackendWithinSessionClaim(
         companyId: input.execution.binding.companyId,
         workMode: input.execution.task.workMode,
         ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
+        // Bootstraps, including reattaches after a controller restart, wait for
+        // a discovery slot; the 503 busy cap is for external listing requests.
+        discoveryAdmission: { wait: true },
+        ...(input.executionContext ? { signal: input.executionContext.signal } : {}),
       }))
       : undefined),
     earlyPluginTaskOwner,

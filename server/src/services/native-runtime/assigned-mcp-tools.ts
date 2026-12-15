@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { admitToolInputSchema, canonicalToolInputSchema, TOOL_INPUT_SCHEMA_MAX_BYTES } from "../../vendor/paperclip-runner/index.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
+import type { ToolDiscoveryAdmission } from "../tool-discovery-scheduler.js";
 
 type WorkMode = "standard" | "planning" | "ask" | "skill_test";
 type ToolDefinition = Record<string, unknown>;
@@ -443,10 +444,18 @@ export async function createAssignedMcpTools(input: {
   workMode?: WorkMode;
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";
+  /**
+   * Session bootstraps pass `{ wait: true }` so a discovery burst delays the
+   * bootstrap instead of failing it; `signal` lets a cancelled run leave the queue.
+   */
+  discoveryAdmission?: ToolDiscoveryAdmission;
+  signal?: AbortSignal;
 }) {
   const listed = await input.gateway.listToolsForNamedGateway({
     gatewayPublicId: input.gatewayPublicId,
     bearerToken: input.bearerToken,
+    ...(input.discoveryAdmission ? { discoveryAdmission: input.discoveryAdmission } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
   });
   const listing: AssignedListingEntry[] = [];
   const listedNames = new Map<string, string>();

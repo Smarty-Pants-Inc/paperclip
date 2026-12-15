@@ -10,6 +10,17 @@ listing requests leave the queue or stop scheduling new decisions. Already-start
 reads drain before the admission slot is released. This applies only to read-only
 discovery; a disconnected tool invocation is not automatically cancelled.
 
+Native session bootstraps list their assigned tools in-process. They wait in the
+same first-in, first-out queue instead of receiving `tool_discovery_busy`, so a
+restart that resumes many runs delays their bootstraps rather than failing them.
+A cancelled run leaves the queue. Waiting bootstraps count toward the queue
+limit, so HTTP listing requests behind them still receive the 503.
+The server settings `PAPERCLIP_TOOL_DISCOVERY_CONCURRENCY` (default 2, minimum
+1) and `PAPERCLIP_TOOL_DISCOVERY_QUEUE_LIMIT` (default 32, minimum 0) set these
+limits at startup; an unset or empty value keeps the default, and any other
+value that is not a whole number in range stops startup with an error naming the
+setting. Changing them requires a restart.
+
 Discovery audit rows retain the visible tool count and a SHA-256 digest of sorted
 names. They do not retain the full name list. Named gateway tokens expire normally;
 startup and scheduler sweeps delete at most 500 expired tokens per pass using the
