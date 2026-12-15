@@ -60,8 +60,9 @@ function readStoppedBody(draftKey: string, id: string): string | undefined {
 
 /** Place returns by what the box holds when they arrive. Earlier returns still
  * whole at the top keep the sent order. If they were edited but the text typed
- * below them is intact, new returns go between the two; otherwise above everything. */
-function mergeStoppedDraft(draftKey: string, body: string, existing: string[], order: string[], added: ReadonlyMap<string, string>, typed: string, offset = 0) {
+ * below them is intact, new returns go between the two; otherwise above everything.
+ * `at` is where in the old body the new returns went, for the editor's caret. */
+function mergeStoppedDraft(draftKey: string, body: string, existing: string[], order: string[], added: ReadonlyMap<string, string>, typed: string, offset = 0): { body: string; typed: string; at?: number } {
   if (order.length === existing.length && order.every((id, i) => id === existing[i])) return { body, typed };
   const copy = (id: string) => added.get(id) ?? readStoppedBody(draftKey, id) ?? "";
   const fresh = (ids: string[]) => ids.filter(id => !existing.includes(id)).map(copy).filter(Boolean).join("\n\n");
@@ -71,12 +72,15 @@ function mergeStoppedDraft(draftKey: string, body: string, existing: string[], o
     ? rest.slice(0, -typed.length).replace(/\n{1,2}$/, "") : "";
   if (edited.trim()) {
     const first = Math.max(0, order.findIndex(id => existing.includes(id)));
-    const next = [fresh(order.slice(0, first)), edited, fresh(order.slice(first)), typed];
-    return { body: body.slice(0, offset) + next.filter(Boolean).join("\n\n"), typed };
+    const later = fresh(order.slice(first));
+    const next = [fresh(order.slice(0, first)), edited, later, typed];
+    return { body: body.slice(0, offset) + next.filter(Boolean).join("\n\n"), typed, at: offset + (later ? edited.length : 0) };
   }
   const top = whole ? order.map(copy).filter(Boolean).join("\n\n") : fresh(order);
   const below = whole ? rest.slice(block.length).replace(/^\n{1,2}/, "") : rest;
-  return { body: body.slice(0, offset) + [top, below].filter(Boolean).join("\n\n"), typed: below };
+  const isNew = order.map(id => !existing.includes(id));
+  const after = whole && isNew.indexOf(true) > isNew.lastIndexOf(false);
+  return { body: body.slice(0, offset) + [top, below].filter(Boolean).join("\n\n"), typed: below, at: offset + (after ? block.length : 0) };
 }
 
 function saveIncludedComments(draftKey: string, body: string, ids = includedComments.get(draftKey) ?? [], typed = typedBelow.get(draftKey) ?? "") {
@@ -105,7 +109,7 @@ export function restoreStoppedCommentDrafts(
   body: string,
   comments: readonly RestoredCommentDraft[],
   orderedIds: readonly string[] = comments.map(comment => comment.id),
-): { body: string; commentIds: string[] } | null {
+): { body: string; commentIds: string[]; insertedAt?: number } | null {
   try {
     // Do not replace a send whose delivery is still uncertain. Read directly so
     // unavailable storage cannot masquerade as an absent submission fence.
@@ -134,11 +138,11 @@ export function restoreStoppedCommentDrafts(
     localStorage.setItem(stoppedOrderKey(draftKey), storedOrder);
     if (localStorage.getItem(stoppedOrderKey(draftKey)) !== storedOrder) return null;
     const ids = mergeStoppedOrder(included, durable);
-    const { body: next, typed } = mergeStoppedDraft(draftKey, body, included, ids, added, typedBelow.get(draftKey) ?? "");
+    const { body: next, typed, at } = mergeStoppedDraft(draftKey, body, included, ids, added, typedBelow.get(draftKey) ?? "");
     draftStorage(draftKey).setItem(draftKey, next);
     saveIncludedComments(draftKey, next, ids, typed);
     includedComments.set(draftKey, ids);
-    return { body: next, commentIds: comments.map((comment) => comment.id) };
+    return { body: next, commentIds: comments.map((comment) => comment.id), ...(at === undefined ? {} : { insertedAt: at }) };
   } catch {
     // No acknowledgment on ANY storage failure. The source stays in the thread.
     return null;

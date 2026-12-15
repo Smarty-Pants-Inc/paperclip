@@ -577,11 +577,13 @@ export function TaskChatComposer({
     focus: () => editorRef.current?.focus(),
     restoreStoppedMessages: (comments, orderedIds) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
-      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, comments, orderedIds);
+      const before = bodyRef.current;
+      const restored = restoreStoppedCommentDrafts(draftKey, before, comments, orderedIds);
       if (!restored) return [];
       bodyRef.current = restored.body;
       // Into the editor now: a keystroke before React renders must edit this text, not replace it.
-      editorRef.current?.setValue?.(restored.body);
+      // Where the returns went tells the editor which text the caret stays with.
+      editorRef.current?.setValue?.(restored.body, restored.insertedAt === undefined ? undefined : before.slice(0, restored.insertedAt));
       setBody(restored.body);
       requestAnimationFrame(() => editorRef.current?.focus());
       return restored.commentIds;

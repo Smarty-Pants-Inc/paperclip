@@ -65,7 +65,7 @@ import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
-import { $restoreCaret, lexicalHandlePlugin, readCaret } from "../lib/keep-caret";
+import { $restoreCaret, blocksIn, lexicalHandlePlugin, readCaret } from "../lib/keep-caret";
 import type { LexicalEditor } from "lexical";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -120,8 +120,9 @@ export interface MarkdownEditorRef {
   focus: () => void;
   insertMarkdown: (markdown: string) => void;
   clear: () => void;
-  /** Give the editor a new value now, before the owner's re-render, so a keystroke in between edits it. */
-  setValue?: (value: string) => void;
+  /** Give the editor a new value now, before the owner's re-render, so a keystroke in between edits it.
+   * `above`: the old value's markdown before the point where the new text was inserted. */
+  setValue?: (value: string, above?: string) => void;
 }
 
 class MarkdownEditorRichErrorBoundary extends Component<
@@ -932,7 +933,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
 
   // External transfers (Send/Stop) must reach the editor before the same paint
   // removes their source row or draws their thread echo.
-  const applyExternalValue = useCallback((next: string) => {
+  const applyExternalValue = useCallback((next: string, above?: string) => {
     if (next === latestValueRef.current || !ref.current) return;
     // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
     echoIgnoreMarkdownRef.current = next;
@@ -942,12 +943,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     const lexical = lexicalRef.current;
     const caret = lexical && next.trim() !== ref.current.getMarkdown().trim() ? readCaret(lexical) : null;
     ref.current.setMarkdown(next);
-    if (lexical && caret) lexical.update(() => $restoreCaret(caret));
+    if (lexical && caret) lexical.update(() => $restoreCaret(caret, above === undefined ? undefined : blocksIn(above)));
     latestValueRef.current = next;
   }, []);
 
   useImperativeHandle(forwardedRef, () => ({
-    setValue: (next: string) => { if (!richEditorError) applyExternalValue(prepareMarkdownForEditor(next)); },
+    setValue: (next: string, above?: string) => { if (!richEditorError) applyExternalValue(prepareMarkdownForEditor(next), above); },
     focus: () => {
       if (richEditorError) {
         fallbackTextareaRef.current?.focus();
