@@ -8527,9 +8527,14 @@ export function createToolGatewayService(
       const secrets = (nativeProvider.secretValues?.(entry.toolName, data) ?? [])
         .filter(value => secretOutputForms([value]).length > 0);
       if (secrets.length > 0 && session.runId) {
-        const registry = createRunSecretRedactionRegistry(db);
-        for (const value of secrets) await registry.register(session.companyId, session.runId, value);
-        await createRunOutputSecretStore(db).registerAll(session.companyId, session.runId, secrets);
+        try {
+          const registry = createRunSecretRedactionRegistry(db);
+          for (const value of secrets) await registry.register(session.companyId, session.runId, value);
+          await createRunOutputSecretStore(db).registerAll(session.companyId, session.runId, secrets);
+        } catch {
+          // A failed write can carry its parameters: drop it and withhold the result.
+          throw new ToolGatewayHttpError(500, "The result held secret values that could not be protected, so it was withheld.", "tool_secret_protection_failed");
+        }
       }
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }

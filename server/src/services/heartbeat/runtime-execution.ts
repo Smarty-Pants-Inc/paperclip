@@ -115,6 +115,7 @@ import { resolvePluginWorkspaceFinalization } from "../plugin-workspaces.js";
 import type { RealizedExecutionWorkspace } from "../workspace-runtime.js";
 import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
 import { providerPackPathForEnvironment } from "../native-runtime/provider-pack-path.js";
+import { runOutputWithheld, WITHHELD_RUN_OUTPUT } from "./run-output.js";
 
 const MANAGED_AI_HOME_ENV_KEYS = ["CODEX_HOME", "GROK_HOME", "GEMINI_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"] as const;
 
@@ -613,11 +614,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   // A tool can hand the agent a secret mid-run (for example a 1Password read);
   // the gateway registers it for this run. Read the run's values again before
   // its result, excerpts and errors are written.
+  // Without them the output is withheld, never written raw.
   const addRunToolSecrets = async () => {
     try {
       identityRedactor.addSecretValues(await createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id));
-    } catch (error) {
-      logger.warn({ err: error, runId: run.id }, "run secrets registered during the run could not be read before settlement");
+    } catch {
+      runOutputWithheld.add(identityRedactor);
+      throw new Error(WITHHELD_RUN_OUTPUT);
     }
   };
   try {
@@ -1181,8 +1184,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     } else {
       await completeWorkspace();
     }
-  } catch (adapterErr) {
-    await addRunToolSecrets();
+  } catch (thrown) {
+    // An error's text can hold the run's output; without the masks keep only the fixed one.
+    const withheld = await addRunToolSecrets().then(() => null, (error: unknown) => error);
+    const adapterErr = withheld && !(thrown instanceof NativeCancellationPendingRecoveryError) ? withheld : thrown;
     if (adapterErr instanceof NativeCancellationPendingRecoveryError) {
       // Durable cancellation is settled by the outer recovery handler;
       // it does not imply a failed workspace or a persisted run result.
