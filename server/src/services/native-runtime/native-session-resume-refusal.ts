@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gt, gte, isNotNull, ne, sql } from "drizzle-orm";
 import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 
@@ -49,7 +49,10 @@ export async function readNativeSessionResumeRefusal(db: Db | Parameters<Paramet
   // can be absent (compacted or delayed), and a replacement can never carry the owner's id.
   const successes = await db.select(columns).from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "succeeded"),
     gte(heartbeatRuns.finishedAt, first), isNotNull(checkpointProviderSessionId))).orderBy(sql`${heartbeatRuns.finishedAt} asc`).limit(HISTORY_CAP + 1);
-  const tooLong = refusals.length > HISTORY_CAP || successes.length > HISTORY_CAP;
+  // Refusals beyond the cap, or successes cut off BEFORE the newest refusal (so a lift after the cut is unseen), cannot be read whole and hold.
+  // Successes cut off after the newest refusal change nothing: a lift is the first matching success, and later ones are not needed.
+  const newestRefusal = refusals.at(-1)!.finished;
+  const tooLong = refusals.length > HISTORY_CAP || (successes.length > HISTORY_CAP && successes.at(-1)!.finished < newestRefusal);
   // Oldest to newest by the database's own microsecond keys; on an exact tie a refusal sorts AFTER a success, so an order that cannot be
   // proven never lifts.
   const history = [...refusals.map(row => ({ ...row, refused: true })), ...successes.map(row => ({ ...row, refused: false }))]
@@ -80,15 +83,31 @@ export async function readNativeSessionResumeRefusal(db: Db | Parameters<Paramet
  * is missing, the session of the task's newest finished native run by this agent (the scoped identity, not a new UUID). */
 export async function refusalTargetForTask(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], agent: { id: string; companyId: string },
   issueId: string | null | undefined, savedSessionId: string | null): Promise<{ sessionId: string; refusal: NativeSessionResumeRefusal } | null> {
-  let sessionId = isSessionUuid(savedSessionId) ? savedSessionId : null;
-  if (!sessionId && isSessionUuid(issueId)) {
-    const [latest] = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
-      isNotNull(heartbeatRuns.nativeSessionId), isNotNull(heartbeatRuns.finishedAt))).orderBy(sql`${heartbeatRuns.finishedAt} desc`).limit(1);
-    sessionId = isSessionUuid(latest?.sessionId) ? latest.sessionId : null;
+  if (isSessionUuid(savedSessionId)) {
+    const refusal = await readNativeSessionResumeRefusal(db, agent.companyId, savedSessionId);
+    return refusal ? { sessionId: savedSessionId, refusal } : null;
   }
-  const refusal = sessionId ? await readNativeSessionResumeRefusal(db, agent.companyId, sessionId) : null;
-  return sessionId && refusal ? { sessionId, refusal } : null;
+  if (!isSessionUuid(issueId)) return null;
+  // No usable pointer: search the task's refused sessions (newest first) for one whose refusal still stands, not just its newest run.
+  // A session the person moved on from (a LATER success of this agent on this task in another session) is not held again.
+  const refused = await db.select({ sessionId: heartbeatRuns.nativeSessionId, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
+    eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED), isNotNull(heartbeatRuns.nativeSessionId),
+    isNotNull(heartbeatRuns.finishedAt))).orderBy(sql`${heartbeatRuns.finishedAt} desc`).limit(50);
+  const seen = new Set<string>();
+  for (const row of refused) {
+    const sessionId = row.sessionId;
+    if (!isSessionUuid(sessionId) || seen.has(sessionId)) continue;
+    seen.add(sessionId);
+    const [movedOn] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.nativeSessionId), ne(heartbeatRuns.nativeSessionId, sessionId),
+      gt(heartbeatRuns.finishedAt, row.finishedAt!))).limit(1);
+    if (movedOn) continue;
+    const refusal = await readNativeSessionResumeRefusal(db, agent.companyId, sessionId);
+    if (refusal) return { sessionId, refusal };
+  }
+  return null;
 }
 
 /** A refused conversation whose saved session cannot be resumed as it is (the workspace, configuration or credential no longer
