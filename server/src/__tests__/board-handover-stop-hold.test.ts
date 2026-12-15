@@ -133,8 +133,10 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       .where(eq(issueRecoveryActions.id, hold.id));
   }
 
+  /** The one notice that a saved request could not start (for a hand-over: no Retry is offered to the new owner). */
   const retryNotices = async (f: Handover) => (await db.select().from(issueComments).where(and(
-    eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.issueId), sql`${issueComments.body} like '%press Retry%'`)))
+    eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.issueId),
+    sql`${issueComments.body} like 'Couldn''t %Your message is saved%'`)))
     .map(comment => comment.body);
   const receiverRuns = (f: Handover) => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
     eq(heartbeatRuns.agentId, f.receiverId))).orderBy(asc(heartbeatRuns.createdAt));
@@ -201,7 +203,10 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     for (let i = 0; i < 3; i++) await pass();
     const after = (await receiverRuns(f)).filter(run => run.id !== queued.id);
     if (givesUp) {
-      expect(await retryNotices(f), "told once that the request is kept and Retry continues it").toHaveLength(1);
+      const notices = await retryNotices(f);
+      expect(notices, "told once that the request is kept").toHaveLength(1);
+      // The new owner is not offered Retry for the previous agent's run: the notice does not point at it.
+      expect(notices[0]).not.toMatch(/press Retry/);
       expect(after).toEqual([]);
     } else {
       expect(await retryNotices(f)).toEqual([]);
@@ -265,6 +270,33 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     expect((await receiverWakes(f)).map(wake => wake.status)).toEqual(["skipped"]);
   }, 60_000);
 
+  /** A hand-over sent without a note: the issue update route's payload and context then carry no comment. */
+  const queueCommentlessHandover = (f: Handover) => heartbeat.wakeup(f.receiverId, {
+    source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+    payload: { issueId: f.issueId, mutation: "update", interruptedRunId: f.senderRunId },
+    requestedByActorType: "user", requestedByActorId: f.userId,
+    contextSnapshot: { issueId: f.issueId, source: "issue.update", interruptedRunId: f.senderRunId },
+  });
+
+  // A bare hand-over (no note) is not a person's message: no saved receipt waits for it, so nothing hides the task from
+  // the stranded-work sweep, whose bounded retry starts the new owner once the files are saved.
+  it.each([["queued before the hold", false], ["queued after the hold", true]])("a hand-over without a note, %s, is not parked: the sweep starts it once the files are saved", async (_order, holdFirst) => {
+    const f = await seedHandover();
+    let hold: typeof issueRecoveryActions.$inferSelect | undefined;
+    if (holdFirst) hold = await openFileHold(f);
+    await queueCommentlessHandover(f);
+    if (!hold) hold = await openFileHold(f);
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    for (let i = 0; i < 2; i++) await pass();
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"),
+      "no saved receipt parks a bare hand-over").toEqual([]);
+    await saveFiles(f, hold);
+    for (let i = 0; i < 2; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    expect((await receiverRuns(f)).filter(run => ["queued", "scheduled_retry"].includes(run.status)),
+      "the new owner gets one run").toHaveLength(1);
+    expect(await retryNotices(f)).toEqual([]);
+  }, 60_000);
+
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
     const f = await seedHandover();
     const queued = await queueReceiverWake(f);
@@ -279,6 +311,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
     // Not silent: the person is told once that the request is kept and Retry continues it.
     expect(await retryNotices(f)).toHaveLength(1);
+    expect((await retryNotices(f))[0]).not.toMatch(/press Retry/);
     expect((await receiverRuns(f)).filter(run => run.status !== "cancelled")).toEqual([]);
   }, 60_000);
 });
