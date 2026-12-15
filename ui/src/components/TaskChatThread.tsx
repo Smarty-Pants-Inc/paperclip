@@ -3636,10 +3636,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A finished run that did work keeps that work openable after a reload, even when it failed
       // or has no answer: the compact read leaves its tool activity out.
       const finishedWithWork = isTerminalRunStatus(source.status) && (meta?.workPreview?.length ?? 0) > 0;
-      // A run that yielded to a card (it asked the person) without writing an answer still did its
-      // work; that work stays openable. A yielded run with an answer keeps its own drawing.
+      // A run that yielded to a card (it asked the person) without writing to the person still did its
+      // work; that work stays openable. A yielded run that wrote anything (an answer, or a sentence
+      // between its steps) keeps its own drawing: its words are never folded away.
       const answerlessYield = sourceYielded && source.status === "succeeded" &&
-        !sourceYieldedResponse && !sourceHasPresentationComment;
+        !sourceYieldedResponse && !sourceHasPresentationComment &&
+        !entries.some(entry => entry.kind === "assistant" && entry.text.trim().length > 0);
       const inspectableHistory = sourceIsPaperclipRunner && (!sourceYielded || answerlessYield && finishedWithWork) &&
         (source.status === "succeeded" || hasFinalTranscript || finishedWithWork) &&
         (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
