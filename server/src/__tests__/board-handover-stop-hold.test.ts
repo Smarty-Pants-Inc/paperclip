@@ -4,11 +4,14 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
-  workspaceOperations,
+  workspaceOperations, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatIdentityLinks,
+  chatMessageLinks, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { releaseDecisionHeldExecution, writeDeferredExecutionWait } from "../services/deferred-execution-wait.js";
+import { chatChannelService } from "../services/chat-channels.js";
+import { credentialFingerprint } from "../services/chat-channels/credential-fingerprint.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
@@ -478,6 +481,58 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
       && run.contextSnapshot?.issueId === f.issueId);
     expect(after, "the hand-over runs once the limit allows").toHaveLength(1);
     expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId]).toContain(f.commentId);
+  }, 60_000);
+
+  /** A linked person's direct message on the task's chat, accepted by the real chat channel service. */
+  async function inboundChatMessage(f: Handover, service: ReturnType<typeof chatChannelService>) {
+    const { companyId, userId, issueId, receiverId, commentId } = f;
+    const provider = "slack", externalThreadId = "slack:DM:123";
+    const [app] = await db.insert(toolApplications).values({ companyId, name: "Channel", type: "mcp_http" }).returning();
+    const [conn] = await db.insert(toolConnections).values({ companyId, applicationId: app!.id, uid: randomUUID(), name: "Channel",
+      transport: "rest_api" }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: conn!.id, provider, publicId: randomUUID(),
+      assignedAgentId: receiverId, status: "active", allowDirectMessages: true }).returning();
+    const [principal] = await db.insert(chatExternalPrincipals).values({ companyId, provider, providerAccountId: "local",
+      externalId: "U101", kind: "user" }).returning();
+    await db.insert(chatIdentityLinks).values({ companyId, endpointId: endpoint!.id, principalId: principal!.id,
+      paperclipUserId: userId, status: "linked", confirmedAt: new Date() });
+    const [conv] = await db.insert(chatConversations).values({ companyId, endpointId: endpoint!.id, issueId,
+      externalConversationId: "DM", externalThreadId, externalLabel: "Test DM", state: "active", isDirectMessage: true }).returning();
+    const [delivery] = await db.insert(chatDeliveries).values({ companyId, endpointId: endpoint!.id, conversationId: conv!.id,
+      principalId: principal!.id, providerEventId: randomUUID(), deduplicationKey: randomUUID(), eventKind: "message", state: "processed",
+      normalizedEvent: { message: { providerMessageId: "123", mentionedBot: true }, conversation: { externalThreadId },
+        runtimeContext: { generation: 0, credentialFingerprint: credentialFingerprint([]) } } as never }).returning();
+    await db.insert(chatMessageLinks).values({ companyId, endpointId: endpoint!.id, conversationId: conv!.id, deliveryId: delivery!.id,
+      commentId, providerMessageId: "123", direction: "inbound" });
+    const [action] = await db.insert(chatActions).values({ companyId, endpointId: endpoint!.id, conversationId: conv!.id,
+      deliveryId: delivery!.id, principalId: principal!.id, kind: "inbound_wakeup", providerActionId: `inbound_wakeup:${delivery!.id}`,
+      status: "issued", updatedAt: new Date(), payload: { version: 1, agentId: receiverId, issueId, commentId,
+        sessionGeneration: conv!.sessionGeneration, requestedByActorType: "user", requestedByActorId: userId } as never }).returning();
+    await service.processPendingDeliveries(1, delivery!.id, false);
+    const [processed] = await db.select().from(chatActions).where(eq(chatActions.id, action!.id));
+    const [wake] = await receiverWakes(f);
+    expect({ action: processed!.status, chat: Boolean(wake?.idempotencyKey?.startsWith("chat-inbound:")) },
+      "the chat message is accepted").toEqual({ action: "processed", chat: true });
+  }
+
+  // The task's chat is linked after it changed hands (a task bound to a channel cannot be reassigned).
+  it.each([["saved behind a hold recorded first", true], ["refused at the gate", false]])("a linked person's chat message to the new owner, %s, runs once the files are saved", async (_order, holdFirst) => {
+    const f = await seedHandover();
+    const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
+    try {
+      let hold: typeof issueRecoveryActions.$inferSelect | undefined;
+      if (holdFirst) hold = await openFileHold(f);
+      await inboundChatMessage(f, service);
+      if (!hold) hold = await openFileHold(f);
+      for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+      const refused = new Set((await receiverRuns(f)).map(run => run.id));
+      await saveFiles(f, hold);
+      for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+      const live = (await receiverRuns(f)).filter(run => !refused.has(run.id) && ["queued", "scheduled_retry"].includes(run.status));
+      expect(live, "the new owner runs once").toHaveLength(1);
+      expect(live[0]!.contextSnapshot?.wakeCommentIds ?? [live[0]!.contextSnapshot?.wakeCommentId],
+        "with the person's chat message").toContain(f.commentId);
+    } finally { await service.shutdown(); }
   }, 60_000);
 
   it("a parked hand-over waiting on an unfinished blocking task keeps one saved request, then runs once", async () => {
