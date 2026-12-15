@@ -1,3 +1,4 @@
+import { supersededReviewReplacedSql } from "./superseded-review-replacement.js";
 import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
@@ -394,6 +395,20 @@ export function restoreHoldReleasedForCurrentOwnerPredicate(handoff?: PendingHan
     and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,runId}' = stopped.id::text
     and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
     and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'))` : differentOwner;
+  // The system stopped a GitHub review because a replacement review is queued for the current head. That replacement
+  // is the same agent's next run of the task. Release the stopped review's files hold for it once the files are saved
+  // back, if the system settled the hold under its no-replay policy and no person owns it (nobody chose it): both the
+  // run's files hold and its continuation hold (settled as cancelled because it was replaced). The replacement starts
+  // a new review: it does not replay the stopped run's actions. With no replacement left, the hold keeps holding.
+  const supersededReview = sql`(stopped.agent_id = task.assignee_agent_id
+    and ${issueRecoveryActions.ownerType} <> 'user'
+    and ${issueRecoveryActions.status} = 'resolved'
+    and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,runId}' = stopped.id::text
+    and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
+    and ${supersededReviewReplacedSql({ id: sql.raw("stopped.id"), companyId: sql.raw("stopped.company_id"),
+      agentId: sql.raw("stopped.agent_id"), status: sql.raw("stopped.status"), errorCode: sql.raw("stopped.error_code"),
+      createdAt: sql.raw("stopped.created_at") }, sql.raw("task.id"))})`;
+  const releasesForCurrentOwner = sql`(${releasesForOwner} or ${supersededReview})`;
   const sourceRunId = sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`;
   const sourceRunUuid = canonicalExecutionUuid(sourceRunId);
   // JSON reads are NULL for other holds. Callers negate this predicate, so it
@@ -408,7 +423,7 @@ export function restoreHoldReleasedForCurrentOwnerPredicate(handoff?: PendingHan
         and stopped.status in ('failed', 'timed_out', 'interrupted', 'cancelled')
         and stopped.finished_at is not null
         and ((task.assignee_agent_id is not null
-          and ((${releasesForOwner}
+          and ((${releasesForCurrentOwner}
             and not coalesce(task.status = 'in_review'
               and task.execution_state->>'status' = 'pending'
               and task.execution_state->'currentParticipant'->>'type' = 'agent'
