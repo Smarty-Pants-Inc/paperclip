@@ -89,6 +89,12 @@ type FreshIssueRunInput = {
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
+/** A Pause's handback of a stopped run's own request: its exact receipt, not any comment saved at the Pause. */
+function isPauseHandback(wake: DeferredCommentCandidate): boolean {
+  return Boolean(wake.idempotencyKey?.startsWith("continuous-unanswered:")) &&
+    parseObject(parseObject(wake.payload).executionWait).savedAtPauseStop === true;
+}
+
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
@@ -99,7 +105,7 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
     payload.preDispatchInputOnly !== true &&
     // A Pause's handback stands for the stopped run's own request: it runs by its own wake, never folded into another run.
-    parseObject(payload.executionWait).savedAtPauseStop !== true &&
+    !isPauseHandback(wake) &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
@@ -147,7 +153,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const { handoffAgentId, candidates } = await readCandidates();
     // A Pause's handback runs the stopped request alone: messages saved after it get their own run.
     const handbackOnly = candidates.some((wake) => wake.id === executionWaitRequestId &&
-      parseObject(parseObject(wake.payload).executionWait).savedAtPauseStop === true);
+      isPauseHandback(wake));
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
       wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && !handbackOnly && isOrdinaryBoardComment(wake)));
