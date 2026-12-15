@@ -3,7 +3,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations,
+  environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
   workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -367,6 +367,34 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     expect(after, "the receiver gets one run after the save").toHaveLength(1);
     expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId],
       "that run delivers the board note").toContain(f.commentId);
+  }, 60_000);
+
+  it("a person's answer to the sender's question, given during recovery after a bare hand-over, runs once after the save", async () => {
+    const f = await seedHandover();
+    await queueCommentlessHandover(f);
+    const hold = await openFileHold(f);
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    const refused = new Set((await receiverRuns(f)).map(run => run.id));
+    // The sender had asked the person a question on its note; the person answers it while the files are saved. The
+    // answer wakes the task's owner exactly as question-response delivery does, with its one durable key.
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      kind: "ask_user_questions", status: "answered", sourceCommentId: f.commentId, sourceRunId: f.senderRunId,
+      payload: { version: 1, questions: [] } as never }).returning();
+    const interaction = { issueId: f.issueId, interactionId: question!.id, interactionKind: "ask_user_questions",
+      interactionStatus: "answered", sourceCommentId: f.commentId, sourceRunId: f.senderRunId, externalChatContinuation: false,
+      wakeCommentId: f.commentId, wakeCommentIds: [f.commentId], mutation: "interaction" };
+    await heartbeat.wakeup(f.receiverId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented", payload: interaction,
+      idempotencyKey: `question-response:${question!.id}`, allowRunCoalescing: true,
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { ...interaction, taskId: f.issueId, wakeReason: "issue_commented", source: "issue.interaction.respond" },
+    });
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued" && !refused.has(run.id))) await refuseAtGate(f, run.id);
+    await saveFiles(f, hold);
+    for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    const live = (await receiverRuns(f)).filter(run => ["queued", "scheduled_retry"].includes(run.status));
+    expect(live, "the receiver runs once").toHaveLength(1);
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
   }, 60_000);
 
   it("a parked hand-over waiting on an unfinished blocking task keeps one saved request, then runs once", async () => {
