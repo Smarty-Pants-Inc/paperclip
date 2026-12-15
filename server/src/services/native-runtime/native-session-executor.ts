@@ -327,6 +327,7 @@ import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { traceSearchReady } from "./trace-search-tool.js";
 import { dispatchToolCallback, recoverToolCallback, type SemanticInputAdmission } from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
@@ -19592,6 +19593,8 @@ async function createRunnerdBackendWithinSessionClaim(
   if (preparedPluginTaskOwner.status === "rejected") throw preparedPluginTaskOwner.reason;
   const assignedMcpTools = preparedAssignedMcp.value;
   input.executionContext?.signal.throwIfAborted();
+  // The tool catalog is fixed when the session starts, so trace search loads first when it is enabled.
+  await traceSearchReady();
   const authority = new PaperclipRunnerToolAuthority(input.db, {
     // Hiring follows the saved configuration, not a pool's runtime override.
     hireProvider: nativeRunnerHireProvider(savedCaller?.config),
