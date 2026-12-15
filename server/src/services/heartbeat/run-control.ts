@@ -2051,6 +2051,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     // A message that reached the agent after its Pause began is kept by that pause's own stop, which the
     // lifecycle worker repeats while the pause cannot yet prove its stop (pausing-new-messages.ts).
     const pausing = options.preservePauseDeferred ? await import("../pausing-new-messages.js") : null;
+    // A person's chat receipt or Interrupt queue waiting when any temporary pause stops the agent resumes
+    // through its own path once the pause lifts (pause-turn-before-cancel.ts).
+    const pauseKeeps = options.preservePauseDeferred ? await import("../pause-turn-before-cancel.js") : null;
     return db.transaction(async tx => {
       if (options.preservePauseDeferred) await savePauseMessages(tx as unknown as Db, uniqueAgentIds);
       if (pausing) await pausing.saveMessagesArrivedWhilePausing(tx as unknown as Db, uniqueAgentIds);
@@ -2067,6 +2070,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             and coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') = 'pause_lifted')` : undefined,
           options.preservePauseDeferred ? notKeptByCompanyPauseSql : undefined,
           pausing ? sql`not ${pausing.keptWhilePausingSql}` : undefined,
+          pauseKeeps ? sql`not ${pauseKeeps.keptPersonPauseMessageSql}` : undefined,
         ));
       if (!wakeups.length) return 0;
       for (const companyId of new Set(wakeups.map(row => row.companyId))) {
