@@ -97,10 +97,12 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
   it("names the latest time a saved-work recovery in progress stops waiting", async () => {
     const now = Date.now();
     const deadlineAt = now + 20 * 60_000;
+    const generationId = randomUUID();
     const f = await held("failed", "Inspect the source run.", runId => ({ workspaceRecovery: recovery(runId, "recovering"),
-      systemRecovery: system(runId, { deadlineAt, firstFailureAt: deadlineAt - 30 * 60_000, nextAttemptAt: now + 60_000 }) }));
+      systemRecovery: system(runId, { deadlineAt, firstFailureAt: deadlineAt - 30 * 60_000, nextAttemptAt: now + 60_000, generationId }) }));
+    // The window names the saved-work recovery generation it belongs to: a person's later request starts another.
     expect((await blockerOf(f)).workspaceRecovery).toMatchObject({ status: "recovering", message: "Recovering saved work…",
-      waitUntil: new Date(deadlineAt).toISOString() });
+      waitUntil: new Date(deadlineAt).toISOString(), generationId });
     // A hold with no saved-work recovery: the fresh-continuation fallback's bound from its first pending check.
     const firstPendingAt = now - 5 * 60_000;
     const g = await held("failed", "Inspect the source run.", runId => ({ workspaceRecovery: recovery(runId, "recovering"),

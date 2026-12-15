@@ -8,15 +8,17 @@ const blocker: ExecutionBlocker = {
   recoveryActionId: "action-1", runId: "run-1", agentId: "agent-1", cause: "native_workspace_sync_out_retry_exhausted",
   nextAction: "Recovering saved work…", canRetry: false, canContinue: false, workspaceRepairRequired: true,
   workspaceRecovery: { status: "recovering", stage: "restoring_files", canRetry: false, message: "Recovering saved work…",
-    waitUntil: "2026-12-15T17:05:00.000Z" },
+    waitUntil: "2026-12-15T17:05:00.000Z", generationId: "generation-a" },
 };
+/** The window reaches the panel bound to the recovery action, run and generation it belongs to. */
+const window = (fields: Record<string, unknown>) => ({ ...fields, recoveryActionId: "action-1", runId: "run-1", generationId: "generation-a" });
 
 describe("where a held task's recovery window shows", () => {
   it("in the retained-file panel when the panel owns the recovery", () => {
-    expect(retainedRecoveryDisplay(blocker, true)).toEqual({ noticeBlocker: null, panelRecoveryWindow: { waitUntil: "2026-12-15T17:05:00.000Z" } });
+    expect(retainedRecoveryDisplay(blocker, true)).toEqual({ noticeBlocker: null, panelRecoveryWindow: window({ waitUntil: "2026-12-15T17:05:00.000Z" }) });
     const overdue = { ...blocker, workspaceRecovery: { ...blocker.workspaceRecovery!, waitUntil: undefined, overdue: true as const,
       message: "Still recovering saved work; this is taking longer than expected." } };
-    expect(retainedRecoveryDisplay(overdue, true), "an expired window reaches the panel too").toEqual({ noticeBlocker: null, panelRecoveryWindow: { overdue: true } });
+    expect(retainedRecoveryDisplay(overdue, true), "an expired window reaches the panel too").toEqual({ noticeBlocker: null, panelRecoveryWindow: window({ overdue: true }) });
     const unknown = { ...blocker, workspaceRecovery: { ...blocker.workspaceRecovery!, waitUntil: undefined } };
     expect(retainedRecoveryDisplay(unknown, true), "no window known yet").toEqual({ noticeBlocker: null, panelRecoveryWindow: undefined });
   });
