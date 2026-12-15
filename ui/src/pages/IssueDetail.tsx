@@ -3,6 +3,7 @@ import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { IssueRecoveryActionCard, NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
+import { boardContinuationHold, ContinuationHoldNotice } from "../components/ContinuationHoldNotice";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hooks/useConversationHistoryPages";
@@ -9041,6 +9042,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ) : null;
 
   const activeRecoveryAction = issue.activeRecoveryAction;
+  const continuationHold = boardContinuationHold(issue);
   // The task's own title and description stay at the top of the chat-style
   // thread; an agent conversation has no task header to keep there.
   const taskChatPinnedHeader = taskChatShellEnabled && issueHeaderBlock ? (
@@ -9128,7 +9130,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               retryHeld={Boolean(issue.interruption?.retryRefusal)}
               action={issue.activeRecoveryAction ?? null} />
           )}
-          {resolvedDetailTab === "chat" && !(retryPlacementRunId && retryPlacementRunId === taskRetryControl?.runId ||
+          {resolvedDetailTab === "chat" && continuationHold ? (
+            <ContinuationHoldNotice hold={continuationHold} className={shellSectionClass}
+              canResolve={canBoardResolveRecoveryAction(issue.companyId, boardAccess) && chatViewer === "owner"}
+              onRecorded={() => { invalidateIssueDetail(); invalidateIssueCollections(); }} />
+          ) : resolvedDetailTab === "chat" && !(retryPlacementRunId && retryPlacementRunId === taskRetryControl?.runId ||
             failureNoticeRunId && failureNoticeRunId === interruptionRunId && (noticeExplainsFailure && verifiedRetry.state === "none"
             || issue.interruption?.state === "failed" && issue.interruption.failure &&
               isExecutionRetryRefused(issue.interruption, interruptionRun?.errorCode, interruptionRun?.resultJson))) && (
