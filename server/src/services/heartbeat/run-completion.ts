@@ -77,6 +77,7 @@ import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { onRunRetryCommitted } from "../run-attempt-owner.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
@@ -501,25 +502,34 @@ export async function withRunCompletionHandoff(
   db: Db,
   deps: HeartbeatRunCompletionDependencies,
   execute: (completion: ReturnType<typeof createHeartbeatRunCompletion>) => Promise<void>,
+  runId?: string,
 ) {
   let failure: Parameters<typeof deps.setWakeupStatus> | undefined;
+  let handedOff = false;
+  const flush = async () => {
+    const held = failure;
+    failure = undefined;
+    if (!held) return;
+    const [wakeupRequestId] = held;
+    await deps.setWakeupStatus(...held).catch(err => {
+      logger.warn({ err, wakeupRequestId }, "failed wake left to claimed-wake recovery after run completion");
+    });
+  };
+  // Once the run's retry has committed, the successor holds the work: end the wake then, as before the hold.
+  const stopListening = runId ? onRunRetryCommitted(runId, async () => { handedOff = true; await flush(); }) : undefined;
   const completion = createHeartbeatRunCompletion(db, {
     ...deps,
     setWakeupStatus: async (...args) => {
       const [id, status] = args;
-      if (id && (status === "failed" || status === "timed_out")) failure = args;
+      if (id && !handedOff && (status === "failed" || status === "timed_out")) failure = args;
       else await deps.setWakeupStatus(...args);
     },
   });
   try {
     await execute(completion);
   } finally {
-    if (failure) {
-      const [wakeupRequestId] = failure;
-      await deps.setWakeupStatus(...failure).catch(err => {
-        logger.warn({ err, wakeupRequestId }, "failed wake left to claimed-wake recovery after run completion");
-      });
-    }
+    stopListening?.();
+    await flush();
   }
 }
 
