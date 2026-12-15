@@ -20,11 +20,17 @@ const itemChanges = {
   fields: z.array(field).max(100).optional(), tags: z.array(z.string().max(128)).max(50).optional(),
 };
 const target = { vaultId: id, itemId: id };
+export const ONEPASSWORD_LIST_ITEMS_DEFAULT_LIMIT = 50;
+const listItems = z.object({
+  vaultId: id,
+  title: z.string().min(1).max(1024).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+}).strict();
 const operations = [
   { name: "onepassword_list_vaults", description: "List vaults accessible to this service account.", risk: "read", schema: z.object({}).strict() },
-  { name: "onepassword_list_items", description: "List item summaries in an accessible vault, without secret field values.", risk: "read", schema: z.object({ vaultId: id }).strict() },
-  { name: "onepassword_get_item", description: "Read an item, including its secret fields, from an accessible vault.", risk: "read", schema: z.object(target).strict() },
-  { name: "onepassword_resolve_secret", description: "Resolve one op://vault/item/field reference. Returns the requested secret to the agent.", risk: "read", schema: z.object({ reference: z.string().min(8).max(2048).regex(/^op:\/\/[^\s]+$/) }).strict() },
+  { name: "onepassword_list_items", description: "List item summaries (id, title, category; no secret values) in an accessible vault. To find one item, pass its title: matching is case-insensitive, exact titles come first, then titles that contain it. Returns { items, matched, truncated } with at most limit items (default 50, up to 200). Do not list a whole vault to find one item.", risk: "read", schema: listItems },
+  { name: "onepassword_get_item", description: "Read an item, including its secret fields, from an accessible vault by vaultId and itemId. Find the itemId with onepassword_list_items and a title filter, not by listing the whole vault. To read a single field, onepassword_resolve_secret is faster.", risk: "read", schema: z.object(target).strict() },
+  { name: "onepassword_resolve_secret", description: "Resolve one secret reference op://<vault>/<item>/<field> (or op://<vault>/<item>/<section>/<field>) and return that one value to the agent. Each part may be a name or an ID, for example op://Engineering/Example API key/credential. Names may use letters, digits, spaces, '-', '_' and '.'; for any other character use the ID from onepassword_list_vaults or onepassword_list_items. This is the fastest way to read one field.", risk: "read", schema: z.object({ reference: z.string().min(8).max(2048).regex(/^op:\/\/[^\r\n\t]+$/) }).strict() },
   { name: "onepassword_create_item", description: "Create a Login, Password, API Credentials, or Secure Note item in an accessible vault.", risk: "write", schema: z.object({ ...itemChanges, vaultId: id, title: z.string().min(1).max(1024), category: z.enum(["Login", "Password", "ApiCredentials", "SecureNote"]) }).strict() },
   { name: "onepassword_update_item", description: "Update specified item properties. Supplied fields and tags replace their existing arrays; omitted properties are preserved.", risk: "write", schema: z.object({ ...target, ...itemChanges }).strict() },
   { name: "onepassword_archive_item", description: "Archive an item in an accessible vault.", risk: "destructive", schema: z.object(target).strict() },
