@@ -1,3 +1,4 @@
+import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
@@ -96,7 +97,7 @@ export const FRESH_CONTINUATION_PENDING_BOUND_MS = 10 * 60_000;
 /** Longer cap while the exact-recovery owner shows progress (a new event or a renewed lease). */
 export const FRESH_CONTINUATION_PROGRESS_BOUND_MS = 15 * 60_000;
 /** Saved-work recovery that is running and advancing keeps its own budget. */
-export const FRESH_CONTINUATION_SAVED_WORK_BOUND_MS = 30 * 60_000;
+export const FRESH_CONTINUATION_SAVED_WORK_BOUND_MS = HELD_RECOVERY_BOUND_MS;
 export const NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS = FRESH_CONTINUATION_PROGRESS_BOUND_MS;
 const EXACT_RECOVERY_RECHECK_MS = 60_000;
 

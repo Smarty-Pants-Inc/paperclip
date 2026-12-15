@@ -19,7 +19,7 @@ export async function withHumanDirectedWork(
   // One snapshot binds the live run, current assignee, and authenticated wake.
   // Reassignment cancels the old request records in the assignment transaction.
   // Neither those records nor cancelled executions can lend authority to retries.
-  // UNION deduplicates rows so a malformed retry cycle terminates without a cap.
+  // UNION ends a malformed retry cycle without a cap; LIMIT 1 keeps each retry link a primary-key lookup.
   const [issue] = await db.execute<{ id: string }>(sql`
     WITH RECURSIVE current_task AS (
       SELECT i.id, i.conversation_agent_id, i.conversation_user_id, r.id AS run_id
@@ -33,7 +33,7 @@ export async function withHumanDirectedWork(
       FROM heartbeat_runs r JOIN current_task t ON t.run_id = r.id
       UNION
       SELECT parent.id, parent.retry_of_run_id
-      FROM heartbeat_runs parent JOIN task_runs child ON parent.id = child.retry_of_run_id
+      FROM task_runs child CROSS JOIN LATERAL (SELECT p.* FROM heartbeat_runs p WHERE p.id = child.retry_of_run_id LIMIT 1) parent
       JOIN current_task t ON t.id::text = coalesce(parent.context_snapshot->>'issueId', parent.context_snapshot->>'taskId')
       WHERE parent.company_id = ${input.companyId}::uuid AND parent.agent_id = ${input.agentId}::uuid
         AND parent.status <> 'cancelled'

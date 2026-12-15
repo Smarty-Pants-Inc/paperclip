@@ -107,7 +107,8 @@ function TaskChatTurnContent({
   const streamlined = useStreamlinedTaskChatPresentation();
   const currentRunId = useTaskChatSessionRun();
   const dockRunId = item.summary.failed || item.summary.personStopped ? null : currentRunId;
-  const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim()) || item.hasSavedReply;
+  const hasContent = taskChatRunHasContent(item.items) || Boolean(item.finalResponse?.text.trim()) || item.hasSavedReply ||
+    Boolean(item.workHistory);
   const readRef = useAgentChatRead(item.finalResponse?.id ?? "", item.finalResponse?.createdAtIso,
     Boolean(item.standaloneHeader && item.finalResponse?.author === "agent" && !item.finalResponse.optimistic));
   const settledLabel = answerEndState(item.summary);
@@ -139,7 +140,7 @@ function TaskChatTurnContent({
           ) : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
-        {item.workHistory && <SavedWork item={item} completed={completed} />}
+        {item.workHistory && <SavedWork item={item} completed={completed || (item.settled && item.summary.failed === true) || item.workOnly === true} />}
         {item.items.length > 0 ? (
           <div
             className="flex min-w-0 flex-col gap-2 py-1"
@@ -163,9 +164,10 @@ function TaskChatTurnContent({
             <TaskChatMessageBody item={item.finalResponse} />
           </div>
         ) : null}
-        {item.settled && !hideFooter && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} cancelled={item.summary.cancelled} waiting={Boolean(item.waitingLabel)}
+        {item.settled && !hideFooter && (!item.workOnly || (item.footerNotice?.kind === "message" && Boolean(item.footerNotice.endStateRunId))) && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} cancelled={item.summary.cancelled} waiting={Boolean(item.waitingLabel)}
           duration={item.summary.durationLabel}
           state={answerEndState({ ...item.summary, duration: item.summary.durationLabel, waitingLabel: item.waitingLabel })}
+          endPending={item.finalResponse?.nativeEndPending}
           at={item.finishedAtMs ?? item.finalResponse?.createdAtIso ?? item.finalResponse?.atMs}
           timestamp={timestampPrefix ?? item.finalResponse?.timestamp} copyText={item.finalResponse?.text || answerCopyText(item.items)}
           actions={leading} notice={item.footerNotice} retry={footerRetry} /> : null}

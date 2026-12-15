@@ -167,6 +167,8 @@ import {
   mergePendingIssueQueuedComments,
   hasIssueReadBody,
   normalizeIssueQueuedCommentQueue,
+  queuedCommentHeldFromLiveReply,
+  queuedCommentSteerConfirmed,
   startingQueuedCommentIds,
   messagesAfterStop,
   type QueuedStartRun,
@@ -1842,6 +1844,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const history = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
     const byId = new Map(history.map(run => [run.runId, run]));
     // The poll owns receipts, but a stale non-terminal row cannot undo completion.
+    // Proven answer clocks come from either read; neither can drop the other's.
+    const answerClocks = (...rows: (typeof history)[number][]) => {
+      const merged = new Map<string, NonNullable<(typeof history)[number]["nativeAnswerCompletions"]>[number]>();
+      for (const row of rows) for (const completion of row.nativeAnswerCompletions ?? []) {
+        merged.set(`${completion.commentId ?? ""}:${completion.itemId ?? ""}`, completion);
+      }
+      return merged.size ? [...merged.values()] : rows.find(row => row.nativeAnswerCompletions)?.nativeAnswerCompletions;
+    };
     for (const run of historyExpanded ? [] : conversationMode ? [...commentRuns.data, ...requestRuns.data] : steeredRunIds.length ? steeredRuns.data ?? [] : []) {
       const polled = byId.get(run.runId);
       if (!polled) byId.set(run.runId, run);
@@ -1850,7 +1860,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           ...polled,
           status: run.status,
           finishedAt: run.finishedAt,
+          nativeAnswerCompletions: answerClocks(polled, run),
         });
+      } else if (run.nativeAnswerCompletions?.length) {
+        byId.set(run.runId, { ...polled, nativeAnswerCompletions: answerClocks(polled, run) });
       }
     }
     return [...byId.values()];
@@ -2623,13 +2636,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         (comment.chatDeliveryPreview === "interrupt" ||
           (comment.chatDeliveryPreview === "steer" && queuedMessageAutoSteerDelayMs === 0));
       // A saved plain send stays "Sending into this reply" until the steer lands, unless the server
-      // refuses it for now (its queue lists it without steering available) or its run ended first.
+      // refuses it for now (its queue lists it without steering available, or holds it for the next run)
+      // or its run ended first.
       const expectedSteerRunId = expectedSteerCommentRunIds.get(comment.id);
       const expectedSteer = Boolean(expectedSteerRunId && liveRunIds.has(expectedSteerRunId) &&
-        !(authoritativeQueuedCommentQueue?.steeringDisposition !== "available" &&
-          authoritativeQueuedCommentQueue?.entries.some(entry => entry.comment.id === comment.id)));
-      const steering = expectedSteer || localSteeringPlacements.has(comment.id) ||
-        (stagedSend && "chatDeliveryPreview" in comment && comment.chatDeliveryPreview === "steer");
+        !queuedCommentHeldFromLiveReply(authoritativeQueuedCommentQueue, comment.id));
+      // A plain Send is called "Sending into this reply" only once the server's queue lists it for the live
+      // reply. Before that (the optimistic echo, or a receipt ahead of the queue read) the reply may not take it:
+      // before its first reply the run holds it for its own run. The copy stays neutral until then.
+      const steering = localSteeringPlacements.has(comment.id) ||
+        (expectedSteer && queuedCommentSteerConfirmed(authoritativeQueuedCommentQueue, comment.id));
       const pendingPlacement = stagedSend || expectedSteer || localSteeringPlacements.has(comment.id);
       if (inThread) sentCommentIds.add(comment.id);
       const heldForResume = showPausedQueueInThread && comment.authorType === "user" && !comment.deletedAt && queuedIds.has(comment.id);

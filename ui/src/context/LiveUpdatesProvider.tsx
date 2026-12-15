@@ -3,7 +3,7 @@ import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { invalidateCommentInputFacts, mergeLiveIssueActivity } from "../lib/issue-chat-history-queries";
-import { isLiveReconciledQuery } from "../lib/live-reconcile";
+import { isLiveReconciledQuery, startsWithQueryKey } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
   applyAgentStatusToList,
@@ -95,11 +95,13 @@ import { agentRouteRef } from "../lib/utils";
 import { markdownToPlainText } from "../lib/markdown-plain-text";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
-import { invalidateAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
+import { invalidateAfterInFlightRead, readAgainAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
 
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
 const TOAST_COOLDOWN_MAX = 3;
 const RECONNECT_SUPPRESS_MS = 2000;
+/** Reads that can miss a change made before the socket subscribed while they were in flight. */
+const READ_AGAIN_AFTER_OPEN = [["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"]] as const;
 const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
@@ -3007,16 +3009,22 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         if (initialHealthyOpen) {
           invalidationBatcher.markBaseline(openAt);
         }
-        void queryClient.invalidateQueries({
-          type: "active",
-          predicate: initialHealthyOpen
-            ? (query) => shouldReconcileOnInitialHealthyOpen(liveCompanyId, query, {
-              now: openAt,
-              isRestoredSavedRead: isRestoredSavedRead(queryClient, query.queryKey),
-              onAttentionSurface: isAttentionSurfaceLocation(pathnameRef.current, searchRef.current),
-            })
-            : isLiveReconciledQuery,
-        }, { cancelRefetch: false });
+        const reconcile = initialHealthyOpen
+          ? (query: Query) => shouldReconcileOnInitialHealthyOpen(liveCompanyId, query, {
+            now: openAt,
+            isRestoredSavedRead: isRestoredSavedRead(queryClient, query.queryKey),
+            onAttentionSurface: isAttentionSurfaceLocation(pathnameRef.current, searchRef.current),
+          })
+          : isLiveReconciledQuery;
+        // A card, queue or email read already in flight was sent before this subscription, and the reconcile
+        // below joins it. When an invalidation started that read, joining it records no new invalidation, so
+        // nothing reads again after it settles: read once more then, and only then.
+        for (const query of queryClient.getQueryCache().findAll({ type: "active", predicate: reconcile })) {
+          if (READ_AGAIN_AFTER_OPEN.some(prefix => startsWithQueryKey(query.queryKey, prefix))) {
+            readAgainAfterInFlightRead(queryClient, query);
+          }
+        }
+        void queryClient.invalidateQueries({ type: "active", predicate: reconcile }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };
 

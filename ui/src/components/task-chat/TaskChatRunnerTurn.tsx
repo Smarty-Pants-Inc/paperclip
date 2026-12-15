@@ -280,7 +280,6 @@ function RunnerTurnContent({
   savedResponseAnchorIds,
   savedResponses,
   readReceipt,
-  awaitingSavedReply = false,
   status,
   execution,
   preparationLabel,
@@ -297,6 +296,7 @@ function RunnerTurnContent({
   pendingWaitLabel = null,
   waitSummary = null,
   continuedAfterSteering = false,
+  endingOwnedElsewhere = false,
   personStopped = false,
   footerNotice,
   footerRetry,
@@ -326,8 +326,6 @@ function RunnerTurnContent({
   /** Every durable answer owned by this segment, in addition to its final. */
   savedResponses?: readonly TaskChatMessageItem[];
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
-  /** The final is complete and its saved copy is expected but not on the page yet. */
-  awaitingSavedReply?: boolean;
   status: string;
   execution?: ExecutionProjection | null;
   /** Receipt-backed progress, or neutral feedback while Send/Retry has no run yet. */
@@ -355,6 +353,8 @@ function RunnerTurnContent({
   waitSummary?: string | null;
   /** The visible tail resumes the same native run after an accepted steer. */
   continuedAfterSteering?: boolean;
+  /** A failed attempt whose ending the recovery or the retry that followed owns: no ending of its own. */
+  endingOwnedElsewhere?: boolean;
   personStopped?: boolean;
   footerNotice?: TaskChatAnswerNotice;
   footerRetry?: ReactNode;
@@ -453,7 +453,12 @@ function RunnerTurnContent({
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
-  const showFooter = Boolean((terminal || pendingWait) &&
+  // A saved failure receipt (a persisted end-state message, not a generated marker) is that run's own
+  // ending: it keeps the footer even when the recovery or a retry owns the run's status (the page
+  // defers to the receipt). Generated endings give way.
+  const savedReceipt = footerNotice?.kind === "message" && Boolean(footerNotice.endStateRunId);
+  const ownsEnding = !(endingOwnedElsewhere && failed && !personStopped && !savedReceipt);
+  const showFooter = ownsEnding && Boolean((terminal || pendingWait) &&
     (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice));
   // Only this segment's timed Stop footer replaces a saved marker. A wait
   // or another notice can occupy the footer without rendering that label.
@@ -470,7 +475,14 @@ function RunnerTurnContent({
   const compactRows = useTaskChatCompactWork(workHistory, terminal && completedDisclosure);
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
-  const compactWorkDisclosure = completedDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
+  // A failed run read in compact form has no loaded work (its progress prose may remain): its work
+  // opens from the same disclosure as an answered run's.
+  // Once the person opens it, the read work stays under this fold (the read settled: no message), so
+  // that one click shows the work and the fold closes again, as an answered run's does.
+  const failedWorkDisclosure = terminal && failed && !personStopped && !carriesTaskCards && Boolean(workHistory?.label) &&
+    (!workHistory?.message || !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0));
+  const workDisclosure = completedDisclosure || failedWorkDisclosure;
+  const compactWorkDisclosure = workDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
 
   const renderTimelineChild = (row: (typeof timelineRows)[number]) =>
@@ -495,7 +507,7 @@ function RunnerTurnContent({
       data-thread-anchor={row.id}
     >
       <TaskChatAnswerSlot atMs={taskChatAuthoredAt(row) ?? -Infinity} />
-      {disclosureRow && completedDisclosure ? <TaskChatRunnerTimeline
+      {disclosureRow && workDisclosure ? <TaskChatRunnerTimeline
         turnId={`${turnId}:${row.id}`}
         rows={[row]}
         completed
@@ -535,7 +547,17 @@ function RunnerTurnContent({
         content: renderRow(span.divider) });
     }
   }
-  for (const row of timelineRows) {
+  // A failed run read in compact form keeps only its prose: all of it, in authored order, sits once
+  // under the one disclosure that can read the run's full history.
+  const failedProseUnderOneFold = failedWorkDisclosure && compactWorkDisclosure && Boolean(historyDisclosurePhaseId) &&
+    timelineRows.every(row => row.kind === "activity_phase");
+  if (failedProseUnderOneFold) {
+    const firstAt = taskChatAuthoredAt(timelineRows[0]!);
+    parts.push({ key: "inspect-work-history", authoredAtMs: firstAt, timeline: true, content: <TaskChatRunnerTimeline
+      key={turnId} turnId={turnId} rows={timelineRows} completed history={workHistory} renderChild={renderTimelineChild}
+      expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
+  }
+  for (const row of failedProseUnderOneFold ? [] : timelineRows) {
     if (row.kind !== "activity_phase") {
       parts.push({ key: row.id, authoredAtMs: taskChatAuthoredAt(row), placement: placeWorkAt(taskChatAuthoredAt(row), taskChatAuthoredEventSeq(row)), timeline: true, content: renderRow(row) });
       continue;
@@ -562,7 +584,10 @@ function RunnerTurnContent({
       // A tool-only fragment must not inherit the phase's earlier prose.
       const fragment = pieces.length === 1 ? row : { ...row, ...piece, interstitial: piece.interstitial, id: `${row.id}:receipt:${index}` };
       const answerId = piece.interstitial && answerFor(piece.interstitial.id) ? piece.interstitial.id : undefined;
-      const fragmentHistory = !compactRows && !inlineOwnsReasoning && row.id === historyDisclosurePhaseId && index === pieces.length - 1 ? workHistory : undefined;
+      // In a failed run read in compact form, every fold that can open reads the full history; only
+      // the last one carries the work label.
+      const fragmentHistory = !compactRows && !inlineOwnsReasoning && row.id === historyDisclosurePhaseId && index === pieces.length - 1
+        ? workHistory : failedWorkDisclosure && compactWorkDisclosure && workHistory ? { ...workHistory, label: undefined } : undefined;
       parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment, fragmentHistory) });
     }
   }
@@ -591,12 +616,13 @@ function RunnerTurnContent({
         <TaskChatAnswerSlot atMs={authoredAtMs ?? -Infinity} />
         <TaskChatBubble item={{ ...reply, authorName: agentName ?? undefined, agentIcon, agent }}
           animateEntry={false} hideAgentIdentity footer={savedStopMarker ? null :
-            <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} />
+            <TaskChatSealedAnswerFooter answer={reply} runId={runId} startedAtMs={startedAtMs} runClock={finalRunClock} />
           } />
       </div>,
     });
   }
-  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length);
+  const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length) ||
+    compactWorkDisclosure;
   // A response wake can complete the answer while leaving the conversation open.
   const answerRunClock = final && !failed && !personStopped && !savedMarkerResponse && !pendingWait &&
     !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
@@ -605,12 +631,9 @@ function RunnerTurnContent({
   // its saved final never adds a second "Worked for" line under "Couldn't finish".
   // Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
-    // A saved answer ends at its saved time, as in every other view of it. While its saved
-    // copy is on its way, the reserved slot stays empty rather than show a second clock.
-    ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso,
-        completedAtMs: readReceipt || response.origin ? undefined : response.completedAtMs }}
-        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} awaitingSave={awaitingSavedReply && !readReceipt && !response.origin}
-        endingOwnedByRun={personStopped || savedMarkerResponse || failed} /> : null;
+    // The native completion ends the answer in every view; saving it keeps that time.
+    ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
+        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse || failed} /> : null;
   const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} cancelled={cancelled} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null

@@ -188,7 +188,15 @@ function toolArgumentsEncryptionKey(secret: string) {
   return Buffer.from(hkdfSync("sha256", secret, Buffer.alloc(0), TOOL_ARGUMENTS_ENCRYPTION_CONTEXT, 32));
 }
 
-function containsSensitiveToolArguments(canonicalArguments: string) {
+/** The identity the previous release gave arguments that are sensitive only for a provider secret, else null: a
+ * lookup-only key, so a write replayed across the upgrade finds its earlier invocation. */
+export function priorToolRequestIdentityHash(value: unknown) {
+  const canonical = canonicalToolArguments(value);
+  return containsSensitiveToolArguments(canonical) && !containsSensitiveToolArguments(canonical, false)
+    ? createHash("sha256").update(canonical).digest("hex") : null;
+}
+
+function containsSensitiveToolArguments(canonicalArguments: string, providerSecrets = true) {
   try {
     const value: unknown = JSON.parse(canonicalArguments);
     // Wrapping preserves recursive redaction for root arrays and strings too.
@@ -197,9 +205,12 @@ function containsSensitiveToolArguments(canonicalArguments: string) {
     // Keep transfer capability URLs classified as sensitive for request identity
     // hashing and approval encryption so side-effect idempotency keys stay
     // stable across display-redaction changes and bearer URLs stay encrypted.
+    // A provider secret (a 1Password item's secret field, a resolved value) makes the arguments sensitive: encrypted
+    // when signed, keyed in the request identity. The signed payload and signature are unchanged.
     return (
       containsTransferCapabilityUrl(serialized) ||
-      redactSensitiveText(stableSerialize(redacted)) !== serialized
+      redactSensitiveText(stableSerialize(redacted)) !== serialized ||
+      (providerSecrets && (providerSecretValues(value).length > 0 || containsWithheldProviderItem(value)))
     );
   } catch {
     // Canonical arguments normally come from canonicalToolArguments. Never
@@ -391,16 +402,129 @@ function cutWholeCharacters(text: string, max: number): string {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
 }
 
-export function summarizeToolValue(value: unknown) {
+// Audit summaries of 1Password payloads are content-free: an item (an object whose `fields` carry a `fieldType`, in a
+// result or in arguments) becomes its shape, and a stray secret-typed field or a resolved secret ({ value }) is masked,
+// also inside a JSON string such as a result's `content`. The hash and size still describe the value.
+const PROVIDER_SECRET_FIELD_TYPES = new Set(["Concealed", "Totp", "CreditCardNumber", "SshKey"]);
+/**
+ * A 1Password item, or an item change, whose content is withheld: one with a typed field, or with a vault and non-empty
+ * notes or tags (a Secure Note's secret is its notes). Its summaries keep only its shape, and arguments that hold one
+ * are encrypted when signed and keyed in the request identity.
+ */
+function isWithheldProviderItem(record: Record<string, unknown>) {
+  return (Array.isArray(record.fields) && record.fields.some(field => typeof (field as { fieldType?: unknown })?.fieldType === "string"))
+    || (typeof record.vaultId === "string" && ((typeof record.notes === "string" && record.notes !== "")
+      || (Array.isArray(record.tags) && record.tags.length > 0)));
+}
+
+function containsWithheldProviderItem(value: unknown): boolean {
+  if (typeof value === "string") {
+    if (!/^\s*[[{]/.test(value)) return false;
+    try { return containsWithheldProviderItem(JSON.parse(value)); } catch { return false; }
+  }
+  if (!value || typeof value !== "object") return false;
+  return (!Array.isArray(value) && isWithheldProviderItem(value as Record<string, unknown>))
+    || Object.values(value as Record<string, unknown>).some(containsWithheldProviderItem);
+}
+
+/** The values maskProviderSecrets hides (secret-typed fields, an item's notes and a resolved { value }), for scrubbing free text. */
+export function providerSecretValues(value: unknown): string[] {
+  if (typeof value === "string") {
+    if (!/^\s*[[{]/.test(value)) return [];
+    try { return providerSecretValues(JSON.parse(value)); } catch { return []; }
+  }
+  if (!value || typeof value !== "object") return [];
+  const record = value as Record<string, unknown>, entries = Object.entries(record);
+  const own = !Array.isArray(value) && typeof record.value === "string"
+    && (PROVIDER_SECRET_FIELD_TYPES.has(String(record.fieldType)) || entries.length === 1) ? [record.value] : [];
+  const notes = !Array.isArray(value) && isWithheldProviderItem(record) && typeof record.notes === "string" && record.notes !== "" ? [record.notes] : [];
+  return [...own, ...notes, ...entries.flatMap(([, item]) => providerSecretValues(item))];
+}
+
+export function maskProviderSecrets(value: unknown): unknown {
+  if (typeof value === "string") {
+    if (!/^\s*[[{]/.test(value)) return value;
+    try { const parsed = JSON.parse(value), masked = maskProviderSecrets(parsed); return masked === parsed ? value : JSON.stringify(masked); } catch { return value; }
+  }
+  if (!value || typeof value !== "object" || value instanceof Date) return value;
+  const record = value as Record<string, unknown>, entries = Object.entries(record);
+  if (isWithheldProviderItem(record)) {
+    // The item's identity stays reviewable (which vault, which item, its category); no title, field value, notes or tags.
+    // A card names the item from the provider's own projection, whose title is masked like an argument summary.
+    const identity = Object.fromEntries(["vaultId", "itemId", "id", "category"].flatMap(key =>
+      typeof record[key] === "string" ? [[key, record[key]]] : []));
+    return { onePasswordItem: "content withheld", ...identity, keys: Object.keys(record).sort(),
+      ...(Array.isArray(record.fields) ? { fieldCount: record.fields.length } : {}),
+      ...(Array.isArray(record.tags) ? { tagCount: record.tags.length } : {}) };
+  }
+  const secret = !Array.isArray(value) && typeof record.value === "string"
+    && (PROVIDER_SECRET_FIELD_TYPES.has(String(record.fieldType)) || entries.length === 1);
+  const masked = entries.map(([key, item]) => [key, secret && key === "value" ? REDACTED_EVENT_VALUE : maskProviderSecrets(item)] as const);
+  if (masked.every(([, item], index) => item === entries[index]![1])) return value;
+  return Array.isArray(value) ? masked.map(([, item]) => item) : Object.fromEntries(masked);
+}
+
+/** The value's shape: every string, number and boolean leaf by its type, keys sorted. A digest of this says what came back and nothing of it. */
+function shapeOfValue(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.map(shapeOfValue);
+  if (typeof value === "object") return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)).map(([key, nested]) => [key, shapeOfValue(nested)]));
+  return typeof value;
+}
+
+/** For a result that handed a secret over: the hash and size describe the result's SHAPE, not its serialization, so a short secret cannot be
+ *  recovered by hashing guesses of the predictable text around it. The summary says so (`withheld_shape_digest`). */
+function withholdShapeDigest<T extends { sha256: string; sizeBytes: number; redactedFields: string[] }>(summary: T, value: unknown): T {
+  const shape = stableSerialize(shapeOfValue(value));
+  return { ...summary, sha256: createHash("sha256").update(shape).digest("hex"), sizeBytes: Buffer.byteLength(shape, "utf8"),
+    redactedFields: [...new Set([...summary.redactedFields, WITHHELD_SHAPE_DIGEST])] };
+}
+
+/** `display` masks more in the stored text, before it is cut (a run's registered values); hashes and sizes keep the value's, except
+ * for a withheld 1Password item, whose hash and size describe its withheld shape. */
+export function summarizeToolValue(value: unknown, display?: (text: string) => string) {
   const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
   const serialized = stableSerialize(redacted);
-  const redactedText = redactSensitiveText(serialized);
+  const masked = maskProviderSecrets(redacted); // A masked summary is never complete arguments (redactedFields says so).
+  const sanitized = redactSensitiveText(masked === redacted ? serialized : stableSerialize(masked));
+  const redactedText = display ? display(sanitized) : sanitized;
+  // A withheld 1Password item's hash and size describe its withheld shape: a hash or length of its content would let a
+  // reader test guesses of a short note offline.
+  const described = containsWithheldProviderItem(redacted) ? stableSerialize(masked) : serialized;
   return {
     summary: redactedText.length > 4000 ? `${cutWholeCharacters(redactedText, 3997)}...` : redactedText,
-    sizeBytes: Buffer.byteLength(serialized, "utf8"),
-    sha256: createHash("sha256").update(serialized).digest("hex"),
-    redactedFields: redactedText.includes(REDACTED_EVENT_VALUE) ? ["sensitive_value"] : [],
+    sizeBytes: Buffer.byteLength(described, "utf8"),
+    sha256: createHash("sha256").update(described).digest("hex"),
+    redactedFields: [
+      ...(redactedText.includes(REDACTED_EVENT_VALUE) || masked !== redacted || redactedText !== sanitized ? ["sensitive_value"] : []),
+      ...(described === serialized ? [] : [WITHHELD_SHAPE_DIGEST]),
+    ],
   };
+}
+
+/** The hash and size of a value's withheld 1Password item shape, or null when it holds no withheld item. */
+export function withheldProviderShapeDigest(value: unknown): { sha256: string; sizeBytes: number } | null {
+  if (!containsWithheldProviderItem(value)) return null;
+  const shape = stableSerialize(maskProviderSecrets(value));
+  return { sha256: createHash("sha256").update(shape).digest("hex"), sizeBytes: Buffer.byteLength(shape, "utf8") };
+}
+
+/** Marks a summary whose hash and size describe a withheld 1Password item's shape (written by this release on). */
+export const WITHHELD_SHAPE_DIGEST = "withheld_shape_digest";
+
+/**
+ * The identities a stored request written before withheld items got a shape digest can hold for these arguments: the
+ * plain hash of the arguments (its request identity then) and that release's summary hash. A request's own stored
+ * summary decides: one this release wrote carries WITHHELD_SHAPE_DIGEST and gets none, so a plain hash is never accepted
+ * for it. The caller still compares the complete signed arguments.
+ */
+export function historicalToolRequestIdentities(value: unknown, storedSummary: { redactedFields?: string[] | null } | null | undefined): string[] {
+  if (storedSummary?.redactedFields?.includes(WITHHELD_SHAPE_DIGEST)) return [];
+  const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
+  return [...new Set([
+    createHash("sha256").update(canonicalToolArguments(value)).digest("hex"),
+    createHash("sha256").update(stableSerialize(redacted)).digest("hex"),
+  ])];
 }
 
 export async function validateToolContent(input: {
@@ -415,6 +539,10 @@ export async function validateToolContent(input: {
    * file-upload tool. Defaults to `false`.
    */
   preserveNotionUploadGrant?: boolean;
+  /** Masks more in the returned summary's text before it is cut (a run's registered values); findings are unchanged. */
+  maskSummary?: (text: string) => string;
+  /** The result handed a secret over: its stored hash and size are a shape digest (`withheld_shape_digest`), not the serialization's. */
+  withholdShapeDigest?: boolean;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
@@ -513,7 +641,8 @@ export async function validateToolContent(input: {
   return {
     value: liveValue,
     auditValue,
-    summary: redactedSummary,
+    summary: ((summary) => input.withholdShapeDigest ? withholdShapeDigest(summary, auditValue) : summary)(
+      input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary),
     findings,
     detectorMetadata,
   };

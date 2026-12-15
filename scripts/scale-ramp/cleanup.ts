@@ -112,10 +112,13 @@ export async function cleanupRun(input: CleanupInput): Promise<CleanupReport> {
 
   const runs = await read<Json[]>("list runs", `/api/companies/${companyId}/heartbeat-runs?summary=true&limit=1000`, []);
   const live = new Map<string, Json>();
+  // A lease's run names its agent for a reader that gets no lease metadata (a company member, not an instance admin).
+  const runAgentIds = new Map<string, string>(runs.map(run => [String(run.id), String(run.agentId)]));
   for (const run of runs) if (agentIds.has(String(run.agentId)) && LIVE_RUN_STATUSES.has(String(run.status))) live.set(String(run.id), run);
   if (runs.length >= 1_000) {
     await mapLimit([...agentIds], PARALLELISM, async agentId => {
       const own = await read<Json[]>(`list runs of ${agentId}`, `/api/companies/${companyId}/heartbeat-runs?agentId=${agentId}&summary=true&limit=50`, []);
+      for (const run of own) runAgentIds.set(String(run.id), String(run.agentId));
       for (const run of own) if (LIVE_RUN_STATUSES.has(String(run.status))) live.set(String(run.id), run);
     });
   }
@@ -198,7 +201,8 @@ export async function cleanupRun(input: CleanupInput): Promise<CleanupReport> {
         leases = null;
       }
       if (leases === null) break;
-      active = leases.filter(lease => taskIds.has(String(lease.issueId)) || agentIds.has(String(lease.metadata?.agentId ?? "")));
+      active = leases.filter(lease => taskIds.has(String(lease.issueId)) || agentIds.has(String(lease.metadata?.agentId ?? ""))
+        || agentIds.has(runAgentIds.get(String(lease.heartbeatRunId)) ?? ""));
       for (const lease of active) seen.add(String(lease.id));
       report.activeSandboxLeases = active.length;
       if (active.length === 0 || clock.now() >= until) break;
