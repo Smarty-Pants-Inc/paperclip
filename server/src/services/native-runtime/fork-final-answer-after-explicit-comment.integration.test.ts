@@ -67,9 +67,12 @@ suite("a task's final answer after the agent's earlier comment", () => {
     return { bodies: comments.map(comment => comment.body), decision: (run!.resultJson as Record<string, unknown> | null)?.presentationDecision };
   }
 
-  it("saves a short final answer that only appears inside a word of the earlier comment", async () => {
-    const settled = await finishedRun("Checking ticket 142 now.", "42");
-    expect(settled.bodies).toEqual(["Checking ticket 142 now.", "42"]);
+  it.each([
+    { earlier: "Checking invoice 142 now.", final: "42" },
+    { earlier: "Not finished checking yet.", final: "No" },
+  ])("saves a short final answer that only appears inside a word of the earlier comment: $final", async ({ earlier, final }) => {
+    const settled = await finishedRun(earlier, final);
+    expect(settled.bodies).toEqual([earlier, final]);
     expect(settled.decision).toMatchObject({ chosenSource: "final_agent_message", commentAction: "create" });
   }, 60_000);
 
