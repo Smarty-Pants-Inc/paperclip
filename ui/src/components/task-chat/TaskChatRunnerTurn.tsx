@@ -477,8 +477,10 @@ function RunnerTurnContent({
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
   // A failed run read in compact form has no loaded work (its progress prose may remain): its work
   // opens from the same disclosure as an answered run's.
+  // Once the person opens it, the read work stays under this fold (the read settled: no message), so
+  // that one click shows the work and the fold closes again, as an answered run's does.
   const failedWorkDisclosure = terminal && failed && !personStopped && !carriesTaskCards && Boolean(workHistory?.label) &&
-    !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0);
+    (!workHistory?.message || !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0));
   const workDisclosure = completedDisclosure || failedWorkDisclosure;
   const compactWorkDisclosure = workDisclosure && Boolean(workHistory?.label) && !compactRows && !inlineOwnsReasoning;
   const historyDisclosurePhaseId = timelineRows.filter(row => row.kind === "activity_phase").at(-1)?.id;
