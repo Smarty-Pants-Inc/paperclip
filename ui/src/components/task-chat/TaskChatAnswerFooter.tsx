@@ -124,18 +124,19 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runCloc
   runClock?: TaskChatRunClock;
   endingOwnedByRun?: boolean;
 }) {
-  // The answer owns the seal and timestamp, but neither ends the run clock.
-  // Until the run's own finish is known the footer shows no number.
+  // A drawn answer shows its final state at once: "Worked for N" from
+  // the run's start to this answer's own end. Saving after the answer is not
+  // work the person waits for, so the run's later finish never changes it, and
+  // a missing terminal event cannot leave a working label under the answer.
   const currentRunId = useTaskChatSessionRun();
   const end = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
-  const finishing = runClock?.finishedAtMs === null;
-  const duration = end == null || finishing ? null
-    : formatAnswerDuration(taskChatAnswerElapsed(runClock ?? { startedAtMs, finishedAtMs: end }));
-  const sealed = end != null && Number.isFinite(end) && (duration != null || finishing);
+  const duration = end == null ? null
+    : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs: runClock?.startedAtMs ?? startedAtMs, finishedAtMs: end }));
+  const sealed = end != null && Number.isFinite(end) && duration != null;
   return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot"
     data-status-pending={!sealed && currentRunId === runId || undefined}>
     {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
-      placedWithAnswer state={finishing ? "Finishing" : answerEndState({ duration })} duration={duration}
+      placedWithAnswer state={answerEndState({ duration })} duration={duration}
       at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}
   </div>;
 }

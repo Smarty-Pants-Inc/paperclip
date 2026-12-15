@@ -3475,11 +3475,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           const replyEndMs = savedReplyCanSeal && sourceHasPresentationComment ? savedSealMs : finishedAtMs;
           const failed = !sourcePendingWait && (source.status !== "succeeded" || personStopped);
           const cancelled = failed && source.status === "cancelled";
-          const awaitingRunFinish = useFinalRunClock && savedSealMs !== undefined && finalRunClock?.finishedAtMs == null;
+          // A saved reply seals its turn at once: the run's later finish
+          // (post-answer saving) neither delays nor changes its "Worked for".
+          const sealedByReply = useFinalRunClock && savedSealMs !== undefined;
+          const runStartMs = finalRunClock?.startedAtMs ?? startedAtMs;
           const durationMs = replyEndMs !== undefined && replyEndMs > 0
-            ? finalRunClock?.finishedAtMs != null
-              ? finalRunClock.finishedAtMs - finalRunClock.startedAtMs
-              : !awaitingRunFinish && startedAtMs > 0 ? Math.max(0, replyEndMs - startedAtMs) : undefined
+            ? sealedByReply
+              ? runStartMs > 0 ? Math.max(0, replyEndMs - runStartMs) : undefined
+              : finalRunClock?.finishedAtMs != null
+                ? finalRunClock.finishedAtMs - finalRunClock.startedAtMs
+                : startedAtMs > 0 ? Math.max(0, replyEndMs - startedAtMs) : undefined
             : undefined;
           const turnId = sourceIsPaperclipRunner ? runnerSegmentId(source.id, 0) : `${source.id}:turn`;
           // Keep the response shell and its MCP views even when activity is
@@ -3513,7 +3518,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 : undefined,
               standaloneHeader: true,
               finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
-              awaitingRunFinish,
               waitingLabel: sourceWaitLabel,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
@@ -5844,8 +5848,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             <CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} />
                           </div>
                         ) : null}
-                        <div role={historyPending ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
-                          {historyPending ? "Loading task history…" : emptyMessage}
+                        {/* Only a first load says it is loading. Once this chat's
+                            history has settled, a new task's reads (a fresh chat's first
+                            send) keep the empty state until the message itself arrives. */}
+                        <div role={historyPending && !historySettled ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
+                          {historyPending && !historySettled ? "Loading task history…" : emptyMessage}
                         </div>
                         {bottomBlockerLinks ? (
                           <div
@@ -5953,7 +5960,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       }
                                       startedAtMs={tailStartedAtMs}
                                       finishedAtMs={tailFinishedAtMs}
-                                      finalRunClock={tailStatus === "succeeded" && useTailRunClock ? runClocksById.get(tailRunId) : undefined}
+                                      finalRunClock={(tailStatus === "succeeded" || !isTerminalRunStatus(tailStatus)) && useTailRunClock ? runClocksById.get(tailRunId) : undefined}
                                       activityUnavailable={tailActivityUnavailable}
                                       awaitingContinuation={
                                         paperclipRunnerTailAwaitingContinuation
