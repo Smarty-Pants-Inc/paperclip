@@ -3,12 +3,7 @@ import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns, type Db 
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
-import { logger } from "../../../middleware/logger.js";
-import { endedGitHubReviewAwaitingTask, endedGitHubReviewCondition, ownRunId, settleEndedGitHubReviews } from "./review-run-settlement.js";
-
-/** The bounded sweep that settles review rows nothing will write again, whatever ended their check (exhaustion, a
- * cancelled check, a run that ended before or after it) and across restarts. Wakes stay the fast path. */
-export const GITHUB_REVIEW_SETTLEMENT_SWEEP_MS = 120_000;
+import { endedGitHubReviewCondition, ownRunId, settleEndedGitHubReviews } from "./review-run-settlement.js";
 
 /** `settle` scopes only settle rows that nothing will write again (review-run-settlement.ts), for one endpoint, one
  * task or one run's task; they never run the supersede repair. */
@@ -103,13 +98,6 @@ export function registerGitHubReviewProjectionWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   canRun: () => boolean,
 ) {
-  let sweeping = false;
-  const sweep = setInterval(() => {
-    if (sweeping || !canRun()) return;
-    sweeping = true;
-    void settleEndedGitHubReviewSweep(db).catch(() => undefined).finally(() => { sweeping = false; });
-  }, GITHUB_REVIEW_SETTLEMENT_SWEEP_MS);
-  sweep.unref?.();
   const worker = registerScopedDeadlineWork(coordinator, {
     queue: DELIVERY_QUEUES.chatGitHubReviewProjection,
     decodeScope: (hint: string): Scope | undefined => hint === "*" ? undefined : JSON.parse(hint),
@@ -130,7 +118,8 @@ export function registerGitHubReviewProjectionWork(
           cursor ? gt(chatGitHubReviews.id, cursor) : undefined,
         )).orderBy(asc(chatGitHubReviews.id)).limit(100);
         entries.push(...rows.map(row => ({ ...row, dueAt: 0, settleOnly: scope?.settle === true })));
-        if (rows.length < 100) return entries;
+        // A settle hint adds its rows; it never drops entries another hint loaded.
+        if (rows.length < 100) return scope?.settle ? { rows: entries, complete: true, keepUnseen: true } : entries;
         cursor = rows[rows.length - 1].id;
       }
       throw signal?.reason ?? new Error("GitHub review projection recovery stopped");
@@ -141,24 +130,6 @@ export function registerGitHubReviewProjectionWork(
       else await repairSupersededGitHubReviews(db, entry.id);
       return null;
     },
-    onStop: () => clearInterval(sweep),
   }, canRun);
   return worker;
-}
-
-const SWEEP_MAX_ROWS = 200;
-const SWEEP_MAX_ROWS_PER_COMPANY = 25;
-
-/** One sweep pass: only rows whose check and own run have ended are read (oldest first, at most 25 per company and
- * 200 in all), each settled under its own guard. A pass that settles anything logs its count. */
-export async function settleEndedGitHubReviewSweep(db: Db) {
-  const rows = await db.execute<{ id: string }>(sql`select ranked.id::text as id from (
-      select ${chatGitHubReviews.id} as id, ${chatGitHubReviews.updatedAt} as updated_at,
-        row_number() over (partition by ${chatGitHubReviews.companyId} order by ${chatGitHubReviews.updatedAt}) as company_rank
-      from ${chatGitHubReviews} where ${endedGitHubReviewAwaitingTask()}) ranked
-    where ranked.company_rank <= ${SWEEP_MAX_ROWS_PER_COMPANY} order by ranked.updated_at limit ${SWEEP_MAX_ROWS}`);
-  let settled = 0;
-  for (const row of rows) settled += await settleEndedGitHubReviews(db, { id: row.id });
-  if (settled > 0) logger.info({ settled, candidates: rows.length }, "settled GitHub reviews that nothing would write again");
-  return settled;
 }
