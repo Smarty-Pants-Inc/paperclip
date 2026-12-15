@@ -26,7 +26,9 @@ import { parseObject } from "../adapters/utils.js";
 export type ProtectedTextSink = { addProtectedValues(texts: readonly string[]): void };
 
 const MAX_ESCAPE_DEPTH = 3;
-const forms = new Map<string, string[]>();
+/** A backstop: a run's text is dropped this long after it was last registered, even if no terminal state was seen. */
+const PROTECTED_TEXT_TTL_MS = 24 * 60 * 60 * 1000;
+const forms = new Map<string, { texts: string[]; expiresAt: number }>();
 const sinks = new Map<string, Set<WeakRef<ProtectedTextSink>>>();
 const collected = new FinalizationRegistry<{ runId: string; ref: WeakRef<ProtectedTextSink> }>(({ runId, ref }) => {
   const set = sinks.get(runId);
@@ -51,12 +53,22 @@ export function protectedTextForms(texts: readonly string[]): string[] {
   return [...out];
 }
 
-/** Register text the run must not write to its output. Applies to redactors already attached and to later ones. */
+function pruneExpired(now = Date.now()): void {
+  for (const [runId, entry] of forms) if (entry.expiresAt <= now) forms.delete(runId);
+}
+
+/**
+ * Register text the run must not write to its output. Applies to redactors already attached and to later ones in
+ * this process. Text is kept only while this process can write the run's output (a redactor of the run is alive
+ * here); otherwise nothing is kept, and the run's later redactors load its stored values instead.
+ */
 export function registerRunProtectedText(runId: string, texts: readonly string[]): void {
+  pruneExpired();
   const added = protectedTextForms(texts.filter((text) => typeof text === "string" && text.length > 0));
-  if (added.length === 0) return;
-  forms.set(runId, [...new Set([...(forms.get(runId) ?? []), ...added])]);
-  for (const ref of sinks.get(runId) ?? []) ref.deref()?.addProtectedValues(added);
+  const live = [...(sinks.get(runId) ?? [])].flatMap((ref) => ref.deref() ?? []);
+  if (added.length === 0 || live.length === 0) return;
+  forms.set(runId, { texts: [...new Set([...(forms.get(runId)?.texts ?? []), ...added])], expiresAt: Date.now() + PROTECTED_TEXT_TTL_MS });
+  for (const sink of live) sink.addProtectedValues(added);
 }
 
 /** Attach one of the run's output redactors. Safe to call for every run: nothing is held once the redactor is gone. */
@@ -66,12 +78,13 @@ export function attachRunOutputRedactor<T extends ProtectedTextSink>(runId: stri
   set.add(ref);
   sinks.set(runId, set);
   collected.register(redactor, { runId, ref });
-  const existing = forms.get(runId);
+  pruneExpired();
+  const existing = forms.get(runId)?.texts;
   if (existing?.length) redactor.addProtectedValues(existing);
   return redactor;
 }
 
-/** Drop the run's protected text once its output can no longer be written. */
+/** Drop the run's protected text once the run is over (its terminal state); redactors already attached keep theirs. */
 export function releaseRunProtectedText(runId: string): void {
   forms.delete(runId);
 }

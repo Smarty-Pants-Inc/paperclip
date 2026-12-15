@@ -150,6 +150,7 @@ import { inferOpenAiCompatibleBiller, type AdapterUsageCheckpoint } from "@paper
 import { sandboxSyncMinimumTimeoutMs } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { createAgentIdentityRedactor, protectedCheckpointExemptions } from "../agent-identity-redaction.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
@@ -12818,6 +12819,10 @@ async function executePaperclipNativeSessionAttempt(
     createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY));
   const outputRedactor = attachRunOutputRedactor(input.execution.binding.runId,
     createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY, input.outputSecrets));
+  // A value a tool returned while no redactor of this run was alive in this process is kept only in the run's store.
+  // Load it before any checkpoint or failure text is written; a failed read fails the dispatch.
+  identityRedactor.addProtectedValues(await createRunSecretRedactionRegistry(input.db)
+    .redactionValuesForRun(input.execution.binding.companyId, input.execution.binding.runId));
   const redactIdentityText = (text: string) => redactSensitiveText(
     identityRedactor.chunk("diagnostic", text) + identityRedactor.finish("diagnostic"),
   );
