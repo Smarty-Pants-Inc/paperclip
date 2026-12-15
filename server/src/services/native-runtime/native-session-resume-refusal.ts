@@ -1,4 +1,4 @@
-import { and, eq, gt, gte, isNotNull, ne, sql } from "drizzle-orm";
+import { and, eq, gte, isNotNull, ne, sql } from "drizzle-orm";
 import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 
@@ -85,11 +85,16 @@ export async function refusalTargetForTask(db: Db | Parameters<Parameters<Db["tr
   issueId: string | null | undefined, savedSessionId: string | null): Promise<{ sessionId: string; refusal: NativeSessionResumeRefusal } | null> {
   if (isSessionUuid(savedSessionId)) {
     const refusal = await readNativeSessionResumeRefusal(db, agent.companyId, savedSessionId);
-    return refusal ? { sessionId: savedSessionId, refusal } : null;
+    if (refusal) return { sessionId: savedSessionId, refusal };
+    // A pointer to an unrefused session has authority only if that session has run to success. One that never has (a failed run with no
+    // work moved the pointer) does not shadow the task's own outstanding refusal, which is searched for below.
+    const [succeeded] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, agent.companyId),
+      eq(heartbeatRuns.nativeSessionId, savedSessionId), eq(heartbeatRuns.status, "succeeded"))).limit(1);
+    if (succeeded) return null;
   }
   if (!isSessionUuid(issueId)) return null;
   // No usable pointer: search the task's refused sessions (newest first) for one whose refusal still stands, not just its newest run.
-  // A session the person moved on from (a LATER success of this agent on this task in another session) is not held again.
+  // A refusal the person moved on from by an explicit start-fresh aimed at it is not held again.
   const refused = await db.select({ sessionId: heartbeatRuns.nativeSessionId, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
     eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED), isNotNull(heartbeatRuns.nativeSessionId),
@@ -97,15 +102,17 @@ export async function refusalTargetForTask(db: Db | Parameters<Parameters<Db["tr
   const seen = new Set<string>();
   for (const row of refused) {
     const sessionId = row.sessionId;
-    if (!isSessionUuid(sessionId) || seen.has(sessionId)) continue;
+    if (!isSessionUuid(sessionId) || seen.has(sessionId) || sessionId === savedSessionId) continue;
     seen.add(sessionId);
-    const [movedOn] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
-      eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.nativeSessionId), ne(heartbeatRuns.nativeSessionId, sessionId),
-      gt(heartbeatRuns.finishedAt, row.finishedAt!))).limit(1);
-    if (movedOn) continue;
     const refusal = await readNativeSessionResumeRefusal(db, agent.companyId, sessionId);
-    if (refusal) return { sessionId, refusal };
+    if (!refusal) continue;
+    // Only an AUTHORIZED change moves the task off a refused session: a person's explicit start-fresh aimed at exactly this refusal (recorded
+    // on the run it created). A later success in another session (an automatic replacement, an overlapping legacy run) is not one.
+    const [authorized] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
+      isNotNull(heartbeatRuns.nativeSessionId), ne(heartbeatRuns.nativeSessionId, sessionId),
+      sql`${heartbeatRuns.contextSnapshot}#>>'{explicitStartFresh,refusedRunId}' = ${refusal.runId}`)).limit(1);
+    if (!authorized) return { sessionId, refusal };
   }
   return null;
 }
