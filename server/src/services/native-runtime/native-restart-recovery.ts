@@ -2566,8 +2566,13 @@ export async function claimNativeRestartRecoveries(input: {
   return dispositions;
 }
 
-/** Waits this process resolves by itself (its own executor, a locked row). */
-const SELF_RESOLVING_WAITS = ["current_controller_preparing", "recovery_rows_busy"];
+/** Waits that resolve on their own bounded schedule (its own executor, a locked row, or a live
+ * warm predecessor whose wait is bounded by its lease or `finishedAt + idleTimeoutMs + close margin`). */
+const SELF_RESOLVING_WAITS = [
+  "current_controller_preparing",
+  "recovery_rows_busy",
+  "predecessor_warm_owner_still_alive",
+];
 /** Hard cap on any restart-recovery wait whose owner is not renewing a lease. */
 export const NATIVE_RESTART_EVIDENCE_HARD_CAP_MS = 10 * 60_000;
 

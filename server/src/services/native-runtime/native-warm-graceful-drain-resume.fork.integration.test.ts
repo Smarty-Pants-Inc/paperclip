@@ -1251,4 +1251,129 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
       reason: "predecessor_warm_owner_still_alive",
     });
   }, 60_000);
+
+  it("OVERLAP SELF-RESOLVING BOUND: observed warm B waiting for 300s live warm A is NOT killed by 120s boundAwaitingEvidence at +121s and claims once A releases at +127s", async () => {
+    const inheritedPid = 4242;
+    const inheritedStartedAt = new Date(Date.now() - 90_000);
+    const pred = await seedSettledWarmPredecessor({
+      label: "WARM-OVERLAP-121S",
+      inheritedPid,
+      inheritedStartedAt,
+    });
+    const { db, issueId, runAId, normalizedSessionId, runnerInstanceId, providerSessionId, environmentId, providerLeaseId, localCwd, remoteCwd, checkpointA, hostHash } = pred;
+
+    const processStartedAtMs = await currentProcessStartedAtMs();
+    await db
+      .update(nativeRunFinalizations)
+      .set({
+        controllerBootId: randomUUID(),
+        controllerPid: process.pid,
+        controllerProcessStartedAt: new Date(processStartedAtMs ?? Date.now() - 30_000),
+        controllerHostHash: hostHash,
+        updatedAt: new Date(),
+      })
+      .where(eq(nativeRunFinalizations.runId, runAId));
+
+    const runBId = randomUUID();
+    const leaseBId = randomUUID();
+    const execB = await buildWarmExecution({
+      db,
+      issueId,
+      runId: runBId,
+      normalizedSessionId,
+      cwd: localCwd,
+      prompt: "Observed warm B after drain waiting on 300s live warm A.",
+    });
+    const past = new Date(Date.now() - 10_000);
+    await db.insert(heartbeatRuns).values({
+      id: runBId,
+      companyId,
+      agentId,
+      status: "running",
+      runtimeMode: "native",
+      driverKind: "codex_app_server",
+      nativeIssueId: issueId,
+      nativeSessionId: normalizedSessionId,
+      runnerInstanceId,
+      sessionIdBefore: providerSessionId,
+      sessionIdAfter: null,
+      processPid: inheritedPid,
+      processGroupId: inheritedPid,
+      processStartedAt: inheritedStartedAt,
+      processHostHash: "remote",
+      contextSnapshot: { issueId, conversationSessionGeneration: 0 },
+      runnerProfileJson: {
+        nativeExecutionInput: execB,
+        sessionCheckpoint: { ...checkpointA, identity: { ...checkpointA.identity, runId: runBId } },
+        nativePreparationFencingVersion: 1,
+        nativeWorkspaceSync: { ...remotePreparedWorkspace(), workspaceId: runBId, leaseId: leaseBId, providerLeaseId, remoteCwd },
+      },
+    });
+    await db.update(issues).set({ status: "in_progress", executionRunId: runBId, assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+    await db.insert(environmentLeases).values({
+      id: leaseBId,
+      companyId,
+      environmentId,
+      heartbeatRunId: runBId,
+      issueId,
+      status: "active",
+      provider: "sandbox",
+      providerLeaseId,
+      leasePolicy: "reuse_by_environment",
+      metadata: { remoteCwd },
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: runBId,
+      companyId,
+      issueId,
+      phase: "observed",
+      attempt: 1,
+      controllerGeneration: 1,
+      controllerBootId: randomUUID(),
+      controllerPid: 2_000_000_001,
+      controllerProcessStartedAt: new Date(Date.now() - 120_000),
+      controllerHostHash: hostHash,
+      leaseOwner: `${runnerInstanceId}:old-boot`,
+      leaseExpiresAt: past,
+      recoveryState: "awaiting_runner_reattach",
+      recoveryHistory: [{ at: past.toISOString(), restartKind: "graceful", disposition: "restart_suspended", reason: "SIGTERM" }],
+    });
+
+    const t0 = new Date();
+    const first = await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [runBId], now: t0 });
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ kind: "awaiting_evidence", runId: runBId, reason: "predecessor_warm_owner_still_alive" });
+
+    // At +121s (past generic 120s boundAwaitingEvidence, still inside A's 300s warm idle window):
+    // MUST stay awaiting_evidence (NOT blocked restart_evidence_timeout)!
+    const at121s = await claimNativeRestartRecoveries({
+      db,
+      restartKind: "hard",
+      runIds: [runBId],
+      now: new Date(t0.getTime() + 121_000),
+    });
+    expect(at121s).toHaveLength(1);
+    expect(at121s[0]).toMatchObject({ kind: "awaiting_evidence", runId: runBId, reason: "predecessor_warm_owner_still_alive" });
+    const [runAt121s] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runBId));
+    expect(runAt121s!.status).toBe("running");
+
+    // Once A releases at +127s, the exact same B claims cleanly as bootstrap_incomplete + predecessorWarmFollowUp: true!
+    await db
+      .update(nativeRunFinalizations)
+      .set({ controllerPid: 2_000_000_001 })
+      .where(eq(nativeRunFinalizations.runId, runAId));
+    const at127s = await claimNativeRestartRecoveries({
+      db,
+      restartKind: "hard",
+      runIds: [runBId],
+      now: new Date(t0.getTime() + 127_000),
+    });
+    expect(at127s).toHaveLength(1);
+    expect(at127s[0]).toMatchObject({
+      kind: "bootstrap_incomplete",
+      runId: runBId,
+      predecessorWarmFollowUp: true,
+    });
+    expect(await lastRecoveryHistoryReason(db, runBId)).toBe("remote_runner_never_received_commands");
+  }, 60_000);
 });
