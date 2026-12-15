@@ -648,7 +648,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
     personOwn: sql<boolean>`${personOwnWake()}` }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(5);
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`))
+    // Read past receipts whose input was already delivered: those are skipped below, not counted against a limit.
+    .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(50);
   // Saved input continues the task only while it still holds something the
   // agent has not received: a message the cut-off run already took into its
   // turn is settled as delivered when promoted, and then nothing would run.
@@ -657,6 +659,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // is the person's request: the hourly cap does not pace it.
   let personInput = false;
   const personCommentIds: string[] = [];
+  const personMessageWakeIds: string[] = [];
   for (const wake of savedWakes) {
     const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
     if (refused && !commentIds.length && object(wake.payload).taskRetry) {
@@ -666,8 +669,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     const undelivered = commentIds.length ? await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds) : [];
     if (!commentIds.length || undelivered.length) {
       savedInput ??= wake;
-      personInput ||= wake.personOwn === true;
-      if (wake.personOwn === true) personCommentIds.push(...undelivered);
+      // Only a message not yet delivered, or a Retry, is a person's request;
+      // other saved wakes (an annotation reply, a status change) are not.
+      personInput ||= wake.personOwn === true && (undelivered.length > 0 || Boolean(object(wake.payload).taskRetry));
+      if (wake.personOwn === true && undelivered.length) {
+        personCommentIds.push(...undelivered);
+        personMessageWakeIds.push(wake.id);
+      }
     }
   }
   // A person's Retry that was refused at dispatch is still that person's request.
@@ -755,6 +763,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     reason: "exact_resumption_unavailable", isolation, unverifiedActions: unverified, recordedAt: now.toISOString(),
     ...(owned.some(isRestoreHold) ? { heldFiles: "kept_not_applied" } : {}),
     ...(refused ? { refusedAtDispatchRunId: refused.id, requestedBy: personAsked ? "person_retry" : "system" } : {}) };
+  // The recorded continuation carries the person's messages, so their saved
+  // wakes are consumed with it: none stays waiting on the board after the run.
+  if (boundPersonInput.length) {
+    await tx.update(agentWakeupRequests).set({ status: "coalesced", finishedAt: now, updatedAt: now,
+      payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ coalescedIntoFreshContinuationOf: run.id })}::jsonb` })
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        inArray(agentWakeupRequests.id, personMessageWakeIds)));
+  }
+  // A person's continuation is delivered by the person-input pass, not after the system's spacing.
+  if (personInput && delivery === "recorded") await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionPersonInput);
   if (refused && delivery === "recorded") {
     await tx.update(agentWakeupRequests).set({ status: "coalesced", finishedAt: now, updatedAt: now,
       payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ coalescedIntoFreshContinuationOf: run.id })}::jsonb` })
@@ -946,11 +964,11 @@ export async function expediteFreshContinuationChecks(tx: Db, input: { companyId
  * transaction so the saved input starts without waiting for a worker pass.
  * Call after the person's wake is saved as deferred. */
 export async function continueBackedOffTaskForPersonInput(tx: Db, input: { companyId: string; issueId: string },
-  now = new Date()): Promise<{ recorded: boolean }> {
+  now = new Date()): Promise<void> {
   const [person] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`, personOwnWake())).limit(1);
-  if (!person) return { recorded: false };
+  if (!person) return;
   const expedited = await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
     '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))` }).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
@@ -959,17 +977,16 @@ export async function continueBackedOffTaskForPersonInput(tx: Db, input: { compa
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`))
     .returning({ status: issueRecoveryActions.status,
       runId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` });
-  if (!expedited.length) return { recorded: false };
+  if (!expedited.length) return;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+  // Settled or replay-blocked holds are continued by the disposition pass; the
+  // person-input pass runs it on the owning controller once this commits.
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionPersonInput);
   for (const runId of new Set(expedited.filter(hold => hold.status !== "resolved" && hold.runId).map(hold => hold.runId!))) {
     const result = await continueFreshInTransaction(tx, { companyId: input.companyId, runId, trigger: "continuation_wake",
       delivery: "record", now });
-    // A recorded continuation is delivered by the continuation pass: the
-    // caller runs that pass once this transaction commits.
-    if (result.kind === "continued") return { recorded: result.delivery === "recorded" };
-    if (result.kind === "already_continued") return { recorded: false };
+    if (result.kind === "continued" || result.kind === "already_continued") return;
   }
-  return { recorded: false };
 }
 
 /** Not yet checked, or due for another check. */

@@ -1623,6 +1623,12 @@ async function startServerWithDatabaseTeardown(
         await deliverBudgetResumeContinuations(db, { ...budgetResumeDelivery,
           resumeTaskRetry: (companyId, requestId) => heartbeat.resumeTaskRetry(companyId, requestId) });
       }, next: executionSchedule.continuation },
+      // A person's input during a recovery back-off: settle and deliver now,
+      // with its own spacing, not after the system passes' 15-second spacing.
+      { queue: DELIVERY_QUEUES.executionPersonInput, run: async () => {
+        await settleUnrecoverableExecutions(db);
+        await deliverReconciledExecutions(db, heartbeat.wakeup);
+      }, next: async () => null },
     ] : []),
   ], () => !heartbeatSchedulerStopped);
 

@@ -7,7 +7,8 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_SCHEMA, ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { sharedContinuationAttempts } from "../services/recovery/continuation-ledger.js";
-import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { subscribeDeliveryWork, type DeliveryQueue } from "../services/delivery-work-notifications.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 
@@ -159,29 +160,113 @@ suite("hourly back-off and a person's own input", () => {
     const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
     expect(next).toBeDefined();
     expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).toContain(message!.id);
+    // Its saved wake went with it: no stale receipt stays waiting on the board.
+    expect(await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)))
+      .toHaveLength(0);
   }, 60_000);
 
-  it("starts the isolated continuation for a person's message when the message is saved, without waiting for a pass", async () => {
-    const f = await failedRun(undefined, true);
-    await automaticContinuations(f.issueId, FRESH_CONTINUATIONS_PER_HOUR);
-    await db.update(heartbeatRuns).set({ processPid: 4242, processHostHash: "replaced-server",
-      processStartedAt: new Date(Date.now() - 120_000) }).where(eq(heartbeatRuns.id, f.runId));
-    // Backed off: the next automatic check is an hour away.
-    await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
-      freshContinuationCheck: { kind: "backoff", checks: 1, checkedAt: Date.now(), nextCheckAt: Date.now() + 3_000_000 } })}::jsonb` })
-      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
-    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
-    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
-    const [message] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+
+  // The queue the owning controller drains for a person's input (index.ts runs disposition, then delivery).
+  const PERSON_INPUT_QUEUE = "execution-person-input" as DeliveryQueue;
+  async function personInputPass() {
+    await settleUnrecoverableExecutions(db);
+    await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+  }
+  async function personMessage(issueId: string) {
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
       authorUserId: userId, body: "Please try again now." }).returning();
     await heartbeatService(db).wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-      payload: { issueId: f.issueId, commentId: message!.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
-      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: message!.id, wakeCommentId: message!.id,
+      payload: { issueId, commentId: message!.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
+      contextSnapshot: { issueId, taskId: issueId, commentId: message!.id, wakeCommentId: message!.id,
         source: "issue.comment", wakeReason: "issue_commented" } });
-    // No continuation pass has run: the run exists because the message was saved.
+    return message!;
+  }
+  async function backedOff(f: { issueId: string; runId: string }, split: boolean) {
+    await automaticContinuations(f.issueId, FRESH_CONTINUATIONS_PER_HOUR);
+    if (split) await db.update(heartbeatRuns).set({ processPid: 4242, processHostHash: "replaced-server",
+      processStartedAt: new Date(Date.now() - 120_000) }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+      freshContinuationCheck: { kind: "backoff", checks: 1, checkedAt: Date.now(), nextCheckAt: Date.now() + 3_000_000 } })}::jsonb` })
+      .where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId), eq(issueRecoveryActions.status, "active")));
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+  }
+
+  it("hands a person's isolated continuation to the owning controller's person-input pass, which delivers it with the message", async () => {
+    const f = await failedRun(undefined, true);
+    await backedOff(f, true);
+    const signals: number[] = [];
+    const unsubscribe = subscribeDeliveryWork(db, PERSON_INPUT_QUEUE, () => signals.push(Date.now()));
+    let message;
+    try {
+      message = await personMessage(f.issueId);
+      // Saving the message runs no delivery pass of its own (it may hold a chat's send lock).
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId))).toHaveLength(0);
+      await expect.poll(() => signals.length, { timeout: 5_000 }).toBeGreaterThan(0);
+    } finally { unsubscribe(); }
+    await personInputPass();
     const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
-    expect(next).toBeDefined();
-    expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).toContain(message!.id);
+    expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).toContain(message.id);
+    // The message's own saved wake was consumed with the continuation: nothing waits on the board.
+    expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)))
+      .toHaveLength(0);
   }, 60_000);
 
+  it("continues a settled, replay-blocked back-off at once for a person's message, on the person-input pass", async () => {
+    const f = await failedRun(undefined, true);
+    await backedOff(f, false);
+    // Disposition already settled the hold; only its backed-off check waits.
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "blocked", resolvedAt: new Date(),
+      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ automaticRecovery: { policy: "preserve_without_replay_v1",
+        runId: f.runId, replay: "blocked", actionOutcome: "unknown", recordedAt: new Date().toISOString() },
+        freshContinuationCheck: { kind: "backoff", checks: 1, checkedAt: Date.now(), nextCheckAt: Date.now() + 3_000_000 } })}::jsonb` })
+      .where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId), eq(issueRecoveryActions.status, "active")));
+    const signals: number[] = [];
+    const unsubscribe = subscribeDeliveryWork(db, PERSON_INPUT_QUEUE, () => signals.push(Date.now()));
+    try {
+      await personMessage(f.issueId);
+      await expect.poll(() => signals.length, { timeout: 5_000 }).toBeGreaterThan(0);
+    } finally { unsubscribe(); }
+    await personInputPass();
+    await heartbeatService(db).resumeQueuedRuns();
+    const runs = await db.select().from(heartbeatRuns).where(and(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`,
+      sql`${heartbeatRuns.id} <> ${f.runId}`));
+    expect(runs.length).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("does not let a person's wake with no message or Retry skip the cap", async () => {
+    const f = await failedRun();
+    await automaticContinuations(f.issueId, FRESH_CONTINUATIONS_PER_HOUR);
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "issue_annotation_reaction",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+      payload: { issueId: f.issueId, mutation: "annotation_reaction" } });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "backoff" });
+  }, 60_000);
+
+  it("finds a person's new message behind five saved wakes whose messages were already delivered", async () => {
+    const f = await failedRun();
+    await automaticContinuations(f.issueId, FRESH_CONTINUATIONS_PER_HOUR);
+    const say = async () => (await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: userId, body: "An earlier message" }).returning())[0]!;
+    const earlier = [];
+    for (let index = 0; index < 5; index++) earlier.push(await say());
+    // The failed run already took the earlier messages into its turn.
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented",
+      wakeCommentIds: earlier.map(comment => comment.id) } }).where(eq(heartbeatRuns.id, f.runId));
+    for (const [index, comment] of earlier.entries()) {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "issue_commented",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+        requestedAt: new Date(Date.now() - (10 - index) * 60_000),
+        payload: withQueuedCommentIdsInWakePayload({ issueId: f.issueId, commentId: comment.id }, [comment.id]) });
+    }
+    const fresh = await say();
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "issue_commented",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+      payload: withQueuedCommentIdsInWakePayload({ issueId: f.issueId, commentId: fresh.id }, [fresh.id]) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued" });
+  }, 60_000);
 });
