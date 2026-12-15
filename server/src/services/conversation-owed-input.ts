@@ -13,6 +13,10 @@ function committedDeliveryOwner() {
         and w.payload->>'issueId' = issues.id::text
         and w.status in ('queued', 'deferred_issue_execution')
         and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+        -- A message held behind a cut turn's owed message waits for that message's run; once that run
+        -- ended without success, the held message promises nothing and the failure keeps its Retry.
+        and not exists (select 1 from heartbeat_runs held_for where held_for.company_id = w.company_id
+          and held_for.id::text = w.payload#>>'{cutRunOwedHeldFor,runId}' and held_for.status in ('failed', 'cancelled', 'timed_out'))
         -- A completion report carries no person input and its reply answers none (chat-completion-delivery.ts).
         and not (w.requested_by_actor_type = 'system' and coalesce(w.payload ? 'chatCompletionDeliveryIds', false)))
     or exists (select 1 from heartbeat_runs r

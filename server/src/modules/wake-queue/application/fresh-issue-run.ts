@@ -101,6 +101,8 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
     payload.preDispatchInputOnly !== true &&
+    // A message held behind a cut turn's owed message runs by its own wake, never folded into another run.
+    payload.cutRunOwedHeldFor === undefined &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 

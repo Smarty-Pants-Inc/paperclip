@@ -5685,6 +5685,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(heartbeatRuns.id, personRetryQuestionSource.sourceRunId), eq(heartbeatRuns.status, "cancelled"))) : [];
           const retryQuestionCommentIds = cutSource ? owedBySource!.slice(0, 1) : owedBySource ?? [];
           const laterOwed = cutSource ? owedBySource!.slice(1) : [];
+          if (cutSource) enrichedContextSnapshot.cutRunOwedOwnRun = { sourceRunId: cutSource.id };
           const carriedQuestionsOnly = cutSource ? async (handed: string[], runId: string, receiptIds: string[]) => {
             const later = handed.filter(id => !laterOwed.includes(id));
             const mark = { cutRunOwedHeldFor: { sourceRunId: cutSource.id, runId } };
@@ -5707,6 +5708,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const ordered = receiptIds.flatMap(id => receipts.filter(row => row.id === id));
             const listed = (row: typeof receipts[number]) => queuedCommentIdsFromWakePayload(row.payload).filter(id => later.includes(id));
             const placed = new Set(ordered.slice(1).flatMap(listed));
+            // The run's own receipt now stands for the owed message, so it takes that message's place:
+            // a Pause's handback of this run keeps it ahead of the messages held behind it.
+            const [ownAt] = await tx.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(
+              eq(issueComments.companyId, issue.companyId), eq(issueComments.id, retryQuestionCommentIds[0]!)));
+            if (ownAt && ordered[0]) await tx.update(agentWakeupRequests).set({ requestedAt: ownAt.createdAt })
+              .where(and(eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.id, ordered[0].id)));
             for (const [index, receipt] of ordered.entries()) {
               const ids = index === 0 ? later.filter(id => !placed.has(id)) : listed(receipt);
               if (!ids.length) continue;
