@@ -26,10 +26,12 @@ export function TaskChatAnswerFooterScope({ questionId, children }: { questionId
 
 export { formatAnswerDuration };
 
-export function answerEndState({ duration, failed, cancelled, personStopped, waitingLabel }: {
-  duration?: string | null; failed?: boolean; cancelled?: boolean; personStopped?: boolean; waitingLabel?: string | null;
+export function answerEndState({ duration, failed, cancelled, personStopped, notSent, waitingLabel }: {
+  duration?: string | null; failed?: boolean; cancelled?: boolean; personStopped?: boolean; notSent?: boolean; waitingLabel?: string | null;
 }) {
   if (!failed && !cancelled && !personStopped && waitingLabel != null) return waitingLabel;
+  // It never ran, so it has no length; the person's message is still shown.
+  if (personStopped && notSent) return "Stopped · not sent";
   const label = personStopped ? "Stopped" : cancelled ? "Run cancelled" : failed ? "Couldn't finish" : "Worked";
   return duration ? `${label} ${personStopped || cancelled || failed ? "after" : "for"} ${duration}` : label;
 }

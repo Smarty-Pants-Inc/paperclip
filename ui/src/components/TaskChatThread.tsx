@@ -3458,8 +3458,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           continue;
         }
         if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback && !sourcePresentationIsStopMarker) continue;
-        // A message stopped before its run started leaves no trace: its text went back to the box.
-        if (source.status === "cancelled" && isUserStop(source.id) && !meta?.startedAt && !sourceHasPresentationComment) {
+        // A message stopped before its run started leaves no trace once its text went back to a composer.
+        // Input still shown (another person's message on a shared task) keeps one "Stopped · not sent" row.
+        const stoppedBeforeStart = source.status === "cancelled" && isUserStop(source.id) && !meta?.startedAt && !sourceHasPresentationComment;
+        const notSent = stoppedBeforeStart && [...(openingInputsByRun.get(source.id)?.questionIds ?? [])].some((id) => {
+          const input = commentsById.get(id);
+          return input != null && !input.deletedAt && !returnedCommentIds.has(id);
+        });
+        if (stoppedBeforeStart && !notSent) {
           settledRunIds.add(source.id);
           continue;
         }
@@ -3527,7 +3533,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 agentName: meta?.agentName,
                 fallbackSummary: acceptedSummary,
               }),
-              summary: buildTurnSummary(entries, { durationMs, failed, cancelled, personStopped }),
+              summary: buildTurnSummary(entries, { durationMs, failed, cancelled, personStopped, notSent }),
             },
             anchorCommentId: null,
             startMs: Math.max(
@@ -4231,6 +4237,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agentMap,
     currentUserId,
     userLabelMap,
+    returnedCommentIds,
   ]);
 
   // Hand off once the settled turn or its reply comment is in the thread; a
