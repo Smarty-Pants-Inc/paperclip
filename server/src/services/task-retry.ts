@@ -24,6 +24,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeupCondition } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
+import { nativePendingResumeHoldsExecution } from "./native-runtime/native-runner-ownership.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
@@ -462,7 +463,15 @@ function admitTaskRetry(input: TaskRetryRequest) {
       return { requestId: canonicalId ?? finalizeId, accepted: true, stale: false, observedRunId: latest.id,
         chatActionId: undefined, ...(finalizing ? { finalizeRunId: latest.id } : {}) };
     }
-    const busy = ["queued", "running", "scheduled_retry"].includes(latest.status);
+    // A failed native run that waits for its own same-run resume still owns the task (its heartbeat queue holds the
+    // task for it by this same test). That resume IS the retry of the run's input, so a Retry of it joins the run
+    // like a Retry of a live one: it is saved `coalesced` on the run and nothing is parked to start behind it. Parked,
+    // it would start once the resumed run finished and answer the same message a second time. If the resume itself
+    // ends failed, the run is an ordinary failed run again and its next Retry starts a run as usual.
+    // A Retry that asks for another model is not the resume's input: the resume keeps the model that failed.
+    const resumeHeld = !modelCorrection && latest.status === "failed" && issue.executionRunId === latest.id &&
+      await nativePendingResumeHoldsExecution(db, { companyId: issue.companyId, runId: latest.id });
+    const busy = ["queued", "running", "scheduled_retry"].includes(latest.status) || resumeHeld;
     if (!busy) {
       await preserveTaskRemoteWorkspaceWriter(db, issue.companyId, issue.id);
       // Historical deadline failures can predate their preservation record.
