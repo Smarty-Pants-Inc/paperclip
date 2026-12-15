@@ -1,5 +1,4 @@
-import { normalizeRunFailureCause, readRunFailureCause } from "@paperclipai/shared";
-import { hasConversationContinuationPolicy } from "../conversation-continuation.js";
+import { normalizeRunFailureCause } from "@paperclipai/shared";
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
 
@@ -46,21 +45,6 @@ export function failureCauseFromAdapterResult(
   }
   if (result.errorMessage) return "adapter_reported_error";
   return UNKNOWN_RUN_FAILURE_CAUSE;
-}
-
-/**
- * A run that simply failed: its process ran to its end and exited with an
- * error code, with no error family, signal or failed cancellation
- * (`exit_code_N`, see `failureCauseFromAdapterResult`). Nothing is left in
- * flight, and running it again by itself fails the same way, so it settles as
- * failed with the person's Retry: no recovery hold and no automatic attempt.
- * A conversation turn keeps the stock bounded conversation retry.
- */
-export function isUnclassifiedExitFailure(run: { status: string; errorCode: string | null; resultJson?: unknown }): boolean {
-  const result = run.resultJson && typeof run.resultJson === "object" && !Array.isArray(run.resultJson)
-    ? run.resultJson as Record<string, unknown> : null;
-  return run.status === "failed" && run.errorCode === "adapter_failed" && !hasConversationContinuationPolicy(result)
-    && /^exit_code_\d+$/.test(readRunFailureCause(result) ?? "");
 }
 
 /**

@@ -16,7 +16,6 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "./environment-provider-un
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { isUnclassifiedExitFailure } from "./heartbeat/run-failure-cause.js";
 import { normalizeMaxTurnStopReason } from "./heartbeat-stop-metadata.js";
 import { preservePersonStopResultSql } from "./person-stop-result.js";
 import { claimedAdapterType, hasConversationContinuationPolicy } from "./conversation-continuation.js";
@@ -115,9 +114,6 @@ export function legacyExecutionNeedsReconciliation(
   // provider action happened, so there is nothing to reconcile. Its
   // continuation is bounded by the server-restart lane, not the failure count.
   if (isReplacedPreparation({ ...run, controllerBootId: run.controllerBootId ?? null })) return false;
-  // The process ran to its end and exited with an error code: nothing is left
-  // in flight to reconcile. The run simply failed; the person's Retry runs it again.
-  if (isUnclassifiedExitFailure(run)) return false;
   if (executionFailureRetryCount(run) >= 2) return true;
   return !(
     evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false
