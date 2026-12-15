@@ -16,6 +16,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, reconcileTaskChatRetryReceipts, requestPersonCommentRetry } from "../task-retry.js";
 import { scheduledTaskRetryBinding } from "../task-retry-eligibility.js";
+import { SUBTREE_CANCEL_WAKE_ERROR } from "../task-retry-hold.js";
 import { GIT_STATE_RESTORED_KEY } from "../git-state-restore.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
@@ -390,7 +391,7 @@ function runCancellationFenceSql(input: {
 export async function fenceCancelledTaskRetryJoins(tx: Pick<Db, "select" | "update">, input: {
   companyId: string; issueIds: string[]; actorType: string; userId: string | null;
 }) {
-  const joins = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+  const joins = await tx.select({ id: heartbeatRuns.id, receiptId: agentWakeupRequests.id }).from(heartbeatRuns)
     .innerJoin(agentWakeupRequests, scheduledTaskRetryBinding())
     .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.issueId, input.issueIds),
       eq(heartbeatRuns.status, "scheduled_retry"), sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`))
@@ -398,10 +399,25 @@ export async function fenceCancelledTaskRetryJoins(tx: Pick<Db, "select" | "upda
   if (!joins.length) return;
   const attribution = { cancelledByActorType: input.actorType, cancelledByUserId: input.userId };
   await notifyScheduledRetryCancellation(tx, { companyId: input.companyId });
-  await tx.update(heartbeatRuns).set({ resultJson: runCancellationFenceSql({
+  const fence = runCancellationFenceSql({
     cancellation: requestedRunCancellation(attribution, "Cancelled by a user's subtree cancel"),
     attribution, errorCode: "issue_cancelled",
-  }) }).where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, joins.map(run => run.id))));
+  });
+  // As with a never-started queued Stop, there is no provider work to
+  // reconcile. Record that fact while the scheduled row is locked. Do not
+  // infer it for an established runtime or overwrite existing recovery facts.
+  const neverStarted = and(eq(heartbeatRuns.runtimeMode, "legacy"), isNull(heartbeatRuns.runtimeModeResolvedAt),
+    isNull(heartbeatRuns.startedAt), isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId),
+    isNull(heartbeatRuns.processStartedAt), sql`${heartbeatRuns.resultJson}->'executionRecovery' is null`);
+  await tx.update(heartbeatRuns).set({ resultJson: sql`${fence} || case when ${neverStarted}
+    then '{"executionRecovery":{"kind":"bootstrap","providerWorkStarted":false}}'::jsonb else '{}'::jsonb end` })
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, joins.map(run => run.id))));
+  // Restore can precede the Stop worker. Revoke the saved click now, in
+  // the same commit, so the task never shows a cancelled Retry as waiting.
+  const now = new Date();
+  await tx.update(agentWakeupRequests).set({ status: "cancelled", error: SUBTREE_CANCEL_WAKE_ERROR,
+    finishedAt: now, updatedAt: now }).where(and(eq(agentWakeupRequests.companyId, input.companyId),
+    inArray(agentWakeupRequests.id, joins.map(run => run.receiptId)), eq(agentWakeupRequests.status, "coalesced")));
 }
 
 /** Run control binds cancellation, resource release, and saved-input resumption. */

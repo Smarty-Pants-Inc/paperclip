@@ -9,6 +9,7 @@ import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { stopTaskPauseTurn } from "../services/pause-turn-before-cancel.js";
 import { resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
+import { SUBTREE_CANCEL_WAKE_ERROR } from "../services/task-retry-hold.js";
 import { conflict } from "../errors.js";
 import {
   createIssueTreeHoldSchema,
@@ -255,7 +256,7 @@ export function issueTreeControlRoutes(
         root.id,
         result.hold.mode === "pause"
           ? "Cancelled because an active subtree pause hold was created"
-          : "Cancelled because a subtree cancel operation was applied",
+          : SUBTREE_CANCEL_WAKE_ERROR,
       );
       for (const wakeup of cancelledWakeups) {
         await logActivity(db, {

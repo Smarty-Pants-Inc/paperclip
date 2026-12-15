@@ -43,6 +43,8 @@ export function taskRetryHoldMessage(hold: TaskRetryHold): string {
 
 /** The wait reason of a Retry that dispatch parked behind a board hold. */
 export const TASK_RETRY_PARKED_REASON = "issue_tree_hold_active";
+/** Existing board Cancel reason, shared by the subtree sweep and joined receipts. */
+export const SUBTREE_CANCEL_WAKE_ERROR = "Cancelled because a subtree cancel operation was applied";
 
 /** Dispatch holds the issue, scheduled run and active pause. Keep the click
  * bound to that run; making it a second deferred wake would race the scheduler. */
