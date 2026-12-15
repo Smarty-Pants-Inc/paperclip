@@ -1,5 +1,5 @@
 import { createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
-import { $createParagraphNode, $getRoot, $getSelection, $isElementNode, $isParagraphNode, $isRangeSelection, type LexicalEditor, type TextNode } from "lexical";
+import { $createParagraphNode, $getRoot, $getSelection, $isElementNode, $isRangeSelection, type ElementNode, type LexicalEditor, type LexicalNode, type TextNode } from "lexical";
 import type { MutableRefObject } from "react";
 
 /** Hands the rich editor's Lexical instance to its owner. */
@@ -12,71 +12,87 @@ export const lexicalHandlePlugin = realmPlugin<{ handle: MutableRefObject<Lexica
   },
 });
 
-/** `atStart`: the caret begins a text node, so at a boundary it stays on the later side.
- * `emptyLine`: the caret is on an empty paragraph, which the stored markdown does not keep. */
-export interface Caret { text: string; before: number; atStart: boolean; emptyLine: boolean }
+/** The caret as its top-level block (paragraph, list, quote...) and the text offset in it.
+ * Returned messages and appended text arrive as whole blocks, so blocks are what move. */
+export interface Caret { blocks: string[]; block: number; offset: number }
 
-const textOf = (nodes: TextNode[]) => nodes.map(node => node.getTextContent()).join("");
+const textOf = (node: LexicalNode) => $isElementNode(node) ? node.getAllTextNodes().map(text => text.getTextContent()).join("") : node.getTextContent();
 
-/** The text and how much of it is before the caret, while the person is in the editor. */
+/** Where the caret is, while the person is in the editor. */
 export function readCaret(editor: LexicalEditor): Caret | null {
-  const root = editor.getRootElement();
-  if (!root || !root.contains(document.activeElement)) return null;
+  const element = editor.getRootElement();
+  if (!element || !element.contains(document.activeElement)) return null;
   return editor.getEditorState().read(() => {
     const selection = $getSelection();
     if (!$isRangeSelection(selection)) return null;
-    const { focus } = selection;
-    const nodes = $getRoot().getAllTextNodes();
-    const point = focus.getNode();
-    const child = $isElementNode(point) ? point.getChildAtIndex(focus.offset) : null;
-    let index = nodes.findIndex(node => node.is(point) || (child !== null && (child.is(node) || ($isElementNode(child) && child.isParentOf(node)))));
-    const offset = index >= 0 && nodes[index].is(point) ? focus.offset : 0;
-    const atStart = index >= 0 && offset === 0;
-    const emptyLine = $isParagraphNode(point) && point.getTextContentSize() === 0;
-    if (index < 0) index = nodes.filter(node => node.isBefore(point)).length;
-    return { text: textOf(nodes), before: textOf(nodes.slice(0, index)).length + offset, atStart, emptyLine };
+    const root = $getRoot(), children = root.getChildren(), { focus } = selection;
+    let point: LexicalNode = focus.getNode(), offset = focus.offset;
+    if (point.is(root)) {
+      // Between blocks: the start of the next one, else the end of the last.
+      const next = children[offset] ?? null;
+      if (!next && !children.length) return null;
+      point = next ?? children[children.length - 1];
+      offset = next ? 0 : $isElementNode(point) ? point.getChildrenSize() : point.getTextContentSize();
+    }
+    const top = point.getTopLevelElement();
+    if (!top) return null;
+    const nodes = $isElementNode(top) ? top.getAllTextNodes() : [];
+    let before = 0;
+    if ($isElementNode(point)) {
+      const child = point.getChildAtIndex(offset);
+      for (const node of nodes) {
+        if (child ? child.is(node) || ($isElementNode(child) && child.isParentOf(node)) : !node.isBefore(point)) break;
+        before += node.getTextContentSize();
+      }
+    } else {
+      for (const node of nodes) {
+        if (node.is(point)) break;
+        before += node.getTextContentSize();
+      }
+      before += offset;
+    }
+    return { blocks: children.map(textOf), block: top.getIndexWithinParent(), offset: before };
   });
 }
 
-/** The text node and offset at a position in the joined text; at a node boundary, the later node if `later`. */
-function $pointAt(nodes: TextNode[], position: number, later: boolean): [TextNode, number] | null {
-  let left = position;
-  for (let i = 0; i < nodes.length; i++) {
-    const size = nodes[i].getTextContentSize();
-    if (left < size || (left === size && !(later && i + 1 < nodes.length))) return [nodes[i], left];
+function $selectIn(block: LexicalNode, offset: number) {
+  if (!$isElementNode(block)) return void block.selectNext();
+  let left = offset;
+  const nodes = block.getAllTextNodes();
+  for (const node of nodes) {
+    const size = node.getTextContentSize();
+    if (left <= size) return void node.select(left, left);
     left -= size;
   }
-  return null;
+  if (nodes.length) nodes[nodes.length - 1].select(); else block.selectEnd();
 }
 
-/** Put the caret back with the text around it after the editor's content was replaced. Text
- * added above the caret (a returned message) or below it leaves the caret where it was. */
-export function $restoreCaret({ text, before, atStart, emptyLine }: Caret) {
-  const root = $getRoot(), nodes = root.getAllTextNodes(), next = textOf(nodes);
-  const min = Math.min(text.length, next.length);
+/** Put the caret back in its own block after the editor's content was replaced. */
+export function $restoreCaret({ blocks, block, offset }: Caret) {
+  const root = $getRoot(), children = root.getChildren(), next = children.map(textOf);
+  // Stored markdown keeps no empty paragraph: match without it, then put one back.
+  const emptyLine = blocks[block] === "";
+  const old = emptyLine ? blocks.filter((_, i) => i !== block) : blocks;
+  const min = Math.min(old.length, next.length);
   let prefix = 0;
-  while (prefix < min && text[prefix] === next[prefix]) prefix++;
+  while (prefix < min && old[prefix] === next[prefix]) prefix++;
   let suffix = 0;
-  while (suffix < min && text[text.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
-  const after = text.length - before;
-  // Where the caret is now if the text before it, or the text after it, is unchanged.
-  const fromStart = before <= prefix ? before : null;
-  const fromEnd = after <= suffix ? next.length - after : null;
+  while (suffix < min && old[old.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
+  // The new index of an unchanged old block; the earlier copy where both sides match.
+  const moved = (i: number) => i >= 0 && i < old.length
+    ? i < prefix ? i : i >= old.length - suffix ? next.length - (old.length - i) : null : null;
   if (emptyLine) {
-    // Stored markdown keeps no empty line: put one back beside the unchanged text it touched.
     const line = $createParagraphNode();
-    const following = after > 0 && fromEnd !== null ? $pointAt(nodes, fromEnd, true) : null;
-    const preceding = !following && before > 0 && (fromStart ?? fromEnd) !== null ? $pointAt(nodes, (fromStart ?? fromEnd)!, false) : null;
-    if (following) following[0].getTopLevelElementOrThrow().insertBefore(line);
-    else if (preceding) preceding[0].getTopLevelElementOrThrow().insertAfter(line);
+    const following = moved(block), preceding = moved(block - 1);
+    if (following !== null) children[following].insertBefore(line);
+    else if (preceding !== null) children[preceding].insertAfter(line);
     else root.append(line);
     line.select();
     return;
   }
-  // Both fit where text was added between them: stay with the text the caret touched.
-  const position = fromStart !== null && fromEnd !== null ? (atStart ? fromEnd : fromStart)
-    : fromStart ?? fromEnd ?? Math.max(0, next.length - suffix);
-  const point = $pointAt(nodes, position, atStart);
-  if (point) point[0].select(point[1], point[1]);
-  else root.selectEnd();
+  const index = moved(block);
+  if (index !== null) return $selectIn(children[index], offset);
+  // The caret's own block changed: the end of the changed part.
+  const last = children[Math.max(0, next.length - suffix - 1)] as ElementNode | undefined;
+  if (last) $selectIn(last, Number.MAX_SAFE_INTEGER); else root.selectEnd();
 }
