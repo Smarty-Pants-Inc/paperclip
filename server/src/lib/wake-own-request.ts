@@ -16,6 +16,12 @@ function nonEmpty(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+/** A stage hand-off's wake: it asks its participant to review, approve or address changes for the stage. */
+export function isExecutionStageWakeContext(context: unknown): boolean {
+  const reason = nonEmpty(record(context).wakeReason);
+  return reason !== null && EXECUTION_STAGE_WAKE_REASONS.has(reason);
+}
+
 /** A Send for review's ask: the stage wake that answers one recovery action. */
 export function isReviewStageRestoreContext(context: unknown): boolean {
   const parsed = record(context);
@@ -32,6 +38,5 @@ export function isReviewStageRestoreContext(context: unknown): boolean {
  */
 export function carriesOwnRequest(input: { idempotencyKey?: string | null; context?: unknown }): boolean {
   if (input.idempotencyKey?.startsWith(REVIEW_STAGE_RESTORE_KEY_PREFIX)) return true;
-  const reason = nonEmpty(record(input.context).wakeReason);
-  return (reason !== null && EXECUTION_STAGE_WAKE_REASONS.has(reason)) || isReviewStageRestoreContext(input.context);
+  return isExecutionStageWakeContext(input.context) || isReviewStageRestoreContext(input.context);
 }

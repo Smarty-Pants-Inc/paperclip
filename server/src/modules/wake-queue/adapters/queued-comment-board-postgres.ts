@@ -943,7 +943,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
               if (payload.pendingManualSteers) {
                 payload.pendingManualSteers = manualSteers(payload).filter(intent => intent.commentId !== commentId);
               }
-              // A Send for review's ask loses only the delivered message.
+              // A stage wake or a Send for review ask loses only the delivered message.
               const [updated] = await tx.update(agentWakeupRequests).set({
                 payload: { ...payload, queuedSteeringReservations: reservations }, updatedAt: now,
               }).where(wakeScope).returning();

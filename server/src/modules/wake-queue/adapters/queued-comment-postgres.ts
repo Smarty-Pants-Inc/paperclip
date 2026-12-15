@@ -32,6 +32,7 @@ import { markAutomaticHolds, readBoardQueuedComments } from "./queued-comment-bo
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import { QueuedCommentMutationError, type ReorderQueuedCommentsInput, type ReorderQueuedCommentsResult } from "../application/queued-comment-use-cases.js";
 import type {
   LockedQueuedCommentState,
@@ -51,7 +52,7 @@ type RunRow = typeof heartbeatRuns.$inferSelect;
 function toWakeRow(row: WakeRow): QueuedCommentWakeRow {
   const payload = parseObject(row.payload);
   return { id: row.id, agentId: row.agentId, status: row.status, runId: row.runId, payload,
-    carriesOwnRequest: carriesOwnRequest({ idempotencyKey: row.idempotencyKey, context: payload._paperclipWakeContext }) };
+    carriesOwnRequest: carriesOwnRequest({ idempotencyKey: row.idempotencyKey, context: payload[DEFERRED_WAKE_CONTEXT_KEY] }) };
 }
 
 function toRunRow(row: Pick<RunRow, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">): QueuedCommentRunRow {

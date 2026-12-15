@@ -1,6 +1,6 @@
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
-import { enrichPromotedWakeContext, readWakeReasons, wakeMustNotJoinActiveRun, isReviewStageRestoreContext, withMergedWakeReasons, withReviewStageRestoreKept } from "../domain/context.js";
+import { enrichPromotedWakeContext, isCommentJoiningExecutionStage, readWakeReasons, wakeMustNotJoinActiveRun, withExecutionStageKept, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
 import {
   decideQueuedCommentAction,
@@ -1001,14 +1001,14 @@ export function createAdmitWakeBehindIssueExecution(deps: {
 
     if (decision.kind === "coalesce") {
       const target = availableActiveExecutionRun!;
-      const mergedContextSnapshot = withReviewStageRestoreKept(deps.helpers.mergeCoalescedContextSnapshot(
+      const mergedContextSnapshot = withExecutionStageKept(deps.helpers.mergeCoalescedContextSnapshot(
         target.contextSnapshot,
         input.contextSnapshot,
         {
           preserveExistingInteractionContinuation:
             target.status === "queued" || target.status === "scheduled_retry",
         },
-      ), target.contextSnapshot);
+      ), target.contextSnapshot, input.contextSnapshot);
       const run = await deps.writer.coalesceIntoActiveExecutionRun({
         companyId: input.companyId,
         activeExecutionRunId: target.id,
@@ -1047,7 +1047,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
           });
 
     if (existingDeferred && !existingDeferred.payload?.interactionId && !existingDeferred.deferredContext.interactionId) {
-      const mergedDeferredContext = withReviewStageRestoreKept(withMergedWakeReasons(
+      const mergedDeferredContext = withExecutionStageKept(withMergedWakeReasons(
         deps.helpers.mergeCoalescedContextSnapshot(
           existingDeferred.deferredContext,
           input.contextSnapshot,
@@ -1057,12 +1057,13 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         ),
         existingDeferred.deferredContext,
         input.contextSnapshot,
-      ), existingDeferred.deferredContext);
+      ), existingDeferred.deferredContext, input.contextSnapshot);
       const mergedPayload = {
         ...existingDeferred.payload,
         ...(input.payload ?? {}),
-        // A Send for review's ask keeps its own mutation too.
-        ...(isReviewStageRestoreContext(existingDeferred.deferredContext) ? { mutation: existingDeferred.payload.mutation } : {}),
+        // The stage wake keeps its own mutation too.
+        ...(isCommentJoiningExecutionStage(existingDeferred.deferredContext, input.contextSnapshot)
+          ? { mutation: existingDeferred.payload.mutation } : {}),
         issueId: input.issueId,
         [DEFERRED_WAKE_CONTEXT_KEY]: mergedDeferredContext,
       };

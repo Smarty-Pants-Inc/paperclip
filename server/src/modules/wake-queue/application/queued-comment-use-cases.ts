@@ -382,8 +382,8 @@ export function createDiscardQueuedComment(deps: { issueLock: QueuedCommentIssue
         let nextWake = locked.wake;
         let nextQueueRun = locked.queueRun;
 
-        // A wake with its own request (a Send for review's ask) loses only
-        // this message: the request and its run stay.
+        // A stage wake or a Send for review ask that messages joined loses only
+        // this message: its request and its run stay.
         if (queueBecomesEmpty && !locked.wake.carriesOwnRequest) {
           await tx.cancelWake({
             wakeId: locked.wake.id,

@@ -4,9 +4,9 @@
 // shape; this file holds only the small pieces that are specific to
 // building the release half's promoted-run snapshot.
 
-import { extractWakeCommentIds, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
+import { extractWakeCommentIds, STAGE_JOINED_COMMENT_KEY, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
 import { parseObject, readNonEmptyString } from "./values.js";
-import { isReviewStageRestoreContext } from "../../../lib/wake-own-request.js";
+import { isExecutionStageWakeContext } from "../../../lib/wake-own-request.js";
 
 const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
 const PAPERCLIP_WAKE_COMMENT_KEY = "paperclipWakeComment";
@@ -99,18 +99,31 @@ export function readWakeReasons(context: unknown): string[] {
   return [...listed, parsed.wakeReason].flatMap((value) => readNonEmptyString(value) ?? []);
 }
 
-export { isReviewStageRestoreContext };
+const COMMENT_WAKE_REASONS = new Set(["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"]);
+
+/** A person's comment (or a mention or reopening comment) joining a stage wake, held or as its queued run. */
+export function isCommentJoiningExecutionStage(existing: unknown, incoming: unknown): boolean {
+  return isExecutionStageWakeContext(existing) && readWakeReasons(incoming).every((reason) => COMMENT_WAKE_REASONS.has(reason));
+}
 
 /**
- * A message that joins a Send for review's ask adds its comments; the ask stays
- * what it is. Its own source and reason are kept, so no gate that reads the
- * latest reason takes it for a comment-only wake; the message's reason is kept
- * among the merged ones.
+ * A comment that joins a stage wake (a Send for review ask among them) adds
+ * only its comment ids: the merged wake keeps the stage wake's own source and
+ * reason, so every check that reads the latest reason still sees the stage's
+ * request. The comment's own source and
+ * reason are kept beside them, for a gate that admits the comment but not the
+ * stage. Any other merge is unchanged, and drops that record.
  */
-export function withReviewStageRestoreKept(merged: Record<string, unknown>, existing: unknown): Record<string, unknown> {
-  if (!isReviewStageRestoreContext(existing)) return merged;
+export function withExecutionStageKept(merged: Record<string, unknown>, existing: unknown, incoming: unknown): Record<string, unknown> {
+  if (!isCommentJoiningExecutionStage(existing, incoming)) {
+    if (!(STAGE_JOINED_COMMENT_KEY in merged)) return merged;
+    const { [STAGE_JOINED_COMMENT_KEY]: _dropped, ...rest } = merged;
+    return rest;
+  }
   const own = parseObject(existing);
-  return { ...merged, source: own.source, wakeReason: own.wakeReason };
+  const joined = parseObject(incoming);
+  return { ...merged, source: own.source, wakeReason: own.wakeReason,
+    [STAGE_JOINED_COMMENT_KEY]: { source: joined.source, wakeReason: joined.wakeReason } };
 }
 
 export function withMergedWakeReasons(
