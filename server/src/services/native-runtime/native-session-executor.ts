@@ -3490,28 +3490,43 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   return backupLifecycle === "absent" ? "indeterminate" : backupLifecycle;
 }
 
-/** True when the journal never asked the Runner to close after its last completed turn: no runner.drain,
- * runner.suspend or runner.shutdown, in any state, after it. A Runner left warm and never closed cannot have
- * suspended, so a backup of it that reads `suspended` is the warm custody copy (stageWarmCustodyBackup). */
+/** True when the journal's last turn.start (any status) completed and nothing after it asked the Runner to close: no
+ * runner.drain, runner.suspend or runner.shutdown, in any state. The Runner may still have suspended itself on its
+ * own idle timer, so this alone never opens the gate: the box must also read `ready` (boxRunnerReadsReady). */
 function runnerNeverClosedAfterLastTurn(control: Record<string, unknown>): boolean {
   if (!Array.isArray(control.commands)) return false;
   const commands = control.commands.map(record);
-  const lastCompletedTurnStart = Math.max(-1, ...commands
-    .filter(command => command.type === "turn.start" && command.status === "completed")
-    .map(command => Number(command.controllerSeq)));
-  if (!Number.isSafeInteger(lastCompletedTurnStart) || lastCompletedTurnStart < 0) return false;
+  const lastTurn = commands.findLast(command => command.type === "turn.start");
+  const lastTurnSeq = Number(lastTurn?.controllerSeq);
+  if (!lastTurn || lastTurn.status !== "completed" || !Number.isSafeInteger(lastTurnSeq) || lastTurnSeq < 0) return false;
   return !commands.some(command => ["runner.drain", "runner.suspend", "runner.shutdown"].includes(String(command.type))
-    && !(Number(command.controllerSeq) < lastCompletedTurnStart));
+    && !(Number(command.controllerSeq) < lastTurnSeq));
+}
+
+/** The box Runner's own state, read on the resumed sandbox: `ready` for exactly this Runner identity (the state the
+ * resumed branch refuses as resumed_not_suspended). Any failed or other read is false. */
+async function boxRunnerReadsReady(target: Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>,
+  identity: RunnerdDurableIdentity): Promise<boolean> {
+  if (!target.runner || typeof target.remoteCwd !== "string" || !target.remoteCwd) return false;
+  try {
+    const state = await readRemoteRunnerState({ runner: target.runner,
+      stateDirectory: remoteRunnerStateDirectory(target.remoteCwd, identity.normalizedSessionId) });
+    return state.lifecycle === "ready" && REMOTE_RUNNER_IDENTITY_FIELDS.every(field => state[field] === identity[field]);
+  } catch {
+    return false;
+  }
 }
 
 /** An idle warm capture is also published as the custody backup, marked `suspended` while the Runner on the box
  * stays live and `ready` (stageWarmCustodyBackup). On a resumed sandbox that copy does not speak for the Runner when
  * this root holds no Runner state of its own (warm restore read the box, and it was not suspended) and the journal
- * either still owes the Runner its close (withoutOwedRunnerClose) or never asked it to close at all: a controller
- * restart only detaches a released warm owner (detachReleasedWarmNativeSession), so its box Runner stays `ready`,
- * live or, once Boat stopped the box, gone. Warm recovery then decides by its proofs: adoption of the live Runner or
- * the exited-idle relaunch (suspend and save first), each on the same conversation; before, the copy won and the
- * resumed branch refused the `ready` box (resumed_not_suspended).
+ * either still owes the Runner its close (withoutOwedRunnerClose), or never asked it to close and the box Runner
+ * itself reads `ready` for this identity: a controller restart only detaches a released warm owner
+ * (detachReleasedWarmNativeSession), so its box Runner stays `ready`, live or, once the box was stopped, gone. A Runner
+ * that suspended itself on its idle timer reads `suspended` and keeps the ordinary suspended resume. Warm recovery
+ * then decides by its proofs: adoption of the live Runner or the exited-idle relaunch (suspend and save first), each
+ * on the same conversation; before, the copy won and the resumed branch refused the `ready` box
+ * (resumed_not_suspended).
  * Only a command-reached sandbox Runner (runner, no plugin task) has a custody copy. Never throws: false keeps the gate. */
 async function custodyCopyOverOwedClose(root: string, identity: RunnerdDurableIdentity,
   target: AdapterExecutionTarget, portableSourceTaskId: string | undefined,
@@ -3528,6 +3543,8 @@ async function custodyCopyOverOwedClose(root: string, identity: RunnerdDurableId
   } catch {
     return false;
   }
+  // Never asked to close is not proof it did not suspend itself (its idle timer): only the box's own `ready` is.
+  if (!owed && !await boxRunnerReadsReady(target, identity)) return false;
   try {
     await onLog?.("stdout", "[paperclip-runner] The saved copy of this conversation's idle turn reads as suspended, but its "
       + (owed ? "warm Runner never received its close" : "warm Runner was never asked to close")
