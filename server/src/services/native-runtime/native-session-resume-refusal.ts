@@ -81,7 +81,7 @@ export async function readNativeSessionResumeRefusal(db: Db | Parameters<Paramet
 export async function refusalTargetForTask(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], agent: { id: string; companyId: string },
   issueId: string | null | undefined, savedSessionId: string | null): Promise<{ sessionId: string; refusal: NativeSessionResumeRefusal } | null> {
   let sessionId = isSessionUuid(savedSessionId) ? savedSessionId : null;
-  if (!sessionId && issueId) {
+  if (!sessionId && isSessionUuid(issueId)) {
     const [latest] = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.nativeIssueId, issueId),
       isNotNull(heartbeatRuns.nativeSessionId), isNotNull(heartbeatRuns.finishedAt))).orderBy(sql`${heartbeatRuns.finishedAt} desc`).limit(1);
@@ -108,14 +108,15 @@ export class NativeSessionResumeBlockedError extends Error {
 export type ExplicitStartFreshIntent = { actorId: string; sessionId: string | null; refusedRunId: string | null };
 
 export async function explicitStartFreshIntent(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], agent: { id: string; companyId: string; adapterType: string },
-  taskKey: string | null, actorId: string): Promise<ExplicitStartFreshIntent> {
+  taskKey: string | null, issueId: string | null, actorId: string): Promise<ExplicitStartFreshIntent> {
   const none = { actorId, sessionId: null, refusedRunId: null };
   if (!taskKey) return none;
   const [saved] = await db.select({ params: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions).where(and(
     eq(agentTaskSessions.companyId, agent.companyId), eq(agentTaskSessions.agentId, agent.id),
     eq(agentTaskSessions.adapterType, agent.adapterType), eq(agentTaskSessions.taskKey, taskKey))).limit(1);
   const savedId = typeof saved?.params?.sessionId === "string" ? saved.params.sessionId : null;
-  const target = await refusalTargetForTask(db, agent, taskKey, savedId);
+  // The task key is opaque text; only the canonical issue UUID may reach a uuid column.
+  const target = await refusalTargetForTask(db, agent, issueId, savedId);
   return target ? { actorId, sessionId: target.sessionId, refusedRunId: target.refusal.runId } : none;
 }
 
