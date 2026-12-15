@@ -6,7 +6,7 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
-import { readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
+import { isPersonExplicitStartFresh, readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -249,9 +249,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
-  // A person's own explicit start-fresh (the board's manual wakeup with forceFreshSession) is the way out of a refused
-  // conversation, so it is never held. Read before refreshTools below can set the flag itself.
-  const personForcedFresh = context.forceFreshSession === true && context.triggeredBy === "board";
+  // A person's own explicit start-fresh is the way out of a refused conversation, so it is never held. It is the intent the
+  // wakeup route recorded for this very run's request, not a forceFreshSession flag (a board Retry, a successor and
+  // refreshTools set that flag too); read before refreshTools below can set it.
+  const personForcedFresh = await isPersonExplicitStartFresh(db, agent.companyId, run.id, context);
   if (context.refreshTools === true && agent.adapterType !== "paperclip_runner") {
     const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;

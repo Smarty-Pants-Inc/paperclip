@@ -6964,6 +6964,8 @@ export function agentRoutes(
         responsibleUserId: req.actor.type === "agent" ? req.actor.onBehalfOfUserId ?? null : req.actor.userId ?? null,
         actorId: req.actor.type === "agent" ? req.actor.agentId : req.actor.userId,
         forceFreshSession: req.body.forceFreshSession === true,
+        ...(req.actor.type === "board" && req.actor.userId && !req.body.failedRunId && req.body.forceFreshSession === true
+          ? { explicitStartFresh: { actorId: req.actor.userId } } : {}),
         ...(req.body.reason === "rerun_with_provider_trace" &&
         req.body.debug?.providerTrace === "raw"
           ? { resumeIntent: true }
@@ -7072,6 +7074,7 @@ export function agentRoutes(
     };
     if (body.forceFreshSession === true) {
       contextSnapshot.forceFreshSession = true;
+      if (req.actor.type === "board" && req.actor.userId) contextSnapshot.explicitStartFresh = { actorId: req.actor.userId };
     }
     if (providerTraceRequested) {
       contextSnapshot.debug = { providerTrace: "raw" };

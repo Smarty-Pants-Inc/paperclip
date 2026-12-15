@@ -1,5 +1,5 @@
 import { and, desc, eq, isNotNull, or, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 
 /**
@@ -26,4 +26,23 @@ export async function readNativeSessionResumeRefusal(db: Db | Parameters<Paramet
     or(eq(heartbeatRuns.status, "succeeded"), and(eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED))),
   )).orderBy(sql`${heartbeatRuns.finishedAt} desc`, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   return latest && latest.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED ? { runId: latest.id, finishedAt: latest.finishedAt } : null;
+}
+
+/**
+ * A person's own explicit start-fresh, the way out of a refused conversation. The wakeup route marks the intent when it creates
+ * the request (explicitStartFresh, set from the authenticated board actor and an explicit body flag, never from a later flag
+ * such as a Retry's forceFreshSession). It counts only for the run that request created: an original on-demand wake requested
+ * by that same user, not a retry, a successor, a task Retry or another actor's request.
+ */
+export async function isPersonExplicitStartFresh(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string, runId: string,
+  context: Record<string, unknown>): Promise<boolean> {
+  const intent = context.explicitStartFresh as { actorId?: unknown } | null | undefined;
+  const actorId = intent && typeof intent === "object" && typeof intent.actorId === "string" ? intent.actorId : null;
+  if (!actorId || context.forceFreshSession !== true || context.taskRetryRequestId || context.retryOfRunId || context.previousRunId) return false;
+  const [row] = await db.select({ retryOfRunId: heartbeatRuns.retryOfRunId, actorType: agentWakeupRequests.requestedByActorType,
+    actorId: agentWakeupRequests.requestedByActorId, source: agentWakeupRequests.source, reason: agentWakeupRequests.reason })
+    .from(heartbeatRuns).innerJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
+  return Boolean(row && row.retryOfRunId === null && row.actorType === "user" && row.actorId === actorId
+    && row.source === "on_demand" && row.reason !== "task_retry");
 }
