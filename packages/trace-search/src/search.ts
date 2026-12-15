@@ -84,7 +84,7 @@ export function toHit(vector: { key?: string; distance?: number; scores?: { fuse
     agent_id: text(metadata.agent_id),
     agent: text(metadata.agent_name) ?? text(metadata.agent_id),
     role: text(metadata.role),
-    ts: text(metadata.ts),
+    ts: text(metadata.ts) ?? (typeof metadata.ts_start === "number" ? new Date(metadata.ts_start).toISOString() : null),
     text: text(metadata.text) ?? "",
     link: text(metadata.link),
     source: text(metadata.source),

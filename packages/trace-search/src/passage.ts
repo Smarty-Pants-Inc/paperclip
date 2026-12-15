@@ -112,13 +112,10 @@ export function passageMetadata(passage: Passage): Record<string, string | numbe
     ts_end: Number.isFinite(end) ? end : undefined,
     // Non-filterable (text is the BM25 field).
     text: truncateUtf8(passage.text, LIMITS.fullTextFieldBytes),
-    // Citation only; never returned to agents.
+    // Citation only; never returned to agents. Everything else the tool shows is derived at
+    // query time: the time from ts_start, the agent name and link from agent_id and run_id,
+    // and seq and part from the key.
     source: compactSource(passage),
-    ts: str(passage.ts) ?? undefined,
-    agent_name: str(passage.agent_name) ?? undefined,
-    seq: passage.seq,
-    seq_end: typeof passage.seq_end === "number" ? passage.seq_end : undefined,
-    part_index: typeof passage.part_index === "number" ? passage.part_index : undefined,
   };
   return Object.fromEntries(Object.entries(metadata).filter((entry): entry is [string, string | number] => entry[1] !== undefined));
 }

@@ -21,7 +21,7 @@ import { ingestPassageLines } from "./ingest.js";
 import { parsePassageLine, passageKey, passageMetadata } from "./passage.js";
 import { provisionTraceSearch } from "./provision.js";
 import { searchTraces, type SearchMode } from "./search.js";
-import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, NON_FILTERABLE_KEYS, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
+import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, NON_FILTERABLE_KEYS, TEXT_FIELD, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
 
 function flags(argv: string[]) {
   const values = new Map<string, string[]>();
@@ -177,6 +177,12 @@ async function main() {
         perVector: { logicalBytes: t.passages ? perVector : 0, keyBytes: Math.round(t.keyBytes / n),
           filterableBytes: Math.round(t.filterableBytes / n), nonFilterableBytes: Math.round(t.nonFilterableBytes / n),
           searchableTextBytes: Math.round(t.textBytes / n) },
+        // The challenger's pricing inputs (mean bytes per vector): K = key + filterable; U = other
+        // non-filterable metadata, excluding the searchable text value and its 4-byte "text" key name.
+        challenger: { K: +((t.keyBytes + t.filterableBytes) / n).toFixed(2),
+          U: +((t.nonFilterableBytes - t.textBytes - Buffer.byteLength(TEXT_FIELD) * t.passages) / n).toFixed(2),
+          textKeyNameBytesPerVector: Buffer.byteLength(TEXT_FIELD), searchableTextBytes: +(t.textBytes / n).toFixed(2),
+          note: "metadata bytes are key-name + value UTF-8 bytes; numbers counted as their decimal digits" },
         searchableFraction: t.passages ? +((t.textBytes / n) / perVector).toFixed(3) : 0 };
     };
     print({ all: summary(all), ...(prefixes.length ? { subset: { prefixes, ...summary(subset) } } : {}) });

@@ -70,6 +70,8 @@ export type SearchTracesDeps = {
   bucket?: string;
   /** Resolves the product run link for a hit (authorized by the server). No S3 key or source reaches the agent. */
   resolveLink: (hit: Pick<SearchHit, "run_id" | "agent_id">) => Promise<string | null>;
+  /** Resolves the agent's display name (the index stores only agent_id). Without it, the agent id is shown. */
+  resolveAgentName?: (agentId: string) => Promise<string | null>;
 };
 
 /**
@@ -94,7 +96,7 @@ export async function executeSearchTraces(binding: { companyId: string }, input:
     text: hit.text,
     link: hit.run_id ? await deps.resolveLink(hit) : null,
     run_id: hit.run_id,
-    agent: hit.agent,
+    agent: hit.agent_id && deps.resolveAgentName ? (await deps.resolveAgentName(hit.agent_id)) ?? hit.agent : hit.agent,
     role: hit.role,
     ts: hit.ts,
     entry_id: hit.key,

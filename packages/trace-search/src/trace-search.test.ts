@@ -51,7 +51,8 @@ describe("passages", () => {
   it("maps filterable and non-filterable metadata, with numeric ts_start and ts_end", () => {
     const metadata = passageMetadata(passage(3, "the lease expired"));
     expect(metadata).toMatchObject({ run_id: RUN, agent_id: "agent-1", role: "assistant", text: "the lease expired",
-      ts_start: Date.UTC(2026, 11, 14, 21, 29, 3), ts_end: Date.UTC(2026, 11, 14, 21, 29, 3), seq: 3, agent_name: "A1" });
+      ts_start: Date.UTC(2026, 11, 14, 21, 29, 3), ts_end: Date.UTC(2026, 11, 14, 21, 29, 3) });
+    for (const derived of ["link", "ts", "agent_name", "seq", "seq_end", "part_index"]) expect(metadata[derived]).toBeUndefined();
     expect(passageMetadata({ ...passage(3, "packed"), ts_start: "2026-12-14T21:00:00Z", ts_end: "2026-12-14T21:05:00Z" }))
       .toMatchObject({ ts_start: Date.parse("2026-12-14T21:00:00Z"), ts_end: Date.parse("2026-12-14T21:05:00Z") });
     expect(metadata.source).toBe("receipt.json#300-399");
@@ -101,7 +102,7 @@ describe("ingest", () => {
     const report = await ingestPassageLines(lines, { client, embedder, bucket: BUCKET, onRefused: refusal => refused.push(refusal) });
     const vectors = client.sent.flatMap(call => call.input.vectors as Array<{ key: string; metadata: Record<string, any>; data: { float32: number[] } }>);
     expect(vectors.map(vector => vector.key)).toEqual([`${RUN}#1`, `${RUN}#3.0`, `${RUN}#3.1`, `${RUN}#7`]);
-    expect(vectors[0]!.metadata).toMatchObject({ seq: 1, seq_end: 2, text: "Starting the review of PR 1709.\nReading the stamp module now." });
+    expect(vectors[0]!.metadata).toMatchObject({ run_id: RUN, text: "Starting the review of PR 1709.\nReading the stamp module now." });
     expect(report).toMatchObject({ passages: 5, vectors: 4, overTokenLimit: 1, droppedClientLines: 1 });
     expect(refused).toEqual([{ key: `${RUN}#4`, reason: "over_token_limit", tokens: expect.any(Number) }]);
     for (const vector of vectors) expect(vector.data.float32.length).toBe(384);
@@ -137,7 +138,7 @@ describe("ingest", () => {
 describe("search", () => {
   const answer = (name: string) => name === "QueryVectors" ? { vectors: [{
     key: `${RUN}#4.1`, distance: 0.12, scores: { fused: 0.03, bm25Scores: [{ metadataKey: "text", score: 7.5 }] },
-    metadata: { run_id: RUN, agent_id: "agent-1", agent_name: "A1", role: "tool", ts: "2026-12-14T21:29:04.000Z", text: "error E2042", link: "/x", source: "{\"secret\":1}" },
+    metadata: { run_id: RUN, agent_id: "agent-1", role: "tool", ts_start: Date.parse("2026-12-14T21:29:04.000Z"), text: "error E2042", source: "receipt.json#1-2" },
   }], distanceMetric: "cosine" } : {};
 
   it("builds bm25, vector and hybrid requests for the bound company's index", async () => {
@@ -157,14 +158,15 @@ describe("search", () => {
     const client = new RecordingVectorsClient(answer);
     const noModel = { ...embedder, embed: async () => { throw new Error("bm25 must not embed"); } };
     const hits = await searchTraces({ companyId: COMPANY, query: "E2042", mode: "bm25" }, { client, embedder: noModel, bucket: BUCKET });
-    expect(hits).toEqual([expect.objectContaining({ run_id: RUN, agent: "A1", text: "error E2042", key: `${RUN}#4.1`, scores: { fused: 0.03, bm25: 7.5, distance: 0.12 } })]);
+    expect(hits).toEqual([expect.objectContaining({ run_id: RUN, agent: "agent-1", ts: "2026-12-14T21:29:04.000Z", text: "error E2042", key: `${RUN}#4.1`, scores: { fused: 0.03, bm25: 7.5, distance: 0.12 } })]);
   });
 
   it("the tool binds the company server-side, resolves the link per hit and returns no S3 source", async () => {
     const client = new RecordingVectorsClient(answer);
     expect(() => parseSearchTracesArgs({ query: "x", company_id: "other" })).toThrow(/argument_unknown/);
     const result = await executeSearchTraces({ companyId: COMPANY }, { query: "E2042", mode: "bm25" },
-      { client, embedder, bucket: BUCKET, resolveLink: async hit => `/TST/agents/${hit.agent_id}/runs/${hit.run_id}` });
+      { client, embedder, bucket: BUCKET, resolveLink: async hit => `/TST/agents/${hit.agent_id}/runs/${hit.run_id}`,
+        resolveAgentName: async id => id === "agent-1" ? "A1" : null });
     expect(client.sent[0]!.input.indexName).toBe(traceIndexName(COMPANY));
     expect(result.results).toEqual([{ text: "error E2042", link: `/TST/agents/agent-1/runs/${RUN}`, run_id: RUN, agent: "A1", role: "tool", ts: "2026-12-14T21:29:04.000Z", entry_id: `${RUN}#4.1` }]);
     const missing = new RecordingVectorsClient(() => { throw Object.assign(new Error("no index"), { name: "NotFoundException" }); });

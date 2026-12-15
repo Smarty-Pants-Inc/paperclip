@@ -22,11 +22,13 @@ export const EMBEDDING_MAX_TOKENS = 512;
 /** sha256 of the model's tokenizer.json, the file the reader counts tokens with. */
 export const TOKENIZER_SHA256 = "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66";
 
-/** The BM25 field. Standard analyzer (no language): identifiers are not stemmed. */
+/** The BM25 field. Standard analyzer (no language): identifiers are not stemmed.
+ * The index reserves link, ts, agent_name, seq and part_index as non-filterable, but the
+ * ingest no longer writes them: the tool derives them at query time. An unused key costs nothing. */
 export const TEXT_FIELD = "text";
 export const NON_FILTERABLE_KEYS = ["text", "link", "source", "ts", "agent_name", "seq", "part_index"] as const;
 /** ts_start and ts_end are epoch milliseconds (numbers), for since/until filters. */
-export const FILTERABLE_KEYS = ["run_id", "session_id", "agent_id", "role", "tool", "entry_type", "ts_start", "ts_end", "seq_end"] as const;
+export const FILTERABLE_KEYS = ["run_id", "session_id", "agent_id", "role", "tool", "entry_type", "ts_start", "ts_end"] as const;
 
 /** Limits (s3-vectors-limitations.html). */
 export const LIMITS = {
