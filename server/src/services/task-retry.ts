@@ -9,7 +9,7 @@ import { userStopBoundaryAt } from "./run-cancellation.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
-import { and, desc, eq, gte, inArray, isNull, lte, notExists, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, lte, notExists, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, issueTreeHolds, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
@@ -226,18 +226,23 @@ export async function retireSupersededTaskRetry(db: Db, input: {
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
   const [wake] = await db.select({ agentId: agentWakeupRequests.agentId, requestedAt: agentWakeupRequests.requestedAt,
-    parked: sql<boolean>`${canonicalTaskRetryReceipt()} and ${agentWakeupRequests.runId} is null
-      and ${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'issue_tree_hold_active'
+    canonical: sql<boolean>`${canonicalTaskRetryReceipt()} and ${agentWakeupRequests.runId} is null
+      and ${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}
       and ${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${input.sourceRunId}`,
+    parked: sql<boolean>`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'issue_tree_hold_active'`,
+    manual: sql<boolean>`${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}' is null
+      and ${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}' is null
+      and ${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is null
+      and ${agentWakeupRequests.payload}#>>'{taskRetry,queuedChatRequestId}' is null`,
   }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
     inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
   )).for("update");
   if (!wake) return false;
-  if (wake.parked) {
-    // A verified interaction with a paused task answers that comment,
-    // not the parked Retry. Look past only those turns: another intervening
-    // attempt must still supersede the click even if a comment came last.
+  if (wake.canonical && (wake.parked || wake.manual)) {
+    // A pause interaction or an earlier board comment promoted by the drain
+    // answers that comment, not the Retry. Verify the original wake, not just
+    // the turn's creation time. Any other intervening attempt still supersedes.
     const run = heartbeatRuns;
     const context = run.contextSnapshot;
     const interaction = db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
@@ -248,15 +253,22 @@ export async function retireSupersededTaskRetry(db: Db, input: {
           and(eq(agentWakeupRequests.requestedByActorType, "agent"),
             sql`${issueComments.authorAgentId}::text = ${agentWakeupRequests.requestedByActorId}`)),
         sql`${issueComments.id}::text = ${agentWakeupRequests.payload}->>'commentId'`))
-      .innerJoin(issueTreeHolds, and(eq(issueTreeHolds.companyId, agentWakeupRequests.companyId),
+      .leftJoin(issueTreeHolds, and(eq(issueTreeHolds.companyId, agentWakeupRequests.companyId),
         eq(issueTreeHolds.mode, "pause"), sql`${issueTreeHolds.id}::text = ${context}#>>'{activeTreeHold,holdId}'`))
       .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
         eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
-        eq(agentWakeupRequests.reason, "issue_commented"),
         eq(run.agentId, wake.agentId), isNull(run.retryOfRunId), gte(run.createdAt, wake.requestedAt),
-        lte(issueTreeHolds.createdAt, run.createdAt), or(isNull(issueTreeHolds.releasedAt), gte(issueTreeHolds.releasedAt, run.createdAt)),
-        sql`${context}->'treeHoldInteraction' = 'true'::jsonb and ${context}->>'source' = 'issue.comment'
-          and ${context}->>'wakeCommentId' = ${issueComments.id}::text`));
+        sql`${context}->>'source' = 'issue.comment' and ${context}->>'wakeCommentId' = ${issueComments.id}::text`,
+        or(
+          wake.parked ? and(eq(agentWakeupRequests.reason, "issue_commented"),
+            sql`${context}->'treeHoldInteraction' = 'true'::jsonb`, lte(issueTreeHolds.createdAt, run.createdAt),
+            or(isNull(issueTreeHolds.releasedAt), gte(issueTreeHolds.releasedAt, run.createdAt))) : undefined,
+          // Do not let the oldest wake vouch for later input in a mixed batch.
+          wake.manual ? and(eq(agentWakeupRequests.reason, "issue_execution_promoted"),
+            eq(agentWakeupRequests.requestedByActorType, "user"), lt(agentWakeupRequests.requestedAt, wake.requestedAt),
+            sql`${context}->>'wakeReason' = 'issue_commented'
+              and ${context}->'wakeCommentIds' = jsonb_build_array(${issueComments.id}::text)`) : undefined,
+        )));
     const [owner] = await db.select({ id: run.id }).from(run).where(and(attempt, notExists(interaction)))
       .orderBy(desc(run.createdAt), desc(run.id)).limit(1);
     if (owner?.id === input.sourceRunId) return false;

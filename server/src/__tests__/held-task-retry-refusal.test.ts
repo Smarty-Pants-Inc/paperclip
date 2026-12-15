@@ -56,7 +56,7 @@ async function until(label: string, check: () => Promise<boolean>) {
   }
 }
 
-type ProcessFailure = "bootstrap" | "exit" | "second bootstrap";
+type ProcessFailure = "bootstrap" | "exit" | "second bootstrap" | "exit with deferred comment";
 
 async function withFailure(
   databaseUrl: string,
@@ -123,14 +123,19 @@ async function failProcess(
   // A temporarily unavailable executable produces a retryable bootstrap failure.
   // Unlike exit 1, no process started. Restore it before clicking Retry.
   const temporaryCommand = `${directory}/node`;
-  const command = failure === "exit" ? process.execPath : temporaryCommand;
+  const deferComment = failure === "exit with deferred comment";
+  const command = failure === "exit" || deferComment ? process.execPath : temporaryCommand;
   if (failure === "second bootstrap") await symlink(process.execPath, temporaryCommand);
   const script = failure === "bootstrap" ? "console.log('held-retry-proof')" : `
     const fs = require('node:fs');
     const marker = ${JSON.stringify(directory + "/started")};
     if (!fs.existsSync(marker)) {
       fs.writeFileSync(marker, 'first');
-      process.exit(1);
+      if (${deferComment}) {
+        const finish = () => { if (fs.existsSync(marker + '.ready')) process.exit(1); };
+        fs.watch(${JSON.stringify(directory)}, finish);
+        finish();
+      } else process.exit(1);
     } else console.log('held-retry-proof');`;
   const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Process", adapterType: "process", status: "idle", lifecycleState: "ready",
     adapterConfig: { command, args: ["-e", script], cwd: process.cwd() },
@@ -157,6 +162,16 @@ async function failProcess(
     create trigger retry_completion_gate before update on agent_wakeup_requests
     for each row when (new.status = 'failed') execute function held_retry_gate('13680444')`);
   const source = await server.api<{ id: string }>("POST", `/agents/${agent!.id}/heartbeat/invoke`, { payload: { issueId: task!.id } });
+  let deferredCommentId: string | undefined;
+  if (deferComment) {
+    try {
+      await until("source running", async () => (await sql`select status from heartbeat_runs where id=${source.id}`)[0]?.status === "running");
+      const comment = await server.api<{ id: string }>("POST", `/issues/${task!.id}/comments`, { body: "Please review the timeline first." });
+      await until("earlier comment deferred", async () => (await sql`select 1 from agent_wakeup_requests where agent_id=${agent!.id}
+        and status='deferred_issue_execution' and payload->>'commentId'=${comment.id}`).length === 1);
+      deferredCommentId = comment.id;
+    } finally { await writeFile(`${directory}/started.ready`, "ready"); }
+  }
   await waiting(13680444);
   const [failed] = await sql`select status, responsible_user_id, result_json->'executionRecovery' as recovery,
     result_json->>'failureCause' as cause from heartbeat_runs where id=${source.id}`;
@@ -227,7 +242,7 @@ async function failProcess(
     return (await scheduled())!.id as string;
   };
   return { db, sql, server, restart, source, parent: parent!, task: task!, retry, read, runs,
-    finish, succeeded, hold, release, gate, waiting, backoff, temporaryCommand };
+    finish, succeeded, hold, release, gate, waiting, backoff, temporaryCommand, deferredCommentId, releaseCompletion: open };
 }
 
 describeDatabase("Retry on a held task", () => {
@@ -253,6 +268,26 @@ describeDatabase("Retry on a held task", () => {
       });
     }, 150_000);
   }
+
+  heldTest("keeps a person's Retry when completion promotes an earlier deferred board comment", async ({ databaseUrl }) => {
+    await withFailure(databaseUrl, "exit with deferred comment", async ({ sql, retry, read, releaseCompletion, runs, succeeded, deferredCommentId }) => {
+      // The agent can stay busy across both turns. Wait for the actual
+      // promotion, not an idle interval between the comment and the Retry.
+      const id = await sql.begin(async tx => {
+        await tx`lock table budget_policies in access exclusive mode`;
+        const request = await retry();
+        expect(await read(request)).toMatchObject({ status: "deferred_issue_execution", run_id: null });
+        await releaseCompletion();
+        await until("earlier comment promoted", async () => (await runs()).some(row => row.comment === deferredCommentId));
+        return request;
+      });
+      const rows = await succeeded(id);
+      expect(rows.filter(row => row.comment === deferredCommentId)).toMatchObject([
+        { status: "succeeded", actor: "local-board", reason: "issue_commented", retry: null },
+      ]);
+      expect(rows.filter(row => row.reason !== "issue_disposition_repair")).toHaveLength(3);
+    });
+  }, 150_000);
 
   heldTest("refuses a late automatic claim after a manual Retry binds", async ({ databaseUrl }) => {
     await withFailure(databaseUrl, "exit", async ({ db, finish, retry, read, source, succeeded }) => {
