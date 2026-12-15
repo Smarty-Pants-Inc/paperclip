@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, EMBEDDING_MODEL, TOKENIZER_SHA256 } from "./spec.js";
+import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION, MODEL_SHA256, TOKENIZER_SHA256 } from "./spec.js";
 
 /** Turns text into unit-length vectors, and counts tokens with the same tokenizer. */
 export interface Embedder {
@@ -34,23 +34,30 @@ type Model = (inputs: Record<string, unknown>) => Promise<{ last_hidden_state: {
  */
 export function createLocalEmbedder(options: LocalEmbedderOptions = {}): Embedder {
   let loading: Promise<{ tokenizer: Tokenizer; model: Model }> | null = null;
+  // A failed load (for example a model download error) is not cached: the next call retries.
   const load = () => loading ??= (async () => {
     const transformers = await import("@huggingface/transformers");
     if (options.cacheDir) transformers.env.cacheDir = options.cacheDir;
     const threads = options.threads;
     const [tokenizer, model] = await Promise.all([
-      transformers.AutoTokenizer.from_pretrained(EMBEDDING_MODEL),
+      transformers.AutoTokenizer.from_pretrained(EMBEDDING_MODEL, { revision: EMBEDDING_MODEL_REVISION }),
       transformers.AutoModel.from_pretrained(EMBEDDING_MODEL, {
+        revision: EMBEDDING_MODEL_REVISION,
         dtype: "q8",
         ...(threads ? { session_options: { intraOpNumThreads: threads, interOpNumThreads: 1 } } : {}),
       }),
     ]);
-    // The reader counts tokens with this exact tokenizer.json; a different file would disagree silently.
-    const file = path.join(String(transformers.env.cacheDir), EMBEDDING_MODEL, "tokenizer.json");
-    const digest = createHash("sha256").update(await readFile(file)).digest("hex");
-    if (digest !== TOKENIZER_SHA256) throw new Error(`trace_search_tokenizer_mismatch: ${digest}`);
+    // The reader counts tokens with this exact tokenizer.json, and the vectors in the index come
+    // from this exact model file; a different file would disagree silently.
+    const sha256 = async (relative: string) => createHash("sha256")
+      // A pinned revision is cached under <model>/<revision>/.
+      .update(await readFile(path.join(String(transformers.env.cacheDir), EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION, relative))).digest("hex");
+    const tokenizerDigest = await sha256("tokenizer.json");
+    if (tokenizerDigest !== TOKENIZER_SHA256) throw new Error(`trace_search_tokenizer_mismatch: ${tokenizerDigest}`);
+    const modelDigest = await sha256(path.join("onnx", "model_quantized.onnx"));
+    if (modelDigest !== MODEL_SHA256) throw new Error(`trace_search_model_mismatch: ${modelDigest}`);
     return { tokenizer: tokenizer as unknown as Tokenizer, model: model as unknown as Model };
-  })();
+  })().catch(error => { loading = null; throw error; });
   const batchSize = options.batchSize ?? 16;
   return {
     dimension: EMBEDDING_DIMENSION,

@@ -1,6 +1,8 @@
 import { PutVectorsCommand } from "@aws-sdk/client-s3vectors";
 import type { Embedder } from "./embedder.js";
-import { parsePassageLine, passageKey, passageMetadata, type Passage } from "./passage.js";
+import { fitsTextField, lineHash, metadataLogicalBytes, parsePassageLine, passageIdHash, storedRecord, type Passage } from "./passage.js";
+import { MIRRORED_PRODUCT_SOURCES_SHA256, PRODUCT_PATTERNS_SHA256 } from "./product-patterns.js";
+import { READER_PATTERNS_SHA256, SECRET_PATTERNS_SHA256 } from "./secret-patterns.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, LIMITS, MIN_BILLED_PUT_BYTES, traceIndexName, traceSearchBucket } from "./spec.js";
 
 /** The AWS boundary: an S3VectorsClient, or a recording double in tests. */
@@ -15,11 +17,20 @@ export type IngestOptions = {
   /** Flush a batch once its logical size reaches this many bytes (at least the 128 KiB PUT minimum). */
   batchBytes?: number;
   onPut?: (put: PutRecord) => void;
-  /** Called for every passage that is refused (for example over the token limit). */
-  onRefused?: (refusal: { key: string; reason: string; tokens?: number }) => void;
+  /**
+   * Called for every passage that is refused and not written. It names the passage only by
+   * a hash of its id (passageIdHash), and the reason only by field and pattern names.
+   */
+  onRefused?: (refusal: Notice) => void;
+  /** Called for a passage that is written but differs from the reader (its token count). */
+  onWarning?: (warning: Notice) => void;
 };
 
-export type PutRecord = { indexName: string; vectors: number; logicalBytes: number; keys: string[]; sent: boolean };
+/** idHash is a hash of the passage id, or of the whole line when the line is not a valid passage. */
+export type Notice = { idHash: string; reason: string; tokens?: number };
+export type StoredVector = { key: string; data: { float32: number[] }; metadata: Record<string, string | number> };
+/** One PutVectors request: in a dry run, exactly what would have been sent. */
+export type PutRecord = { indexName: string; vectors: StoredVector[]; logicalBytes: number; sent: boolean; putMs: number };
 
 export type IngestReport = {
   lines: number;
@@ -29,6 +40,14 @@ export type IngestReport = {
   overTokenLimit: number;
   /** Passages whose reader-side token count differs from this tokenizer's count (indexed, but reported). */
   tokenCountMismatch: number;
+  /** Passages with a credential or PEM pattern in any stored field (text, key or metadata): never written. */
+  refusedSecret: number;
+  /** Passages with a stored field outside its fixed shape: never written. */
+  refusedMetadata: number;
+  /** Lines that are not a valid passage (bad JSON, id, run_id, company_id, seq or text): never written. */
+  refusedInvalid: number;
+  /** Parity receipt: each list's sha and the sha of what it mirrors (secret-patterns.ts, product-patterns.ts). */
+  secretPatterns: { sha256: string; mirrorsReaderSha256: string; productSha256: string; mirrorsProductSourcesSha256: string };
   droppedClientLines: number;
   emptyLines: number;
   invalid: Record<string, number>;
@@ -38,16 +57,22 @@ export type IngestReport = {
   putsBelowMinimum: number;
   batchBytes: { min: number; mean: number; max: number };
   perIndex: Record<string, number>;
+  /** Embedding calls only (inner timer). */
   embedSeconds: number;
   vectorsPerSecond: number;
+  /** PutVectors round trips (0 in a dry run). */
+  putSeconds: { total: number; min: number; mean: number; max: number };
+  /** The whole call, input read to last PUT, and vectors per second over it. */
+  wallSeconds: number;
+  wallVectorsPerSecond: number;
   dryRun: boolean;
 };
 
 type Pending = { key: string; text: string; metadata: Record<string, string | number> };
 
-/** Logical bytes S3 Vectors bills: vector data, key and metadata. */
+/** Logical bytes of one vector: vector data, key and metadata (same model as the measure command). */
 function logicalBytes(item: Pending): number {
-  return EMBEDDING_DIMENSION * 4 + Buffer.byteLength(item.key) + Buffer.byteLength(JSON.stringify(item.metadata));
+  return EMBEDDING_DIMENSION * 4 + Buffer.byteLength(item.key) + metadataLogicalBytes(item.metadata);
 }
 
 /**
@@ -62,10 +87,15 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
   const target = Math.max(options.batchBytes ?? 1024 * 1024, MIN_BILLED_PUT_BYTES);
   if (!options.dryRun && !options.client) throw new Error("trace_search_client_required");
   const report: IngestReport = {
-    lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, droppedClientLines: 0, emptyLines: 0, invalid: {},
+    lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, refusedSecret: 0, refusedMetadata: 0, refusedInvalid: 0,
+    secretPatterns: { sha256: SECRET_PATTERNS_SHA256, mirrorsReaderSha256: READER_PATTERNS_SHA256,
+      productSha256: PRODUCT_PATTERNS_SHA256, mirrorsProductSourcesSha256: MIRRORED_PRODUCT_SOURCES_SHA256 }, droppedClientLines: 0, emptyLines: 0, invalid: {},
     puts: 0, logicalBytes: 0, textBytes: 0, putsBelowMinimum: 0, batchBytes: { min: 0, mean: 0, max: 0 }, perIndex: {},
-    embedSeconds: 0, vectorsPerSecond: 0, dryRun: options.dryRun === true,
+    embedSeconds: 0, vectorsPerSecond: 0, putSeconds: { total: 0, min: 0, mean: 0, max: 0 },
+    wallSeconds: 0, wallVectorsPerSecond: 0, dryRun: options.dryRun === true,
   };
+  const startedAt = performance.now();
+  const putTimes: number[] = [];
   const buffers = new Map<string, { items: Pending[]; bytes: number }>();
   const sizes: number[] = [];
 
@@ -76,35 +106,46 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
     const started = performance.now();
     const embeddings = await options.embedder.embed(buffer.items.map(item => item.text));
     report.embedSeconds += (performance.now() - started) / 1000;
-    const vectors = buffer.items.map((item, index) => ({
+    const vectors: StoredVector[] = buffer.items.map((item, index) => ({
       key: item.key,
       data: { float32: Array.from(embeddings[index]!) },
       metadata: item.metadata,
     }));
+    const putStarted = performance.now();
     if (!options.dryRun) {
       await options.client!.send(new PutVectorsCommand({ vectorBucketName: bucket, indexName, vectors }));
     }
+    const putMs = options.dryRun ? 0 : performance.now() - putStarted;
+    if (!options.dryRun) putTimes.push(putMs / 1000);
     report.puts += 1;
     report.logicalBytes += buffer.bytes;
     if (buffer.bytes < MIN_BILLED_PUT_BYTES) report.putsBelowMinimum += 1;
     sizes.push(buffer.bytes);
-    options.onPut?.({ indexName, vectors: vectors.length, logicalBytes: buffer.bytes, keys: vectors.map(vector => vector.key), sent: !options.dryRun });
+    options.onPut?.({ indexName, vectors, logicalBytes: buffer.bytes, sent: !options.dryRun, putMs: Math.round(putMs) });
   };
 
   const addPassage = async (passage: Passage) => {
     const indexName = traceIndexName(passage.company_id);
-    const key = passageKey(passage);
+    const idHash = passageIdHash(passage);
     report.passages += 1;
-    const metadata = passageMetadata(passage);
-    const text = String(metadata.text);
+    // Masked-only and strict: the reader masks credentials; a passage with a credential in any
+    // stored field, or a stored field outside its shape, is never written.
+    const built = storedRecord(passage);
+    if (!built.ok) {
+      if (built.secret) report.refusedSecret += 1; else report.refusedMetadata += 1;
+      options.onRefused?.({ idHash, reason: built.reason });
+      return;
+    }
+    const { key, metadata } = built.record;
+    const text = passage.text;
     const tokens = await options.embedder.countTokens(text);
     if (typeof passage.tokens === "number" && passage.tokens !== tokens) {
       report.tokenCountMismatch += 1;
-      options.onRefused?.({ key, reason: "token_count_mismatch", tokens });
+      options.onWarning?.({ idHash, reason: "token_count_mismatch", tokens });
     }
-    if (tokens > EMBEDDING_MAX_TOKENS || text.length !== passage.text.length) {
+    if (tokens > EMBEDDING_MAX_TOKENS || !fitsTextField(text)) {
       report.overTokenLimit += 1;
-      options.onRefused?.({ key, reason: tokens > EMBEDDING_MAX_TOKENS ? "over_token_limit" : "over_field_size", tokens });
+      options.onRefused?.({ idHash, reason: tokens > EMBEDDING_MAX_TOKENS ? "over_token_limit" : "over_field_size", tokens });
       return;
     }
     const item = { key, text, metadata };
@@ -118,17 +159,24 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
     if (buffer.items.length >= LIMITS.vectorsPerPut || buffer.bytes >= target) await flush(indexName);
   };
 
+  // A line that is not a valid passage is a refusal like any other: counted, named by a hash, and it fails the batch.
+  const refuseInvalid = (line: string, reason: string) => {
+    report.invalid[reason] = (report.invalid[reason] ?? 0) + 1;
+    report.refusedInvalid += 1;
+    options.onRefused?.({ idHash: lineHash(line), reason: `invalid:${reason}` });
+  };
+
   for await (const line of lines) {
     report.lines += 1;
     const parsed = parsePassageLine(line);
     if (parsed.kind === "client") report.droppedClientLines += 1;
     else if (parsed.kind === "empty") report.emptyLines += 1;
-    else if (parsed.kind === "invalid") report.invalid[parsed.reason] = (report.invalid[parsed.reason] ?? 0) + 1;
+    else if (parsed.kind === "invalid") refuseInvalid(line, parsed.reason);
     else {
       try { await addPassage(parsed.passage); }
       catch (error) {
         if (!(error instanceof Error) || !error.message.startsWith("trace_search_company_id_invalid")) throw error;
-        report.invalid.company_id = (report.invalid.company_id ?? 0) + 1;
+        refuseInvalid(line, "company_id");
       }
     }
   }
@@ -137,5 +185,12 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
     report.batchBytes = { min: Math.min(...sizes), mean: Math.round(sizes.reduce((a, b) => a + b, 0) / sizes.length), max: Math.max(...sizes) };
   }
   report.vectorsPerSecond = report.embedSeconds > 0 ? Math.round(report.vectors / report.embedSeconds * 10) / 10 : 0;
+  if (putTimes.length) {
+    const total = putTimes.reduce((a, b) => a + b, 0);
+    const round = (value: number) => Math.round(value * 1000) / 1000;
+    report.putSeconds = { total: round(total), min: round(Math.min(...putTimes)), mean: round(total / putTimes.length), max: round(Math.max(...putTimes)) };
+  }
+  report.wallSeconds = Math.round((performance.now() - startedAt) / 10) / 100;
+  report.wallVectorsPerSecond = report.wallSeconds > 0 ? Math.round(report.vectors / report.wallSeconds * 10) / 10 : 0;
   return report;
 }

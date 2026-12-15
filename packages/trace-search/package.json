@@ -19,7 +19,8 @@
   "dependencies": {
     "@aws-sdk/client-s3vectors": "3.1171.0",
     "@aws-sdk/client-sts": "3.1171.0",
-    "@huggingface/transformers": "4.3.2"
+    "@huggingface/transformers": "4.3.2",
+    "@paperclipai/adapter-utils": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

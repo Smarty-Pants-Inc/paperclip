@@ -19,6 +19,10 @@ export const EMBEDDING_MODEL = "Xenova/bge-small-en-v1.5";
 export const EMBEDDING_DIMENSION = 384;
 /** bge-small-en-v1.5 reads at most 512 tokens, special tokens included. */
 export const EMBEDDING_MAX_TOKENS = 512;
+/** The model repository commit the files are fetched at (not the moving main revision). */
+export const EMBEDDING_MODEL_REVISION = "ea104dacec62c0de699686887e3f920caeb4f3e3";
+/** sha256 of onnx/model_quantized.onnx at that revision. */
+export const MODEL_SHA256 = "6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4";
 /** sha256 of the model's tokenizer.json, the file the reader counts tokens with. */
 export const TOKENIZER_SHA256 = "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66";
 
@@ -34,7 +38,6 @@ export const FILTERABLE_KEYS = ["run_id", "session_id", "agent_id", "role", "too
 export const LIMITS = {
   vectorsPerPut: 500,
   fullTextFieldBytes: 100 * 1024,
-  filterableStringBytes: 2 * 1024,
   queryTextChars: 1024,
   maxTopK: 100,
 } as const;
@@ -47,7 +50,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** One ENHANCED index per company. */
 export function traceIndexName(companyId: string): string {
   const id = companyId.trim().toLowerCase();
-  if (!UUID.test(id)) throw new Error(`trace_search_company_id_invalid: ${companyId}`);
+  // The value is not echoed: an invalid id is input this package does not log.
+  if (!UUID.test(id)) throw new Error("trace_search_company_id_invalid");
   return `traces-${id}`;
 }
 

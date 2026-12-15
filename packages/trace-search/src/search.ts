@@ -1,7 +1,15 @@
 import { QueryVectorsCommand, type QueryVectorsCommandInput } from "@aws-sdk/client-s3vectors";
 import type { Embedder } from "./embedder.js";
 import type { VectorsClient } from "./ingest.js";
+import { createHash } from "node:crypto";
+import { credentialMatches } from "./credential-check.js";
+import { isPassageKey, isRole, isToolName, isUuid } from "./passage.js";
 import { LIMITS, TEXT_FIELD, traceIndexName, traceSearchBucket } from "./spec.js";
+
+/** What reports may say about a query: a hash of it, never its text. */
+export function queryHash(query: string): string {
+  return createHash("sha256").update(query).digest("hex").slice(0, 16);
+}
 
 export type SearchMode = "bm25" | "vector" | "hybrid";
 
@@ -17,6 +25,12 @@ export type SearchRequest = {
   agentId?: string;
   role?: string;
   tool?: string;
+  /**
+   * Server only, never an agent argument: runs to leave out (UUIDs, at most 100), so a caller
+   * that drops unreadable runs after a search can ask again for the next candidates
+   * (S3 Vectors has no offset). Sent as run_id $nin (s3-vectors-metadata-filtering.html, read 2026-12-15).
+   */
+  excludeRunIds?: string[];
 };
 
 export type SearchHit = {
@@ -34,11 +48,13 @@ export type SearchHit = {
 };
 
 export type SearchDeps = { client: VectorsClient; embedder?: Embedder; bucket?: string };
+/** The hits that passed the output check, and how many were withheld (fail closed). */
+export type SearchResult = { hits: SearchHit[]; withheld: number };
 
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 
 /** The S3 Vectors metadata filter for the optional narrowing fields. */
-export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "runId" | "agentId" | "role" | "tool">) {
+export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "runId" | "agentId" | "role" | "tool" | "excludeRunIds">) {
   const clauses: Record<string, unknown>[] = [];
   const epoch = (value: string | undefined, name: string) => {
     if (value === undefined) return undefined;
@@ -52,8 +68,19 @@ export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "r
   // A passage overlaps [since, until] when it ends at or after since and starts at or before until.
   if (since !== undefined) clauses.push({ ts_end: { $gte: since } });
   if (until !== undefined) clauses.push({ ts_start: { $lte: until } });
+  // Each filter value must have its stored field's shape, and carry no credential, before it is sent.
+  const shapes = { run_id: isUuid, agent_id: isUuid, role: isRole, tool: isToolName } as const;
   for (const [key, value] of [["run_id", request.runId], ["agent_id", request.agentId], ["role", request.role], ["tool", request.tool]] as const) {
-    if (value !== undefined) clauses.push({ [key]: { $eq: value } });
+    if (value === undefined) continue;
+    if (!shapes[key](value) || credentialMatches(value).length) throw new Error(`trace_search_${key}_invalid`);
+    clauses.push({ [key]: { $eq: value } });
+  }
+  if (request.excludeRunIds !== undefined) {
+    if (!Array.isArray(request.excludeRunIds)) throw new Error("trace_search_run_id_invalid");
+    const excluded = [...new Set(request.excludeRunIds)];
+    if (excluded.some(value => !isUuid(value) || credentialMatches(value).length)) throw new Error("trace_search_run_id_invalid");
+    if (excluded.length > 100) throw new Error("trace_search_exclude_run_ids_too_many");
+    if (excluded.length) clauses.push({ run_id: { $nin: excluded } });
   }
   return clauses.length === 0 ? undefined : clauses.length === 1 ? clauses[0] : { $and: clauses };
 }
@@ -99,10 +126,31 @@ export function toHit(vector: { key?: string; distance?: number; scores?: { fuse
   };
 }
 
-/** Search one company's trace index: bm25 (full text), vector, or hybrid (RRF-fused by S3 Vectors). */
+/** Whether a returned hit may be shown: every field in its stored shape and no credential in any of them. */
+export function hitIsShowable(hit: SearchHit): boolean {
+  if (!isPassageKey(hit.key)) return false;
+  if (hit.run_id !== null && !isUuid(hit.run_id)) return false;
+  if (hit.agent_id !== null && !isUuid(hit.agent_id)) return false;
+  if (hit.role !== null && !isRole(hit.role)) return false;
+  return [hit.text, hit.key, hit.run_id, hit.agent_id, hit.agent, hit.role, hit.ts, hit.link, hit.source]
+    .every(value => value === null || credentialMatches(value).length === 0);
+}
+
+/**
+ * Search one company's trace index: bm25 (full text), vector, or hybrid (RRF-fused by S3 Vectors).
+ * The query and filters are checked before anything is embedded or sent; each hit is checked
+ * before it is returned, and a hit that fails is withheld (fail closed).
+ */
 export async function searchTraces(request: SearchRequest, deps: SearchDeps): Promise<SearchHit[]> {
+  return (await searchTracesCounted(request, deps)).hits;
+}
+
+/** searchTraces, with the number of hits withheld by the output check. */
+export async function searchTracesCounted(request: SearchRequest, deps: SearchDeps): Promise<SearchResult> {
   const mode = request.mode ?? "hybrid";
   if (!request.query.trim()) throw new Error("trace_search_query_empty");
+  // A query that carries a credential, by the reader's or the product's rules, is never embedded or sent.
+  if (credentialMatches(request.query).length) throw new Error("trace_search_query_refused");
   let queryVector: Float32Array | null = null;
   if (mode !== "bm25") {
     if (!deps.embedder) throw new Error("trace_search_embedder_required");
@@ -111,5 +159,7 @@ export async function searchTraces(request: SearchRequest, deps: SearchDeps): Pr
   const output = await deps.client.send(new QueryVectorsCommand(queryInput(request, queryVector, deps.bucket ?? traceSearchBucket()))) as {
     vectors?: Parameters<typeof toHit>[0][];
   };
-  return (output.vectors ?? []).map(toHit);
+  const all = (output.vectors ?? []).map(toHit);
+  const hits = all.filter(hitIsShowable);
+  return { hits, withheld: all.length - hits.length };
 }

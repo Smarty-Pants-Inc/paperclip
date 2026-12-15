@@ -2,7 +2,8 @@ import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
 import { assumeRoleCredentials } from "./credentials.js";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
 import type { VectorsClient } from "./ingest.js";
-import { searchTraces, type SearchHit, type SearchMode } from "./search.js";
+import { isRole, isUuid, ROLES } from "./passage.js";
+import { searchTracesCounted, type SearchHit, type SearchMode } from "./search.js";
 import { LIMITS, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
 
 export const SEARCH_TRACES = "search_traces";
@@ -23,9 +24,9 @@ export const SEARCH_TRACES_DEFINITION = {
       limit: { type: "integer", minimum: 1, maximum: 25, description: "Results to return. Default 10." },
       since: { type: "string", description: "ISO-8601 time with Z or an offset; only passages at or after it." },
       until: { type: "string", description: "ISO-8601 time with Z or an offset; only passages at or before it." },
-      run_id: { type: "string", description: "Only passages from this run." },
-      agent_id: { type: "string", description: "Only passages from this agent." },
-      role: { type: "string", description: "Only passages with this role (for example user, assistant, tool)." },
+      run_id: { type: "string", description: "Only passages from this run (its UUID)." },
+      agent_id: { type: "string", description: "Only passages from this agent (its UUID)." },
+      role: { type: "string", enum: [...ROLES], description: "Only passages with this role." },
     },
   },
 } as const;
@@ -40,7 +41,7 @@ export function parseSearchTracesArgs(input: unknown): SearchTracesArgs {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("search_traces_arguments_invalid");
   const args = input as Record<string, unknown>;
   const allowed = new Set(Object.keys(SEARCH_TRACES_DEFINITION.inputSchema.properties));
-  for (const key of Object.keys(args)) if (!allowed.has(key)) throw new Error(`search_traces_argument_unknown: ${key}`);
+  for (const key of Object.keys(args)) if (!allowed.has(key)) throw new Error("search_traces_argument_unknown");
   const query = typeof args.query === "string" ? args.query.trim() : "";
   if (!query || query.length > LIMITS.queryTextChars) throw new Error("search_traces_query_invalid");
   const mode = args.mode === undefined ? "hybrid" : args.mode;
@@ -53,14 +54,20 @@ export function parseSearchTracesArgs(input: unknown): SearchTracesArgs {
     if (typeof value !== "string" || !value.trim()) throw new Error(`search_traces_${key}_invalid`);
     return value.trim();
   };
+  // Filters are sent to S3 as they are, so each must have its stored field's shape.
+  const shaped = (key: string, valid: (value: string) => boolean) => {
+    const value = optional(key);
+    if (value !== undefined && !valid(value)) throw new Error(`search_traces_${key}_invalid`);
+    return value;
+  };
   return { query, mode, limit, since: optional("since"), until: optional("until"),
-    run_id: optional("run_id"), agent_id: optional("agent_id"), role: optional("role") };
+    run_id: shaped("run_id", isUuid), agent_id: shaped("agent_id", isUuid), role: shaped("role", isRole) };
 }
 
 export type SearchTracesResult = {
   mode: SearchMode;
   /** entry_id is the vector key (<run_id>#<seq>...), a citation; never an S3 key or source. */
-  results: Array<{ text: string; link: string | null; run_id: string | null; agent: string | null; role: string | null; ts: string | null; entry_id: string }>;
+  results: Array<{ text: string; link: string; run_id: string | null; agent: string | null; role: string | null; ts: string | null; entry_id: string }>;
   note?: string;
 };
 
@@ -68,7 +75,10 @@ export type SearchTracesDeps = {
   client: VectorsClient;
   embedder?: Embedder;
   bucket?: string;
-  /** Resolves the product run link for a hit (authorized by the server). No S3 key or source reaches the agent. */
+  /**
+   * Resolves the product run link for a hit (authorized by the server). A hit whose link
+   * resolves to null is withheld, text included. No S3 key or source reaches the agent.
+   */
   resolveLink: (hit: Pick<SearchHit, "run_id" | "agent_id">) => Promise<string | null>;
   /** Resolves the agent's display name (the index stores only agent_id). Without it, the agent id is shown. */
   resolveAgentName?: (agentId: string) => Promise<string | null>;
@@ -80,9 +90,9 @@ export type SearchTracesDeps = {
  */
 export async function executeSearchTraces(binding: { companyId: string }, input: unknown, deps: SearchTracesDeps): Promise<SearchTracesResult> {
   const args = parseSearchTracesArgs(input);
-  let hits: SearchHit[];
+  let found: { hits: SearchHit[]; withheld: number };
   try {
-    hits = await searchTraces({
+    found = await searchTracesCounted({
       companyId: binding.companyId, query: args.query, mode: args.mode, topK: args.limit,
       since: args.since, until: args.until, runId: args.run_id, agentId: args.agent_id, role: args.role,
     }, deps);
@@ -90,17 +100,25 @@ export async function executeSearchTraces(binding: { companyId: string }, input:
     if (error && typeof error === "object" && (error as { name?: string }).name === "NotFoundException") {
       return { mode: args.mode, results: [], note: "This company's traces are not indexed yet." };
     }
+    if (error instanceof Error && error.message === "trace_search_query_refused") {
+      return { mode: args.mode, results: [], note: "The query looks like it contains a credential, so it was not searched." };
+    }
     throw error;
   }
-  const results = await Promise.all(hits.map(async hit => ({
+  // Fail closed: a hit is shown only when it passed the output check and the server resolves its run's link.
+  const hits = found.hits;
+  const resolved = await Promise.all(hits.map(async hit => ({ hit, link: hit.run_id ? await deps.resolveLink(hit) : null })));
+  const shown = resolved.filter((item): item is { hit: SearchHit; link: string } => typeof item.link === "string" && item.link.length > 0);
+  const results = await Promise.all(shown.map(async ({ hit, link }) => ({
     text: hit.text,
-    link: hit.run_id ? await deps.resolveLink(hit) : null,
+    link,
     run_id: hit.run_id,
     agent: hit.agent_id && deps.resolveAgentName ? (await deps.resolveAgentName(hit.agent_id)) ?? hit.agent : hit.agent,
     role: hit.role,
     ts: hit.ts,
     entry_id: hit.key,
   })));
+  // Nothing tells the agent that hits were withheld, or how many.
   return { mode: args.mode, results };
 }
 
