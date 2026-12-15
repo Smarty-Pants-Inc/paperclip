@@ -111,8 +111,11 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
     expect({ blocker: blocker && { nextAction: blocker.nextAction, canRetry: blocker.canRetry, canContinue: blocker.canContinue },
-      status: task!.status, holds: holds.map(h => ({ fp: h.fingerprint.split(":")[0], status: h.status, outcome: h.outcome })) },
-      "a route for the person, or no block").toEqual({ blocker: null, status: "todo", holds: [] });
+      status: task!.status }, "nothing blocks the replacement any more").toEqual({ blocker: null, status: "todo" });
+    // The superseded review is settled, not continued: its replacement is already queued (a continuation would review
+    // the old head again). GUARD OWED: today the pass continues it ('restored').
+    expect(holds.filter(h => h.outcome === "restored" || h.evidence.freshContinuation).map(h => h.fingerprint.split(":")[0]),
+      "the superseded review is not continued").toEqual([]);
   }, 60_000);
 
   it("control: a hold without a save record is checked again (today's path)", async () => {
