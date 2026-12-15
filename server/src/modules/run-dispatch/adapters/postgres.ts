@@ -15,6 +15,7 @@ import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { PARKED_BEHIND_RECOVERY_HOLD_KEY } from "../../../services/deferred-execution-notifications.js";
 import { readSystemRecovery } from "../../../services/system-recovery-state.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
@@ -1261,7 +1262,14 @@ export function createPostgresRunDispatchAdapter(
     // Only a person's request carrying their message: the resolved-hold resumer re-admits it as their queued
     // comment. A bare assignment (no message) keeps the gate's skip: the stranded-work sweep's bounded retry
     // brings it back, and a saved receipt would only hide the task from that sweep.
-    if (wake.requestedByActorType !== "user" || commentIds.length === 0) return null;
+    if (wake.requestedByActorType !== "user" || !wake.requestedByActorId || commentIds.length === 0) return null;
+    // Every queued comment must be that person's own message: the resumer delivers a person's input only, so a
+    // queue that also carries another author's comment would be parked on input it can never deliver.
+    const own = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, commentIds),
+      eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, wake.requestedByActorId),
+      sql`${issueComments.deletedAt} is null`, sql`${issueComments.createdByRunId} is null`));
+    if (own.length !== new Set(commentIds).size) return null;
     const saving = readSystemRecovery(hold.evidence);
     const message = saving && SAVING_SYSTEM_RECOVERY_STATES.includes(saving.state)
       ? SAVING_HOLD_WAIT_MESSAGE : "Waiting for execution recovery. Your request is kept.";
@@ -1270,6 +1278,9 @@ export function createPostgresRunDispatchAdapter(
       payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify(withQueuedCommentIdsInWakePayload({
         issueId, _paperclipWakeContext: runContext,
         executionWait: { ...wait, reason: "execution_recovery", recoveryActionId, message },
+        // Durable across later refusals that rewrite the wait: this receipt is re-admitted only through ordinary
+        // admission (the resolved-hold resumer), never promoted directly by the stranded-queue drain.
+        [PARKED_BEHIND_RECOVERY_HOLD_KEY]: recoveryActionId,
       }, commentIds))}::jsonb`,
       updatedAt: now,
     }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId),
