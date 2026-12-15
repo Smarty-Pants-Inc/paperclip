@@ -42,7 +42,8 @@ const suite = process.platform === "linux" && existsSync(defaultCapabilityRunner
 suite("published idle turn after a failed transfer", () => {
   const environment = nativeRestartFixture();
 
-  it.each(["exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal"])(
+  it.each(["exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
+    "changed transcript", "truncated transcript", "foreign header", "local setup error"])(
     "admits only the matching predecessor: %s", async fault => {
       const { companyId, agentId, runtimeRoot } = environment.current;
       const { db, issueId, runId: priorId, native } = await environment.seedRun(randomUUID());
@@ -116,8 +117,12 @@ suite("published idle turn after a failed transfer", () => {
         threadId: thread, lifecycle: "session_open", pendingEvents: [], queuedEvents: [], activeProviderTurnId: null,
         completedProviderTurnId: randomUUID(), toolBridge: { pending: {}, turnClosed: true } };
       await put(join(stateDir, "codex-provider-state.json"), providerState);
-      const transcript = join("pi-sessions", hash(normalizedSessionId), "first.jsonl");
-      await put(join(stateDir, transcript), "{\"text\":\"First\"}\n");
+      const transcript = join("pi-sessions", hash(normalizedSessionId), "session.jsonl");
+      const header = JSON.stringify({ type: "session", version: 3, id: fault === "foreign header" ? randomUUID() : thread });
+      const history = `${header}\n${JSON.stringify({ type: "message", message: { role: "assistant", content: "First" } })}\n`;
+      const liveHistory = fault === "changed transcript" ? history.replace("First", "Other")
+        : fault === "truncated transcript" ? `${header}\n` : history;
+      await put(join(stateDir, transcript), history);
       const backupRoot = join(root, "failover-backups", "current"), captureRoot = join(root, "failover-backups", "warm", "current");
       await cp(stateDir, join(captureRoot, "runner"), { recursive: true });
       const manifest = await stageWarmCustodyBackup({ captureRoot, backupRoot, execution: prior, runnerInstanceId,
@@ -159,7 +164,7 @@ suite("published idle turn after a failed transfer", () => {
       let transferError: string | undefined;
       const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", remoteCwd, environmentId, leaseId,
         providerKey: "boat", sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId },
-        effectiveCapabilities: { reusableLeases: true, nativeSyncIn: false, nativeSyncOut: true, persistentProcessSessions: false,
+        effectiveCapabilities: { reusableLeases: true, nativeSyncIn: true, nativeSyncOut: true, persistentProcessSessions: false,
           independentControlCommands: true, incrementalSessionOutput: false, concurrentSyncOperations: false, duplexCommandStream: false,
           runnerWebSocketIngress: true },
         runner: {
@@ -179,12 +184,21 @@ suite("published idle turn after a failed transfer", () => {
                 !resolve(file.targetPath).startsWith(`${root}/failover-backups/warm/.pending-`)) throw new Error("outside fixture");
             if (fault === "archive") await put(join(backupRoot, "runner", "extra"), "unverified");
             if (fault === "changed journal") await put(join(stateDir, "codex-provider-state.json"), { ...providerState, completedProviderTurnId: randomUUID() });
-            // Force an actual filesystem transfer error (directory onto a file).
+            if (liveHistory !== history) await put(join(stateDir, transcript), liveHistory);
+            // A target occupied by a file makes both local setup and the Boat archive command fail.
             await put(file.targetPath, "occupied");
-            await cp(file.sourcePath, file.targetPath, { recursive: true }).catch((error: NodeJS.ErrnoException) => {
-              transferError = error.code;
-              throw error;
-            });
+            if (fault === "local setup error") {
+              await mkdir(join(file.targetPath, "stage")).catch((error: NodeJS.ErrnoException) => {
+                transferError = error.code;
+                throw error;
+              });
+            }
+            const result = spawnSync("tar", ["-cf", join(file.targetPath, "transfer.tar"), "-C", file.sourcePath, "."]);
+            if (result.error) throw result.error;
+            if (result.status !== 0) {
+              transferError = `Boat sync command failed (exit ${result.status}, timedOut false)`;
+              throw new Error(transferError);
+            }
             return { operations: [] };
           },
         },
@@ -196,14 +210,15 @@ suite("published idle turn after a failed transfer", () => {
       const prepare = createRunnerdBackend({ db, execution, runnerInstanceId, runnerIngressAuthorized: true,
         runnerRemoteBinaryPath: binary, runnerRemoteProviderPackPath: pack, runnerExecutionTarget: target,
         remoteWarmRecovery: { ...recovery!, checkpoint: fault === "provider" ? { ...checkpoint, providerSessionId: randomUUID() } : checkpoint,
+          launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
           revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => { relaunches++; } } });
       if (fault === "exact") await expect(prepare).resolves.toHaveProperty("recoverSession");
       else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
       expect(verifiedExit).toBe(true);
       expect(transfers).toBe(1);
-      expect(transferError).toBe("ERR_FS_CP_DIR_TO_NON_DIR");
+      expect(transferError).toBe(fault === "local setup error" ? "ENOTDIR" : "Boat sync command failed (exit 2, timedOut false)");
       expect(relaunches).toBe(fault === "exact" ? 1 : 0);
-      expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe("{\"text\":\"First\"}\n");
-      expect(await readFile(join(stateDir, transcript), "utf8")).toBe("{\"text\":\"First\"}\n");
+      expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe(history);
+      expect(await readFile(join(stateDir, transcript), "utf8")).toBe(liveHistory);
     }, 30_000);
 });

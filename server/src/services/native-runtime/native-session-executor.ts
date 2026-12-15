@@ -298,7 +298,6 @@ import {
   eq,
   ne,
   gt,
-  gte,
   inArray,
   isNull,
   isNotNull,
@@ -323,7 +322,8 @@ import {
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
-import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence } from "./native-idle-turn-launch.js";
+import { savedPiHistory } from "./native-harness-session-export.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
@@ -14536,6 +14536,7 @@ async function executePaperclipNativeSessionAttempt(
       durableEnvironmentLeaseId: durableRunnerBinding?.environmentLeaseId,
       remoteWarmRecovery: remoteWarmRecovery ? (recovery => ({
         ...recovery,
+        launchOwner: { bootId: controller.bootId, leaseOwner, generation: controllerGeneration },
         revalidate: async () => {
           if (remoteWarmRecoveryPending) await recovery.revalidate(leaseOwner);
         },
@@ -17856,6 +17857,7 @@ export async function retryTransientRemoteCheckpointRead<T>(
  * no checkpoint.
  */
 export async function syncRemoteRunnerDirectoryOut(input: {
+  onArchiveFailure?: (error: Error) => void;
   runner: CommandManagedRuntimeRunner;
   sourcePath: string;
   targetPath: string;
@@ -17932,7 +17934,13 @@ export async function syncRemoteRunnerDirectoryOut(input: {
             },
           ],
         },
-      ]);
+      ]).catch((error: unknown) => {
+        // Boat's outbound archive command receipt, not preflight, timeout, validation or extraction.
+        if (error instanceof Error && /^Boat sync command failed \(exit [12], timedOut false\)$/.test(error.message)) {
+          input.onArchiveFailure?.(error);
+        }
+        throw error;
+      });
     } finally {
       if (snapshotPath) {
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
@@ -18302,10 +18310,11 @@ const REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT =
   'if test -L "$fence_log" || { test -e "$fence_log" && test ! -f "$fence_log"; }; then fence_log=/dev/null; fi; ' +
   `node -e "${REMOTE_RUNNER_STALE_LINEAGE_STOP_SCRIPT}" "$1" "$state_dir" $stale_pids 2>>"$fence_log" || exit 75; fi; fi; `;
 
-export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT =
+const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut) =>
   'set -eu; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; diagnostics_directory=$4; shift 4; umask 077; ' +
   'test ! -L "$diagnostics_directory"; if test -e "$diagnostics_directory"; then test -d "$diagnostics_directory"; else mkdir -p -- "$diagnostics_directory"; fi; chmod 0700 "$diagnostics_directory"; ' +
   REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT +
+  (cut ? idleTurnCheck(cut) : "") +
   'started_at=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"); pid=$$; process_fingerprint=""; if ' +
   REMOTE_RUNNER_PROCESS_FINGERPRINT_SCRIPT +
   '; then :; else process_fingerprint=""; fi; ' +
@@ -18317,6 +18326,8 @@ export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT =
   `if test "\${stderr_size:-0}" -gt ${REMOTE_RUNNER_PROCESS_STDERR_MAX_BYTES}; then mv -f -- "$stderr_log" "$stderr_log.1"; fi; ` +
   `( ( exec sh -c '${REMOTE_RUNNER_PROCESS_STDERR_TRIM_SCRIPT}' paperclip-runner-stderr-trim "$pid" "$stderr_log" </dev/null >/dev/null 2>&1 ) & ); fi; ` +
   'identity_tmp="${identity_path}.tmp.$$"; printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity_nonce" "$$" "$started_at" "$runner_instance_id" "$process_fingerprint" > "$identity_tmp"; chmod 0600 "$identity_tmp"; mv -f -- "$identity_tmp" "$identity_path"; exec "$@" 2>>"$stderr_log"';
+
+export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT = remoteRunnerChildLaunchScript();
 
 const REMOTE_RUNNER_FAILED_IDENTITY_CLEANUP_SCRIPT =
   'set -eu; identity_path=$1; expected_nonce=$2; expected_runner_id=$3; marker_wait=0; while { test ! -f "$identity_path" || test -L "$identity_path"; } && test "$marker_wait" -lt 50; do marker_wait=$((marker_wait + 1)); sleep 0.1; done; test -f "$identity_path" && test ! -L "$identity_path" || exit 3; { IFS= read -r nonce; IFS= read -r pid; IFS= read -r started_at; IFS= read -r runner_id; } < "$identity_path"; test "$nonce" = "$expected_nonce" && test "$runner_id" = "$expected_runner_id" && test -n "$started_at" || exit 4; case "$pid" in ""|*[!0-9]*) exit 4 ;; esac; test "$pid" -gt 0 || exit 4; if kill -0 "$pid" 2>/dev/null; then if test -r "/proc/$pid/cmdline"; then command_line=$(tr "\\000" "\\n" < "/proc/$pid/cmdline"); printf "%s\\n" "$command_line" | grep -Fqx -- "--runner-id" || exit 4; printf "%s\\n" "$command_line" | grep -Fqx -- "$expected_runner_id" || exit 4; fi; signal_target=$pid; if command -v ps >/dev/null 2>&1; then session_id=$(ps -o sid= -p "$pid" 2>/dev/null | tr -d " ") || true; if test "$session_id" = "$pid"; then signal_target="-$pid"; fi; fi; kill -TERM -- "$signal_target" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true; term_wait=0; while kill -0 "$pid" 2>/dev/null && test "$term_wait" -lt 50; do term_wait=$((term_wait + 1)); sleep 0.1; done; if kill -0 "$pid" 2>/dev/null; then kill -KILL -- "$signal_target" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; kill_wait=0; while kill -0 "$pid" 2>/dev/null && test "$kill_wait" -lt 50; do kill_wait=$((kill_wait + 1)); sleep 0.1; done; fi; kill -0 "$pid" 2>/dev/null && exit 5; fi; test -f "$identity_path" && test ! -L "$identity_path" || exit 4; { IFS= read -r final_nonce; IFS= read -r final_pid; IFS= read -r final_started_at; IFS= read -r final_runner_id; } < "$identity_path"; test "$final_nonce" = "$nonce" && test "$final_pid" = "$pid" && test "$final_started_at" = "$started_at" && test "$final_runner_id" = "$runner_id" || exit 4; rm -f -- "$identity_path"';
@@ -18812,6 +18823,7 @@ export function createRemoteRunnerProcessLauncher(input: {
   /** Managed sandboxes only; never on a user's own host. Outside every saved directory. */
   diskReservePath?: string;
   ensureArtifact?: (spec: RunnerProcessLaunchSpec) => Promise<void>;
+  idleTurnFence?: () => IdleTurnLaunchFence | undefined;
   requireProcessStartFingerprint?: boolean;
   onSpawn?: (meta: {
     pid: number;
@@ -18954,9 +18966,11 @@ export function createRemoteRunnerProcessLauncher(input: {
         endedAtMs: Date.now(),
         attributes: { target: "remote" },
       });
-      // Trace publication can yield after staging; recheck at dispatch.
+      // Trace publication can yield after staging; recheck at dispatch. With a saved idle turn,
+      // delay the spawn notification until we hold the dispatch fence.
       if (pendingSignal) return cancelledBeforeDispatch();
-      input.onRunnerProcessSpawned?.();
+      const fence = input.idleTurnFence?.();
+      if (!fence) input.onRunnerProcessSpawned?.();
       if (pendingSignal) return cancelledBeforeDispatch();
       const identityNonce = randomUUID();
       const remoteArgs = [...spec.args];
@@ -18975,47 +18989,54 @@ export function createRemoteRunnerProcessLauncher(input: {
       // durable PRP state remain the authorities, and the controller monitors
       // the exact persisted process identity below.
       await injectRunnerBindConflictForTest(runner, input.runnerInstanceId, remoteArgs, input.onLog);
-      launchDispatched = true;
-      const launchResult = await runner.execute({
-        command: "sh",
-        args: [
-          "-c",
-          'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi',
-          "paperclip-runner-launch",
-          input.processIdentityPath,
-          identityNonce,
-          input.runnerInstanceId,
-          REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
-          input.diagnosticsDirectory,
-          input.remoteBinary,
-          ...remoteArgs,
-        ],
-        cwd: input.target.remoteCwd,
-        env: processEnvironment(launchEnvironment),
-        timeoutMs: 20_000,
-        bypassSession: true,
-        onLog: input.onLog,
-      }).catch((error: unknown) => {
-        if (isPluginRpcTimeout(error)) return null;
-        throw error;
-      });
-      if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
-        throw new Error(
-          launchResult.timedOut
-            ? "runner_remote_process_launch_timed_out"
-            : "runner_remote_process_launch_failed",
-        );
-      }
-      let identity: Awaited<ReturnType<typeof waitForRemoteRunnerProcessIdentity>>;
-      try {
-        identity = await waitForRemoteRunnerProcessIdentity({
+      const launch = async (cut?: IdleTurnCut) => {
+        if (pendingSignal) return null;
+        if (cut) input.onRunnerProcessSpawned?.();
+        if (pendingSignal) return null;
+        launchDispatched = true;
+        const launchResult = await runner.execute({
+          command: "sh",
+          args: [
+            "-c",
+            'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi',
+            "paperclip-runner-launch",
+            input.processIdentityPath,
+            identityNonce,
+            input.runnerInstanceId,
+            cut ? remoteRunnerChildLaunchScript(cut) : REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
+            input.diagnosticsDirectory,
+            input.remoteBinary,
+            ...remoteArgs,
+          ],
+          cwd: input.target.remoteCwd,
+          env: processEnvironment(launchEnvironment),
+          timeoutMs: 20_000,
+          bypassSession: true,
+          onLog: input.onLog,
+        }).catch((error: unknown) => {
+          if (isPluginRpcTimeout(error)) return null;
+          throw error;
+        });
+        if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
+          throw new Error(
+            launchResult.timedOut
+              ? "runner_remote_process_launch_timed_out"
+              : "runner_remote_process_launch_failed",
+          );
+        }
+        return waitForRemoteRunnerProcessIdentity({
           runner,
           identityPath: input.processIdentityPath,
           nonce: identityNonce,
           runnerInstanceId: input.runnerInstanceId,
           requireProcessStartFingerprint: input.requireProcessStartFingerprint,
-        });
-      } catch {
+        }).catch(() => null);
+      };
+      // Preparation can finish before ticket refresh, tracing and the actual launch. Fence every
+      // such dispatch through the child's post-check identity receipt, not only the first preparation.
+      const identity = fence ? await fence(launch) : await launch();
+      if (!identity) {
+        if (!launchDispatched) return cancelledBeforeDispatch();
         const cleanupStartedAtMs = Date.now();
         const cleaned = await cleanupRemoteRunnerAfterIdentityFailure({
           runner,
@@ -19225,6 +19246,7 @@ export async function createRunnerdBackend(input: {
   recoveryPurpose?: "execution" | "stop_cleanup";
   durableEnvironmentLeaseId?: string;
   remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void>;
+    launchOwner?: { leaseOwner: string; bootId: string; generation: number };
     /** The adopted warm Runner proved gone but idle and settled: it is relaunched only to be suspended and saved. */
     onExitedIdlePredecessor?: () => void };
   retainedPluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
@@ -20876,22 +20898,31 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   type InspectedHarness = Awaited<ReturnType<typeof inspectRemoteHarnessState>>;
-  let savedIdleProof: { leaseId: string; stillCurrent: (state: InspectedHarness) => Promise<boolean> } | undefined;
+  let savedIdleProof: {
+    leaseId: string;
+    dispatch: IdleTurnLaunchFence;
+    verifySuccessor: (pendingRoot: string, provider: Record<string, unknown>) => Promise<void>;
+  } | undefined;
 
   // A completed warm turn can already have a published custody copy. After a failed transfer, use it
   // instead of a second private copy only if it proves exactly the same cut. Never restore over the box:
   // the existing suspend-only relaunch reads its settled journals in place, not a previous generation.
   const usePublishedIdleTurn = async (before: InspectedHarness): Promise<boolean> => {
     const recovery = input.remoteWarmRecovery;
-    if (!recovery?.onExitedIdlePredecessor || input.execution.provider.kind !== "pi_rpc" ||
+    if (!recovery?.onExitedIdlePredecessor || !recovery.launchOwner || input.execution.provider.kind !== "pi_rpc" ||
         remoteTarget?.transport !== "sandbox" || remoteTarget.providerKey !== "boat" || !remoteTarget.environmentId ||
+        !remoteTarget.leaseId || !remoteStateDirectory || !remoteCommandRunner || !input.execution.binding.issueId ||
         !before.complete || !before.runnerState || !before.runnerBytes || !before.providerBytes) return false;
     const { identity, checkpoint, remote, previousExecution } = recovery;
-    const { environmentId, providerKey } = remoteTarget;
+    const { environmentId, providerKey, leaseId } = remoteTarget;
+    const owner = { ...input.execution.binding, ...recovery.launchOwner, issueId: input.execution.binding.issueId,
+      authorityRunId: input.execution.binding.runId };
     const conversation = previousExecution.provider.kind === "pi_rpc" && previousExecution.provider.conversationMode === true;
     const runner = before.runnerState;
-    if (REMOTE_RUNNER_IDENTITY_FIELDS.some(key => runner[key] !== identity[key]) ||
-        before.providerSessionIdentity?.providerSessionId !== checkpoint.providerSessionId) return false;
+    const providerSessionId = checkpoint.providerSessionId;
+    if (!providerSessionId || REMOTE_RUNNER_IDENTITY_FIELDS.some(key => runner[key] !== identity[key]) ||
+        before.providerSessionIdentity?.providerSessionId !== providerSessionId ||
+        (before.providerSessionIdentity.providerBackendSessionId != null && before.providerSessionIdentity.providerBackendSessionId !== providerSessionId)) return false;
 
     // A same-box handoff can carry the stamp through other leases. Read the original producer's row.
     const readLease = async () => {
@@ -20918,23 +20949,21 @@ async function createRunnerdBackendWithinSessionClaim(
     const savedRunner = JSON.stringify({ ...runner, lifecycle: "suspended" });
     const runnerPath = resolve(current, "runner", "runner-state.json");
     const providerPath = resolve(current, "runner", runnerProviderStateFilename(input.execution));
-    const stillCurrent = async (state: InspectedHarness) => {
-      if (!state.complete || state.runnerBytes !== before.runnerBytes || state.providerBytes !== before.providerBytes ||
-          !await verifyNativeHarnessBackupStampAsync(stamp, remote.providerLeaseId, signal, current)) return false;
+    const historyInput = { normalizedSessionId: identity.normalizedSessionId, providerSessionId, signal };
+    const history = await savedPiHistory({ ...historyInput, root: current });
+    const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+    const cut = { sessionHash: hash(identity.normalizedSessionId), history: history.sha256,
+      runner: hash(before.runnerBytes), provider: hash(before.providerBytes) };
+    const recheck = async () => {
+      if (!await verifyNativeHarnessBackupStampAsync(stamp, remote.providerLeaseId, signal, current)) return false;
       const [saved] = compatibleNativeHarnessBackupManifests({ root, execution: input.execution,
         runnerInstanceId: identity.runnerInstanceId }, [current]);
       if (!saved || saved.manifest.completedAt !== stamp.completedAt ||
           canonicalJson(saved.manifest.providerSessionIdentity) !== canonicalJson(before.providerSessionIdentity)) return false;
-      const latest = await readLease();
-      if (latest?.id !== lease.id || canonicalJson(latest.metadata?.nativeHarnessBackup) !== canonicalJson(stamp)) return false;
-      // A tie cannot prove that the work preceded the save. Check the source too if the run lost its binding.
-      const [laterWork] = await input.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
-        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId)).where(and(
-          eq(heartbeatRunEvents.companyId, input.execution.binding.companyId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-          or(eq(heartbeatRuns.nativeSessionId, identity.normalizedSessionId), eq(heartbeatRunEvents.sourceInstanceId, identity.runnerInstanceId)),
-          inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES), gte(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)))).limit(1);
-      if (laterWork) return false;
-      await recovery.revalidate();
+      if ((await savedPiHistory({ ...historyInput, root: current })).sha256 !== cut.history) return false;
+      const live = await remoteCommandRunner.execute({ command: "sh", bypassSession: true, timeoutMs: 10_000,
+        args: ["-c", `set -eu; state_dir=$1; ${idleTurnCheck(cut)}`, "paperclip-runner-idle-cut", remoteStateDirectory] });
+      if (live.exitCode !== 0 || live.timedOut) return false;
       const control = runnerControlPlane ? record(runnerControlPlane.store.state) : readRunnerdControlPlaneState(root);
       return control.ackedSourceSeq === runner.ackedSourceSeq &&
         isSettledRemoteWarmControlState(withoutOwedRunnerClose(control), identity, conversation) &&
@@ -20942,8 +20971,25 @@ async function createRunnerdBackendWithinSessionClaim(
         readBoundedNativeFile(runnerPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8") === savedRunner &&
         readBoundedNativeFile(providerPath, REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") === before.providerBytes;
     };
-    if (!await stillCurrent(await inspectRemoteHarnessState("live", "idle_ready"))) return false;
-    savedIdleProof = { leaseId: lease.id, stillCurrent };
+    const latest = await readLease();
+    if (latest?.id !== lease.id || canonicalJson(latest.metadata?.nativeHarnessBackup) !== canonicalJson(stamp) ||
+        await hasWorkSinceIdleSave(input.db, owner.companyId, stamp) || !await recheck()) return false;
+    await recovery.revalidate();
+    savedIdleProof = {
+      leaseId: lease.id,
+      dispatch: async start => {
+        await recovery.revalidate();
+        return dispatchVerifiedIdleTurn({ db: input.db, owner, stamp, signal, recheck, durable: !!durableNativeHarnessStorage(),
+          environmentId, leaseId, remoteCwd: remote.remoteCwd, priorRunId: identity.runId, priorLeaseId: lease.id }, () => start(cut));
+      },
+      verifySuccessor: async (pendingRoot, provider) => {
+        if (provider.providerSessionId !== providerSessionId ||
+            (provider.providerBackendSessionId != null && provider.providerBackendSessionId !== providerSessionId)) {
+          throw new Error("runner_harness_state_mismatch: exited_idle_provider_changed");
+        }
+        await savedPiHistory({ ...historyInput, root: pendingRoot, prefix: history });
+      },
+    };
     await input.onLog?.("stdout", "[paperclip-runner] Verified the saved idle turn against both journals after the checkpoint transfer failed.\n");
     return true;
   };
@@ -21260,8 +21306,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", async () => {
                       await input.remoteWarmRecovery?.revalidate();
                       const state = await inspectRemoteHarnessState("live", "idle_ready");
-                      if (!state.complete || state.runnerState?.runId !== predecessor.runId ||
-                          (savedIdleProof && !await savedIdleProof.stillCurrent(state))) {
+                      if (!state.complete || state.runnerState?.runId !== predecessor.runId) {
                         throw new Error("runner_harness_state_mismatch: exited_idle_predecessor_changed");
                       }
                     });
@@ -21540,7 +21585,7 @@ async function createRunnerdBackendWithinSessionClaim(
         `[paperclip-runner] remote checkpoint inspection interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
       ),
     );
-    let failedTransfer: { error: unknown; state: InspectedHarness } | undefined;
+    let failedTransfer: { error: Error; state: InspectedHarness } | undefined;
     let checkpointable = await inspectForCheckpoint();
     // The remote runner writes its suspended lifecycle and provider state
     // before the outer process-owner RPC necessarily observes completion.
@@ -21610,21 +21655,17 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (!sourcePath)
                     throw new Error("runner_harness_state_mismatch: checkpoint_source_unavailable");
                   const targetPath = resolve(pendingRoot, directory.name);
-                  const transfer = syncRemoteRunnerDirectoryOut({
+                  await syncRemoteRunnerDirectoryOut({
+                    onArchiveFailure: error => {
+                      if (warm && !warm.custody && checkpointable.runnerBytes === verified.runnerBytes &&
+                          checkpointable.providerBytes === verified.providerBytes) failedTransfer = { error, state: verified };
+                    },
                     runner: remoteCommandRunner,
                     sourcePath,
                     targetPath,
                     mode: 0o700,
                     excludeEntries: directory.excludeEntries,
                   });
-                  try {
-                    await transfer;
-                  } catch (error) {
-                    // A failed inspection, comparison, cleanup or publication cannot substitute for a transfer error.
-                    if (warm && !warm.custody && checkpointable.runnerBytes === verified.runnerBytes &&
-                        checkpointable.providerBytes === verified.providerBytes) failedTransfer = { error, state: verified };
-                    throw error;
-                  }
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
                   }
@@ -21685,6 +21726,9 @@ async function createRunnerdBackendWithinSessionClaim(
                     execution: input.execution, runnerInstanceId: input.runnerInstanceId, providerSessionIdentity,
                     sourceProviderLeaseId: manifest.sourceProviderLeaseId, completedAt: manifest.completedAt, providerArtifacts });
                 }
+                // A failed recopy never licenses retiring the last complete conversation. Check the
+                // newly captured suspension before either durable or local publication can rotate it.
+                if (savedIdleProof && !warm) await savedIdleProof.verifySuccessor(pendingRoot, providerSessionIdentity);
                 if (durableStorage && backupOwner) {
                   await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
@@ -21834,6 +21878,7 @@ async function createRunnerdBackendWithinSessionClaim(
           diagnosticsDirectory: posix.join(remoteSessionRoot!, "diagnostics"),
           runnerInstanceId: input.runnerInstanceId,
           diskReservePath: remoteRunnerDiskReservePath(remoteTarget),
+          idleTurnFence: () => savedIdleProof?.dispatch,
           ensureArtifact: spec => {
             const sourceRun = spec.nativeRunner && spec.nativeRunner.identity.runId !== input.execution.binding.runId;
             const isolatedCodex = input.execution.provider.kind === "codex"
