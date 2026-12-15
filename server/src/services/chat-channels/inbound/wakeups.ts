@@ -532,7 +532,29 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     // The same authority used at ingress checks the live endpoint, principal,
     // immutable action source, conversation generation and original comment.
     const context = await db.transaction(async tx => {
-      if (closed) await reopenClosedChatTask(tx as unknown as Db, source);
+      // Cancelling a task withdraws every chat message saved on it before the cancellation: the one parked behind a
+      // recovery hold, and any follower held for its order (marked or not). Under the task's lock, whatever the earlier
+      // unlocked read saw, such a message never reopens the task and never runs: it and the withdrawn riders it would
+      // batch are settled. A message saved after the cancellation keeps the reopen; Done is not a withdrawal.
+      const [task] = await tx.select({ status: issues.status, cancelledAt: issues.cancelledAt }).from(issues)
+        .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update");
+      const withdrawn = (saved: typeof receipt) => task?.status === "cancelled"
+        && (!task.cancelledAt || saved.createdAt.getTime() <= task.cancelledAt.getTime());
+      if (task?.status === "cancelled") {
+        const riders = await tx.select({ id: agentWakeupRequests.id, createdAt: agentWakeupRequests.createdAt }).from(agentWakeupRequests)
+          .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+            sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
+            sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`)).for("update");
+        const now = new Date();
+        const withdrawnIds = riders.filter(row => row.id !== receipt.id && withdrawn(row as typeof receipt)).map(row => row.id);
+        if (withdrawnIds.length) await tx.update(agentWakeupRequests).set({ status: "skipped", error: "task_closed",
+          finishedAt: now, updatedAt: now }).where(and(eq(agentWakeupRequests.companyId, scope.companyId),
+          inArray(agentWakeupRequests.id, withdrawnIds), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+        for (let i = candidates.length - 1; i >= 0; i--) if (withdrawnIds.includes(candidates[i]!.receipt.id)) candidates.splice(i, 1);
+        if (withdrawn(receipt)) return null;
+      }
+      if (closed || task?.status === "cancelled") await reopenClosedChatTask(tx as unknown as Db, source);
       const authorized = await authorizeAction(tx as unknown as Db, source);
       for (const candidate of candidates) {
         if (await tx.transaction(inner => authorizeAction(inner as unknown as Db, candidate.action)).then(() => true, () => false))
@@ -540,6 +562,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       }
       return authorized;
     });
+    if (!context) return { settle: "task_closed" };
     const batch = [{ receipt, action: source }, ...accepted].sort((left, right) =>
       left.receipt.createdAt.getTime() - right.receipt.createdAt.getTime() || left.receipt.id.localeCompare(right.receipt.id));
     const { receipt: primaryReceipt, action } = batch.at(-1)!;
