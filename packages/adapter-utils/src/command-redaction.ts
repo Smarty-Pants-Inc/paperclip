@@ -45,7 +45,15 @@ const COMMAND_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
     "`" +
     String.raw`\r\n]*)\4|((?:[^\s"'` +
     "`" +
-    String.raw`\\]|\\+(?![\\"'nrt]))+))`,
+    String.raw`\\]|(?:\\\\)+(?=[nrt])|\\+(?![\\"'nrt]))+))`,
+  "gi",
+);
+// A bare value keeps an even backslash run before n, r or t (literal data one layer down) and stops at an odd one
+// (an escaped line break or tab), so it never takes the next line of a serialized command.
+// A single diagnostic (not record-framed log text) may carry an escaped quoted value across a real line break: it is
+// masked whole, within a bounded span.
+const DIAGNOSTIC_ESCAPED_ASSIGNMENT_RE = new RegExp(
+  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(\\+["'])([\s\S]{0,4096}?)\2`,
   "gi",
 );
 const COMMAND_AUTHORIZATION_BEARER_RE =
@@ -226,7 +234,9 @@ export function redactDiagnosticText(
   redactedValue = REDACTED_COMMAND_TEXT_VALUE,
   options?: RedactCommandTextOptions,
 ): string {
-  return redactCommandText(text, redactedValue, options)
+  const spanned = text.replace(DIAGNOSTIC_ESCAPED_ASSIGNMENT_RE, (_match, prefix: string, quote: string) =>
+    `${prefix}${quote}${redactedValue}${quote}`);
+  return redactCommandText(spanned, redactedValue, options)
     .replace(JSON_ESCAPED_SECRET_FIELD_RE, `$1${redactedValue}$2`)
     .replace(JSON_SECRET_FIELD_RE, `$1${redactedValue}$2`);
 }
