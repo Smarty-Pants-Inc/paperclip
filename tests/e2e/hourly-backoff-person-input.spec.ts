@@ -11,9 +11,11 @@ async function json<T = Record<string, any>>(response: APIResponse): Promise<T> 
 // a person's message or Retry must still start a run now.
 async function inHourlyBackoff(api: APIRequestContext, kind: "task" | "chat") {
   const company = await json(await api.post("/api/companies", { data: { name: `Hourly backoff ${randomUUID()}` } }));
-  // Not a model adapter: every run fails at once, as in the recorded take.
+  // Not a model adapter: every run is killed by a signal, so its outcome stays
+  // uncertain and recovery keeps retrying it into the hourly back-off.
   const agent = await json(await api.post(`/api/companies/${company.id}/agents`, { data: {
-    name: "Failing worker", role: "engineer", adapterType: "process", adapterConfig: { command: "/usr/bin/false" },
+    name: "Failing worker", role: "engineer", adapterType: "process",
+    adapterConfig: { command: "/bin/sh", args: ["-c", "kill -KILL $$"] },
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
   } }));
   const task = kind === "chat"
