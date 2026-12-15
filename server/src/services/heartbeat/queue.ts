@@ -513,6 +513,30 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
  * or, before its first failure sets one, within the recovery window from the hold's creation.
  * That start never moves: a live save marks itself active every 15 s, so its mark cannot bound
  * the wait. Files still owed by a hold that recovery has not adopted yet count the same way. */
+/** The hold a person's request is saved behind when that hold keeps another agent's stopped run of the task, and the
+ * request carries only that person's own messages: the same request the dispatch gate parks (run-dispatch postgres
+ * adapter). Such a request keeps that hold's id (PARKED_BEHIND_RECOVERY_HOLD_KEY) in either order of hold and request. */
+async function handedOverHoldToPark(db: Db, input: { companyId: string; issueId: string; agentId: string;
+  recoveryActionId: string | null | undefined; actorType: string | null | undefined; actorId: string | null | undefined;
+  commentIds: string[] }): Promise<string | null> {
+  if (!input.recoveryActionId || input.actorType !== "user" || !input.actorId || !input.commentIds.length) return null;
+  const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+      sql`${heartbeatRuns.id}::text = coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`))
+    .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.recoveryActionId),
+      eq(issueRecoveryActions.sourceIssueId, input.issueId), ne(heartbeatRuns.agentId, input.agentId),
+      inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]), isNotNull(heartbeatRuns.finishedAt),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.issueId}`))
+    .limit(1);
+  if (!hold) return null;
+  const ids = [...new Set(input.commentIds)];
+  const own = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids),
+    eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, input.actorId),
+    isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId)));
+  return own.length === ids.length ? hold.id : null;
+}
+
 /** Wake keys a unique index holds once across live receipts (migration 0260: answered cards and interactions). */
 const ONCE_ONLY_WAKE_KEY = /^(question-response|interaction):/;
 
@@ -2530,8 +2554,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const [current] = await tx.select().from(issueRecoveryActions).where(and(
             eq(issueRecoveryActions.companyId, hinted.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
             eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "resolved"))).for("update");
+          // This hold speaks only while it is the live blocker; another blocker has its own notice.
           if (!current || current.evidence.savedPersonWakeNoticeCommentId ||
-              !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
+              (await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId))?.recoveryActionId !== current.id) return;
           // A message a Pause saved is sent once its hold clears, and so is a hand-over saved behind
           // the files of the run its Stop ended (that run is another agent's).
           // While this hold's saved-work recovery may still clear it, the person is not told to
@@ -3553,6 +3578,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return { created: true };
     };
+    // A request parked behind a recovery hold is rechecked on every pass once that hold resolves (its resumer matches
+    // the hold it was parked behind). A refusal by another gate records its wait on that saved request in place, so
+    // rechecks add no skipped rows; the request keeps its identity and is admitted once the gate allows it.
+    const recordParkedWaitInPlace = async (client: Db, condition: Record<string, unknown>) => {
+      if (!executionWaitRequestId) return false;
+      const [parked] = await client.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.id, executionWaitRequestId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}`));
+      if (!parked) return false;
+      await writeDeferredExecutionWait(client, { companyId: agent.companyId, requestId: parked.id }, condition, { replace: true });
+      return true;
+    };
     const writeSkippedHeartbeatRequest = async (
       skipReason: string,
       details: Record<string, unknown>,
@@ -4548,6 +4586,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) => {
             if (caseRequest) waitForCaseAdmission("execution_reconciliation_required", executionBlocker.nextAction);
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
+            // A person's message saved behind another agent's stopped-run hold keeps that hold's id, as the gate's does.
+            const parkedHoldId = !executionWaitRequestId && continuationWait.reason === "execution_recovery"
+              ? await handedOverHoldToPark(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, agentId,
+                recoveryActionId: executionBlocker.recoveryActionId, actorType: opts.requestedByActorType,
+                actorId: opts.requestedByActorId, commentIds: [...queuedCommentIdsFromRunContext(enrichedContextSnapshot),
+                  ...(wakeCommentId ? [wakeCommentId] : [])].filter(isUuidLike) }) : null;
             return recovery.defer({
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
@@ -4557,7 +4601,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               coalesce: coalesceExecutionWait,
               publications: issueActivityPublications,
               request: {
-                requestedAt: incomingRequestedAt, ...durableReceiptFields, agentId, source, triggerDetail, reason, payload,
+                requestedAt: incomingRequestedAt, ...durableReceiptFields, agentId, source, triggerDetail, reason,
+                payload: parkedHoldId ? { ...(payload ?? {}), [PARKED_BEHIND_RECOVERY_HOLD_KEY]: parkedHoldId } : payload,
                 requestedByActorType: opts.requestedByActorType ?? null,
                 requestedByActorId: opts.requestedByActorId ?? null,
                 idempotencyKey: opts.idempotencyKey ?? null,
@@ -5027,20 +5072,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !monitorWakeVerified
           ) {
             if (caseRequest) waitForCaseAdmission("issue_dependencies_blocked", "Case handoff is waiting for task dependencies to resolve");
-            // A request parked behind a recovery hold is rechecked on every pass once that hold resolves: its saved
-            // receipt records this wait in place instead of adding a skipped row each time.
-            const [parked] = executionWaitRequestId ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
-              .where(and(eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.id, executionWaitRequestId),
-                eq(agentWakeupRequests.status, "deferred_issue_execution"),
-                sql`${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}`)) : [];
-            if (parked) {
-              await writeDeferredExecutionWait(tx as unknown as Db, { companyId: agent.companyId, requestId: parked.id }, {
-                reason: "issue_dependencies_blocked",
-                unresolvedBlockerIssueIds: [...dependencyReadiness.unresolvedBlockerIssueIds].sort(),
-                message: "Waiting for the tasks blocking this one to finish. Your message is saved.",
-              }, { replace: true });
-              return { kind: "skipped" as const };
-            }
+            if (await recordParkedWaitInPlace(tx as unknown as Db, {
+              reason: "issue_dependencies_blocked",
+              unresolvedBlockerIssueIds: [...dependencyReadiness.unresolvedBlockerIssueIds].sort(),
+              message: "Waiting for the tasks blocking this one to finish. Your message is saved.",
+            })) return { kind: "skipped" as const };
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,
@@ -5671,6 +5707,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 message: "The agent has reached its daily limit. Your message is saved until work can resume." };
               return deferBlockedExecution(executionBlocker);
             }
+            if (await recordParkedWaitInPlace(tx as unknown as Db, { reason: dailyCapBlock.reason,
+              observed: dailyCapBlock.observed, limit: dailyCapBlock.limit,
+              message: "The agent has reached its daily limit. Your message is saved until work can resume." }))
+              return { kind: "skipped" as const };
             if (opts.idempotencyKey?.startsWith(CONVERSATION_COMMENT_KEY_PREFIX)) throw dailyLimitConversationRefusal(dailyCapBlock);
             const now = new Date();
             await tx.insert(agentWakeupRequests).values({
