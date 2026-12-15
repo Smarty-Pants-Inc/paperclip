@@ -67,6 +67,7 @@ import {
   CONTINUATION_CAP_WINDOW_MS,
   evaluateAssignedWork,
   heldForBoard,
+  reportedVerdict,
   liftablePause,
   type PauseWait,
   failedBySystem,
@@ -1180,7 +1181,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     for (let index = 0; index < rows.length; index += 200) {
       const batch = rows.slice(index, index + 200);
       const facts = await loadFacts(companyId, batch);
-      const verdicts = new Map(batch.map(issue => [issue.id, evaluateAssignedWork(facts.get(issue.id)!, at)]));
+      const verdicts = new Map(batch.map(issue => [issue.id, reportedVerdict(evaluateAssignedWork(facts.get(issue.id)!, at))]));
       // A task stuck behind a pause stays a pause wait (the sweep leaves it,
       // so no paused agent is woken) and is counted apart here. The pause also
       // shows on the task as a Resume, so project those tasks again unpaused.

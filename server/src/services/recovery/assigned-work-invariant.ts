@@ -71,6 +71,9 @@ export const VIOLATION_REASONS = [
    * by starting the recovery, never by a wake its hold would refuse. */
   "saved_work_recovery_overdue",
   "queued_run_stalled",
+  /** The last run waits for a board response, but no open card asks a person
+   * for it. Only the report gives this verdict; the sweep starts no turn for it. */
+  "board_response_unasked",
 ] as const;
 export type ViolationReason = (typeof VIOLATION_REASONS)[number];
 
@@ -352,15 +355,25 @@ export function failedBySystem(facts: AssignedWorkFacts): boolean {
   return facts.interruption?.responsibility === "system" && facts.interruption.state === "failed" && facts.interruption.canRetry;
 }
 
-/** Waits whose next move is the board's. */
-const BOARD_WAITS: ReadonlySet<WaitingReason> = new Set<WaitingReason>(["board_confirmation", "board_response"]);
+/** Waits whose next move is the board's. A response wait is not one: see reportedVerdict. */
+const BOARD_WAITS: ReadonlySet<WaitingReason> = new Set<WaitingReason>(["board_confirmation"]);
+
+/**
+ * The report's reading of a verdict. A board response wait never has an open
+ * card: a pending question or approval is read first. So no person is asked to
+ * answer, and the report shows the task as an unheld violation.
+ */
+export function reportedVerdict(verdict: AssignedWorkVerdict): AssignedWorkVerdict {
+  return verdict.kind === "ok" && verdict.clause === "waiting" && verdict.reason === "board_response"
+    ? { kind: "violation", reason: "board_response_unasked", stale: false } : verdict;
+}
 
 /**
  * Whether the board holds the task: an active recovery action the board owns,
  * whatever its kind or cause and whatever the task's status, that the sweep
  * does not continue by itself; or, for a wait, a move that is the board's (a
- * confirmation, a response, or a declared block whose unblock owner is the
- * board; not a person's own stop or a dependency).
+ * confirmation, or a declared block whose unblock owner is the board; not a
+ * person's own stop or a dependency).
  * Read only by the report.
  */
 export function heldForBoard(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
