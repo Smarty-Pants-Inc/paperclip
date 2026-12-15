@@ -63,6 +63,9 @@ export const PERMANENT_FAILURE_CODES = [
 const CHECKPOINT_REFUSAL_TEXT_SQL = [
   "native_event_replay_conflict: failover backup is behind the controller cursor",
   "pi_history_checkpoint_(stale|missing): session ",
+  // Pi history: a store restore refusal, and an unreadable refusal record.
+  "pi_history_restore_refused: this conversation's saved history could not be restored",
+  "pi_history_resume_refused: this conversation's resume was refused",
 ] as const;
 
 export const RESTART_CLASS_FAILURE_CODES = [
