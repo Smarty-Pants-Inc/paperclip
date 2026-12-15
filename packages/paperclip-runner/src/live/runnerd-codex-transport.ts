@@ -102,6 +102,7 @@ import {
   type RunnerProcessConnection,
   type DurablePrpControlPlaneOptions,
   runAttachToolCatalogFits,
+  firstCommittedEventAfter,
 } from "../control-plane/durable-prp-control-plane.js";
 import {
   type QualifiedAcpxAgent,
@@ -9155,9 +9156,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         (!this.#turnStartResponsePending || this.#expectedProviderTurnId !== null)
           ? this.#deferredTurnStartEvents[0]
           : undefined;
+      // Fork: the same search by the durable cursor; binary when the control plane proved the window's order.
       const event =
         deferredEvent ??
-        events.find((candidate) => candidate.sourceSeq > this.#eventSourceSeq);
+        firstCommittedEventAfter(events, this.#eventSourceSeq);
       if (event === undefined) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
         return this.#deferredTurnStartEvents.length > 0 ? "held" : "none";

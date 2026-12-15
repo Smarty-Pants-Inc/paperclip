@@ -13,7 +13,7 @@ import { resolve } from "node:path";
 
 import { afterEach, expect, it } from "vitest";
 
-import { DurablePrpControlPlane, durableRecoveryInternals } from "./durable-prp-control-plane.js";
+import { DurablePrpControlPlane, durableRecoveryInternals, firstCommittedEventAfter, forkWindowIndexInternals } from "./durable-prp-control-plane.js";
 import type { DurableRecoveryCommittedEvent, DurableRecoveryIdentity } from "./prp-transport-types.js";
 
 const identity: DurableRecoveryIdentity = {
@@ -322,4 +322,181 @@ it("reads no more retained event ids per committed event at a window of 4,000 th
   // The duplicate check and the replay check each read every retained id once per event: 200 at 100, 8,000 at 4,000.
   expect(large).toBeLessThanOrEqual(small + 2);
   expect(large).toBeLessThan(10);
+}, 60_000);
+
+// ---- Order-dependent searches: the pump's next event, the publication barrier, the eviction choice ----
+
+// Today's linear forms, as the upstream lines this change replaces wrote them.
+const ANCHORS = new Set(["harness.ready", "session.started", "session.resumed", "turn.started", "turn.completed",
+  "turn.failed", "turn.cancelled", "turn.interrupted", "run.result.proposed", "usage.reported"]);
+const streaming = (event: DurableRecoveryCommittedEvent) =>
+  event.priority !== 0 && (event.eventType === "item.delta" || event.eventType === "usage.reported");
+const linearFirstAfter = (events: readonly DurableRecoveryCommittedEvent[], seq: number) => events.findIndex(event => event.sourceSeq > seq);
+const linearBarrier = (events: readonly DurableRecoveryCommittedEvent[], acked: number) =>
+  events.findIndex(event => event.sourceSeq > acked && !streaming(event));
+// A semantic input with no call id is always unsettled (unsettledSemanticInput); no other type is.
+function linearEviction(events: readonly DurableRecoveryCommittedEvent[]): number {
+  const latest = new Map<string, DurableRecoveryCommittedEvent>();
+  for (const event of events) if (ANCHORS.has(event.eventType)) latest.set(event.eventType, event);
+  return events.findIndex(event => latest.get(event.eventType) !== event && event.eventType !== "semantic_tool.input");
+}
+const evictionState = (events: DurableRecoveryCommittedEvent[]) =>
+  ({ identity, commands: [], committedEvents: events }) as never as Parameters<typeof forkWindowIndexInternals.evictionCandidate>[0];
+
+const TYPES = ["item.completed", "item.completed", "item.completed", "item.delta", "item.delta", "tool.execution.progressed",
+  "usage.reported", "turn.started", "turn.completed", "session.started", "harness.ready", "semantic_tool.input"];
+function randomWindow(random: () => number, size: number, ordered: boolean): DurableRecoveryCommittedEvent[] {
+  let seq = Math.floor(random() * 50);
+  const events = Array.from({ length: size }, () => {
+    seq += 1 + (random() < 0.2 ? Math.floor(random() * 30) : 0); // holes, as streamed deltas leave after a restore
+    const sourceSeq = ordered ? seq : Math.floor(random() * size * 2);
+    return { sourceSeq, sourceEventId: `random-${sourceSeq}-${Math.floor(random() * 1e9)}`, eventType: TYPES[Math.floor(random() * TYPES.length)]!,
+      priority: (random() < 0.1 ? 0 : random() < 0.5 ? 1 : 2) as 0 | 1 | 2, envelope: {}, deliveryCount: 1, logicalEffectCount: 1 };
+  });
+  return events;
+}
+function seeded(seed: number) {
+  return () => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return seed / 2_147_483_648; };
+}
+
+it("finds the same next event, barrier and eviction as the linear scans, on ordered and unordered windows", () => {
+  const random = seeded(11);
+  for (let round = 0; round < 400; round += 1) {
+    const ordered = round % 5 !== 4;
+    const events = randomWindow(random, 1 + Math.floor(random() * 300), ordered);
+    const index = forkWindowIndexInternals.windowIndex(events);
+    const proven = forkWindowIndexInternals.isProvenAscendingWindow(events);
+    if (ordered) expect(proven).toBe(true);
+    const top = events.reduce((max, event) => Math.max(max, event.sourceSeq), 0);
+    for (let probe = 0; probe < 20; probe += 1) {
+      const seq = Math.floor(random() * (top + 10)) - 5;
+      expect(forkWindowIndexInternals.firstCommittedEventIndexAfter(events, seq)).toBe(linearFirstAfter(events, seq));
+      expect(firstCommittedEventAfter(events, seq)).toBe(events[linearFirstAfter(events, seq)]);
+      expect(forkWindowIndexInternals.publicationBarrier(events, seq)).toBe(linearBarrier(events, seq));
+    }
+    expect(forkWindowIndexInternals.evictionCandidate(evictionState(events), index)).toBe(linearEviction(events));
+    // A copy has no proof, so it takes the scans; same answers.
+    const copy = [...events];
+    expect(forkWindowIndexInternals.isProvenAscendingWindow(copy)).toBe(false);
+    expect(forkWindowIndexInternals.publicationBarrier(copy, top - 3)).toBe(linearBarrier(copy, top - 3));
+  }
+});
+
+it("keeps the eviction choice and the order proof exact while a full window takes appends, evictions and replays", () => {
+  const random = seeded(23);
+  let events = randomWindow(random, 600, true);
+  const index = forkWindowIndexInternals.windowIndex(events);
+  let seq = events.at(-1)!.sourceSeq;
+  for (let step = 0; step < 3_000; step += 1) {
+    if (random() < 0.15) { // a replay replaces one object in a copy
+      const at = Math.floor(random() * events.length);
+      const previous = events[at]!, updated = { ...previous, deliveryCount: previous.deliveryCount + 1 };
+      const next = [...events];
+      next[at] = updated;
+      expect(index.advance(next, { kind: "replay", previous, updated })).toBe(true);
+      events = next;
+    } else { // an append at the cap evicts the candidate both forms agree on
+      const expected = linearEviction(events);
+      expect(forkWindowIndexInternals.evictionCandidate(evictionState(events), index)).toBe(expected);
+      seq += 1 + (random() < 0.1 ? 3 : 0);
+      const added = { sourceSeq: seq, sourceEventId: `append-${seq}`, eventType: TYPES[Math.floor(random() * TYPES.length)]!,
+        priority: 1 as const, envelope: {}, deliveryCount: 1, logicalEffectCount: 1 };
+      const next = [...events];
+      const evicted = expected >= 0 ? next.splice(expected, 1)[0] : undefined;
+      next.push(added);
+      expect(index.advance(next, { kind: "append", added, ...(evicted ? { evicted } : {}) })).toBe(true);
+      events = next;
+    }
+    expect(forkWindowIndexInternals.isProvenAscendingWindow(events)).toBe(true);
+  }
+  // An append below the last sequence withdraws the proof; the scans answer from then on.
+  const low = { ...events[0]!, sourceEventId: "low", sourceSeq: events[0]!.sourceSeq - 1 };
+  const next = [...events, low];
+  expect(index.advance(next, { kind: "append", added: low })).toBe(true);
+  expect(forkWindowIndexInternals.isProvenAscendingWindow(next)).toBe(false);
+  expect(forkWindowIndexInternals.evictionCandidate(evictionState(next), index)).toBe(linearEviction(next));
+});
+
+it("reads O(log n) events per search on a proven window of 4,000 and every event on an unproven one", () => {
+  const reads = { count: 0 };
+  const events = countedWindow(4_000, reads, ["sourceSeq", "sourceEventId", "eventType"]);
+  const state = evictionState(events);
+  const index = forkWindowIndexInternals.windowIndex(events);
+  reads.count = 0;
+  for (let k = 0; k < 100; k += 1) forkWindowIndexInternals.firstCommittedEventIndexAfter(events, 3_900 + k); // the pump's repeated searches
+  expect(reads.count / 100).toBeLessThanOrEqual(14);
+  reads.count = 0;
+  expect(forkWindowIndexInternals.publicationBarrier(events, 3_990)).toBe(3_990);
+  expect(reads.count).toBeLessThanOrEqual(20);
+  forkWindowIndexInternals.evictionCandidate(state, index); // the anchors are gathered once, then kept per append
+  reads.count = 0;
+  for (let k = 0; k < 2; k += 1) forkWindowIndexInternals.evictionCandidate(state, index); // both eviction calls of one event
+  expect(reads.count).toBeLessThanOrEqual(8);
+  const unproven = [...events];
+  reads.count = 0;
+  forkWindowIndexInternals.firstCommittedEventIndexAfter(unproven, 3_999);
+  expect(reads.count).toBeGreaterThanOrEqual(4_000);
+});
+
+it("hands readers a proven window over the real wire, in file and external persistence, with a checkpoint write held", async () => {
+  for (const persistence of ["file", "external"] as const) {
+    const core = controller();
+    let release: (() => void) | null = null;
+    let hold = false;
+    if (persistence === "external") {
+      core.setCheckpointPersistence(async () => { if (hold) await new Promise<void>(done => { release = done; }); });
+    }
+    await core.start();
+    const runner = await connectRunner(core, core.issueBootstrapTicket(60_000));
+    const mirror: Array<{ sourceSeq: number; eventType: string; priority: number }> = [];
+    for (let seq = 1; seq <= 300; seq += 1) {
+      const eventType = seq % 7 === 0 ? "item.delta" : "item.completed";
+      if (persistence === "external" && seq === 250) hold = true;
+      const frame = eventFrame(seq, undefined, "x", eventType);
+      ((frame.payload as Frame).priority as number) = eventType === "item.delta" ? 2 : 1;
+      runner.send(frame);
+      mirror.push({ sourceSeq: seq, eventType, priority: eventType === "item.delta" ? 2 : 1 });
+      if (!hold) expect(await ackOrClose(runner, seq)).not.toBeNull();
+    }
+    await new Promise(done => setTimeout(done, 50));
+    const visible = core.store.state.committedEvents;
+    expect(forkWindowIndexInternals.isProvenAscendingWindow(visible)).toBe(true);
+    // The pump's search on what it reads gives the scan's answer at every cursor.
+    for (let cursor = 0; cursor <= 301; cursor += 7) expect(firstCommittedEventAfter(visible, cursor)).toBe(visible.find(event => event.sourceSeq > cursor));
+    if (persistence === "external") {
+      // While the write is held, readers see the window up to the first durable event after the published cursor.
+      expect(visible.length).toBeLessThan(300);
+      expect(visible.at(-1)!.sourceSeq).toBeLessThan(300);
+      (release as (() => void) | null)?.();
+      hold = false;
+    }
+    runner.close();
+    await core.stop();
+  }
+}, 60_000);
+
+it("evicts the same events as the linear scan once a run's window is full, over the real wire", async () => {
+  const core = controller();
+  core.setCheckpointPersistence(async () => undefined);
+  await core.start();
+  const runner = await connectRunner(core, core.issueBootstrapTicket(60_000));
+  const typeOf = (seq: number) => seq === 1 ? "harness.ready" : seq % 97 === 0 ? "turn.started" : seq % 89 === 0 ? "turn.completed" : "item.completed";
+  const mirror: DurableRecoveryCommittedEvent[] = [];
+  for (let seq = 1; seq <= 4_096 + 300; seq += 1) {
+    const eventType = typeOf(seq);
+    runner.send(eventFrame(seq, undefined, "x", eventType));
+    expect(await ackOrClose(runner, seq), `event ${seq}`).not.toBeNull();
+    if (mirror.length >= 4_096) mirror.splice(linearEviction(mirror), 1);
+    mirror.push({ sourceSeq: seq, sourceEventId: `fork-index-${seq}`, eventType, priority: 1, envelope: {}, deliveryCount: 1, logicalEffectCount: 1 });
+  }
+  expect(core.store.state.committedEvents.map(event => event.sourceSeq)).toEqual(mirror.map(event => event.sourceSeq));
+  runner.close();
+}, 120_000);
+
+it("reads no more retained events per committed event at the cap than below it", async () => {
+  const small = await readsPerEvent(100, ["sourceSeq", "sourceEventId", "eventType"]);
+  const capped = await readsPerEvent(4_096, ["sourceSeq", "sourceEventId", "eventType"]);
+  // Before: both eviction passes read every event type at the cap, on top of the two id scans (> 16,000 reads).
+  expect(capped).toBeLessThan(50);
+  expect(capped).toBeLessThanOrEqual(small + 30);
 }, 60_000);
