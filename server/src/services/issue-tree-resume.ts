@@ -103,9 +103,10 @@ async function dispatch(db: Db, input: {
   const carried = await pauseResumeCarry(db, input.companyId, input.issueId, input.runId,
     [...received, ...heldIds.filter(id => !delivered.has(id))]);
   const owed = received.filter(id => carried.includes(id));
-  // Another person's messages, and a channel's, received or handed back, are not batched with this restart; each
-  // author gets their own saved message once the restart is settled (handBackToAuthors).
-  const others = [...received, ...heldIds.filter(id => !delivered.has(id))].filter(id => !carried.includes(id));
+  // Another person's messages, and a channel's, that Pi handed back are not batched with this restart; each author
+  // gets their own saved message once the restart is settled (handBackToAuthors). One the run received is not: its
+  // session already has it, and the restart answers it from there, so a saved message would answer it twice.
+  const others = heldIds.filter(id => !delivered.has(id) && !carried.includes(id));
   if (input.onlyIfCarrying && !carried.length) {
     await handBackToAuthors(db, input, others);
     return false;

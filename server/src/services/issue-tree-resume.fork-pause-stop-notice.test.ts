@@ -538,7 +538,8 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload), "B's message is not batched under another authority")
         .not.toContain(f.first);
       expect(wakes[0]!.run?.responsibleUserId, "the restart keeps the interrupted run's principal").toBe(f.userId);
-      expect(await savedFor(f), "B's message waits as B's own").toEqual([{ by: b, ids: [f.first] }]);
+      // The run received B's message; its session has it, so nothing saves it again to be answered twice.
+      expect(await savedFor(f), "not saved a second time").toEqual([]);
     }, 60_000);
 
     it("carries the run's own person's message, not another person's steer it took in", async () => {
@@ -554,7 +555,7 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(queuedCommentIdsFromWakePayload(wakes[0]!.payload), "one person per restart").toEqual([f.first]);
       expect(wakes[0]!.contextSnapshot.carriedQuestionCommentIds).toEqual([f.first]);
       expect(wakes[0]!.run?.responsibleUserId).toBe(f.userId);
-      expect(await savedFor(f), "the steer waits as its author's own").toEqual([{ by: d, ids: [steer] }]);
+      expect(await savedFor(f), "the steer the run took in is not saved a second time").toEqual([]);
     }, 60_000);
 
     it("gives another person's handed-back steer its own saved message, run under them after the restart", async () => {
@@ -583,7 +584,7 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
         "answered once, under B").toEqual([[[steer], b]]);
     }, 60_000);
 
-    it("does not carry a channel's message, received or handed back, but answers it once on its own after the restart", async () => {
+    it("does not carry a channel's message, and answers a handed-back one once on its own after the restart", async () => {
       const f = await seedRunningTurn({ chat: false });
       // An automatic review posted through a channel, under the person's name, was the run's input.
       await db.update(issueComments).set({ metadata: { version: 1, sections: [], sourceChannel: "github" } }).where(eq(issueComments.id, f.first));
@@ -597,7 +598,8 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       expect(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))).toEqual([]);
       expect(wakes.flatMap(wake => (wake.contextSnapshot.carriedQuestionCommentIds as string[] | undefined) ?? [])).toEqual([]);
       // Not lost: the channel's messages wait as their author's own saved message, apart from the restart.
-      expect(await savedFor(f), "saved once, under the comment's author").toEqual([{ by: f.userId, ids: [f.first, returned] }]);
+      // The handed-back one waits as its author's own saved message; the received one is in the run's session.
+      expect(await savedFor(f), "saved once, under the comment's author").toEqual([{ by: f.userId, ids: [returned] }]);
       await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
         .where(eq(heartbeatRuns.id, wakes[0]!.run!.id));
       await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.issueId));
@@ -605,7 +607,7 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       const queued = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
         eq(heartbeatRuns.status, "queued")));
       expect(queued.map(run => queuedCommentIdsFromRunContext(run.contextSnapshot ?? {})), "answered once, after the restart")
-        .toEqual([[f.first, returned]]);
+        .toEqual([[returned]]);
     }, 60_000);
   });
 
