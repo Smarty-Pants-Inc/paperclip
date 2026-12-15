@@ -72,38 +72,19 @@ async function fenceUnregisteredClaimOwner(db: Db, runId: string, bootId: string
  * An owner that stopped its startup before any provider turn acknowledges
  * without dispatch and records that proof; that ACK completes the Stop too.
  * Any other no-op ACK does not: the remote execution may still be alive. */
-export const NATIVE_STOP_ACK_WAIT_MS = 20_000;
-
-/** A wait of 0 or less reads the acknowledgement once and does not wait: a
- * caller stopping several runs records every intent first, then waits once. */
-export function waitForNativeCancellation(db: Db, input: { companyId: string; runId: string; intentId: string }, timeoutMs = NATIVE_STOP_ACK_WAIT_MS) {
-  const pending = () => new Error("native_cancellation_pending_recovery");
-  const read = async () => {
-    const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
-    const intent = object(run?.result?.nativeCancellation);
-    if (intent.intentId !== input.intentId) throw new Error("native_cancellation_intent_conflict");
-    if (intent.dispatchState === "acknowledged" && (intent.dispatched === true || intent.beforeProviderTurn === true)
-      && typeof intent.acknowledgementAuditId === "string") {
-      return { dispatched: intent.dispatched === true, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
-        auditId: intent.acknowledgementAuditId };
-    }
-  };
-  if (timeoutMs <= 0) return read().then(result => { if (!result) throw pending(); return result; });
-  return waitForNativeCommandAck(db, DELIVERY_QUEUES.nativeCancellation, input.runId, timeoutMs, pending, read);
-}
-
-/** Wait, at most timeoutMs, for the owner to acknowledge the Stop intent already
- * recorded on the run. False when it has not (or no intent is recorded). */
-export async function waitForRecordedNativeCancellation(db: Db, runId: string, timeoutMs: number): Promise<boolean> {
-  const [run] = await db.select({ companyId: heartbeatRuns.companyId, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
-    .where(eq(heartbeatRuns.id, runId)).limit(1);
-  const intentId = object(run?.result?.nativeCancellation).intentId;
-  if (!run || typeof intentId !== "string") return false;
-  return waitForNativeCancellation(db, { companyId: run.companyId, runId, intentId }, timeoutMs).then(() => true, (error: unknown) => {
-    if (error instanceof Error && error.message === "native_cancellation_pending_recovery") return false;
-    throw error;
-  });
+export function waitForNativeCancellation(db: Db, input: { companyId: string; runId: string; intentId: string }, timeoutMs = 20_000) {
+  return waitForNativeCommandAck(db, DELIVERY_QUEUES.nativeCancellation, input.runId, timeoutMs,
+    () => new Error("native_cancellation_pending_recovery"), async () => {
+      const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+      const intent = object(run?.result?.nativeCancellation);
+      if (intent.intentId !== input.intentId) throw new Error("native_cancellation_intent_conflict");
+      if (intent.dispatchState === "acknowledged" && (intent.dispatched === true || intent.beforeProviderTurn === true)
+        && typeof intent.acknowledgementAuditId === "string") {
+        return { dispatched: intent.dispatched === true, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
+          auditId: intent.acknowledgementAuditId };
+      }
+    });
 }
 
 /** Reconcile only this controller's live executions. Intent lives on the run;
