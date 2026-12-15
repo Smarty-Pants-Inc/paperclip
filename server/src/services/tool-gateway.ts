@@ -11730,12 +11730,17 @@ export function createToolGatewayService(
 
   async function replayMatchingAgentAction(input: {
     session: ToolGatewaySession;
+    tool: ToolGatewayDescriptor;
     toolName: string;
     argumentsHash: string;
     parameters: unknown;
   }) {
     const match = await matchingAgentActionRequest(input);
     if (!match) return null;
+    // A card decided under an earlier policy replays only while the current policy still lets this call run or ask
+    // first. Otherwise the call takes the ordinary path, which refuses it with the current reason and runs nothing.
+    const current = await policyService.decide(policyInputForTool({ session: input.session, tool: input.tool, parameters: input.parameters, consumeRateLimit: false }));
+    if (!current.allowed && current.decision !== "require_approval") return null;
     const { actionRequest, invocation } = match;
     if (actionRequest.status === "failed") {
       throw new ToolGatewayHttpError(409,
@@ -13893,6 +13898,7 @@ export function createToolGatewayService(
       if (!input.approvedActionRequestId) {
         const replay = await replayMatchingAgentAction({
           session,
+          tool,
           toolName: tool.name,
           argumentsHash: toolRequestIdentityHash(requestedParameters, options.toolActionSigningSecret),
           parameters: requestedParameters,
@@ -14400,7 +14406,8 @@ export function createToolGatewayService(
           }
         }
         if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask) {
-          if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
+          // A recorded call replays only while the current policy still lets it run or ask first.
+          if (gitHubPublicationReplay ? !gitHubReplayPolicyAllowed : !accessDecision.allowed && accessDecision.decision !== "require_approval")
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           await writeAudit({
             session,
