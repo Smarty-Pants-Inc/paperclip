@@ -35,6 +35,7 @@ import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-fina
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
+import { personInputNotYetReceived } from "./native-runtime/first-turn-queued-input.js";
 import { assertNoCaseHandoffMutation, bindTerminalCaseHandoffToReviewEntry, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
@@ -12374,6 +12375,16 @@ export function issueService(db: Db) {
           }
         }
         if (assigneeChanged) {
+          // The assignee's own run does not hand a task over while a person's message saved for it has not
+          // reached it: the cancel below would drop that message unseen. It receives the message first
+          // (a message sent before the run's first reply waits for that reply: runAwaitsFirstReply).
+          if (actorAgentId && actorRunId && actorAgentId === receiptExisting.assigneeAgentId && !receiptExisting.conversationAgentId &&
+              (await personInputNotYetReceived(tx, { companyId: receiptExisting.companyId, issueId: id,
+                agentId: actorAgentId, runId: actorRunId })).length > 0) {
+            throw conflict("A person sent a newer message on this task that has not reached you yet. Do not hand the task over now: " +
+              "post your reply, then finish this turn. The newer message comes to you next; hand the task over after you have read it.",
+              { code: "person_input_not_yet_received" });
+          }
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.

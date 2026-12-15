@@ -139,6 +139,32 @@ export async function runAwaitsFirstReply(
 }
 
 /**
+ * The people's messages saved for an agent on a task that this agent has not received: each waits in a saved
+ * wake for the task and no run of the agent delivered it. A reassignment cancels those wakes, so the agent's
+ * own run does not hand the task over while one waits (issues.ts): it receives the message first.
+ */
+export async function personInputNotYetReceived(
+  tx: Pick<Db, "select">,
+  input: { companyId: string; issueId: string; agentId: string; runId: string },
+): Promise<string[]> {
+  const [run] = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+  const own = new Set(run ? [...runOwnInputIds(run.contextSnapshot), ...firstTurnClaimedCommentIds({ id: input.runId, contextSnapshot: run.contextSnapshot })] : []);
+  const saved = (await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+    eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+    sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+  ))).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => UUID.test(id) && !own.has(id));
+  if (saved.length === 0) return [];
+  const people = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, saved),
+    eq(issueComments.authorType, "user"), isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt)))).map(row => row.id);
+  if (people.length === 0) return [];
+  const delivered = await deliveredQueuedCommentIds(tx, { ...input, commentIds: people });
+  return people.filter(id => !delivered.has(id));
+}
+
+/**
  * The people's messages that a run still owing its first reply leaves for their own turns: each one that
  * came in after the run was created, or that waits in a saved queue for this task, and that is not the run's
  * own input. They stay out of the run's request and context, so their saved wakes deliver each of them
