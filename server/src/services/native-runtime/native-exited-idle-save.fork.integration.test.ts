@@ -1,0 +1,209 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { copyFile, cp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { eq } from "drizzle-orm";
+import { describe, expect, it } from "vitest";
+import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
+import {
+  completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns,
+  issues, nativeRunFinalizations, nativeRunResults,
+} from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
+import {
+  captureLegacyDurablePrpCheckpoint, defaultCapabilityRunnerdBinary, DurablePrpControlPlane,
+  PROVIDER_PACK_COMPATIBILITY, readRunnerdArtifactBinding, type PersistedNativeSession,
+} from "../../vendor/paperclip-runner/index.js";
+import { currentControllerProcess } from "../controller-process-identity.js";
+import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
+import { createNativeControllerRecovery } from "./native-controller-recovery.js";
+import { createNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
+import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import {
+  createRunnerdBackend, nativeControllerMigrationDescriptor, nativeSessionWorkspaceScope,
+  providerSessionIdentityFromDurableProviderState, stageWarmCustodyBackup,
+} from "./native-session-executor.js";
+import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
+import { inspectRemoteWarmSessionRecovery } from "./remote-warm-session-recovery.js";
+
+const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+async function put(path: string, value: unknown) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writeFile(path, typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
+}
+
+// The boundary under test is admission of the suspend-only relaunch, before the provider connects.
+// The sandbox uses real files and processes in the disposable workspace, including runnerd reap-lineage.
+const suite = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary()) ? describeEmbeddedPostgres : describe.skip;
+suite("published idle turn after a failed transfer", () => {
+  const environment = nativeRestartFixture();
+
+  it.each(["exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal"])(
+    "admits only the matching predecessor: %s", async fault => {
+      const { companyId, agentId, runtimeRoot } = environment.current;
+      const { db, issueId, runId: priorId, native } = await environment.seedRun(randomUUID());
+      const { normalizedSessionId, runnerInstanceId, environmentLeaseId, turnId, itemId } = native;
+      const identity = { runId: priorId, normalizedSessionId, runnerInstanceId, environmentLeaseId, turnId, itemId };
+      const runId = randomUUID(), environmentId = randomUUID(), providerLeaseId = randomUUID();
+      const priorLeaseId = randomUUID(), leaseId = randomUUID(), leaseOwner = randomUUID(), thread = randomUUID();
+      const remoteCwd = join(runtimeRoot, priorId), runtime = join(remoteCwd, ".paperclip-runtime", "paperclip-runner");
+      const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+      const prior: NativeExecutionInputV1 = {
+        schema: "paperclip.native-execution-input.v1", binding: { companyId, agentId, issueId, runId: priorId, executionWorkspaceId: priorId },
+        provider: { kind: "pi_rpc", model: "example/model" },
+        workspace: { cwd: remoteCwd, repoUrl: null, repoRef: null, branchName: null },
+        session: { normalizedSessionId, driverKind: "pi_rpc", protocolVersion: 1, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } },
+        task: { identifier: issueId, title: "Idle turn", prompt: "First", description: null, workMode: "standard" },
+        completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
+          contract: { ...contract.contractJson, revision: String(contract.revision) } } as NativeExecutionInputV1["completionContract"],
+        interactionResponses: [], credentialBindings: [],
+      };
+      const execution = { ...prior, binding: { ...prior.binding, runId, executionWorkspaceId: runId }, task: { ...prior.task, prompt: "Second" } };
+      const { root, configDigest } = nativeControllerMigrationDescriptor(prior, nativeToolContractFingerprintForTarget("remote", "pi_rpc"));
+      const checkpoint: PersistedNativeSession = { backendKind: "runner", driverKind: "pi_rpc", sessionId: thread,
+        providerSessionId: thread, workingDirectory: remoteCwd, activeTurnId: null, pendingRuntimeRequests: [],
+        identity: { companyId, issueId, agentId, runId: priorId, sessionId: normalizedSessionId } };
+      const finishedAt = new Date(Date.now() - 60_000);
+      const nativeControllerRecovery = createNativeControllerRecovery(checkpoint, { configDigest, processConfigDigest: null },
+        { runId: priorId, runnerInstanceId, normalizedSessionId });
+      await db.update(heartbeatRuns).set({ status: "succeeded", createdAt: new Date(+finishedAt - 1000), finishedAt,
+        driverKind: "pi_rpc", sessionIdAfter: thread, nativePhase: "committed", runnerProfileJson: {
+          nativeExecutionInput: prior, sessionCheckpoint: checkpoint, nativeControllerRecovery,
+        } }).where(eq(heartbeatRuns.id, priorId));
+      const resultId = randomUUID();
+      await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId: priorId, completionContractId: contract.id,
+        serverFingerprint: hash(priorId), schemaStatus: "valid", resultJson: { reportedWorkDisposition: "done" }, canonicalSha256: hash("done") });
+      const controller = await currentNativeControllerIdentity();
+      const hostHash = (await currentControllerProcess()).hostHash;
+      const child = JSON.parse(execFileSync(process.execPath, ["-e",
+        `console.log(JSON.stringify({pid:process.pid, started:Number(require('node:fs').readFileSync('/proc/self/stat','utf8').split(' ')[21])}))`],
+      { encoding: "utf8" })) as { pid: number; started: number };
+      await db.update(nativeRunFinalizations).set({ phase: "committed", resultId, controllerPid: child.pid,
+        controllerBootId: randomUUID(), controllerProcessStartedAt: finishedAt, controllerHostHash: hostHash,
+      }).where(eq(nativeRunFinalizations.runId, priorId));
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, status: "running",
+        runtimeMode: "native", nativeSessionId: normalizedSessionId, runnerInstanceId, driverKind: "pi_rpc", sessionIdBefore: thread,
+        runnerProfileJson: { nativeExecutionInput: execution, sessionCheckpoint: checkpoint } });
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+      await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed", leaseOwner,
+        leaseExpiresAt: new Date(Date.now() + 120_000), controllerBootId: controller.bootId, controllerPid: controller.pid,
+        controllerProcessStartedAt: controller.processStartedAt, controllerHostHash: hostHash });
+
+      const binary = defaultCapabilityRunnerdBinary(), artifact = readRunnerdArtifactBinding(binary);
+      const plane = new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"), identity,
+        expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
+      plane.queueCommand("turn.start", {});
+      const control = { ...plane.store.state, ackedSourceSeq: fault === "cursor" ? 2 : 1,
+        commands: plane.store.state.commands.map(command => ({ ...command, status: "completed" })),
+        committedEvents: [{ eventType: "run.terminal", sourceSeq: 1, sourceEventId: randomUUID(),
+          priority: 0, deliveryCount: 1, logicalEffectCount: 1, envelope: identity }] };
+      const durable = captureLegacyDurablePrpCheckpoint(JSON.stringify(control), { runId: priorId, runnerInstanceId, normalizedSessionId }, artifact);
+      await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: priorId }, durable));
+      durable.restoreSessionDirectory(root);
+
+      const stateDir = join(runtime, "sessions", hash(normalizedSessionId), "runner");
+      const boot = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+      await put(join(stateDir, "runner-process.identity"), [randomUUID(), child.pid, finishedAt.toISOString(), runnerInstanceId,
+        `linux:${boot}:${child.started}`, ""].join("\n"));
+      await put(join(stateDir, "process-lineage", `writer-${child.pid}.json`), { schema: "paperclip.runner.process-lineage-writer.v1", writer: child });
+      await put(join(stateDir, "runner-state.json"), { ...identity, schema: "paperclip.runner.durable.state.v1", lifecycle: "ready",
+        nextSourceSeq: 2, ackedSourceSeq: 1, outbox: [], processedCommands: {}, pendingTerminalDelivery: null, pendingProviderCleanup: null });
+      const providerState = { schema: "paperclip.runner.codex-provider-state.v1", config: { provider: "pi_rpc", driver: "pi_rpc" },
+        threadId: thread, lifecycle: "session_open", pendingEvents: [], queuedEvents: [], activeProviderTurnId: null,
+        completedProviderTurnId: randomUUID(), toolBridge: { pending: {}, turnClosed: true } };
+      await put(join(stateDir, "codex-provider-state.json"), providerState);
+      const transcript = join("pi-sessions", hash(normalizedSessionId), "first.jsonl");
+      await put(join(stateDir, transcript), "{\"text\":\"First\"}\n");
+      const backupRoot = join(root, "failover-backups", "current"), captureRoot = join(root, "failover-backups", "warm", "current");
+      await cp(stateDir, join(captureRoot, "runner"), { recursive: true });
+      const manifest = await stageWarmCustodyBackup({ captureRoot, backupRoot, execution: prior, runnerInstanceId,
+        providerSessionIdentity: providerSessionIdentityFromDurableProviderState({ execution: prior, providerState }),
+        sourceProviderLeaseId: providerLeaseId, completedAt: new Date(+finishedAt + 100).toISOString() });
+      const stamp = createNativeHarnessBackupStamp({ manifestPath: join(backupRoot, "manifest.json"),
+        sessionScopeId: canonicalNativeJson({ schema: "paperclip.native-session-scope.v2", companyId, agentId,
+          workspace: nativeSessionWorkspaceScope(prior), provider: { driverKind: "pi_rpc", identity: { kind: "pi_rpc" } }, normalizedSessionId }),
+        authorizedProviderLeaseId: providerLeaseId, normalizedSessionId, runnerInstanceId, completedAt: manifest.completedAt });
+      if (fault === "stamp") stamp.manifestSha256 = `sha256:${hash("other generation")}`;
+      await db.insert(environments).values({ id: environmentId, name: `Warm ${environmentId}`, driver: "sandbox" });
+      await db.insert(environmentLeases).values([
+        { id: priorLeaseId, companyId, issueId, environmentId, heartbeatRunId: priorId, status: "expired", releasedAt: new Date(),
+          cleanupStatus: "success", provider: "boat", providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd, nativeHarnessBackup: stamp } },
+        { id: leaseId, companyId, issueId, environmentId, heartbeatRunId: runId, status: "active",
+          provider: "boat", providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd } },
+      ]);
+      if (fault === "newer work") await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1,
+        stream: "system", eventType: "turn.submitted" });
+
+      // A retained pack with a real executable and digests. No model call is made in backend preparation.
+      const pack = join(runtime, "provider-pack");
+      await mkdir(join(pack, "dist"), { recursive: true });
+      await mkdir(join(runtime, "bin"), { recursive: true });
+      await copyFile(binary, join(runtime, "bin", "paperclip-runnerd"));
+      await copyFile(process.execPath, join(pack, "node"));
+      await put(join(pack, "production-lock"), "test\n");
+      const payload = { target: { platform: process.platform, architecture: process.arch }, pins: { nodeMinimum: "20.0.0" },
+        compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pi_rpc: { resources: { path: "dist" } },
+        distDigest: `sha256:${hash("")}`, artifacts: { nodeCommand: { path: "node", sha256: `sha256:${hash(await readFile(process.execPath))}` },
+          productionLock: { path: "production-lock", sha256: `sha256:${hash("test\n")}` } } };
+      const packManifest = { schema: "paperclip-runner/remote-provider-pack/v1", payload, digest: `sha256:${hash(canonicalProviderPackJson(payload))}` };
+      await put(join(pack, "provider-pack.json"), packManifest);
+      await put(join(root, "provider-pack-authority.json"), { schema: "paperclip.remote-provider-pack-authority.v1", manifest: packManifest,
+        runnerArtifact: artifact, binding: { companyId, agentId, workspaceId: environmentLeaseId, sessionId: normalizedSessionId,
+          runnerInstanceId, environmentLeaseId, remoteCwd, providerDigest: nativeSha256(execution.provider) } });
+
+      let verifiedExit = false, transfers = 0, relaunches = 0;
+      let transferError: string | undefined;
+      const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", remoteCwd, environmentId, leaseId,
+        providerKey: "boat", sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId },
+        effectiveCapabilities: { reusableLeases: true, nativeSyncIn: false, nativeSyncOut: true, persistentProcessSessions: false,
+          independentControlCommands: true, incrementalSessionOutput: false, concurrentSyncOperations: false, duplexCommandStream: false,
+          runnerWebSocketIngress: true },
+        runner: {
+          async execute({ command, args = [], timeoutMs }) {
+            if (command !== "sh" && !command.startsWith(`${runtime}/`)) throw new Error("unexpected executable");
+            const startedAt = new Date().toISOString();
+            const result = spawnSync(command, args, { cwd: remoteCwd, timeout: timeoutMs, encoding: "utf8" });
+            if (result.error) throw result.error;
+            if (args[1]?.includes("reap-lineage")) verifiedExit = JSON.parse(result.stdout).verified;
+            return { pid: result.pid, startedAt, exitCode: result.status, signal: result.signal,
+              timedOut: false, stdout: result.stdout, stderr: result.stderr };
+          },
+          async syncOut(operations) {
+            transfers++;
+            const file = operations[0].files[0];
+            if (!resolve(file.sourcePath).startsWith(`${runtime}/`) ||
+                !resolve(file.targetPath).startsWith(`${root}/failover-backups/warm/.pending-`)) throw new Error("outside fixture");
+            if (fault === "archive") await put(join(backupRoot, "runner", "extra"), "unverified");
+            if (fault === "changed journal") await put(join(stateDir, "codex-provider-state.json"), { ...providerState, completedProviderTurnId: randomUUID() });
+            // Force an actual filesystem transfer error (directory onto a file).
+            await put(file.targetPath, "occupied");
+            await cp(file.sourcePath, file.targetPath, { recursive: true }).catch((error: NodeJS.ErrnoException) => {
+              transferError = error.code;
+              throw error;
+            });
+            return { operations: [] };
+          },
+        },
+      };
+      const recovery = await inspectRemoteWarmSessionRecovery({ db, execution, target, identity, readControlState: () => control,
+        matchesExecution: saved => saved.binding.runId === priorId && saved.session.normalizedSessionId === normalizedSessionId,
+        loadCheckpoint: () => checkpoint, canReuseProcess: () => true });
+      expect(recovery).not.toBeNull();
+      const prepare = createRunnerdBackend({ db, execution, runnerInstanceId, runnerIngressAuthorized: true,
+        runnerRemoteBinaryPath: binary, runnerRemoteProviderPackPath: pack, runnerExecutionTarget: target,
+        remoteWarmRecovery: { ...recovery!, checkpoint: fault === "provider" ? { ...checkpoint, providerSessionId: randomUUID() } : checkpoint,
+          revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => { relaunches++; } } });
+      if (fault === "exact") await expect(prepare).resolves.toHaveProperty("recoverSession");
+      else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
+      expect(verifiedExit).toBe(true);
+      expect(transfers).toBe(1);
+      expect(transferError).toBe("ERR_FS_CP_DIR_TO_NON_DIR");
+      expect(relaunches).toBe(fault === "exact" ? 1 : 0);
+      expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe("{\"text\":\"First\"}\n");
+      expect(await readFile(join(stateDir, transcript), "utf8")).toBe("{\"text\":\"First\"}\n");
+    }, 30_000);
+});

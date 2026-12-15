@@ -298,6 +298,7 @@ import {
   eq,
   ne,
   gt,
+  gte,
   inArray,
   isNull,
   isNotNull,
@@ -322,6 +323,7 @@ import {
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
@@ -398,7 +400,7 @@ import {
   type NativeRunSpanScope,
   type NativeRunTrace,
 } from "./native-run-trace.js";
-import { createNativeHarnessBackupStamp, readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { createNativeHarnessBackupStamp, readNativeHarnessBackupStamp, verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
@@ -20873,6 +20875,79 @@ async function createRunnerdBackendWithinSessionClaim(
     return moved.exitCode === 0 && !moved.timedOut;
   };
 
+  type InspectedHarness = Awaited<ReturnType<typeof inspectRemoteHarnessState>>;
+  let savedIdleProof: { leaseId: string; stillCurrent: (state: InspectedHarness) => Promise<boolean> } | undefined;
+
+  // A completed warm turn can already have a published custody copy. After a failed transfer, use it
+  // instead of a second private copy only if it proves exactly the same cut. Never restore over the box:
+  // the existing suspend-only relaunch reads its settled journals in place, not a previous generation.
+  const usePublishedIdleTurn = async (before: InspectedHarness): Promise<boolean> => {
+    const recovery = input.remoteWarmRecovery;
+    if (!recovery?.onExitedIdlePredecessor || input.execution.provider.kind !== "pi_rpc" ||
+        remoteTarget?.transport !== "sandbox" || remoteTarget.providerKey !== "boat" || !remoteTarget.environmentId ||
+        !before.complete || !before.runnerState || !before.runnerBytes || !before.providerBytes) return false;
+    const { identity, checkpoint, remote, previousExecution } = recovery;
+    const { environmentId, providerKey } = remoteTarget;
+    const conversation = previousExecution.provider.kind === "pi_rpc" && previousExecution.provider.conversationMode === true;
+    const runner = before.runnerState;
+    if (REMOTE_RUNNER_IDENTITY_FIELDS.some(key => runner[key] !== identity[key]) ||
+        before.providerSessionIdentity?.providerSessionId !== checkpoint.providerSessionId) return false;
+
+    // A same-box handoff can carry the stamp through other leases. Read the original producer's row.
+    const readLease = async () => {
+      const rows = await input.db.select({ id: environmentLeases.id, metadata: environmentLeases.metadata })
+        .from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, input.execution.binding.companyId),
+          eq(environmentLeases.heartbeatRunId, identity.runId), eq(environmentLeases.issueId, input.execution.binding.issueId),
+          eq(environmentLeases.environmentId, environmentId), eq(environmentLeases.provider, providerKey),
+          eq(environmentLeases.providerLeaseId, remote.providerLeaseId), isNotNull(environmentLeases.releasedAt),
+          eq(environmentLeases.cleanupStatus, "success"), inArray(environmentLeases.status, ["released", "expired"]))).limit(2);
+      const [row] = rows;
+      return rows.length === 1 && row?.metadata?.remoteCwd === remote.remoteCwd && row.metadata.pendingCleanupInFlight !== true
+        ? row : undefined;
+    };
+    const lease = await readLease();
+    const stamp = readNativeHarnessBackupStamp(lease?.metadata?.nativeHarnessBackup, remote.providerLeaseId);
+    if (!lease || !stamp || stamp.sessionScopeSha256 !== createHash("sha256").update(sessionScopeId).digest("hex") ||
+        stamp.sourceProviderLeaseId !== remote.providerLeaseId || stamp.normalizedSessionId !== identity.normalizedSessionId ||
+        stamp.runnerInstanceId !== identity.runnerInstanceId) return false;
+    const current = resolve(harnessBackupRoot(root), "current");
+    const signal = input.executionContext?.signal ?? new AbortController().signal;
+
+    // stageWarmCustodyBackup changes only lifecycle, serializing the Runner with JSON.stringify.
+    const savedRunner = JSON.stringify({ ...runner, lifecycle: "suspended" });
+    const runnerPath = resolve(current, "runner", "runner-state.json");
+    const providerPath = resolve(current, "runner", runnerProviderStateFilename(input.execution));
+    const stillCurrent = async (state: InspectedHarness) => {
+      if (!state.complete || state.runnerBytes !== before.runnerBytes || state.providerBytes !== before.providerBytes ||
+          !await verifyNativeHarnessBackupStampAsync(stamp, remote.providerLeaseId, signal, current)) return false;
+      const [saved] = compatibleNativeHarnessBackupManifests({ root, execution: input.execution,
+        runnerInstanceId: identity.runnerInstanceId }, [current]);
+      if (!saved || saved.manifest.completedAt !== stamp.completedAt ||
+          canonicalJson(saved.manifest.providerSessionIdentity) !== canonicalJson(before.providerSessionIdentity)) return false;
+      const latest = await readLease();
+      if (latest?.id !== lease.id || canonicalJson(latest.metadata?.nativeHarnessBackup) !== canonicalJson(stamp)) return false;
+      // A tie cannot prove that the work preceded the save. Check the source too if the run lost its binding.
+      const [laterWork] = await input.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId)).where(and(
+          eq(heartbeatRunEvents.companyId, input.execution.binding.companyId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+          or(eq(heartbeatRuns.nativeSessionId, identity.normalizedSessionId), eq(heartbeatRunEvents.sourceInstanceId, identity.runnerInstanceId)),
+          inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES), gte(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)))).limit(1);
+      if (laterWork) return false;
+      await recovery.revalidate();
+      const control = runnerControlPlane ? record(runnerControlPlane.store.state) : readRunnerdControlPlaneState(root);
+      return control.ackedSourceSeq === runner.ackedSourceSeq &&
+        isSettledRemoteWarmControlState(withoutOwedRunnerClose(control), identity, conversation) &&
+        nativeHarnessBackupManifestSha256(readFileSync(resolve(current, "manifest.json"))) === stamp.manifestSha256 &&
+        readBoundedNativeFile(runnerPath, NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8") === savedRunner &&
+        readBoundedNativeFile(providerPath, REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") === before.providerBytes;
+    };
+    if (!await stillCurrent(await inspectRemoteHarnessState("live", "idle_ready"))) return false;
+    savedIdleProof = { leaseId: lease.id, stillCurrent };
+    await input.onLog?.("stdout", "[paperclip-runner] Verified the saved idle turn against both journals after the checkpoint transfer failed.\n");
+    return true;
+  };
+
   const recordInPlaceHarnessReuse = async (
     providerSessionIdentity: Record<string, unknown>,
     startedAtMs = Date.now(),
@@ -21185,7 +21260,8 @@ async function createRunnerdBackendWithinSessionClaim(
                     await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", async () => {
                       await input.remoteWarmRecovery?.revalidate();
                       const state = await inspectRemoteHarnessState("live", "idle_ready");
-                      if (!state.complete || state.runnerState?.runId !== predecessor.runId) {
+                      if (!state.complete || state.runnerState?.runId !== predecessor.runId ||
+                          (savedIdleProof && !await savedIdleProof.stillCurrent(state))) {
                         throw new Error("runner_harness_state_mismatch: exited_idle_predecessor_changed");
                       }
                     });
@@ -21464,6 +21540,7 @@ async function createRunnerdBackendWithinSessionClaim(
         `[paperclip-runner] remote checkpoint inspection interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
       ),
     );
+    let failedTransfer: { error: unknown; state: InspectedHarness } | undefined;
     let checkpointable = await inspectForCheckpoint();
     // The remote runner writes its suspended lifecycle and provider state
     // before the outer process-owner RPC necessarily observes completion.
@@ -21515,6 +21592,7 @@ async function createRunnerdBackendWithinSessionClaim(
               // provider session when the per-turn sandbox is released.
               let completedAt: string | undefined;
               const captureSettledState = async () => {
+                failedTransfer = undefined;
                 if (warm && !warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                 rmSync(pendingRoot, { recursive: true, force: true });
                 const verified = await measureNativeRunnerSpan(input.trace, "harness_state.inspect", inspectCheckpointState);
@@ -21532,13 +21610,21 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (!sourcePath)
                     throw new Error("runner_harness_state_mismatch: checkpoint_source_unavailable");
                   const targetPath = resolve(pendingRoot, directory.name);
-                  await syncRemoteRunnerDirectoryOut({
+                  const transfer = syncRemoteRunnerDirectoryOut({
                     runner: remoteCommandRunner,
                     sourcePath,
                     targetPath,
                     mode: 0o700,
                     excludeEntries: directory.excludeEntries,
                   });
+                  try {
+                    await transfer;
+                  } catch (error) {
+                    // A failed inspection, comparison, cleanup or publication cannot substitute for a transfer error.
+                    if (warm && !warm.custody && checkpointable.runnerBytes === verified.runnerBytes &&
+                        checkpointable.providerBytes === verified.providerBytes) failedTransfer = { error, state: verified };
+                    throw error;
+                  }
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
                   }
@@ -21664,7 +21750,7 @@ async function createRunnerdBackendWithinSessionClaim(
         `[paperclip-runner] remote checkpoint failed: ${detail || "unknown failure"}\n`,
       );
       if (!warm) throw error;
-      return false;
+      return failedTransfer !== undefined && failedTransfer.error === error && await usePublishedIdleTurn(failedTransfer.state);
     }
     return true;
   };
@@ -21970,7 +22056,8 @@ async function createRunnerdBackendWithinSessionClaim(
           } catch (error) {
             const predecessorLeaseId = recovery.onExitedIdlePredecessor ? await measureNativeRunnerSpan(input.trace,
               "runner.exited_idle_predecessor.prove", () => proveExitedIdleWarmPredecessor(error, recovery)) : null;
-            if (!predecessorLeaseId || !recovery.onExitedIdlePredecessor) throw error;
+            if (!predecessorLeaseId || !recovery.onExitedIdlePredecessor ||
+                (savedIdleProof && savedIdleProof.leaseId !== predecessorLeaseId)) throw error;
             exitedIdlePredecessor = { runId: recovery.identity.runId, leaseId: predecessorLeaseId,
               runnerInstanceId: recovery.identity.runnerInstanceId, normalizedSessionId: recovery.identity.normalizedSessionId };
             relaunchesSettledRemoteRunner = true;
