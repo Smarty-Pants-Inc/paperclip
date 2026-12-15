@@ -15,6 +15,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, reconcileTaskChatRetryReceipts, requestPersonCommentRetry } from "../task-retry.js";
+import { scheduledTaskRetryBinding } from "../task-retry-eligibility.js";
 import { GIT_STATE_RESTORED_KEY } from "../git-state-restore.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
@@ -381,6 +382,26 @@ function runCancellationFenceSql(input: {
       ? sql`coalesce(${heartbeatRuns.resultJson}->'cancellation', ${cancellation}::jsonb)`
       : sql`${cancellation}::jsonb`}) ||
     jsonb_build_object('startupCancellation', ${startupFence})`;
+}
+
+/** A joined Retry is neither a runless wake nor a live turn in the subtree
+ * snapshot. Fence it under the cancelled tasks' locks so even an immediate
+ * Restore cannot revive it. The scheduled Stop worker owns settlement. */
+export async function fenceCancelledTaskRetryJoins(tx: Pick<Db, "select" | "update">, input: {
+  companyId: string; issueIds: string[]; actorType: string; userId: string | null;
+}) {
+  const joins = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(agentWakeupRequests, scheduledTaskRetryBinding())
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.issueId, input.issueIds),
+      eq(heartbeatRuns.status, "scheduled_retry"), sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`))
+    .orderBy(asc(heartbeatRuns.id)).for("update", { of: heartbeatRuns });
+  if (!joins.length) return;
+  const attribution = { cancelledByActorType: input.actorType, cancelledByUserId: input.userId };
+  await notifyScheduledRetryCancellation(tx, { companyId: input.companyId });
+  await tx.update(heartbeatRuns).set({ resultJson: runCancellationFenceSql({
+    cancellation: requestedRunCancellation(attribution, "Cancelled by a user's subtree cancel"),
+    attribution, errorCode: "issue_cancelled",
+  }) }).where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, joins.map(run => run.id))));
 }
 
 /** Run control binds cancellation, resource release, and saved-input resumption. */

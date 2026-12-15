@@ -1018,6 +1018,11 @@ export function issueTreeControlService(db: Db) {
         );
         if (updatedIssue) rows.push(updatedIssue);
       }
+      if (rows.length) {
+        const { fenceCancelledTaskRetryJoins } = await import("./heartbeat/run-control.js");
+        await fenceCancelledTaskRetryJoins(tx, { companyId, issueIds: rows.map(row => row.id),
+          actorType: hold.createdByActorType, userId: hold.createdByUserId });
+      }
       return rows;
     });
     await executeIssuePostCommitActions(db, postCommitIssueActions);
