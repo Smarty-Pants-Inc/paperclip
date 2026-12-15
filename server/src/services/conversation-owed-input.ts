@@ -188,7 +188,10 @@ export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: 
  * Resume's restart (issue-tree-resume.ts) carries them as messages still owed, in saved order. Only a reply from a
  * run that had the message as input settles it, never a history read. Ordinary tasks and
  * chats alike; in a chat only the conversation's person, in its current session, and nothing a later /new put
- * aside, even before its new session starts. */
+ * aside, even before its new session starts.
+ * Pass only the run the owed-resume read selected (findOwedPauseResume, issue-tree-control.ts): it proves a pause
+ * interrupted that run and that the run is still the task's latest. Any cancelled run passes the status test here,
+ * and nothing here checks that a later run already received the message. */
 export async function pauseInterruptedRunInputs(db: Pick<Db, "select">, companyId: string, issueId: string, runId: string) {
   const person = alias(issueComments, "person"), interrupted = alias(heartbeatRuns, "interrupted_run");
   const rows = await db.select({ id: person.id }).from(person)
