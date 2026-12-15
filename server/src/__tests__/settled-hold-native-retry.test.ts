@@ -3,7 +3,7 @@ import { and, asc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  completionContracts, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisionEffects,
+  completionContracts, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisionEffects,
   statusDecisions, workAssessments,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -142,6 +142,24 @@ describe.skipIf(!support.supported)("a failed-turn retry saved behind its run's 
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake.id));
     if (status === "done") expect(wake).toMatchObject({ status: "cancelled", error: "Deferred execution wake no longer applies to a terminal task" });
     else expect((await ownerRuns(f)).filter(run => run.id !== f.runId).map(run => run.wakeupRequestId)).toEqual([f.wake.id]);
+  }, 60_000);
+
+  it("a retry that carries a person's message is never closed out on a done task: the drain's rule reopens it", async () => {
+    const f = await seed();
+    // A person's message was coalesced into the saved retry while it waited.
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Include the sales numbers too.", createdAt: new Date() });
+    const context = (f.wake.payload?._paperclipWakeContext ?? {}) as Record<string, unknown>;
+    await db.update(agentWakeupRequests).set({ payload: { ...f.wake.payload, _paperclipWakeContext: { ...context,
+      wakeCommentIds: [messageId], wakeCommentId: messageId } } }).where(eq(agentWakeupRequests.id, f.wake.id));
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.issueId));
+    await cancelHold(f);
+    await passes(f.companyId);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake.id));
+    expect(wake!.error, "the person's message is not discarded").not.toBe("Deferred execution wake no longer applies to a terminal task");
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status, "the task reopens").not.toBe("done");
+    expect((await ownerRuns(f)).filter(run => run.id !== f.runId).map(run => run.wakeupRequestId), "one run").toEqual([f.wake.id]);
   }, 60_000);
 
   it("while the hold is open, the retry keeps waiting", async () => {
