@@ -1,5 +1,7 @@
 // test-budget:allow-standalone-db: fork-only caught RED: a linked chat message overtook a hand-over parked behind a hold
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -19,7 +21,8 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../s
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { PARKED_BEHIND_RECOVERY_HOLD_KEY } from "../services/deferred-execution-notifications.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
-import { issueService } from "../services/issues.js";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
 
 // A Board hand-over's note is refused at the dispatch gate behind the sender's file hold and parked for the new
 // owner. The files are saved. Before the parked note is admitted again, the person sends another message on the
@@ -250,7 +253,19 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
   const liveRuns = async (f: Handover, refusedId: string) => (await receiverRuns(f))
     .filter(run => run.id !== refusedId && ["queued", "running", "scheduled_retry"].includes(run.status));
   const taskStatus = async (f: Handover) => (await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId)))[0]!.status;
-  const cancelTask = (f: Handover) => issueService(db).updateForCompany(f.issueId, f.companyId, { status: "cancelled", actorUserId: f.userId });
+  /** The person cancels the task on the board: the real issue update route, which also stops the task's runs. */
+  const cancelTask = async (f: Handover) => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as any).actor = { type: "board", source: "local_implicit", userId: f.userId, companyIds: [f.companyId] };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    const res = await request(app).patch(`/api/issues/${f.issueId}`).send({ status: "cancelled" });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+  };
 
   it.each([["the per-request worker on the linked follower", "follower"], ["the general pass", "general"]] as const)(
     "a Cancel after an unmarked linked follower is saved behind the parked hand-over withdraws both; %s does not reopen the task",
@@ -267,7 +282,13 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
       expect(Boolean(parked.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY]), "the parked hand-over carries the marker").toBe(true);
       // The person cancels the task before either request is delivered.
       await cancelTask(f);
+      // Admission is closed in this file, so the dispatch gate runs here as the dispatcher would run it on each queued run.
+      const gates: string[] = [];
       for (let i = 0; i < 3; i++) {
+        for (const run of (await liveRuns(f, refused.id)).filter(run => run.status === "queued"))
+          gates.push(`${carried(run).map(id => id === f.commentId ? "hand-over" : id === follower.commentId ? "follower" : "other").join("+")}:${
+            (await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId, runId: run.id, expectedStatus: "queued",
+              now: new Date() })).outcome}`);
         if (worker === "follower") await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: follower.receipt!.id });
         else await pass();
         await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
@@ -279,8 +300,9 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
         `the Cancel stands and withdraws both saved requests; observed ${JSON.stringify({
           waiting: waiting.map(wake => [wake.id === parked.id ? "hand-over" : wake.id === follower.receipt!.id ? "follower" : "other",
             Boolean(wake.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY])]),
-          runs: live.map(run => [run.status, carried(run).map(label)]) })}`)
+          runs: live.map(run => [run.status, carried(run).map(label)]), gates })}`)
         .toEqual({ task: "cancelled", runs: 0, waiting: 0 });
+      expect(gates.filter(gate => gate.endsWith(":not_stale")), "the gate admits no run on the Cancelled task").toEqual([]);
     } finally { await service.shutdown(); }
   }, 60_000);
 
