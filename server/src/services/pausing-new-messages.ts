@@ -22,8 +22,17 @@ const carriesPersonMessageSql = sql`(coalesce(${agentWakeupRequests.requestedByA
   or coalesce(${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeCommentId}', ${agentWakeupRequests.payload}->>'wakeCommentId',
     ${agentWakeupRequests.payload}->>'commentId') is not null))`;
 
-/** Kept by a pause's own stop: a person's message, or any saved wake with a wait, that arrived after the Pause began. */
-export const keptWhilePausingSql = sql`(${arrivedWhilePausingSql} and (${carriesPersonMessageSql}
+/**
+ * The lifted pause sends only the task assignee's saved messages (heartbeat/queue.ts), the same condition
+ * savePauseMessages (pause-turn-before-cancel.ts) applies. A wake on a task not assigned to the agent, or
+ * naming no task, would wait forever: the stop cancels it, as one made before the Pause.
+ */
+const taskAssignedToAgentSql = sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
+  and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
+  and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`;
+
+/** Kept by a pause's own stop: a person's message, or any saved wake with a wait, on a task assigned to the agent, that arrived after the Pause began. */
+export const keptWhilePausingSql = sql`(${arrivedWhilePausingSql} and ${taskAssignedToAgentSql} and (${carriesPersonMessageSql}
   or (${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.payload}->'executionWait' is not null)))`;
 
 /**
