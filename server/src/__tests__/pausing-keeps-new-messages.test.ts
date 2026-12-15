@@ -48,13 +48,14 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
       await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, status: "active", membershipRole: "owner" });
     }
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", lifecycleState: "ready",
-      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" },
+      adapterType: "claude_local", adapterConfig: {},
       runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
     const [task] = await db.insert(issues).values({ companyId, title: "Task", status: "in_progress", assigneeAgentId: agentId,
       responsibleUserId: userId }).returning();
     const startedAt = new Date(Date.now() - 60_000);
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "on_demand",
       runtimeMode: "legacy", runtimeModeResolvedAt: startedAt, startedAt, processPid: process.pid, responsibleUserId: userId,
+      runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } },
       contextSnapshot: { issueId: task!.id, taskId: task!.id } }).returning();
     await db.update(issues).set({ executionRunId: run!.id, executionLockedAt: startedAt }).where(eq(issues.id, task!.id));
     const lifecycle = createAgentLifecycle(db);
