@@ -98,6 +98,24 @@ suite("masked copies of a native run's result", () => {
       .toEqual([cards[0]!.id]);
   }, 120_000);
 
+  // A long review request leads the card's details, ahead of the run's report. Past the details' 20,000 characters the
+  // card leaves part of the middle out, marked, and keeps the report's end.
+  it("keeps the end of the run's report on a review card whose details overflow", async () => {
+    const warning = "WARNING: do not deploy before the migration finishes.";
+    const report = `${"Checked the migration. ".repeat(600)}`.slice(0, 12_000 - warning.length - 1) + ` ${warning}`;
+    const request = `Set TOKEN=ab first. ${"Please confirm each step. ".repeat(380)}`.slice(0, 9_500);
+    const { issueId, runId } = await completedRun({ finalReply: "Please review.", result: { reportedWorkDisposition: "needs_review",
+      summary: report, completionClaim: openClaim, attentionRequests: [{ kind: "review", summary: request }] } as Partial<PrpStructuredRunResult> });
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const cards = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+    expect(cards).toHaveLength(1);
+    const details = String((cards[0]!.payload as { detailsMarkdown?: unknown }).detailsMarkdown ?? "");
+    expect(details.length).toBeLessThanOrEqual(20_000);
+    expect(details.startsWith("Set TOKEN=***REDACTED*** first.")).toBe(true);
+    expect(details).toContain("[content omitted]");
+    expect(details.endsWith(warning)).toBe(true);
+  }, 120_000);
+
   it("keeps a long continuation summary whole in the run's masked copy", async () => {
     const lastLine = "NEXT STEP: deploy to staging.";
     const continuationSummary = `Set TOKEN=ab first.\n${"Step detail. ".repeat(1_000)}\n${lastLine}`;
@@ -143,22 +161,26 @@ suite("masked copies of a native run's result", () => {
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded" });
     expect((await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId)))[0]?.reasonCode)
       .toBe("live_continuation_registered");
-    // The agent's own note, as written, saying the same summary: it is the response, and no masked copy follows it.
+    // The agent's own note, as written, holding the secret: it is not reused, so its text is never delivered as the
+    // response; the masked summary is posted once beside it.
     const [own] = agentPostedIt ? await db.insert(issueComments).values({ companyId, issueId, authorType: "agent",
       authorAgentId: agentId, createdByRunId: runId, body: summary }).returning() : [];
     await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
     await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
     const posted = await db.select().from(issueComments)
       .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)));
-    expect(posted).toHaveLength(1);
-    expect(posted[0]!.body.endsWith(ending)).toBe(true);
-    if (own) expect(posted[0]!.id).toBe(own.id);
-    else expect(posted[0]!.body).not.toContain("TOKEN=ab");
+    const response = posted.filter(comment => comment.id !== own?.id);
+    expect(response).toHaveLength(1);
+    expect(response[0]!.body.endsWith(ending)).toBe(true);
+    expect(response[0]!.body).not.toContain("TOKEN=ab");
     const settled = await acceptedNativeAdapterResult(db, { runId, companyId, resultId, model: null, driverKind: "codex",
       postResultFailure: { stage: "post_result_execution", category: "runner_settlement_incomplete", resultAlreadyAccepted: true } });
     const copy = String((settled?.resultJson?.nativeResult as { summary?: string } | undefined)?.summary);
     expect(Array.from(copy).length).toBeLessThanOrEqual(12_000);
     expect(copy).not.toContain("TOKEN=ab");
+    // The run's copy is bounded: it keeps its end and marks what it left out of the middle.
+    expect(copy.endsWith(ending)).toBe(true);
+    expect(copy).toContain("[content omitted]");
   }, 120_000);
 
   async function boardAnswer(answer: string, postOwnAnswer: (input: { issueId: string; runId: string }) => Promise<void>) {

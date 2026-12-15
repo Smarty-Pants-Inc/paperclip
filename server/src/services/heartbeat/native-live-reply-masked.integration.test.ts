@@ -118,5 +118,8 @@ describe.skipIf(!support.supported)("live completion reply from a masked native 
     const storedSummary = String((stored!.resultJson as { nativeResult?: { summary?: string } }).nativeResult?.summary);
     expect(Array.from(storedSummary).length).toBeLessThanOrEqual(12_000);
     expect(storedSummary).not.toContain("TOKEN=ab");
+    // The run's copy is bounded: it keeps its end and marks what it left out of the middle.
+    expect(storedSummary.endsWith(ending)).toBe(true);
+    expect(storedSummary).toContain("[content omitted]");
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });

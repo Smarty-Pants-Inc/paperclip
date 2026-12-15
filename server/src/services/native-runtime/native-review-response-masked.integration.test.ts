@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, authUsers, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals,
@@ -13,7 +13,8 @@ import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } 
 import { redactNativeResultText } from "../../redaction.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
-import { finalizeNativeRun, recoverCommittedNativeReviewResponse } from "./native-run-finalizer.js";
+import { nativeSha256 } from "./canonical.js";
+import { finalizeNativeRun, recoverCommittedNativeChatResponse, recoverCommittedNativeReviewResponse } from "./native-run-finalizer.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -30,7 +31,7 @@ suite("governed review response from a masked native result", () => {
   }, 60_000);
   afterAll(async () => { await temporary?.cleanup(); });
 
-  async function seedWaitTurn(summary: string) {
+  async function seedWaitTurn(summary: string, continuationKind: "response_wake" | "same_agent" = "response_wake") {
     const provider = "telegram" as const;
     const companyId = randomUUID();
     const agentId = randomUUID();
@@ -282,7 +283,7 @@ suite("governed review response from a masked native result", () => {
       attentionRequests: [],
       artifacts: [],
       continuation: {
-        kind: "response_wake",
+        kind: continuationKind,
         summary: "Wait for the next authorized Telegram message.",
         idempotencyKey: `telegram-response-wait:${conversationId}`,
       },
@@ -454,5 +455,37 @@ suite("governed review response from a masked native result", () => {
     const stored = String((run!.resultJson as { nativeResult?: { summary?: string } }).nativeResult?.summary);
     expect(Array.from(stored).length).toBeLessThanOrEqual(12_000);
     expect(stored).not.toContain("TOKEN=ab");
+  }, 120_000);
+
+  // A chat-bound task's continuation summary reaches the chat once. The agent may already have posted a note with
+  // the same text: addComment reuses that note and queues its delivery. A note holding a secret as written is not
+  // reused, so its text is never delivered unmasked; the masked summary is posted and delivered instead.
+  it.each([
+    ["the same text", "Prepared the photo and checked the album. I will continue in a fresh session."],
+    ["a secret as written", "Prepared the photo with TOKEN=ab set. I will continue in a fresh session."],
+  ])("delivers a recovered continuation once when the agent already posted %s", async (_case, summary) => {
+    const fixture = await seedWaitTurn(summary, "same_agent");
+    // The accepted result as the durable coordinator store keys it (the run's production coordinator path).
+    const [accepted] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, fixture.runId));
+    const [bound] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    const canonicalSha256 = `sha256:${nativeSha256({ result: accepted!.resultJson.result, terminal: accepted!.resultJson.terminal,
+      turnId: accepted!.turnId })}`;
+    await db.update(nativeRunResults).set({ canonicalSha256, serverFingerprint: `sha256:${nativeSha256({ runId: fixture.runId,
+      completionContractSha256: bound!.completionContractSha256, canonicalSha256 })}` }).where(eq(nativeRunResults.id, accepted!.id));
+    await db.insert(issueComments).values({ companyId: fixture.companyId, issueId: fixture.issueId, authorType: "agent",
+      authorAgentId: fixture.agentId, createdByRunId: fixture.runId, body: summary });
+    await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: false });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, fixture.runId));
+    const input = { companyId: fixture.companyId, issueId: fixture.issueId, runId: fixture.runId };
+    await recoverCommittedNativeChatResponse(db, input);
+    await recoverCommittedNativeChatResponse(db, input);
+
+    const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, fixture.runId));
+    const publications = await db.select({ commentId: chatPublications.commentId }).from(chatPublications)
+      .where(inArray(chatPublications.commentId, comments.map(comment => comment.id)));
+    expect(publications).toHaveLength(1);
+    const delivered = comments.find(comment => comment.id === publications[0]!.commentId)!;
+    expect(delivered.body).not.toContain("TOKEN=ab");
+    expect(delivered.body.endsWith("I will continue in a fresh session.")).toBe(true);
   }, 120_000);
 });
