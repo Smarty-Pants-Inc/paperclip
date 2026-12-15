@@ -894,7 +894,8 @@ export async function recordNativeFinalizationFailure(input: {
               ? "Finish or abort the in-progress Git operation in the workspace, then retry saving the workspace; do not submit another provider turn."
             : workspaceGitSettingRefusal(readWorkspaceFailureCause(input.failureCause))
               ? `Correct or remove the refused Git setting (${readWorkspaceFailureCause(input.failureCause)}), then retry saving the workspace; do not submit another provider turn.`
-              : "Retry workspace export and merge from the retained sandbox; do not submit another provider turn."
+              // No page offers a separate export-retry control (paperclipai/paperclip#15824): name the task's own recovery path.
+              : "Open the task and follow its file recovery instructions to save the files from the retained sandbox. If Retry is available, use it; do not submit another provider turn."
         : "Repair the persisted native result or contract discriminator, then resume finalization from the coordinator.",
     projectRunStatus: input.projectRunStatus,
     failureScope: input.failureScope,

@@ -21,6 +21,8 @@ export function registerExecutionControlWork(
     next: () => Promise<number | null>;
     onSettled?: () => void;
     settleEmptyWhilePaused?: boolean;
+    /** The least time between this duty's passes (default: the reconciliation interval). */
+    spacingMs?: number;
   }>,
   canRun: () => boolean = () => true,
 ) {
@@ -42,7 +44,7 @@ export function registerExecutionControlWork(
           return;
         }
         const generation = ++requested;
-        earliestRunAt = now + EXECUTION_RECONCILIATION_INTERVAL_MS;
+        earliestRunAt = now + (duty.spacingMs ?? EXECUTION_RECONCILIATION_INTERVAL_MS);
         await duty.run();
         const deadline = await duty.next();
         next = deadline === null ? null : Math.max(deadline, earliestRunAt);

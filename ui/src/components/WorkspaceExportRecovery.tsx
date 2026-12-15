@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { IssueRecoveryAction, WorkspaceSourceInspection } from "@paperclipai/shared";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { isTransientError } from "../api/errors";
@@ -23,6 +23,22 @@ function ReportRecoveryControl({ owns, onChange }: { owns: boolean; onChange?: (
     return () => onChange?.(false);
   }, [owns, onChange]);
   return null;
+}
+
+/** A Retry that restored the last saved files leaves one hold active as the person's wait. It keeps its old failure
+ * as history, so this panel must not read that failure as current: the task's restored notice owns the next step. */
+function restoredSavedFiles(action: IssueRecoveryAction | null | undefined) {
+  return action?.evidence.gitStateRestored != null;
+}
+
+/** The page observes a task under its route ref (its identifier or its id), and this panel knows only the id:
+ * refresh every cached detail read of this task, whichever ref it is keyed by. */
+function refreshTaskDetail(client: QueryClient, issueId: string) {
+  void client.invalidateQueries({ predicate: query => {
+    const [scope, kind, ref] = query.queryKey as readonly unknown[];
+    return scope === "issues" && kind === "detail"
+      && (ref === issueId || (query.state.data as { id?: unknown } | undefined)?.id === issueId);
+  } });
 }
 
 const CONTROLLER_HOST_UNVERIFIED = "native_controller_host_unverified";
@@ -49,12 +65,16 @@ export function isPreviousServerStopCause(cause: string | null | undefined) {
 }
 
 /** Requests preservation; the existing worker owns stop, copyback and verification. */
-export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange, retryHeld = false }: {
+export function WorkspaceExportRecovery({ action, className, issueId, companyId, showStatus = true, onRecoveryControlChange, retryHeld = false, settleOnOwnRead = false }: {
   className?: string; action: IssueRecoveryAction | null; issueId?: string; companyId?: string; showStatus?: boolean;
   onRecoveryControlChange?: (owns: boolean) => void;
   /** A board hold refuses Retry (the task's notice names it): never say Retry is the way on. */
   retryHeld?: boolean;
+  /** A caller with no task detail to follow (the run page's one-off inspection) lets this panel's own read settle it. */
+  settleOnOwnRead?: boolean;
 }) {
+  // The task detail that draws the restored notice carries this action, so both change in the same paint.
+  if (restoredSavedFiles(action)) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
   // A restart killed the copyback owner of retained saved-work recovery. Recovery
   // and any accepted Retry wait on its receipt; the confirmation is the one action.
   const retainedOwnerToken = action && issueId && companyId && isRetainedExport(action, issueId, companyId)
@@ -67,7 +87,7 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
   if (action && issueId && companyId && isRetainedExport(action, issueId, companyId)) {
     return <RetainedFilesRecovery key={`${companyId}:${issueId}:${action.id}:${action.evidence.runId}`}
       action={action} issueId={issueId} companyId={companyId} className={className}
-      onRecoveryControlChange={onRecoveryControlChange} retryHeld={retryHeld} />;
+      onRecoveryControlChange={onRecoveryControlChange} retryHeld={retryHeld} settleOnOwnRead={settleOnOwnRead} />;
   }
   // An ephemeral server cannot judge a pre-upgrade controller row by PID.
   if (action?.cause === CONTROLLER_HOST_UNVERIFIED && issueId && companyId
@@ -240,9 +260,9 @@ function unverifiedSourceText(inspected: WorkspaceSourceInspection | undefined):
     : `Paperclip can’t verify the saved files’ recorded source (${code}).`;
 }
 
-function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange, retryHeld }: {
+function RetainedFilesRecovery({ action, issueId, companyId, className, onRecoveryControlChange, retryHeld, settleOnOwnRead }: {
   action: IssueRecoveryAction; issueId: string; companyId: string; className?: string;
-  onRecoveryControlChange?: (owns: boolean) => void; retryHeld: boolean;
+  onRecoveryControlChange?: (owns: boolean) => void; retryHeld: boolean; settleOnOwnRead: boolean;
 }) {
   const runId = action.evidence.runId as string;
   const owner = useDraftOwner();
@@ -297,6 +317,13 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
     void client.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId) });
     void client.invalidateQueries({ queryKey: queryKeys.runDetail(runId) });
   };
+  // This panel's own read can see a restore before the task detail does. It does not settle on its own (the task
+  // notice and its Retry still show the detail's state); it refreshes the detail at once, and the restored detail
+  // then settles the panel and the notice in the same paint.
+  const sourceSawRestore = restoredSavedFiles(current);
+  useEffect(() => {
+    if (sourceSawRestore) refreshTaskDetail(client, issueId);
+  }, [sourceSawRestore, client, issueId]);
   const request = useMutation({ retry: false, mutationFn: async (restartFailedAttempt: boolean) => { // query-error-ok: recovery requests require an explicit action and receipt reconciliation.
     if (busy.current) return;
     busy.current = true;
@@ -376,6 +403,8 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // `waiting` already excludes a failed accepted request, so the reason stays
   // visible after a failed attempt and hides only while recovery is running.
   const unverified = Boolean(current && !verified && !saved && !waiting);
+  // With no task detail to follow, this panel's own read of the restore settles it (the run page).
+  if (settleOnOwnRead && sourceSawRestore) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
   return <div className={cn("flex flex-col gap-2 text-sm", className)} data-testid="retained-file-recovery">
     <ReportRecoveryControl owns={ownsRecoveryControl} onChange={onRecoveryControlChange} />
     <p role="status">{saved ? "Saved files recovered. Task recovery is still being checked."

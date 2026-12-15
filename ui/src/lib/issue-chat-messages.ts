@@ -53,6 +53,10 @@ export interface IssueChatComment extends IssueComment {
 export interface IssueChatLinkedRun {
   /** Existing first-turn receipt: these comments were folded into the opening input. */
   firstTurnCommentIds?: string[] | null;
+  /** The comments that woke this run (the run read's own fields), so a Stop can tell whose input stayed. */
+  wakeCommentIds?: string[] | null;
+  wakeCommentId?: string | null;
+  contextCommentId?: string | null;
   retryOfRunId?: string | null;
   workPreview?: import("@/api/activity").RunWorkMark[];
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */

@@ -717,6 +717,8 @@ export interface TaskChatTurnItem {
     failed?: boolean;
     cancelled?: boolean;
     personStopped?: boolean;
+    /** Stopped before its run started, while its input is still shown. */
+    notSent?: boolean;
   };
 }
 

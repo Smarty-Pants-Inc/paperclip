@@ -128,12 +128,13 @@ function presentation(item: Activity, active: boolean, taskLabel?: string): Acti
     const subject = withTaskReference(item.target?.trim() || undefined, taskLabel);
     // With a concrete subject, the verb alone reads better: "Read README.md".
     // A finished command needs no verb at all: the icon and "$" say it ran.
-    // A failure or stop keeps its marker ("Read · failed") unless an exit
-    // chip already says how a command ended. Live rows use the same helper.
+    // A failure keeps its marker ("Read · failed") unless an exit chip
+    // already says how a command ended. A stopped command reads "Stopped"
+    // even beside an exit code (130 for a killed shell). Live rows use the same helper.
     const verb = subject && tool.sentenceSubject
       ? sentenceRowLabel(label)
       : subject && SUBJECT_FAMILIES.has(tool.family)
-        ? subjectRowLabel(label, terminal && !running && (item.status === "completed" || item.exitCode != null))
+        ? subjectRowLabel(label, terminal && !running && item.status !== "interrupted" && (item.status === "completed" || item.exitCode != null))
         : label;
     // Exit 0 is only news for commands; for reads and searches it is noise.
     const exitCode = item.exitCode ?? null;

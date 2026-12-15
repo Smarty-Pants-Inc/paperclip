@@ -1114,9 +1114,9 @@ export function transcriptToTaskChatItems(
             existing.finishedAtMs = Date.parse(entry.ts);
             existing.status = entry.delta
               ? "in_progress"
-              : entry.isError
-                ? "failed"
-                : "completed";
+              : entry.toolInterrupted
+                ? "interrupted"
+                : entry.isError ? "failed" : "completed";
             if (
               isGenericToolName(existing.rawName) &&
               !isGenericToolName(entry.toolName)
@@ -2549,7 +2549,7 @@ function transcriptSpanMs(
  */
 export function buildTurnSummary(
   entries: readonly TranscriptEntry[],
-  opts: { durationMs?: number; failed?: boolean; cancelled?: boolean; personStopped?: boolean } = {},
+  opts: { durationMs?: number; failed?: boolean; cancelled?: boolean; personStopped?: boolean; notSent?: boolean } = {},
 ): TaskChatTurnItem["summary"] {
   const toolIds = new Set<string>();
   let added = 0;
@@ -2586,6 +2586,7 @@ export function buildTurnSummary(
     failed: opts.failed || undefined,
     ...(opts.cancelled ? { cancelled: true } : {}),
     personStopped: opts.personStopped || undefined,
+    ...(opts.personStopped && opts.notSent ? { notSent: true } : {}),
   };
 }
 

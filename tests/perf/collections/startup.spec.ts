@@ -66,7 +66,9 @@ for (const mobile of [false, true]) test(`Tasks use a bounded render and a share
   await page.goto(`/${fixture.company.issuePrefix}/issues`);
   const rows = page.locator('[data-slot="task-row"][data-issue-id]');
   await expect(rows).toHaveCount(100);
-  await expect(page.getByText("Rendering 100 of 200 tasks")).toBeVisible();
+  // More rows load on scroll; the render window is not shown as text.
+  await expect(page.getByRole("button", { name: "Show more tasks", exact: true })).toBeVisible();
+  await expect(page.getByText(/Rendering \d+ of \d+ tasks/)).toHaveCount(0);
   await expect.poll(() => reads.filter(url => url.includes("/attention/summary")).length).toBe(1);
   expect(reads.filter(url => /\/attention\?/.test(url))).toEqual([]);
   const first = await rows.first().elementHandle();

@@ -276,7 +276,7 @@ import {
   toolAccessPolicyService,
   type ToolAccessDecisionCache,
 } from "./tool-access-policy.js";
-import { toolDiscoveryScheduler, ToolDiscoveryBusyError } from "./tool-discovery-scheduler.js";
+import { toolDiscoveryScheduler, ToolDiscoveryBusyError, type ToolDiscoveryAdmission } from "./tool-discovery-scheduler.js";
 import { commitToolActionReview } from "./tool-action-review.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { evaluateHumanToolReviewResolution } from "./issue-thread-interaction-resolution.js";
@@ -3849,9 +3849,10 @@ export function createToolGatewayService(
   async function listToolsForContext(
     session: ToolGatewaySession,
     signal?: AbortSignal,
+    admission?: ToolDiscoveryAdmission,
   ): Promise<ToolGatewayDescriptor[]> {
     try {
-      return await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), () => buildToolsForContext(session, signal));
+      return await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal, admission), () => buildToolsForContext(session, signal));
     } catch (error) {
       if (error instanceof ToolDiscoveryBusyError) {
         throw new ToolGatewayHttpError(503, error.message, "tool_discovery_busy");
@@ -12280,6 +12281,11 @@ export function createToolGatewayService(
       bearerToken: string;
       callerHeaders?: Record<string, string | string[] | undefined>;
       signal?: AbortSignal;
+      /**
+       * In-process session bootstraps wait for a discovery slot instead of
+       * receiving `tool_discovery_busy`. HTTP routes must not set this.
+       */
+      discoveryAdmission?: ToolDiscoveryAdmission;
     }): Promise<ToolGatewayDescriptor[]> {
       input.signal?.throwIfAborted();
       const session = await namedGatewaySessionFromBearer({
@@ -12290,7 +12296,7 @@ export function createToolGatewayService(
         callerHeaders: input.callerHeaders,
       });
       await assertGatewayTokenAction(session, "tools/list");
-      const tools = await listToolsForContext(session, input.signal);
+      const tools = await listToolsForContext(session, input.signal, input.discoveryAdmission);
       await writeAudit({
         session,
         companyId: session.companyId,
