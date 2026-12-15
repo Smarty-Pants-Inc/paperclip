@@ -45,7 +45,12 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
       perform pg_advisory_xact_lock(hashtext('test-hold-chat-receipt:' || coalesce(new.payload->>'issueId', ''))::bigint);
       return new; end; $$ language plpgsql;
       create trigger test_hold_chat_receipt before insert on agent_wakeup_requests for each row
-        when (new.idempotency_key like 'chat-inbound:%') execute function test_hold_chat_receipt()`);
+        when (new.idempotency_key like 'chat-inbound:%') execute function test_hold_chat_receipt();
+      create function test_hold_cancel() returns trigger as $$ begin
+      perform pg_advisory_xact_lock(hashtext('test-hold-cancel:' || new.id::text)::bigint);
+      return new; end; $$ language plpgsql;
+      create trigger test_hold_cancel before update on issues for each row
+        when (new.status = 'cancelled' and old.status is distinct from 'cancelled') execute function test_hold_cancel()`);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => {
     resetProcessRunAdmissionForTests();
@@ -302,16 +307,21 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
       // Re-read both rows: the follower's arrival re-admits the parked hand-over (post-commit), so its run R may already be
       // queued before the Cancel. Record it; the end state below takes it through the dispatcher.
       const [parkedNow] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked.id));
-      const queuedBeforeCancel = (await liveRuns(f, refused.id)).map(run => ({ status: run.status, carries: carried(run) }));
-      expect({ parked: parkedNow!.status, marked: Boolean(parkedNow!.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY]), queuedBeforeCancel },
-        "before the Cancel: the hand-over re-admitted into one queued run").toEqual({ parked: expect.any(String), marked: true,
-        queuedBeforeCancel: [{ status: "queued", carries: [f.commentId] }] });
+      const preCancelRuns = await liveRuns(f, refused.id);
+      expect({ parked: parkedNow!.status, marked: Boolean(parkedNow!.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY]),
+        runs: preCancelRuns.map(run => ({ status: run.status, carries: carried(run) })) },
+        "before the Cancel: the hand-over re-admitted into exactly one queued run").toEqual({ parked: expect.any(String), marked: true,
+        runs: [{ status: "queued", carries: [f.commentId] }] });
+      const preCancelRunId = preCancelRuns[0]!.id;
       // The person cancels the task before either request is delivered.
       await cancelTask(f);
       // A run admitted before the Cancel (the follower's arrival re-admits the parked hand-over) is not stopped by the
       // board's Cancel (base: a run still waiting in line is not the task's active run). Let the real dispatcher take it:
       // its preparation must refuse the Cancelled task without provider work, and its release must close the follower.
-      const queuedBefore = (await liveRuns(f, refused.id)).filter(run => run.status === "queued").map(run => run.id);
+      // The run captured before the Cancel is still queued after it (the Cancel stops only the task's active run).
+      const [stillQueued] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, preCancelRunId));
+      expect(stillQueued!.status, "the pre-Cancel run survives the board's Cancel, queued").toBe("queued");
+      const queuedBefore = [preCancelRunId];
       resetProcessRunAdmissionForTests();
       try {
         await heartbeat.resumeQueuedRuns();
@@ -367,15 +377,50 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
     try {
       let followerSent: Promise<Awaited<ReturnType<typeof chatMessage>>> | undefined;
       let cancelled: Promise<void> | undefined;
-      await db.transaction(async tx => {
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`test-hold-chat-receipt:${f.issueId}`})::bigint)`);
-        // The follower's admission takes the task lock and waits at its receipt's insert.
-        followerSent = chatMessage(f, chat, service, "Also add a heading to count.md.");
-        await awaitWaiters(1);
-        // The board's Cancel queues behind it on the task lock.
-        cancelled = cancelTask(f);
-        await awaitWaiters(2);
+      let releaseCancel!: () => void;
+      const cancelGate = new Promise<void>(resolve => { releaseCancel = resolve; });
+      let cancelHeld!: () => void;
+      const cancelHolding = new Promise<void>(resolve => { cancelHeld = resolve; });
+      // Holds the Cancel's status write (inside its transaction, with the task lock) until the test has looked.
+      const holdCancel = db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`test-hold-cancel:${f.issueId}`})::bigint)`);
+        cancelHeld();
+        await cancelGate;
       });
+      await cancelHolding;
+      let beforeMutation: Record<string, unknown> | undefined;
+      try {
+        await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`test-hold-chat-receipt:${f.issueId}`})::bigint)`);
+          // The follower's admission takes the task lock and waits at its receipt's insert.
+          followerSent = chatMessage(f, chat, service, "Also add a heading to count.md.");
+          await awaitWaiters(1);
+          // The board's Cancel queues behind it on the task lock.
+          cancelled = cancelTask(f);
+          await awaitWaiters(2);
+        });
+        // The follower's admission commits; the Cancel takes the task lock and waits at its status write. (The follower's
+        // own post-commit work may wait behind the Cancel on the task lock, so it is not awaited here.) Look immediately
+        // before the write.
+        const committedFollower = async () => (await db.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, f.companyId), sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)))[0];
+        await expect.poll(async () => Boolean(await committedFollower()), { timeout: 15_000, interval: 20 }).toBe(true);
+        await expect.poll(async () => Number(((await db.execute(sql`select count(*)::int as n from pg_locks l
+          join pg_stat_activity a on a.pid = l.pid where not l.granted and l.locktype = 'advisory'
+          and a.datname = current_database()`)) as unknown as Array<{ n: number }>)[0]?.n ?? 0), { timeout: 15_000, interval: 20 })
+          .toBeGreaterThan(0);
+        const [parkedBefore] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked.id));
+        const followerBefore = await committedFollower();
+        beforeMutation = { task: await taskStatus(f), live: (await liveRuns(f, refused.id)).length,
+          board: [parkedBefore!.status, Boolean(parkedBefore!.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY])],
+          follower: [followerBefore!.status, Boolean(followerBefore!.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY])] };
+      } finally {
+        releaseCancel();
+        await holdCancel;
+      }
+      expect(beforeMutation, "immediately before the Cancel's write: the marked Board receipt and the unmarked follower both saved, nothing live")
+        .toEqual({ task: "todo", live: 0, board: ["deferred_issue_execution", true], follower: ["deferred_issue_execution", false] });
       const follower = await followerSent!;
       await cancelled!;
       // Re-read both rows: nothing queued before (or by) the Cancel; the follower saved unmarked; the task cancelled.
@@ -389,11 +434,14 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
       for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: follower.receipt!.id });
       expect({ task: await taskStatus(f), live: (await liveRuns(f, refused.id)).length }, "the follower alone does not revive the task")
         .toEqual({ task: "cancelled", live: 0 });
-      // The Board's own worker (the hand-over's request), then the general pass, drain the rest.
-      for (let i = 0; i < 3; i++) {
-        await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: parked.id });
-        await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
-      }
+      // The Board's own worker (the hand-over's request) closes it, with nothing started, before any general pass.
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: parked.id });
+      const [boardAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked.id));
+      expect({ board: boardAfter!.status, task: await taskStatus(f), live: (await liveRuns(f, refused.id)).length },
+        `after the Board's own worker: ${JSON.stringify([boardAfter!.status, boardAfter!.error])}`)
+        .toEqual({ board: "cancelled", task: "cancelled", live: 0 });
+      // Then the general pass and the stranded-work sweep leave nothing.
+      for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
       const waiting = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
       expect({ task: await taskStatus(f), live: (await liveRuns(f, refused.id)).length, waiting: waiting.length },
         `drained: ${JSON.stringify(waiting.map(wake => [wake.id === parked.id ? "hand-over" : wake.id === follower.receipt!.id ? "follower" : "other", wake.reason]))}`)
