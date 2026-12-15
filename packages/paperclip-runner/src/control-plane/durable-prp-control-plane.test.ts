@@ -6917,3 +6917,40 @@ describe("host-tool callback orphaned by a server restart", () => {
     }
   });
 });
+
+it("persists a credential prune made by a refused hello, which has no save of its own", async () => {
+  // #1753 review A3: #authorizeHello prunes expired tickets and leases in place and can return before any save().
+  // The incremental capture must still re-serialise the header, or the pruned credential stays in the checkpoint.
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-prune-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const working = core.store;
+  const saved = new Map<string, string>();
+  core.setCheckpointPersistence(async checkpoint => {
+    if (checkpoint.reset) saved.clear();
+    for (const key of checkpoint.removedRecords) saved.delete(key);
+    for (const [key, value] of checkpoint.changedRecords) saved.set(key, value);
+  });
+  try {
+    await core.start();
+    const ticket = credentialMaterial(core.issueBootstrapTicket(1_000));
+    await core.flushCheckpoint();
+    expect(saved.get("header")).toContain(ticket.credentialId);
+
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5_000);
+    const { socket, reader } = await upgradeSocket(core.connectUrl);
+    sendMaskedJson(socket, authHello(credentialMaterial("bootstrap_unknown_credential").credentialId));
+    expect(await reader.next()).toBeNull();
+    socket.destroy();
+    expect(working.state.tickets[ticket.credentialId]).toBeUndefined();
+
+    // The next save marks only the commands as changed.
+    core.queueCommand("session.snapshot", {}, "after-prune");
+    await core.flushCheckpoint();
+    expect(saved.get("header")).not.toContain(ticket.credentialId);
+    expect(saved).toEqual(new Map(durableRecoveryInternals.captureCheckpoint(working.state, expectedRunnerVersion, expectedRunnerDigest).records));
+  } finally {
+    vi.restoreAllMocks();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

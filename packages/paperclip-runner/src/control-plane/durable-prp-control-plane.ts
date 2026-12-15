@@ -2322,6 +2322,15 @@ class DurableCoreStore {
     this.#eventDeltas.push(delta);
   }
 
+  /**
+   * Record an in-place header edit made without save() or commit(), such as a
+   * credential prune. The mark stays until the next checkpoint capture consumes
+   * it, so a later early return cannot lose the edit.
+   */
+  markHeaderDirty(): void {
+    this.#headerDirty = true;
+  }
+
   consumeCheckpointDirty(): {
     header: boolean;
     commands: boolean;
@@ -2959,7 +2968,23 @@ export class DurablePrpControlPlane {
     return { commands: VersionedRecordMap.fromMap(commandMap), commandEntries, workCommandIds };
   }
 
-  #captureIncrementalCheckpoint(): IncrementalCheckpointSnapshot {
+  /**
+   * Capture the next checkpoint and the state it publishes. The dirty marks are
+   * consumed at the start of a capture, so if any step fails, drop the
+   * incremental baseline: the next capture then rebuilds every section from
+   * state instead of reusing sections this failed capture should have replaced.
+   */
+  #captureCheckpointAndPublication(): { snapshot: IncrementalCheckpointSnapshot; published: StoredCoreState } {
+    try {
+      const snapshot = this.#captureIncrementalCheckpointSections();
+      return { snapshot, published: this.#capturePublishedState(snapshot) };
+    } catch (error) {
+      this.#incrementalCheckpoint = null;
+      throw error;
+    }
+  }
+
+  #captureIncrementalCheckpointSections(): IncrementalCheckpointSnapshot {
     const state = this.#store.state;
     const runnerVersion = this.#expectedRunnerVersion;
     const runnerDigest = this.#expectedRunnerDigest;
@@ -3217,7 +3242,7 @@ export class DurablePrpControlPlane {
     }
     this.#store.useExternalPersistence();
     this.#persistCheckpoint = persist;
-    this.#publishedState = this.#capturePublishedState(this.#captureIncrementalCheckpoint());
+    this.#publishedState = this.#captureCheckpointAndPublication().published;
     const core = this;
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
   }
@@ -3235,8 +3260,7 @@ export class DurablePrpControlPlane {
       || this.#queuedRevision === this.#store.revision) {
       return this.#persistenceTail;
     }
-    const snapshot = this.#captureIncrementalCheckpoint();
-    const published = this.#capturePublishedState(snapshot);
+    const { snapshot, published } = this.#captureCheckpointAndPublication();
     const revision = this.#store.revision;
     this.#queuedRevision = revision;
     const waiting = this.#waitingCheckpoint;
@@ -4694,11 +4718,13 @@ export class DurablePrpControlPlane {
 
   #pruneCredentials(): void {
     const now = Date.now();
+    let pruned = false;
     for (const [credentialId, ticket] of Object.entries(
       this.#store.state.tickets,
     )) {
       if (ticket.usedAt !== null || ticket.expiresAtUnixMs <= now) {
         delete this.#store.state.tickets[credentialId];
+        pruned = true;
       }
     }
     for (const [credentialId, lease] of Object.entries(
@@ -4709,8 +4735,13 @@ export class DurablePrpControlPlane {
         (lease.revokedAt !== null || lease.expiresAtUnixMs <= now)
       ) {
         delete this.#store.state.leases[credentialId];
+        pruned = true;
       }
     }
+    // Tickets and leases live in the checkpoint header. The incremental capture
+    // reuses the last header unless it is marked dirty, and this prune has no
+    // save() of its own (hello can return early after it).
+    if (pruned) this.#store.markHeaderDirty();
   }
 
   #reauthorizePendingChallenge(
