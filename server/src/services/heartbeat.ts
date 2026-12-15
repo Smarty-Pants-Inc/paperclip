@@ -4086,6 +4086,8 @@ export function heartbeatService(
             onSpanEvent,
             onDeferredSpanEvents,
             onAdapterMeta,
+            // Fork (#26984 A1): the reply as soon as the result is durable; completion reuses it.
+            onResultCommitted: () => runCompletion.publishReplyAtResultCommit({ runId: run.id, agent, issueId, issueContext }),
           },
           services: {
             executionWorkspacesSvc,

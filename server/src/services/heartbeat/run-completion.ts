@@ -2458,5 +2458,58 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
   }
 
-  return { completeRun, failRun, failRunSetup };
+  /**
+   * Fork (#26984 A1): the run's reply as soon as its result is durable, before the post-turn settle (the agent-file
+   * checkpoint, the warm release and the workspace save) that completion waits for. Only the reply completion would
+   * itself create from the run's final agent message: completion later finds this comment (by its reply key, as the
+   * run's comment) and reuses it, so the answer is posted once. Every other presentation waits for completion as
+   * before. Never throws: a failure leaves the reply to completion.
+   */
+  async function publishReplyAtResultCommit(input: {
+    runId: string; agent: Pick<Agent, "id">; issueId: string | null; issueContext: IssueContext;
+  }): Promise<string | null> {
+    try {
+      const { issueId } = input;
+      if (!issueId) return null;
+      const run = await getRun(input.runId, { unsafeFullResultJson: true });
+      if (!run || run.runtimeMode !== "native" || isHeartbeatRunTerminalStatus(run.status)) return null;
+      if (parseObject(run.contextSnapshot).skipIssueComment === true) return null;
+      const resultJson = parseObject(run.resultJson);
+      // The provider finished the turn, and its accepted result is durable with it.
+      if (resultJson.prpRunTerminalState !== "succeeded") return null;
+      // Presentations the run's status decision or a durable interaction owns stay with completion.
+      if (readAcceptedTaskContinuationSummary(resultJson) || acknowledgedSteering(resultJson).length > 0) return null;
+      if (isChatOriginPublicationCandidate(run.contextSnapshot)) return null;
+      const finalAgentMessage = await findLatestCompletedFinalAgentMessage(run.id, run.companyId);
+      if (!finalAgentMessage || finalAgentMessage.stopMarker) return null;
+      const existingRunComment = await findRunIssueComment(run.id, run.companyId, issueId, resultJson,
+        finalAgentMessage.replyKey);
+      const resolved = resolveHeartbeatRunResponse({
+        resultJson,
+        nativeConversationFinalResponse: isConversation(input.issueContext),
+        nativeFinalAnswer: true,
+        existingComment: existingRunComment,
+        finalAgentMessage,
+      });
+      if (resolved.decision.chosenSource !== "final_agent_message" || resolved.decision.commentAction !== "create"
+        || !resolved.text) return null;
+      const authorizationReason = await resolveChatRunPresentationAuthorizationReason(db, {
+        companyId: run.companyId, issueId, runId: run.id });
+      const comment = await issuesSvc.addComment(issueId, resolved.text, { agentId: input.agent.id, runId: run.id },
+        { authorizationReason, completionReply: true, ...(finalAgentMessage.replyKey ? { clientRequestId: finalAgentMessage.replyKey } : {}) });
+      await persistValidFencedSchemaBlocksOnComment(db, run.companyId, comment.id, resolved.text);
+      await logActivity(db, {
+        companyId: run.companyId, actorType: "agent", actorId: input.agent.id, agentId: input.agent.id, runId: run.id, issueId,
+        action: "issue.comment_added", entityType: "issue", entityId: issueId,
+        details: { commentId: comment.id, bodySnippet: comment.body.slice(0, 120), authorizationReason,
+          source: "run_reply_at_result_commit", presentationSource: resolved.decision.chosenSource },
+      });
+      return comment.id;
+    } catch (error) {
+      logger.warn({ err: error, runId: input.runId }, "Reply at result commit not published; completion presents it");
+      return null;
+    }
+  }
+
+  return { completeRun, failRun, failRunSetup, publishReplyAtResultCommit };
 }
