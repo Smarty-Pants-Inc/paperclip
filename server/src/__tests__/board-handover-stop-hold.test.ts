@@ -17,6 +17,7 @@ import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.j
 import { credentialFingerprint } from "../services/chat-channels/credential-fingerprint.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
 import { adoptSystemRecovery } from "../services/system-recovery.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
@@ -1002,11 +1003,32 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
     const [parked] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
     expect(parked?.payload?.parkedBehindRecoveryHoldId, "the message is parked behind the hold").toBe(hold.id);
+    // On the cancelled task, the sender's later comment to the receiver is saved behind the hold too.
+    let agentWakeId: string | undefined;
+    if (closed === "cancelled") {
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+        authorAgentId: f.senderId, body: "Status from the sender.", createdAt: new Date() });
+      await heartbeat.wakeup(f.receiverId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: f.issueId, commentId, mutation: "comment", interruptedRunId: f.senderRunId },
+        requestedByActorType: "agent", requestedByActorId: f.senderId,
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] } });
+      for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+      agentWakeId = (await receiverWakes(f)).find(wake => wake.status === "deferred_issue_execution" && wake.requestedByActorType === "agent")?.id;
+      expect(agentWakeId, "the sender's comment is saved behind the hold").toBeDefined();
+    }
     const runsBefore = (await receiverRuns(f)).map(run => run.id);
     // The task is closed through the task service, by the receiver or by a person.
     await issueService(db).updateForCompany(f.issueId, f.companyId, { status: closed,
       ...(actorType === "user" ? { actorUserId: f.userId } : { actorAgentId: f.receiverId }) });
     await saveFiles(f, hold);
+    if (closed === "cancelled") {
+      // The box is released and the recovery worker settles the hold.
+      await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+        .where(eq(environmentLeases.id, f.leaseId));
+      await settleUnrecoverableExecutions(db);
+    }
     for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
     const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const runs = (await receiverRuns(f)).filter(run => !runsBefore.includes(run.id));
@@ -1027,6 +1049,8 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     const [after] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked!.id));
     expect(after, "the request is closed out").toMatchObject({ status: "cancelled", runId: null,
       error: "Deferred execution wake no longer applies to a terminal task" });
+    const [agentAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, agentWakeId!));
+    expect(agentAfter, "and so is the sender's comment").toMatchObject({ status: "cancelled", runId: null });
     expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
   }, 60_000);
 
