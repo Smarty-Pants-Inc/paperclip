@@ -30,9 +30,8 @@ import { createGitHubReviewHarness } from "../../__tests__/chat-channels/github-
 
 const suite = existsSync(defaultCapabilityRunnerdBinary()) ? describeEmbeddedPostgres : describe.skip;
 
-// #26526 (fork only). A native GitHub review run is stopped because a
-// newer head's review is saved, and that request was saved BEFORE the Stop and
-// its hold. Nothing else is driven after the Stop: no dispatcher pass, no
+// A native GitHub review run is stopped because a newer head's review is
+// saved, and that request was saved BEFORE the Stop and its hold. Nothing else is driven after the Stop: no dispatcher pass, no
 // recovery sweep, no timer and no person. The review run, its Stop and the replacement run use the assembled
 // native Runner (paperclip-runnerd and the PRP socket) and the real heartbeat,
 // wake queue and inbound chat path. The provider is scripted and GitHub is
