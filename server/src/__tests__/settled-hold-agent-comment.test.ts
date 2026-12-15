@@ -9,6 +9,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { parseObject } from "../adapters/utils.js";
+import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
@@ -270,6 +271,113 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
       error: "Deferred execution wake no longer applies to a terminal task" });
   }, 60_000);
 
+  /** A person's message to the new owner saved behind the hold ("owner changed"), then the other agent's comment. */
+  async function personThenAgent(f: Handover) {
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Also add a heading to count.md.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } }).catch(() => undefined);
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    const [person] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution" && wake.requestedByActorType === "user");
+    expect(person!.payload?.executionWait).toMatchObject({ reason: "source_unavailable" });
+    return { messageId, person: person!, ...await savedAgentComment(f) };
+  }
+  const settleHold = async (f: Handover, hold: typeof issueRecoveryActions.$inferSelect) => {
+    await saveFiles(f, hold);
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, f.leaseId));
+    await settleUnrecoverableExecutions(db);
+  };
+  const carries = (run: typeof heartbeatRuns.$inferSelect, id: string) => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(id);
+
+  it.each((["predates", "follows", "is a system stop, not"] as const).flatMap(bound =>
+    (["agent", "hint", "general"] as const).map(order => [bound, order] as const)))(
+    "the hint's own run: when the person's message %s a person's Stop of it (%s pass first), the release sends it only where that hint's resumer would",
+    async (bound, order) => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const { messageId, person, wakeId } = await personThenAgent(f);
+    // A later person's message waits on a different hold, of another run of the task that has since settled.
+    const laterId = randomUUID();
+    await db.insert(issueComments).values({ id: laterId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Please check these too." });
+    const context = { issueId: f.issueId, taskId: f.issueId, commentId: laterId, wakeCommentId: laterId, wakeCommentIds: [laterId],
+      source: "issue.comment", wakeReason: "issue_commented" };
+    const [later] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.receiverId, source: "on_demand",
+      triggerDetail: "manual", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user",
+      requestedByActorId: f.userId, payload: { issueId: f.issueId, commentId: laterId, _paperclipWakeContext: context,
+        executionWait: { reason: "execution_recovery", recoveryActionId: hold.id } } }).returning();
+    await settleHold(f, hold);
+    const base = Date.now(), personAt = new Date(base - 6000);
+    const stopAt = new Date(personAt.getTime() + (bound === "follows" ? -600 : 600));
+    const otherRunId = randomUUID(), otherHoldId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: otherRunId, companyId: f.companyId, agentId: f.receiverId, issueId: f.issueId,
+      contextSnapshot: { issueId: f.issueId }, status: "cancelled", runtimeMode: "legacy", invocationSource: "assignment",
+      createdAt: new Date(base - 12_000), startedAt: new Date(base - 11_000), finishedAt: new Date(base - 5000),
+      resultJson: { stopReason: "cancelled", cancellation: bound === "is a system stop, not"
+        ? { source: "control_plane", initiator: { type: "system" }, expected: true, recordedAt: stopAt.toISOString(), reason: "Stop requested" }
+        : { source: "operator", initiator: { type: "user", id: f.userId }, expected: true, recordedAt: stopAt.toISOString(), reason: "Stop requested" } } });
+    await db.insert(issueRecoveryActions).values({ id: otherHoldId, companyId: f.companyId, sourceIssueId: f.issueId, kind: hold.kind,
+      cause: hold.cause, fingerprint: randomUUID(), nextAction: "Recovery settled", status: "resolved", outcome: "restored",
+      resolvedAt: new Date(), createdAt: new Date(base - 4800), evidence: { runId: otherRunId } });
+    await db.update(agentWakeupRequests).set({ requestedAt: personAt }).where(eq(agentWakeupRequests.id, person.id));
+    await db.update(agentWakeupRequests).set({ requestedAt: new Date(base - 3000) }).where(eq(agentWakeupRequests.id, wakeId));
+    await db.update(agentWakeupRequests).set({ requestedAt: new Date(base - 1000), payload: { ...later!.payload,
+      executionWait: { reason: "execution_recovery", recoveryActionId: otherHoldId } } }).where(eq(agentWakeupRequests.id, later!.id));
+    const before = (await receiverRuns(f)).map(run => run.id);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId,
+      requestId: order === "agent" ? wakeId : order === "hint" ? later!.id : undefined });
+    const started = (await receiverRuns(f)).filter(run => !before.includes(run.id));
+    const [personAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, person.id));
+    if (bound === "predates") {
+      // Old input never undoes that Stop: the hint's resumer holds it back, and so does the release.
+      expect(started.filter(run => carries(run, messageId)), "the person's message is not sent").toEqual([]);
+      expect(personAfter).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    } else {
+      expect(started, "one run").toHaveLength(1);
+      expect(carries(started[0]!, messageId), "the person's message goes first").toBe(true);
+    }
+  }, 60_000);
+
+  it("a person's message a Pause saved whose admission is refused at the release (its owner paused again) does not let the agent's comment run ahead; after the Resume it goes first, then the comment once",
+    async () => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const { messageId, person, commentId, wakeId } = await personThenAgent(f);
+    await db.update(agentWakeupRequests).set({ payload: { ...person.payload, executionWait: {
+      ...parseObject(person.payload?.executionWait), savedAtPauseStop: true, trigger: "pause_lifted" } } }).where(eq(agentWakeupRequests.id, person.id));
+    await settleHold(f, hold);
+    const before = (await receiverRuns(f)).map(run => run.id);
+    // The owner is paused again when the release comes: admission refuses the person's message and rewrites its wait.
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.receiverId));
+    for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: wakeId });
+    await settleAndPass(f);
+    expect((await receiverRuns(f)).filter(run => !before.includes(run.id)), "nothing runs while paused").toEqual([]);
+    const [refused] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, person.id));
+    expect(refused, "the person's message stays saved").toMatchObject({ status: "deferred_issue_execution", runId: null });
+    const [waiting] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(waiting, "the agent's comment waits").toMatchObject({ status: "deferred_issue_execution", runId: null });
+    // Resumed: the worker visits the agent's comment first again.
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.receiverId));
+    for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: wakeId });
+    await settleAndPass(f);
+    const [first, ...others] = (await receiverRuns(f)).filter(run => !before.includes(run.id));
+    expect(others, "one run at a time").toEqual([]);
+    expect(first && carries(first, messageId), "the person's message goes first").toBe(true);
+    if (!carries(first!, commentId)) {
+      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, first!.id));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.issueId));
+      for (let i = 0; i < 3; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: wakeId });
+      await settleAndPass(f);
+    }
+    const runs = (await receiverRuns(f)).filter(run => !before.includes(run.id));
+    expect(runs.filter(run => carries(run, messageId)), "the person's message runs once").toHaveLength(1);
+    expect(runs.filter(run => carries(run, commentId)), "then the agent's comment runs once").toHaveLength(1);
+  }, 60_000);
+
   const shapes = ["no resumer", "a Pause saved it", "a later person's message waits on the resolved hold"] as const;
   it.each(shapes.flatMap(shape => (["agent", "person", "general"] as const).map(order => [shape, order] as const)))(
     "a person's earlier message waiting as 'owner changed' (%s; %s pass first): taken first only where a resumer takes it, never stranding the agent's comment",
@@ -321,7 +429,7 @@ describe.skipIf(!support.supported)("another agent's comment saved behind a stop
         await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId });
       await settleAndPass(f);
     };
-    const carried = (run: typeof heartbeatRuns.$inferSelect) => run.contextSnapshot?.wakeCommentIds ?? [run.contextSnapshot?.wakeCommentId];
+    const carried = (run: typeof heartbeatRuns.$inferSelect) => queuedCommentIdsFromRunContext(run.contextSnapshot);
     const started = () => receiverRuns(f).then(runs => runs.filter(run => !before.includes(run.id)));
     await passes();
     const [first, ...others] = await started();
