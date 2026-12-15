@@ -252,6 +252,7 @@ import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostC
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
+import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
@@ -3964,6 +3965,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           let modelCorrection: PiChatModelRetrySelection | undefined;
+          let restartCommentIds: string[] = [];
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -4012,6 +4014,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 actorId: retry.actorId, actorSource: retry.actorSource }))
                 return declineRetry("retry_authority_denied", "The user who requested Retry can no longer change this task.");
               modelCorrection = retry.modelCorrection;
+              if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
               if (retry.boardMessageOrigin) {
                 const origin = await readTaskRetryBoardMessageOrigin(tx as unknown as Db, { companyId: agent.companyId,
                   issueId, agentId, sourceRunId: retry.sourceRunId, actorId: retry.actorId });
@@ -5747,7 +5750,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               { replace: true, publications: issueActivityPublications });
             return { kind: "deferred" as const };
           }
+          // A pre-turn failure already named these comments in its run, so the
+          // legacy delivery filter would discard them. Recheck the locked Retry
+          // here, then carry its input alongside any newer deferred comments.
           const retryQuestionCommentIds = owedBySource ?? [];
+          if (restartCommentIds.length && taskRetryActorId) {
+            const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+              eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+              eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, taskRetryActorId),
+              isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+              inArray(issueComments.id, restartCommentIds)));
+            const ids = live.map(row => row.id);
+            if (isConversation(issue)) {
+              const { unansweredHandedInputs } = await import("../conversation-owed-input.js");
+              const owed = await unansweredHandedInputs(tx as unknown as Db, issue.companyId, issue.id, ids);
+              for (const id of owed) if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
+            } else {
+              const delivered = await deliveredQueuedCommentIds(tx, {
+                companyId: issue.companyId, issueId: issue.id, agentId, commentIds: ids,
+              });
+              retryQuestionCommentIds.push(...ids.filter(id => !delivered.has(id)));
+            }
+          }
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -5953,7 +5977,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const mergedRun = await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: mergedContextSnapshot,
+          contextSnapshot: runContextWithRedactionHistory(mergedContextSnapshot),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, coalescedTargetRun.id))

@@ -1,6 +1,6 @@
 import { DAYTONA_TOOLS, daytonaClient, daytonaRisk, executeDaytonaTool, isCurrentDaytonaCatalogEntry, isDaytonaConnection, isDaytonaToolName } from "./daytona.js";
 import type { NativeCatalogEntry, NativeRestRequest } from "./native-rest-client.js";
-import { ONEPASSWORD_TOOLS, isOnePasswordConnection, isOnePasswordToolName, onePasswordRisk, isCurrentOnePasswordEntry } from "./connectors/onepassword/catalog.js";
+import { ONEPASSWORD_TOOLS, isOnePasswordConnection, isOnePasswordToolName, onePasswordRisk, isCurrentOnePasswordEntry, onePasswordSecretValues } from "./connectors/onepassword/catalog.js";
 import { callOnePassword, executeOnePasswordTool } from "./connectors/onepassword/client.js";
 import { UNIKRAFT_DEFAULT_METRO, UNIKRAFT_TOOLS, executeUnikraftTool, isCurrentUnikraftCatalogEntry, isUnikraftConnection,
   isUnikraftToolName, unikraftClient, unikraftRisk } from "./connectors/unikraft/client.js";
@@ -24,6 +24,8 @@ export type NativeProviderCatalog = {
   isCurrentEntry(entry: NativeCatalogEntry): boolean;
   probe(connection: ConnectionShape, headers: Record<string, string>, request: NativeRestRequest): Promise<unknown>;
   execute(input: Parameters<typeof executeDaytonaTool>[0]): Promise<unknown>;
+  /** Secret values an action's result hands to the agent. The gateway registers them for the run's redaction. */
+  secretValues?(toolName: string, result: unknown): string[];
 };
 
 export const NATIVE_PROVIDER_CATALOGS: readonly NativeProviderCatalog[] = [
@@ -32,6 +34,7 @@ export const NATIVE_PROVIDER_CATALOGS: readonly NativeProviderCatalog[] = [
     isConnection: isOnePasswordConnection, isToolName: isOnePasswordToolName, risk: onePasswordRisk, isCurrentEntry: isCurrentOnePasswordEntry,
     probe: (_connection, headers) => callOnePassword(headers, "onepassword_list_vaults", {}, 15_000),
     execute: executeOnePasswordTool,
+    secretValues: onePasswordSecretValues,
   },
   {
     slug: "daytona", name: "Daytona", tools: DAYTONA_TOOLS,

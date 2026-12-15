@@ -102,6 +102,7 @@ import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } fro
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
+import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -1697,6 +1698,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       .then((rows) => rows[0] ?? null);
   }
 
+  // A deferral cancels the attempt, not the work. Its claimed wake is the durable hold for
+  // settlement until the retry commits or is refused, including when scheduling throws.
+  async function finishDeferredWake(run: HeartbeatRun, finishedAt: Date, error: string) {
+    await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt, error }).catch(err => {
+      logger.warn({ err, runId: run.id }, "deferred wake left to claimed-wake recovery");
+    });
+  }
+
   // Credential rotation can briefly contend with a fresh runtime read. Keep
   // the task on its automatic pre-provider retry path while the lock clears.
   async function finalizeAiConnectionBusyDeferral(
@@ -1723,11 +1732,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       },
     });
     if (!cancelled.updated) return;
-    await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: error.message }).catch(() => undefined);
-    const cancelledRun = cancelled.run ?? await getRun(run.id);
-    const agent = await getAgent(run.agentId);
+    let cancelledRun = cancelled.run;
     let scheduled = false;
     try {
+      cancelledRun ??= (await getRun(run.id)) ?? null;
+      const agent = await getAgent(run.agentId);
       if (cancelledRun && agent) {
         const retry = await scheduleBoundedRetryForRun(cancelledRun, agent, {
           now, retryReason: AI_CONNECTION_BUSY_RETRY_REASON, wakeReason: "ai_connection_busy_retry",
@@ -1745,6 +1754,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       try {
         if (cancelledRun && !scheduled) await releaseIssueExecutionAndPromote(cancelledRun);
       } finally {
+        await finishDeferredWake(run, now, error.message);
         await finalizeAgentStatus(run.agentId, "cancelled", null, { wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run) });
       }
     }
@@ -1774,11 +1784,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       contextSnapshot: { ...runContext, preparationWaitDeferredWhileAssignee: !admittedNonAssignee },
     });
     if (!cancelled.updated) return true;
-    await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: deferral.message }).catch(() => undefined);
-    const cancelledRun = cancelled.run ?? await getRun(run.id);
-    const agent = await getAgent(run.agentId);
+    let cancelledRun = cancelled.run;
     let scheduled = false;
     try {
+      cancelledRun ??= (await getRun(run.id)) ?? null;
+      const agent = await getAgent(run.agentId);
       if (cancelledRun && agent) {
         const retry = await scheduleBoundedRetryForRun(cancelledRun, agent, {
           now, retryReason: AGENT_DIRECTORY_BUSY_RETRY_REASON, wakeReason: AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON,
@@ -1798,6 +1808,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       try {
         if (cancelledRun && !scheduled) await releaseIssueExecutionAndPromote(cancelledRun);
       } finally {
+        await finishDeferredWake(run, now, deferral.message);
         await finalizeAgentStatus(run.agentId, "cancelled", null, { wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run) });
       }
     }
@@ -1892,10 +1903,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       );
       return;
     }
-    await setWakeupStatus(run.wakeupRequestId, "cancelled", {
-      finishedAt: now,
-      error: deferral.message,
-    }).catch(() => undefined);
 
     const cancelledRun =
       cancelWrite.run ?? (await getRun(run.id).catch(() => null));
@@ -1968,6 +1975,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       );
     }
 
+    await finishDeferredWake(run, now, deferral.message);
     await finalizeAgentStatus(run.agentId, "cancelled", null, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     }).catch(() => undefined);
@@ -2125,7 +2133,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
-          contextSnapshot,
+          contextSnapshot: runContextWithRedactionHistory(contextSnapshot),
           updatedAt: now,
         })
         .where(
@@ -2269,6 +2277,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
     findSharedWorkspaceHolder,
     findExecutionWorkspaceHolder,
+    finishDeferredWake,
     finalizeAiConnectionBusyDeferral,
     finalizeWorkspaceBusyDeferral,
     finalizeAgentDirectoryBusyDeferral,

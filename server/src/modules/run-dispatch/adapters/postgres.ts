@@ -108,6 +108,7 @@ import type {
 import { RunDispatchApplicationError } from "../application/types.js";
 import { parkWorkspaceBusyRetryInTx } from "./workspace-busy-wait.js";
 import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js";
+import { runContextWithRedactionHistory } from "../../../services/run-secret-redaction.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type LoadGateFactsInput = {
@@ -1428,7 +1429,7 @@ export function createPostgresRunDispatchAdapter(
         status: "scheduled_retry",
         scheduledRetryAt,
         updatedAt: now,
-        contextSnapshot: { ...parseObject(run.contextSnapshot), scheduledRetryAt: scheduledRetryAt.toISOString() },
+        contextSnapshot: runContextWithRedactionHistory({ ...parseObject(run.contextSnapshot), scheduledRetryAt: scheduledRetryAt.toISOString() }),
         resultJson: { ...parseObject(run.resultJson), executionWait },
       })
       .where(and(
