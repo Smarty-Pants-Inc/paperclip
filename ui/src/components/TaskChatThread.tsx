@@ -3117,8 +3117,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         emptyStoppedRunIds.add(source.id);
         const openingIds = openingInputsByRun.get(source.id)?.questionIds;
         const returned = (meta?.resultJson?.personStop as { returned?: unknown } | undefined)?.returned;
-        if (source.status === "cancelled" && openingIds?.size && Array.isArray(returned) &&
-            !meta?.firstTurnCommentIds?.length && !meta?.workPreview?.length &&
+        if (source.status === "cancelled" && meta?.startedAt && openingIds?.size && Array.isArray(returned) &&
+            !meta.firstTurnCommentIds?.length && !meta.workPreview?.length &&
             entries.every(entry => !entry.steeringEvent && (entry.kind === "system" || entry.kind === "stderr"))) {
           const returnedIds = new Set(returned);
           if ([...openingIds].every(id => returnedIds.has(id))) continue;
