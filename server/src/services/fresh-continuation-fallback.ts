@@ -772,9 +772,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id });
   if (delivery === "saved_input") {
-    // The recovery hold these saved wakes waited on is settled here: clear that
-    // wait so the person's input resumes at once instead of after its spacing.
-    await tx.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} - 'executionWait'`, updatedAt: now })
+    // The recovery hold these saved wakes waited on is settled here. The wait
+    // stays as it was; it is marked due now, so the person's input resumes at
+    // once instead of after the saved-wake spacing (one pass: a later refusal
+    // updates the wake and the spacing applies again).
+    await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: sql`jsonb_set(${agentWakeupRequests.payload},
+      '{executionWait,expediteAt}', to_jsonb(${now.getTime()}::bigint))` })
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
         personOwnWake(), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
         sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`));
@@ -943,11 +946,11 @@ export async function expediteFreshContinuationChecks(tx: Db, input: { companyId
  * transaction so the saved input starts without waiting for a worker pass.
  * Call after the person's wake is saved as deferred. */
 export async function continueBackedOffTaskForPersonInput(tx: Db, input: { companyId: string; issueId: string },
-  now = new Date()) {
+  now = new Date()): Promise<{ recorded: boolean }> {
   const [person] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`, personOwnWake())).limit(1);
-  if (!person) return;
+  if (!person) return { recorded: false };
   const expedited = await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
     '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))` }).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
@@ -956,13 +959,17 @@ export async function continueBackedOffTaskForPersonInput(tx: Db, input: { compa
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`))
     .returning({ status: issueRecoveryActions.status,
       runId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` });
-  if (!expedited.length) return;
+  if (!expedited.length) return { recorded: false };
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
   for (const runId of new Set(expedited.filter(hold => hold.status !== "resolved" && hold.runId).map(hold => hold.runId!))) {
     const result = await continueFreshInTransaction(tx, { companyId: input.companyId, runId, trigger: "continuation_wake",
       delivery: "record", now });
-    if (result.kind === "continued" || result.kind === "already_continued") return;
+    // A recorded continuation is delivered by the continuation pass: the
+    // caller runs that pass once this transaction commits.
+    if (result.kind === "continued") return { recorded: result.delivery === "recorded" };
+    if (result.kind === "already_continued") return { recorded: false };
   }
+  return { recorded: false };
 }
 
 /** Not yet checked, or due for another check. */

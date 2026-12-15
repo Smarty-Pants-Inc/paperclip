@@ -3919,6 +3919,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const cancelledRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
       const issueActivityPublications: ActivityPublication[] = [];
       const issuePostCommitActions: IssuePostCommitAction[] = [];
+      let personContinuationRecorded = false;
       let incomingRequestedAt = receiptRequest?.requestedAt ?? wakeRequestedAt;
       let oldestPersonWake: typeof agentWakeupRequests.$inferSelect | undefined;
 
@@ -4489,7 +4490,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // The hourly back-off paces only Paperclip's own attempts: once the
             // person's own message or Retry is saved, its backed-off task continues now.
             if (opts.requestedByActorType === "user") {
-              await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
+              const continued = await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
+              personContinuationRecorded ||= continued.recorded;
             }
             return deferred;
           };
@@ -5758,6 +5760,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           },
           async executeIssueActions() {
             await executeIssuePostCommitActions(db, issuePostCommitActions);
+            // A person's input continued a backed-off task as a recorded
+            // continuation: deliver it now, not on the continuation pass's next turn.
+            if (personContinuationRecorded) {
+              try {
+                const [{ deliverReconciledExecutions }, { heartbeatService }] = await Promise.all([
+                  import("../execution-recovery-resolution.js"), import("../heartbeat.js")]);
+                await deliverReconciledExecutions(db, heartbeatService(db).wakeup);
+              } catch (err) {
+                logger.warn({ err, issueId }, "could not deliver a person's recorded continuation at once; the continuation pass delivers it");
+              }
+            }
             // Agent-authored comments from either HTTP or plugin callers use
             // one post-commit door. admitIssueWake awaits its transaction before
             // executing these effects; comment creation has already committed.

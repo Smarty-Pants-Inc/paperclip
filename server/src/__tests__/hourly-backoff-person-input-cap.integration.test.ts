@@ -160,4 +160,28 @@ suite("hourly back-off and a person's own input", () => {
     expect(next).toBeDefined();
     expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).toContain(message!.id);
   }, 60_000);
+
+  it("starts the isolated continuation for a person's message when the message is saved, without waiting for a pass", async () => {
+    const f = await failedRun(undefined, true);
+    await automaticContinuations(f.issueId, FRESH_CONTINUATIONS_PER_HOUR);
+    await db.update(heartbeatRuns).set({ processPid: 4242, processHostHash: "replaced-server",
+      processStartedAt: new Date(Date.now() - 120_000) }).where(eq(heartbeatRuns.id, f.runId));
+    // Backed off: the next automatic check is an hour away.
+    await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+      freshContinuationCheck: { kind: "backoff", checks: 1, checkedAt: Date.now(), nextCheckAt: Date.now() + 3_000_000 } })}::jsonb` })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+    const [message] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: userId, body: "Please try again now." }).returning();
+    await heartbeatService(db).wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: message!.id, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: message!.id, wakeCommentId: message!.id,
+        source: "issue.comment", wakeReason: "issue_commented" } });
+    // No continuation pass has run: the run exists because the message was saved.
+    const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    expect(next).toBeDefined();
+    expect(queuedCommentIdsFromRunContext(next!.contextSnapshot)).toContain(message!.id);
+  }, 60_000);
+
 });
