@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, isNotNull, not, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, gt, isNotNull, not, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 
@@ -9,31 +9,40 @@ import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-sto
  *
  * No new state: the control plane already holds the evidence. A typed refusal (stale or missing checkpoint, a restore the
  * store could not serve) fails its run with NATIVE_CHECKPOINT_RESUME_REFUSED (native-checkpoint-resume-stop.ts), and only
- * that typed code sets it. The conversation is refused while that run is the newest of its runs that was refused or that
- * succeeded BY RESUMING (a session.resumed event and no session.started: a success that opened a fresh or replacement
- * provider session restored nothing and lifts nothing). A run that failed for another reason, was cancelled, is still
- * queued or running, or succeeded in a replacement neither sets nor lifts it. A /new or a reset session has another id.
+ * that typed code sets it. The conversation is refused from the newest such run until a later run RESUMES THAT SAME PROVIDER
+ * SESSION and succeeds (a session.resumed event, no session.started, and the same providerSessionId in its run checkpoint as the
+ * refused run's): a success that opened a fresh or replacement provider session, or resumed another one under the same
+ * normalized id, restored nothing and lifts nothing. A run that failed for another reason, was cancelled, or is still queued or
+ * running neither sets nor lifts it. A /new or a reset session has another id.
  */
-export type NativeSessionResumeRefusal = { runId: string; finishedAt: Date | null };
+/** The refused run's identity: selection and admission compare the checkpoint they hold with it, and a lift needs the same one. */
+export type NativeSessionResumeRefusal = { runId: string; finishedAt: Date | null; providerSessionId: string | null;
+  driverKind: string | null; ownerAgentId: string };
 
 const runHasEvent = (runId: typeof heartbeatRuns.id, companyId: typeof heartbeatRuns.companyId, eventType: string) =>
   exists(sql`(select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${runId}
     and ${heartbeatRunEvents.companyId} = ${companyId} and ${heartbeatRunEvents.eventType} = ${eventType})`);
+const checkpointProviderSessionId = sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}'`;
 
 export async function readNativeSessionResumeRefusal(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string,
   normalizedSessionId: string | null | undefined): Promise<NativeSessionResumeRefusal | null> {
   if (!normalizedSessionId) return null;
-  const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
-    finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId),
-    eq(heartbeatRuns.nativeSessionId, normalizedSessionId),
-    isNotNull(heartbeatRuns.finishedAt),
-    or(
-      and(eq(heartbeatRuns.status, "succeeded"), runHasEvent(heartbeatRuns.id, heartbeatRuns.companyId, "session.resumed"),
-        not(runHasEvent(heartbeatRuns.id, heartbeatRuns.companyId, "session.started"))),
-      and(eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED))),
+  const [refused] = await db.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, agentId: heartbeatRuns.agentId,
+    driverKind: heartbeatRuns.driverKind, providerSessionId: checkpointProviderSessionId }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), isNotNull(heartbeatRuns.finishedAt),
+    eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED),
   )).orderBy(sql`${heartbeatRuns.finishedAt} desc`, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  return latest && latest.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED ? { runId: latest.id, finishedAt: latest.finishedAt } : null;
+  if (!refused?.finishedAt) return null;
+  const [lift] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), eq(heartbeatRuns.status, "succeeded"),
+    gt(heartbeatRuns.finishedAt, refused.finishedAt),
+    runHasEvent(heartbeatRuns.id, heartbeatRuns.companyId, "session.resumed"),
+    not(runHasEvent(heartbeatRuns.id, heartbeatRuns.companyId, "session.started")),
+    // The same provider session as the refused run's; with none recorded, a resume alone is all there is to bind to.
+    ...(refused.providerSessionId ? [sql`${checkpointProviderSessionId} = ${refused.providerSessionId}`] : []),
+  )).limit(1);
+  return lift ? null : { runId: refused.id, finishedAt: refused.finishedAt, providerSessionId: refused.providerSessionId,
+    driverKind: refused.driverKind, ownerAgentId: refused.agentId };
 }
 
 /**
