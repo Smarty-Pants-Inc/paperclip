@@ -79,6 +79,22 @@ async function flushReact() {
   flushSync(() => {});
 }
 
+/** Fork (#26652): a browser that is already signed in when it opens the link
+ * confirms which account joins; nothing is accepted before that click. */
+async function joinAsSignedInAccount(container: HTMLElement, email: string) {
+  expect(acceptInviteMock).not.toHaveBeenCalled();
+  expect(container.textContent).toContain(`You're signed in as ${email}.`);
+  const buttons = Array.from(container.querySelectorAll("button"));
+  expect(buttons.some((button) => button.textContent === "Use a different account")).toBe(true);
+  const join = buttons.find((button) => button.textContent === `Join as ${email}`);
+  expect(join).toBeDefined();
+  await act(async () => {
+    join!.click();
+  });
+  await flushReact();
+  await flushReact();
+}
+
 function renderInviteLanding(root: ReturnType<typeof createRoot>, queryClient: QueryClient) {
   root.render(
     <MemoryRouter initialEntries={["/invite/pcp_invite_test"]}>
@@ -591,6 +607,7 @@ describe("InviteLandingPage", () => {
     await flushReact();
     await flushReact();
 
+    await joinAsSignedInAccount(container, "jane@example.com");
     expect(acceptInviteMock).toHaveBeenCalledWith("pcp_invite_test", { requestType: "human" });
     expect(container.textContent).toContain("Request to join Acme Robotics");
     expect(container.textContent).toContain("Your request is awaiting approval.");
@@ -644,6 +661,7 @@ describe("InviteLandingPage", () => {
     await flushReact();
     await flushReact();
 
+    await joinAsSignedInAccount(container, "jane@example.com");
     expect(isBlockedFromReplay("pcp_claim_Vb38nQe7Rw", container)).toBe(true);
     expect(isBlockedFromReplay("pcp_invite_Hx9dLq", container)).toBe(true);
 
@@ -700,6 +718,7 @@ describe("InviteLandingPage", () => {
     await flushReact();
     await flushReact();
 
+    await joinAsSignedInAccount(container, "jane@example.com");
     expect(acceptInviteMock).toHaveBeenCalledWith("pcp_invite_test", { requestType: "human" });
     expect(setSelectedCompanyIdMock).toHaveBeenCalledWith("company-1", { source: "manual" });
     expect(queryClient.getQueryState(queryKeys.access.currentBoardAccess)?.isInvalidated).toBe(true);
@@ -957,6 +976,7 @@ describe("InviteLandingPage", () => {
 
       expect(listCompaniesMock).toHaveBeenCalled();
       expect(container.textContent).not.toContain("Already in this organization");
+      await joinAsSignedInAccount(container, "sam@example.com");
       expect(acceptInviteMock).toHaveBeenCalledWith("pcp_invite_test", { requestType: "human" });
       expect(container.textContent).toContain("Request to join Acme Robotics");
 
@@ -1120,6 +1140,7 @@ describe("InviteLandingPage", () => {
     await flushReact();
     await flushReact();
 
+    await joinAsSignedInAccount(container, "jane@example.com");
     expect(acceptInviteMock).toHaveBeenCalledWith("pcp_invite_test", { requestType: "human" });
     expect(container.textContent).toContain("Request to join Acme Robotics");
 
@@ -1173,6 +1194,7 @@ describe("InviteLandingPage", () => {
     await flushReact();
     await flushReact();
 
+    await joinAsSignedInAccount(container, "jane@example.com");
     expect(acceptInviteMock).toHaveBeenCalledWith("pcp_invite_test", { requestType: "human" });
     expect(container.textContent).toContain("Request to join Acme Robotics");
 

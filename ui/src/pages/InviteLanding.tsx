@@ -13,6 +13,7 @@ import { fetchCompanyListForCurrentAccount, useCompanyListQuery } from "../api/c
 import { healthApi } from "../api/health";
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useSignOut } from "@/hooks/useSignOut";
 import { clearPendingInviteToken, rememberPendingInviteToken } from "../lib/invite-memory";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, formatDate } from "../lib/utils";
@@ -228,6 +229,12 @@ export function InviteLandingPage() {
   const [error, setError] = useState<string | null>(null);
   const [authFeedback, setAuthFeedback] = useState<AuthFeedback | null>(null);
   const [autoAcceptStarted, setAutoAcceptStarted] = useState(false);
+  // Fork: a browser that opens the link already signed in may hold a different
+  // account than the one the invite was meant for. Only an account signed in or
+  // created on this page for this invite accepts without a click; any other
+  // session confirms which account joins first.
+  const [signedInForInvite, setSignedInForInvite] = useState(false);
+  const signOut = useSignOut();
   const authErrorId = "invite-auth-error";
 
   const healthQuery = useQuery({
@@ -279,6 +286,7 @@ export function InviteLandingPage() {
 
   useEffect(() => {
     setAutoAcceptStarted(false);
+    setSignedInForInvite(false);
   }, [token]);
 
   useEffect(() => {
@@ -319,6 +327,7 @@ export function InviteLandingPage() {
   // is open and the mutation would run with no invite, failing client-side with
   // "Invite not found" before any request is sent.
   const shouldAutoAcceptHumanInvite =
+    signedInForInvite &&
     Boolean(sessionQuery.data) &&
     Boolean(invite) &&
     !showsAgentForm &&
@@ -332,6 +341,16 @@ export function InviteLandingPage() {
     sessionQuery.data?.user.name?.trim() ||
     sessionQuery.data?.user.email?.trim() ||
     "this account";
+  const sessionAccount =
+    sessionQuery.data?.user.email?.trim() ||
+    sessionQuery.data?.user.name?.trim() ||
+    "this account";
+  const confirmsSignedInAccount =
+    Boolean(sessionQuery.data) &&
+    !showsAgentForm &&
+    !isCurrentMember &&
+    !shouldAutoAcceptHumanInvite &&
+    invite?.inviteType !== "bootstrap_ceo";
 
   const authCanSubmit =
     email.trim().length > 0 &&
@@ -396,6 +415,7 @@ export function InviteLandingPage() {
       });
     },
     onSuccess: async () => {
+      setSignedInForInvite(true);
       setAuthFeedback(null);
       rememberPendingInviteToken(token);
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
@@ -832,6 +852,8 @@ export function InviteLandingPage() {
                       ? "Already in this organization"
                       : shouldAutoAcceptHumanInvite
                       ? "Completing organization access"
+                      : confirmsSignedInAccount
+                      ? `Join ${companyDisplayName}?`
                       : invite.inviteType === "bootstrap_ceo"
                         ? "Accept bootstrap invite"
                         : "Accept organization invite"}
@@ -841,6 +863,8 @@ export function InviteLandingPage() {
                       ? `Granting your access to ${companyDisplayName}.`
                       : isCurrentMember
                       ? `This account already belongs to ${companyDisplayName}.`
+                      : confirmsSignedInAccount
+                      ? `You're signed in as ${sessionAccount}. Joining adds this account to ${companyDisplayName}.`
                       : `This will ${
                           invite.inviteType === "bootstrap_ceo" ? "finish setting up Paperclip" : `grant or complete your access to ${companyDisplayName}`
                         }.`}
@@ -865,9 +889,20 @@ export function InviteLandingPage() {
                       acceptMutation.mutate();
                     }}
                   >
-                    {acceptMutation.isPending ? "Working..." : joinButtonLabel}
+                    {acceptMutation.isPending ? "Working..." : confirmsSignedInAccount ? `Join as ${sessionAccount}` : joinButtonLabel}
                   </Button>
                 )}
+                {sessionQuery.data && !isCurrentMember && !shouldAutoAcceptHumanInvite ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="w-full rounded-none"
+                    disabled={acceptMutation.isPending || signOut.isPending}
+                    onClick={() => signOut.mutate()}
+                  >
+                    {signOut.isPending ? "Signing out..." : "Use a different account"}
+                  </Button>
+                ) : null}
               </div>
             )}
           </section>
