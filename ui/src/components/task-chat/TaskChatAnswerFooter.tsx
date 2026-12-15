@@ -117,7 +117,13 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
 export type TaskChatRunClock = { startedAtMs: number; finishedAtMs: number | null };
 
 /** How long a finished answer's footer waits for its saved copy before it uses the native completion. */
-export const SAVED_ANSWER_WAIT_MS = 10_000;
+export const SAVED_ANSWER_WAIT_MS = 2_000;
+
+// Answers whose saved copy came late on this screen keep the native end they showed, through the
+// copy's arrival and the run's settling, until the page reloads. Keyed by run and answer text,
+// which the native and the saved copy share.
+const lateSaveEnds = new Map<string, number>();
+const LATE_SAVE_ENDS_MAX = 200;
 
 /** The saved/native final's own seal, never the newest answer in its run. */
 export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false, awaitingSave = false }: {
@@ -135,19 +141,23 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runCloc
   // a missing terminal event cannot leave a working label under the answer.
   const currentRunId = useTaskChatSessionRun();
   // The wait for the saved copy is bounded: a late save (and a late run end) must never leave a
-  // finished answer without its ending. Past the bound the native completion ends the clock.
-  const nativeEnd = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
-  const [expiredWait, setExpiredWait] = useState<string | null>(null);
-  const waitExpired = expiredWait === answer.id;
+  // finished answer without its ending. Past the bound the native completion ends the clock, and
+  // this screen keeps that number when the copy lands later; a reload reads the saved time.
+  const ownEnd = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
+  const lateSaveKey = runId ? `${runId}:${answer.text}` : null;
+  const [, setLateSave] = useState(0);
+  const lateSaveEnd = lateSaveKey ? lateSaveEnds.get(lateSaveKey) : undefined;
   useEffect(() => {
-    if (!awaitingSave || waitExpired || nativeEnd == null || !Number.isFinite(nativeEnd)) return;
+    if (!awaitingSave || !lateSaveKey || lateSaveEnd != null || ownEnd == null || !Number.isFinite(ownEnd)) return;
     const timer = window.setTimeout(() => {
       console.warn("[task-chat] saved answer copy not received in time; using its native completion", { runId, answerId: answer.id });
-      setExpiredWait(answer.id);
-    }, Math.max(0, nativeEnd + SAVED_ANSWER_WAIT_MS - Date.now()));
+      if (lateSaveEnds.size >= LATE_SAVE_ENDS_MAX) lateSaveEnds.delete(lateSaveEnds.keys().next().value!);
+      lateSaveEnds.set(lateSaveKey, ownEnd);
+      setLateSave(value => value + 1);
+    }, Math.max(0, ownEnd + SAVED_ANSWER_WAIT_MS - Date.now()));
     return () => window.clearTimeout(timer);
-  }, [awaitingSave, waitExpired, nativeEnd, runId, answer.id]);
-  const end = awaitingSave && !waitExpired ? undefined : nativeEnd;
+  }, [awaitingSave, lateSaveKey, lateSaveEnd, ownEnd, runId, answer.id]);
+  const end = lateSaveEnd ?? (awaitingSave ? undefined : ownEnd);
   const duration = end == null ? null
     : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs: runClock?.startedAtMs ?? startedAtMs, finishedAtMs: end }));
   const sealed = end != null && Number.isFinite(end) && duration != null;
