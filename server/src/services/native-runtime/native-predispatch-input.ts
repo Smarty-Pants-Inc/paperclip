@@ -252,6 +252,14 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     )).orderBy(asc(issueComments.createdAt), asc(issueComments.id)) : [];
     ids = comments.map(comment => comment.id).filter(id => !owned.has(id) && !delivered.has(id));
     if (!ids.length) return;
+    const [earlierHandback] = pauseStopped ? await tx.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, row.run.agentId),
+        eq(agentWakeupRequests.runId, scope.id), eq(agentWakeupRequests.status, "coalesced"),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+        sql`${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'`,
+        sql`${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb`))
+      .orderBy(asc(agentWakeupRequests.requestedAt)).limit(1) : [];
+    const earlierHandbackAt = earlierHandback?.requestedAt ?? null;
     const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
       wakeReason: "issue_commented", forceFreshSession: false,
       ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
@@ -273,7 +281,9 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
       // A Pause's handback stands for the stopped run's own request, so it keeps that request's
       // place in dispatch order: a message sent while the run was starting still comes after it.
-      ...(pauseStopped ? { requestedAt: wake?.requestedAt ?? row.run.createdAt } : {}),
+      // A run that itself took an earlier Pause's handback keeps that handback's (older) place too.
+      ...(pauseStopped ? { requestedAt: earlierHandbackAt && earlierHandbackAt < (wake?.requestedAt ?? row.run.createdAt)
+        ? earlierHandbackAt : wake?.requestedAt ?? row.run.createdAt } : {}),
       idempotencyKey: `continuous-unanswered:${scope.id}` });
   });
 }

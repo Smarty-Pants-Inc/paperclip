@@ -157,11 +157,13 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const handbackIndex = candidates.findIndex(isPauseHandback);
     const handback = handbackIndex < 0 ? undefined : candidates[handbackIndex];
     const foldable = new Set((handbackIndex < 0 ? candidates : candidates.slice(0, handbackIndex)).map((wake) => wake.id));
+    // An unpaid handback is consumed only into a Retry that carries its still-owed messages.
+    const handbackOwes = Boolean(input.boardRetryReceiptId) && handback !== undefined &&
+      (await store.readUndeliveredLegacyCommentIds(issue.id, agentId, queuedCommentIdsFromWakePayload(handback.payload))).length > 0;
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
       wake.id === input.boardRetryReceiptId ||
-      // An unpaid handback is consumed only into a Retry that carries its messages.
-      (Boolean(input.boardRetryReceiptId) && wake.id === handback?.id && queuedCommentIdsFromWakePayload(wake.payload).length > 0) ||
+      (handbackOwes && wake.id === handback?.id) ||
       (!input.retryOnlySource && !handbackOnly && foldable.has(wake.id) && isOrdinaryBoardComment(wake)));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;

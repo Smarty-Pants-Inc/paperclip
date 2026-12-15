@@ -137,19 +137,23 @@ export async function undeliveredLegacyUserCommentIds(
         and pause_handback.idempotency_key = 'continuous-unanswered:' || heartbeat_runs.id::text
         and pause_handback.status = 'deferred_issue_execution'
         and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)`,
-    // A repeated Pause: the first handback went into a run that a second Pause stopped before provider work.
-    // Follow the chain to an unpaid handback (bounded at three Pauses); the stopped run's input is still owed.
-    sql`not exists (select 1 from ${agentWakeupRequests} first_handback
-      join ${agentWakeupRequests} next_handback on next_handback.company_id = first_handback.company_id
-        and next_handback.idempotency_key = 'continuous-unanswered:' || first_handback.run_id::text
-      left join ${agentWakeupRequests} third_handback on third_handback.company_id = next_handback.company_id
-        and next_handback.status = 'coalesced' and next_handback.run_id is not null
-        and third_handback.idempotency_key = 'continuous-unanswered:' || next_handback.run_id::text
-      where first_handback.company_id = heartbeat_runs.company_id
-        and first_handback.idempotency_key = 'continuous-unanswered:' || heartbeat_runs.id::text
-        and first_handback.status = 'coalesced' and first_handback.run_id is not null
-        and (next_handback.status = 'deferred_issue_execution' or third_handback.status = 'deferred_issue_execution')
-        and coalesce(first_handback.payload#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb, false))`,
+    // A repeated Pause: a handback that went into a run a later Pause stopped again, at any depth, leaves the
+    // first stopped run's input owed while the chain ends at an unpaid handback (the depth bound breaks cycles).
+    sql`not exists (with recursive pause_chain(run_id, depth) as (
+        select heartbeat_runs.id, 0
+        union
+        select taken.run_id, pause_chain.depth + 1 from pause_chain join ${agentWakeupRequests} taken
+          on taken.company_id = heartbeat_runs.company_id
+          and taken.idempotency_key = 'continuous-unanswered:' || pause_chain.run_id::text
+          and taken.status = 'coalesced' and taken.run_id is not null
+          and coalesce(taken.payload#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb, false)
+        where pause_chain.depth < 64)
+      select 1 from pause_chain join ${agentWakeupRequests} unpaid
+        on unpaid.company_id = heartbeat_runs.company_id
+        and unpaid.idempotency_key = 'continuous-unanswered:' || pause_chain.run_id::text
+        and unpaid.status = 'deferred_issue_execution'
+        and coalesce(unpaid.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+      where pause_chain.depth > 0)`,
     or(...commentIds.map(id => or(
       sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id}`,
       sql`${heartbeatRuns.contextSnapshot}->'wakeCommentIds' @> ${JSON.stringify([id])}::jsonb`,
