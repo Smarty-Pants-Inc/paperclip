@@ -592,11 +592,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
               where ${chatMessageLinks.companyId} = ${heartbeatRuns.companyId}
                 and ${chatMessageLinks.conversationId} = ${chatConversations.id}
                 and ${chatMessageLinks.direction} = 'inbound'
-                and (
-                  ${chatMessageLinks.commentId}::text = ${run.contextWakeCommentId}
-                  or ${chatMessageLinks.commentId}::text = ${run.contextCommentId}
-                  or ${run.contextWakeCommentIds} ? ${chatMessageLinks.commentId}::text
-                )
+                and ${chatMessageLinks.commentId} = any(${run.contextCommentIds})
             )`,
             sql`exists (
               select 1
