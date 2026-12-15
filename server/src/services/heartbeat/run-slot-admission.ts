@@ -90,6 +90,7 @@ export function ownerChatRunSql() {
         and (${r.issueId} is null or ${r.issueId} = ${i.id})
         and ${c.deletedAt} is null and ${c.authorAgentId} is null and ${c.createdByRunId} is null
         and ${c.origin} = 'comment' and btrim(${c.clientRequestId}) <> ''
+        and ${w.idempotencyKey} like 'conversation-comment:%'
         and ${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text))`;
 }
 
