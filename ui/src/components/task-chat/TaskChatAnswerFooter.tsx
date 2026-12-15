@@ -1,4 +1,4 @@
-import { createContext, useContext, useId, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useState, type ReactNode } from "react";
 import { AlertCircle, ChevronDown } from "lucide-react";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { SystemNoticeMetadataSections } from "@/components/SystemNotice";
@@ -116,6 +116,9 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
 
 export type TaskChatRunClock = { startedAtMs: number; finishedAtMs: number | null };
 
+/** How long a finished answer's footer waits for its saved copy before it uses the native completion. */
+export const SAVED_ANSWER_WAIT_MS = 10_000;
+
 /** The saved/native final's own seal, never the newest answer in its run. */
 export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false, awaitingSave = false }: {
   answer: TaskChatMessageItem;
@@ -131,7 +134,20 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runCloc
   // work the person waits for, so the run's later finish never changes it, and
   // a missing terminal event cannot leave a working label under the answer.
   const currentRunId = useTaskChatSessionRun();
-  const end = awaitingSave ? undefined : answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
+  // The wait for the saved copy is bounded: a late save (and a late run end) must never leave a
+  // finished answer without its ending. Past the bound the native completion ends the clock.
+  const nativeEnd = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
+  const [expiredWait, setExpiredWait] = useState<string | null>(null);
+  const waitExpired = expiredWait === answer.id;
+  useEffect(() => {
+    if (!awaitingSave || waitExpired || nativeEnd == null || !Number.isFinite(nativeEnd)) return;
+    const timer = window.setTimeout(() => {
+      console.warn("[task-chat] saved answer copy not received in time; using its native completion", { runId, answerId: answer.id });
+      setExpiredWait(answer.id);
+    }, Math.max(0, nativeEnd + SAVED_ANSWER_WAIT_MS - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [awaitingSave, waitExpired, nativeEnd, runId, answer.id]);
+  const end = awaitingSave && !waitExpired ? undefined : nativeEnd;
   const duration = end == null ? null
     : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs: runClock?.startedAtMs ?? startedAtMs, finishedAtMs: end }));
   const sealed = end != null && Number.isFinite(end) && duration != null;
