@@ -268,7 +268,7 @@ describe.skipIf(!support.supported)("a Resume's restart batches only its own per
 
     await drainRuns(f, running.id);
     const restartRun = await readRun((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id)))[0]!.runId!);
-    expect(queuedCommentIdsFromRunContext(restartRun.contextSnapshot ?? {}), "the restart never holds #3").not.toContain(third);
+    expect(queuedCommentIdsFromRunContext(restartRun.contextSnapshot ?? {}), "the restart runs #1 alone").toEqual([f.first]);
     expect(restartRun.responsibleUserId, "the restart acts for its own person").toBe(f.owner);
     expect((await laterRuns(f)).filter(run => run.ids.includes(third)), "#3 runs once, on its own, under its author")
       .toEqual([{ ids: [third], responsibleUserId: f.other }]);
@@ -287,7 +287,8 @@ describe.skipIf(!support.supported)("a Resume's restart batches only its own per
 
     await drainRuns(f, running.id);
     const restartRun = await readRun((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id)))[0]!.runId!);
-    expect(queuedCommentIdsFromRunContext(restartRun.contextSnapshot ?? {}), "the restart never holds #3").not.toContain(third);
+    expect(queuedCommentIdsFromRunContext(restartRun.contextSnapshot ?? {}), "the restart runs #1 alone").toEqual([f.first]);
+    expect(restartRun.responsibleUserId, "the restart acts for its own person").toBe(f.owner);
     expect((await laterRuns(f)).filter(run => run.ids.includes(third)), "#3 runs once, on its own, under its author")
       .toEqual([{ ids: [third], responsibleUserId: f.other }]);
   }, 60_000);
