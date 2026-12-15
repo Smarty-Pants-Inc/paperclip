@@ -3242,6 +3242,7 @@ export function createToolGatewayService(
     // deadlines, task closure and current authorization still gate execution.
     const expiresAt = actionRequest.expiresAt;
 
+    const holdsRunValue = await argumentsHoldRunValue(input.session, canonicalArguments);
     let signedArguments: ReturnType<typeof signToolArguments>;
     try {
       signedArguments = signToolArguments({
@@ -3252,6 +3253,7 @@ export function createToolGatewayService(
         executionOnApprove: true,
         identityContextId: input.session.identityContextId ?? undefined,
         signingSecret: options.toolActionSigningSecret,
+        encrypt: holdsRunValue,
       });
     } catch (error) {
       await writeToolReviewChange(db, actionRequest.companyId, tx => tx
@@ -10498,6 +10500,25 @@ export function createToolGatewayService(
    * the run's registered values, so a later call that passes one back as an argument stores it masked. It applies to
    * the summary's text before it is cut; the arguments the tool receives, hashes and sizes are unchanged. When the
    * run's values cannot be read, the summary is withheld. */
+  /**
+   * Whether canonical arguments hold a value the run registered (either registry: tool values and output secrets), at
+   * the escape depths a value appears at inside them. An agent can copy such a value into any argument, whatever its
+   * name or shape. A registry that cannot be read counts as holding one, so the arguments are encrypted.
+   */
+  async function argumentsHoldRunValue(session: { companyId: string; runId?: string | null }, canonicalArguments: string) {
+    if (!session.runId) return false;
+    try {
+      const [toolValues, outputValues] = await Promise.all([
+        createRunSecretRedactionRegistry(db).redactionValuesForRun(session.companyId, session.runId),
+        createRunOutputSecretStore(db).valuesForRun(session.companyId, session.runId),
+      ]);
+      return [...toolValues, ...outputValues].some(value => value.trim().length >= 8 && [value, JSON.stringify(value).slice(1, -1),
+        JSON.stringify(JSON.stringify(value).slice(1, -1)).slice(1, -1)].some(form => canonicalArguments.includes(form)));
+    } catch {
+      return true;
+    }
+  }
+
   async function runValuesSummaryMask(session: { companyId: string; runId?: string | null }): Promise<((text: string) => string) | undefined> {
     if (!session.runId) return undefined;
     try {
@@ -12939,6 +12960,7 @@ export function createToolGatewayService(
             requireResolvedCredentials: true,
           },
         );
+        const holdsRunValue = await argumentsHoldRunValue(session, canonicalArguments);
         let signedArguments: ReturnType<typeof signToolArguments>;
         try {
           signedArguments = signToolArguments({
@@ -12948,6 +12970,7 @@ export function createToolGatewayService(
             approvalSnapshot: approvalSnapshot ?? undefined,
             executionOnApprove: true,
             signingSecret: options.toolActionSigningSecret,
+            encrypt: holdsRunValue,
           });
         } catch (error) {
           await writeToolReviewChange(db, pendingActionRequest.companyId, tx => tx
