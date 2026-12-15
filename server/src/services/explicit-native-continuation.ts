@@ -556,12 +556,17 @@ export async function admitExplicitNativeContinuation(input: {
       && taskRetry?.sourceRunId === run.id
       && boundAcceptedInteractionId
       && taskRetry.acceptedConfirmationOrigin?.interactionId === boundAcceptedInteractionId
-      && taskRetry.acceptedConfirmationOrigin.resolvedByUserId === actorId
+      && (await taskRetryMutationAllowed(db, {
+        companyId,
+        issueId,
+        actorId,
+        actorSource: taskRetry.actorSource,
+      }))
       && (await readStrandedAcceptedConfirmation(db, {
         companyId,
         issueId,
         interactionId: boundAcceptedInteractionId,
-        requiredResolvedByUserId: actorId,
+        requiredResolvedByUserId: taskRetry.acceptedConfirmationOrigin.resolvedByUserId,
       })),
     );
     if (retry && run.status === "cancelled" && !canContinueCancelledRun(run) && !cancelledStartup && !cancelledConversationTurn)
