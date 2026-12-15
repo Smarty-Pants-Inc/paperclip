@@ -145,9 +145,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
+    // A Pause's handback runs the stopped request alone: messages saved after it get their own run.
+    const handbackOnly = candidates.some((wake) => wake.id === executionWaitRequestId &&
+      parseObject(parseObject(wake.payload).executionWait).savedAtPauseStop === true);
     const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && !handbackOnly && isOrdinaryBoardComment(wake)));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
