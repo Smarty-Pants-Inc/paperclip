@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { unansweredHandedInputs } from "../../../services/conversation-owed-input.js";
 
@@ -51,8 +51,9 @@ export function distinctReplyBindings(inputs: string[], bound: Map<string, Set<s
 }
 
 /**
- * Durable reply evidence for a Retry's source run: the run received at least one person's message in this
- * conversation, and every such message has a saved reply that is positively bound to it.
+ * Durable reply evidence for a Retry's source run: the run's input set (the person messages its receipts name,
+ * plus every one saved or edited while it was alive, whatever path delivered it) is not empty, and every
+ * message in it has a saved reply that is positively bound to it.
  * - One message: a saved agent reply to it (`unansweredHandedInputs`) is enough.
  * - Several messages: each needs its OWN saved reply, named by a `continuousReplies` receipt of the run
  *   (`questionCommentIds`). A run whose single final follows all of them has no such receipt, and
@@ -63,16 +64,24 @@ export function distinctReplyBindings(inputs: string[], bound: Map<string, Set<s
  */
 export async function sourceRunInputsAnswered(tx: Db, input: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
   const [run] = await tx.select({ id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
-    contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson,
+    startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   const received = run ? receivedCommentIds(run) : [];
   if (!run || !received.length) return false;
+  // A message can reach a run by paths the run's own receipts do not all record: an acknowledged steer, or a
+  // queued message the run read through task history and cited in its result. So the run's input set is every
+  // person message that was saved, or edited, while the run was alive, plus every one its receipts name. A
+  // message in that set that no reply is bound to keeps the Retry; there is no need to know which path it took.
+  const aliveFrom = run.startedAt ?? run.createdAt;
+  const arrived = sql`(greatest(${issueComments.createdAt}, ${issueComments.updatedAt}) > ${aliveFrom.toISOString()}::timestamptz
+    ${run.finishedAt ? sql`and ${issueComments.createdAt} <= ${run.finishedAt.toISOString()}::timestamptz` : sql``})`;
   // Only a person's saved message of this conversation can be owed an answer (the filter
   // conversationOwedInputs applies); anything else a run's receipts name is not an input.
   const persons = await tx.select({ id: issueComments.id }).from(issueComments)
     .innerJoin(issues, and(eq(issues.companyId, issueComments.companyId), eq(issues.id, issueComments.issueId)))
     .where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
-      inArray(issueComments.id, received), isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId),
+      or(inArray(issueComments.id, received), arrived), isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId),
       isNull(issueComments.conversationSessionGeneration), eq(issueComments.origin, "comment"),
       sql`${issues.conversationAgentId} is not null and ${issueComments.authorUserId} = ${issues.conversationUserId}
         and coalesce(${issueComments.authorType}, 'user') = 'user' and btrim(${issueComments.body}) <> '/new'`));
