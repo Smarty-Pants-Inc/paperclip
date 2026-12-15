@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, companies,
+  companyMemberships, createDb, heartbeatRuns, issueComments, issues, toolApplications, toolConnections } from "@paperclipai/db";
+import { createInboundWakeups } from "../services/chat-channels/inbound/wakeups.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
@@ -114,6 +116,13 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
     }
   }
 
+  /** The run that took the earlier task message finishes (its outcome is outside this test), releasing the task. */
+  async function finishTaskRuns(f: Held) {
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      sql`${heartbeatRuns.id} <> ${f.run.id}`, eq(heartbeatRuns.status, "queued")));
+    await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.task.id));
+  }
+
   /** The chat's inbound owner, as the chat service registers it: it re-admits the saved receipt. */
   function chatOwner(f: Held, commentId: string) {
     return registerDeferredChatWakeOwner(db, async scope => {
@@ -184,6 +193,72 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
       await resume(f);
     } finally { unregister(); }
     expect(await runsCarrying(f, message!.id), "the kept chat message is sent exactly once").toHaveLength(1);
+  }, 120_000);
+
+  it("keeps a chat message saved while the agent is pausing, and the production chat owner re-admits it once", async () => {
+    const f = await pausingAgent();
+    // The chat's own records: an endpoint on the agent, the task's conversation, a processed delivery and its
+    // processed inbound_wakeup action, whose id is the durable receipt's id (chat-channels/inbound/wakeups.ts).
+    const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, name: "Telegram", type: "mcp_http" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: f.companyId, applicationId: application!.id,
+      uid: randomUUID(), name: "Telegram", transport: "rest_api" }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId: f.companyId, connectionId: connection!.id, provider: "telegram",
+      publicId: randomUUID(), assignedAgentId: f.agentId, status: "active" }).returning();
+    const [principal] = await db.insert(chatExternalPrincipals).values({ companyId: f.companyId, provider: "telegram",
+      providerAccountId: "bot", externalId: "42", kind: "user" }).returning();
+    const [conversation] = await db.insert(chatConversations).values({ companyId: f.companyId, endpointId: endpoint!.id,
+      issueId: f.task.id, externalConversationId: "42", externalLabel: "Chat", state: "active" }).returning();
+    const [message] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.task.id, authorType: "user",
+      authorUserId: f.userId, body: "chat: still there?" }).returning();
+    const [delivery] = await db.insert(chatDeliveries).values({ companyId: f.companyId, endpointId: endpoint!.id,
+      conversationId: conversation!.id, principalId: principal!.id, providerEventId: randomUUID(), deduplicationKey: randomUUID(),
+      eventKind: "message", state: "processed", normalizedEvent: {} }).returning();
+    const [action] = await db.insert(chatActions).values({ companyId: f.companyId, endpointId: endpoint!.id,
+      conversationId: conversation!.id, deliveryId: delivery!.id, principalId: principal!.id, kind: "inbound_wakeup",
+      providerActionId: `inbound_wakeup:${delivery!.id}`, status: "processed", updatedAt: new Date(),
+      payload: { version: 1, agentId: f.agentId, issueId: f.task.id, commentId: message!.id,
+        sessionGeneration: conversation!.sessionGeneration, requestedByActorType: "user", requestedByActorId: f.userId } }).returning();
+    const { idempotencyKey } = createDurableChatWakeupRequest({ id: action!.id, companyId: f.companyId, agentId: f.agentId,
+      issueId: f.task.id, commentId: message!.id, requestedByActorType: "user", requestedByActorId: f.userId,
+      requestedAt: action!.createdAt, authorize: async () => {} });
+    await db.insert(agentWakeupRequests).values({ id: action!.id, idempotencyKey, companyId: f.companyId, agentId: f.agentId,
+      source: "assignment", triggerDetail: "system", reason: "External chat message received", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      payload: { issueId: f.task.id, mutation: "chat_message_received", wakeCommentId: message!.id,
+        _paperclipWakeContext: { issueId: f.task.id, taskId: f.task.id, source: "chat:telegram", wakeReason: "External chat message received",
+          commentId: message!.id, wakeCommentId: message!.id, wakeCommentIds: [message!.id] } } });
+    // The production inbound owner; only its live chat authority (endpoint, principal, delivery) is this fixture's.
+    const owner = createInboundWakeups(db, {
+      authorizeInboundWakeup: async () => { throw new Error("unused"); },
+      authorizeInboundWorkStart: async (tx, source) => {
+        const [issue] = await tx.select().from(issues).where(eq(issues.id, f.task.id)).for("update");
+        const [current] = await tx.select().from(chatDeliveries).where(eq(chatDeliveries.id, source.deliveryId!));
+        return { issue: issue!, endpoint: endpoint!, conversation: conversation!, delivery: current!, resource: null };
+      },
+      attachmentOmissionDetail: () => null,
+      isExternalActionAuthorizationChange: error =>
+        (error as { details?: { code?: string } }).details?.code === "chat_action_authorization_changed",
+      redactError: error => String(error), fetchImpl: async () => { throw new Error("unused"); }, heartbeat,
+    } as Parameters<typeof createInboundWakeups>[1]);
+    try {
+      await retryPass(f);
+      expect(await wake(action!.id), "the pause's retry must not cancel a message that arrived while pausing").toMatchObject({
+        status: "deferred_issue_execution", runId: null, error: null });
+      await retryPass(f);
+      expect(await runsAfterPause(f), "no run starts while the agent is pausing").toEqual([]);
+      await settlePause(f);
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      expect(await runsAfterPause(f), "no run starts while the agent is paused").toEqual([]);
+      await resume(f);
+      // The person's message saved before the Pause takes the task's next run; the chat message is still owed behind it.
+      expect(await runsCarrying(f, f.earlyCommentId)).toHaveLength(1);
+      expect(await wake(action!.id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      await finishTaskRuns(f);
+      await resume(f);
+      expect(await runsCarrying(f, message!.id), "the production owner re-admits the kept chat message once").toHaveLength(1);
+      await resume(f);
+    } finally { owner.unregisterDeferredWakeOwner(); }
+    expect(await runsCarrying(f, message!.id), "and never a second time").toHaveLength(1);
   }, 120_000);
 
   it("keeps a person's task message re-admitted while the agent is pausing, and still returns the stopper's text", async () => {
