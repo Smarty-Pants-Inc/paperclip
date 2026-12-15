@@ -350,6 +350,7 @@ import {
 import {
   settleInterruptedNativeBootstrap,
   settleCancelledLegacyPreparation,
+  settleUnstartedCancelledLegacyRun,
 } from "./legacy-execution-recovery.js";
 import { resumePauseInterruptedWork, resumeTurnStoppedRun } from "./issue-tree-resume.js";
 import { resumeAgentPauseTurnStops } from "./agent-pause-resume.js";
@@ -2051,30 +2052,22 @@ export function heartbeatService(
     },
   });
 
-  /** The claim's own executor proves nothing started: it never entered preparation. */
-  async function settleCancelledBeforeExecutorStart(run: typeof heartbeatRuns.$inferSelect) {
-    if (run.runtimeMode !== "legacy" || run.controllerBootId !== legacyControllerBootId || !run.startedAt
-      || run.executionStage !== "preparing" || activeRunExecutions.has(run.id)
-      || run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter
-      || run.nativeIssueId || run.nativeSessionId) return;
-    const settled = await settleCancelledLegacyPreparation(db, { run, providerDispatchStarted: false });
+  /** Record the never-dispatched proof for a cancelled legacy run nobody can still be preparing. */
+  async function settleUnstartedCancelledRun(run: typeof heartbeatRuns.$inferSelect,
+    owner: { bootId: string } | "lease_expired") {
+    const { settled } = await settleUnstartedCancelledLegacyRun(db, run, owner);
     const settledIssueId = settled?.issueId ?? settled?.contextSnapshot?.issueId;
     if (typeof settledIssueId === "string") {
       await resumePauseInterruptedWork(db, { companyId: settled!.companyId, issueIds: [settledIssueId],
         actor: { actorType: "system", actorId: "system" }, wakeup: enqueueWakeup,
       }).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after a released pause"));
     }
-    const unstarted = and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.runtimeMode, "legacy"),
-      eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
-      isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt));
-    if (parseObject(run.resultJson?.startupCancellation).beforeNativeSelection === true) {
-      await db.update(heartbeatRuns).set({
-        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
-          ${JSON.stringify({ startupPreparationSettledAt: new Date().toISOString() })}::jsonb`,
-      }).where(unstarted);
-    }
-    await db.update(heartbeatRuns).set({ executionStage: "settled", controllerLeaseExpiresAt: null })
-      .where(and(unstarted, eq(heartbeatRuns.executionStage, "preparing")));
+  }
+
+  /** The claim's own executor proves nothing started: it never entered preparation. */
+  async function settleCancelledBeforeExecutorStart(run: typeof heartbeatRuns.$inferSelect) {
+    if (activeRunExecutions.has(run.id)) return;
+    await settleUnstartedCancelledRun(run, { bootId: legacyControllerBootId });
   }
 
   async function executeRunAttempt(
@@ -4994,6 +4987,12 @@ export function heartbeatService(
         await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId,
           agentId: run.agentId, status: run.status, providerResourceDisposition: "destroy",
           ...(options.trigger ? { trigger: options.trigger } : {}) });
+      }
+      // A run cancelled after its claim whose executor never unwound it (that
+      // executor returned early, or its boot is gone) is settled here once its
+      // claim's lease has expired; nothing else would ever record its proof.
+      if (run.status === "cancelled" && run.runtimeMode === "legacy" && run.executionStage === "preparing") {
+        await settleUnstartedCancelledRun(run, "lease_expired");
       }
     }
     return blocker ?? agentExecutionStopBlocker(db, agentIds, options);
