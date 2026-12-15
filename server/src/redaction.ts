@@ -1214,26 +1214,26 @@ function escapedValueEnd(input: string, from: number, lineEnd: number, layers: n
 
 // The serialized strings open at increasing positions of one text: a quote escaped through L layers closes the
 // strings opened deeper (L below the depth) or opens one (L equal to it); a deeper quote is data. A real line break
-// ends a record. Each quote and line break is read once.
+// ends a record. Each quote and line break is read once, and the next one's position is kept between calls.
 function serializedDepthAt(input: string): (index: number) => number {
   const marks = /["\r\n]/g;
-  let position = 0;
+  let next = -2; // the next unread mark: -2 not yet searched, -1 none left
   let depth = 0;
   return (index: number) => {
-    marks.lastIndex = position;
-    for (let mark = marks.exec(input); mark !== null && mark.index < index; mark = marks.exec(input)) {
-      if (mark[0] !== '"') {
+    for (;;) {
+      if (next === -2) next = marks.exec(input)?.index ?? -1;
+      if (next === -1 || next >= index) return depth;
+      if (input[next] !== '"') {
         depth = 0;
-        continue;
+      } else {
+        let start = next;
+        while (start > 0 && input[start - 1] === "\\") start -= 1;
+        const layers = escapeLayers(next - start);
+        if (layers < depth) depth = layers;
+        else if (layers === depth) depth = layers + 1;
       }
-      let start = mark.index;
-      while (start > 0 && input[start - 1] === "\\") start -= 1;
-      const layers = escapeLayers(mark.index - start);
-      if (layers < depth) depth = layers;
-      else if (layers === depth) depth = layers + 1;
+      next = -2;
     }
-    position = Math.max(position, index);
-    return depth;
   };
 }
 
@@ -1311,7 +1311,8 @@ function redactSecretAssignments(input: string): string {
       const quoteChar = /^["']/.test(value) ? value[0] : "";
       const closed = quoteChar !== "" && value.length >= 2 && value.endsWith(quoteChar);
       const bare = quoteChar === "" ? value : value.slice(1, closed ? -1 : undefined);
-      replacement = value.includes(REDACTED_EVENT_VALUE) || publicValue(name, bare)
+      // Only a value that is exactly a marker was masked already; one that merely contains a marker is masked whole.
+      replacement = value === REDACTED_EVENT_VALUE || bare === REDACTED_EVENT_VALUE || publicValue(name, bare)
         ? `${name}${value}` : `${name}${quoteChar}${REDACTED_EVENT_VALUE}${closed ? quoteChar : ""}`;
     }
     out += input.slice(copied, match.index) + replacement;

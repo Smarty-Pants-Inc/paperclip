@@ -45,17 +45,124 @@ const COMMAND_ENV_SECRET_ASSIGNMENT_RE = new RegExp(
     "`" +
     String.raw`\r\n]*)\4|((?:[^\s"'` +
     "`" +
-    String.raw`\\]|(?:\\\\)+(?=[nrt])|\\+(?![\\"'nrt]))+))`,
+    String.raw`\\]|\\+(?![\\"']))+))`,
   "gi",
 );
-// A bare value keeps an even backslash run before n, r or t (literal data one layer down) and stops at an odd one
-// (an escaped line break or tab), so it never takes the next line of a serialized command.
+// A bare value ends before a backslash run that ends in a quote, and at an escaped line break or tab of the layer it
+// is in (serializedDepthAt, encodedBreakAt); matching resumes there, so it never takes the next line of a serialized
+// command, and a backslash run outside any serialized string stays in the value.
 // A single diagnostic (not record-framed log text) may carry an escaped quoted value across a real line break: it is
-// masked whole, within a bounded span.
-const DIAGNOSTIC_ESCAPED_ASSIGNMENT_RE = new RegExp(
-  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(\\+["'])([\s\S]{0,4096}?)\2`,
+// masked whole up to its delimiter, however long.
+const DIAGNOSTIC_ESCAPED_OPENER_RE = new RegExp(
+  String.raw`(${SECRET_NAME_START}${SECRET_NAME_PATTERN}\s*=\s*)(\\+["'])`,
   "gi",
 );
+// How many layers of serialized text escape a quote: each layer turns k backslashes before it into 2k + 1.
+function escapeLayers(backslashes: number): number {
+  let run = backslashes;
+  let layers = 0;
+  while (run % 2 === 1) {
+    run = (run - 1) / 2;
+    layers += 1;
+  }
+  return layers;
+}
+
+// The serialized strings open at increasing positions of one text: a quote escaped through L layers closes the
+// strings opened deeper (L below the depth) or opens one (L equal to it); a deeper quote is data. A real line break
+// ends a record. Each quote and line break is read once, and the next one's position is kept between calls.
+function serializedDepthAt(input: string): (index: number) => number {
+  const marks = /["\r\n]/g;
+  let next = -2; // the next unread mark: -2 not yet searched, -1 none left
+  let depth = 0;
+  return (index: number) => {
+    for (;;) {
+      if (next === -2) next = marks.exec(input)?.index ?? -1;
+      if (next === -1 || next >= index) return depth;
+      if (input[next] !== '"') {
+        depth = 0;
+      } else {
+        let start = next;
+        while (start > 0 && input[start - 1] === "\\") start -= 1;
+        const layers = escapeLayers(next - start);
+        if (layers < depth) depth = layers;
+        else if (layers === depth) depth = layers + 1;
+      }
+      next = -2;
+    }
+  };
+}
+
+// Where a bare value inside a string `depth` layers deep reaches an escaped line break or tab of that layer: a
+// backslash run before n, r or t whose length is an odd multiple of 2^(depth - 1). Outside any serialized string a
+// backslash run is data. -1 if none.
+function encodedBreakAt(value: string, depth: number): number {
+  if (depth < 1) return -1;
+  const unit = 2 ** (depth - 1);
+  for (const run of value.matchAll(/\\+(?=[nrt])/g)) {
+    const length = run[0].length;
+    if (length % unit === 0 && (length / unit) % 2 === 1) return run.index;
+  }
+  return -1;
+}
+
+// Linear: matching resumes after each consumed value, and a delimiter not found after one opener is not searched for
+// again.
+function redactDiagnosticEscapedAssignments(text: string, redactedValue: string): string {
+  const re = new RegExp(DIAGNOSTIC_ESCAPED_OPENER_RE.source, DIAGNOSTIC_ESCAPED_OPENER_RE.flags);
+  const missing = new Set<string>();
+  let out = "";
+  let copied = 0;
+  for (let match = re.exec(text); match !== null; match = re.exec(text)) {
+    const delimiter = match[2]!;
+    const from = match.index + match[0].length;
+    if (missing.has(delimiter)) continue;
+    const close = text.indexOf(delimiter, from);
+    if (close === -1) {
+      missing.add(delimiter);
+      continue;
+    }
+    out += text.slice(copied, from) + redactedValue + delimiter;
+    copied = close + delimiter.length;
+    re.lastIndex = copied;
+  }
+  return copied === 0 ? text : out + text.slice(copied);
+}
+
+function redactCommandAssignments(source: string, redactedValue: string): string {
+  const re = new RegExp(COMMAND_ENV_SECRET_ASSIGNMENT_RE.source, COMMAND_ENV_SECRET_ASSIGNMENT_RE.flags);
+  const depthAt = serializedDepthAt(source);
+  let out = "";
+  let copied = 0;
+  for (let match = re.exec(source); match !== null; match = re.exec(source)) {
+    const [whole, prefix, escapedQuote, , rawQuote, , unquotedValue] = match as unknown as
+      [string, string, string?, string?, string?, string?, string?];
+    let end = match.index + whole.length;
+    let replacement: string;
+    const quote = escapedQuote ?? rawQuote;
+    if (quote) {
+      replacement = `${prefix}${quote}${redactedValue}${quote}`;
+    } else {
+      let value = unquotedValue ?? "";
+      const cut = encodedBreakAt(value, depthAt(match.index));
+      if (cut !== -1) {
+        value = value.slice(0, cut);
+        end = match.index + prefix.length + cut;
+        re.lastIndex = end;
+      }
+      let trailingBackslashes = 0;
+      for (let i = value.length - 1; i >= 0 && value[i] === "\\"; i -= 1) trailingBackslashes += 1;
+      const preservesEscapedQuote =
+        trailingBackslashes % 2 === 1 && (source[end] === '"' || source[end] === "'");
+      replacement = value === ""
+        ? prefix
+        : preservesEscapedQuote ? `${prefix}${redactedValue}\\` : `${prefix}${redactedValue}`;
+    }
+    out += source.slice(copied, match.index) + replacement;
+    copied = end;
+  }
+  return copied === 0 ? source : out + source.slice(copied);
+}
 const COMMAND_AUTHORIZATION_BEARER_RE =
   /(\bAuthorization\s*:\s*Bearer\s+)[^\s"'`]+/gi;
 const COMMAND_OPENAI_KEY_SOURCE = String.raw`\bsk-[A-Za-z0-9_-]{12,}\b`;
@@ -157,40 +264,12 @@ export function redactCommandText(
 }
 
 function redactSetAsideCommandText(command: string, redactedValue: string): string {
-  return command
-    .replace(COMMAND_AUTHORIZATION_BEARER_RE, `$1${redactedValue}`)
-    .replace(COMMAND_CLI_SECRET_OPTION_RE, `$1${redactedValue}$3`)
-    .replace(
-      COMMAND_ENV_SECRET_ASSIGNMENT_RE,
-      (
-        match: string,
-        prefix: string,
-        escapedQuote: string | undefined,
-        _escapedValue: string | undefined,
-        rawQuote: string | undefined,
-        _rawValue: string | undefined,
-        unquotedValue: string | undefined,
-        offset: number,
-        source: string,
-      ) => {
-        const quote = escapedQuote ?? rawQuote;
-        if (quote) {
-          return `${prefix}${quote}${redactedValue}${quote}`;
-        }
-        let trailingBackslashes = 0;
-        if (unquotedValue) {
-          for (let i = unquotedValue.length - 1; i >= 0 && unquotedValue[i] === "\\"; i -= 1) {
-            trailingBackslashes += 1;
-          }
-        }
-        const preservesEscapedQuote =
-          trailingBackslashes % 2 === 1 &&
-          (source[offset + match.length] === '"' || source[offset + match.length] === "'");
-        return preservesEscapedQuote
-          ? `${prefix}${redactedValue}\\`
-          : `${prefix}${redactedValue}`;
-      },
-    )
+  return redactCommandAssignments(
+    command
+      .replace(COMMAND_AUTHORIZATION_BEARER_RE, `$1${redactedValue}`)
+      .replace(COMMAND_CLI_SECRET_OPTION_RE, `$1${redactedValue}$3`),
+    redactedValue,
+  )
     .replace(COMMAND_OPENAI_KEY_RE, redactedValue)
     .replace(COMMAND_UNDERSCORE_SECRET_KEY_RE, redactedValue)
     .replace(COMMAND_GITHUB_TOKEN_RE, redactedValue)
@@ -234,8 +313,7 @@ export function redactDiagnosticText(
   redactedValue = REDACTED_COMMAND_TEXT_VALUE,
   options?: RedactCommandTextOptions,
 ): string {
-  const spanned = text.replace(DIAGNOSTIC_ESCAPED_ASSIGNMENT_RE, (_match, prefix: string, quote: string) =>
-    `${prefix}${quote}${redactedValue}${quote}`);
+  const spanned = redactDiagnosticEscapedAssignments(text, redactedValue);
   return redactCommandText(spanned, redactedValue, options)
     .replace(JSON_ESCAPED_SECRET_FIELD_RE, `$1${redactedValue}$2`)
     .replace(JSON_SECRET_FIELD_RE, `$1${redactedValue}$2`);
