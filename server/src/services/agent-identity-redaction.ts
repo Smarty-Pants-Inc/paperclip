@@ -1,8 +1,19 @@
-import { REDACTED_EVENT_VALUE } from "../redaction.js";
+import { REDACTED_EVENT_VALUE, redactSensitiveText } from "../redaction.js";
 import { redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { protocolEnumValues } from "../vendor/paperclip-runner/index.js";
 
 export const MIN_SECRET_OUTPUT_VALUE_LENGTH = 8;
+/** The longest trailing run of non-space characters a delta holds back for the pattern masker (a name=value assignment or a
+ * token). Longer runs (base64 blobs, long paths) are released at once. */
+export const SHAPE_HOLD_MAX_CHARS = 512;
+/**
+ * A trailing run worth holding back: one that could still grow into what the pattern masker matches only whole. An
+ * assignment or header (`=`, `:` or a quote), an identifier-like name (`_`, or an upper-case word such as `PASSW`), or
+ * the start of a known token prefix. Ordinary words are emitted at once.
+ */
+const SHAPE_HOLD_RE = /[=:"'_]|^[A-Z0-9]{3,}\s*$|^(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|ASIA|eyJ|glpat-|npm_)/;
+/** Emitted text kept per stream as context for rules that span a boundary ("Bearer <token>", a header line). */
+const SHAPE_CONTEXT_CHARS = 256;
 const MIN_RESUMED_SUFFIX_LENGTH = 4;
 
 const PROTOCOL_KEY = /^(?:id|ids|ref|refs|schema|type|kind|status|state|outcome|phase|stream|channel|role|level|color|transport|operation|namespace|provider|model|biller|disposition|priority|mode|method)$|(?:Id|Ids|Ref|Refs|Type|Kind|State|Status|Code|Disposition|Revision|Version|Mode|Schema|Digest|Sha256|At)$|_(?:id|ids|type|kind|state|status|code)$/;
@@ -162,6 +173,23 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
   const pending = new Map<string, string>();
   const seenStreams = new Set<string>();
   const maskedPending = new Map<string, number>();
+  // Streams whose held text is the start of a known value, not a pattern-mask hold.
+  const knownPending = new Set<string>();
+  // Pattern masking of streamed output: the emitted text before this delta, for rules that span a boundary.
+  const shapeContext = new Map<string, string>();
+  const shapeMask = (stream: string, text: string): string => {
+    const context = shapeContext.get(stream) ?? "";
+    shapeContext.set(stream, (context + text).slice(-SHAPE_CONTEXT_CHARS));
+    if (!text) return text;
+    const joined = redactSensitiveText(context + text);
+    const maskedContext = redactSensitiveText(context);
+    if (joined.startsWith(maskedContext)) return joined.slice(maskedContext.length);
+    // A match that began in the emitted context ("Bearer " then its token) replaced part of it: emit the joined text
+    // from where it first differs. The marker then stands in for the new text; nothing of it is emitted unmasked.
+    let common = 0;
+    while (common < maskedContext.length && joined[common] === maskedContext[common]) common++;
+    return joined.slice(common);
+  };
   const deltaStreams = new Map<string, {
     scope: string; itemId?: string; payload: Record<string, unknown>; paths: string[];
   }>();
@@ -192,7 +220,10 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     },
     // Hold only a suffix that could begin a secret. Separate buffers prevent
     // interleaved stdout/stderr from defeating matching across output chunks.
-    chunk(stream: string, chunk: string): string {
+    // `shapes`: also hold back a trailing run of non-space characters (a sensitive name, "=", a quote and a value, or a
+    // token) until the next chunk or finish, then pattern-mask the emitted text with its context. Matching needs the
+    // name and the value, or the whole token, in one text; a chunk boundary would otherwise split them.
+    chunk(stream: string, chunk: string, shapes = false): string {
       const text = (pending.get(stream) ?? "") + chunk;
       const candidates = [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
       const resumes = options.maskResumedSuffixes === true && !seenStreams.has(stream);
@@ -218,8 +249,15 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
           index += matched;
         } else index++;
       }
+      const knownEnd = end;
+      if (shapes && !(end < Math.min(resumed, text.length))) {
+        const run = /\S+\s*$/.exec(text.slice(0, end));
+        if (run && end - run.index <= SHAPE_HOLD_MAX_CHARS && SHAPE_HOLD_RE.test(run[0])) end = run.index;
+      }
       if (end < text.length) pending.set(stream, text.slice(end));
       else pending.delete(stream);
+      if (knownEnd < text.length) knownPending.add(stream);
+      else knownPending.delete(stream);
       if (end < Math.min(resumed, text.length)) maskedPending.set(stream, Math.min(resumed, text.length) - end);
       else maskedPending.delete(stream);
       if (resumes && end > resumed) seenStreams.add(stream);
@@ -236,15 +274,26 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         output += text.slice(cursor, from) + REDACTED_EVENT_VALUE;
         cursor = Math.min(to, end);
       }
-      return output + text.slice(cursor, end);
+      output += text.slice(cursor, end);
+      return shapes ? shapeMask(stream, output) : output;
     },
     // An interrupted partial secret must not be flushed as plaintext.
     finish(stream: string): string {
       const held = pending.get(stream);
       const heldMasked = maskedPending.has(stream);
+      const heldKnown = knownPending.has(stream);
+      const shaped = shapeContext.has(stream);
       pending.delete(stream);
       maskedPending.delete(stream);
+      knownPending.delete(stream);
       if (held && heldMasked) return REDACTED_EVENT_VALUE;
+      // A pattern-mask hold is ordinary text at the item's end: released, pattern-masked with its context.
+      if (held && shaped && !heldKnown) {
+        const released = shapeMask(stream, held);
+        shapeContext.delete(stream);
+        return released;
+      }
+      shapeContext.delete(stream);
       // Ed25519 PEM/PKCS#8 values begin with fixed structural bytes. Preserve
       // ordinary endings such as a dash; longer interrupted fragments stay hidden.
       return held ? (held.length < 8 ? held : REDACTED_EVENT_VALUE) : "";
@@ -260,7 +309,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         if (typeof entry === "string") {
           if (!/^(text|delta|output|patch)$/.test(field)) return redactor.redact(entry, field || undefined);
           const key = `${stream}:${path}`;
-          const output = redactor.chunk(key, entry);
+          const output = redactor.chunk(key, entry, true);
           if (pending.has(key)) paths.push(key);
           return output;
         }

@@ -496,8 +496,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     )) throw new Error("native_deferred_observer_terminal_required");
     const terminalItem = /^item\.(completed|failed|cancelled)$/.test(event.eventType);
     const terminalTurn = /^(turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(event.eventType);
-    if ((event.eventType === "item.delta" || terminalItem || terminalTurn) && (this.#identityRedactor.values.length > 0 || this.#identityRedactor.secretValues.length > 0
-      || this.#identityRedactor.protectedValues.length > 0)) {
+    // Streamed output is always held per stream: known values and pattern-masked text (a name=value assignment, a token)
+    // can be split across deltas, and only the joined text shows them.
+    if (event.eventType === "item.delta" || terminalItem || terminalTurn) {
       const key = `${event.sourceInstanceId}:${event.sourceEventId}`;
       const cached = this.#redactedDeltas.get(key);
       const originalSha = nativeSha256(validated.event);
