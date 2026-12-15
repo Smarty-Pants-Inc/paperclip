@@ -30,6 +30,7 @@ import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
+import { supersededReviewReplacedSql } from "../../../services/superseded-review-replacement.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
@@ -956,9 +957,16 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
-  // The system stopped a GitHub review because a newer review of the current head is queued: that stop is intended,
-  // and the replacement carries the task. It is never a reconciliation incident that blocks the task again.
-  if (run.status === "cancelled" && run.errorCode === "github_review_superseded") return false;
+  // The system stopped a GitHub review because a newer review of the current head is queued: while that replacement
+  // exists, the stop is intended and the replacement carries the task, so it is no incident that blocks the task again.
+  // With no replacement left, the stopped review's work is held like any stopped run's.
+  if (run.status === "cancelled" && run.errorCode === "github_review_superseded") {
+    const [stopped] = await tx.select({ replaced: supersededReviewReplacedSql({ id: sql`${heartbeatRuns.id}`,
+      companyId: sql`${heartbeatRuns.companyId}`, agentId: sql`${heartbeatRuns.agentId}`, status: sql`${heartbeatRuns.status}`,
+      errorCode: sql`${heartbeatRuns.errorCode}`, createdAt: sql`${heartbeatRuns.createdAt}` }, sql`${issue.id}`) })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, run.id)));
+    if (stopped?.replaced === true) return false;
+  }
   // A pause's stop is intentional: the task keeps its status and resuming
   // continues it. It is never a reconciliation incident with no control. A
   // termination that replaced the pause shares its stop reason, so the agent
