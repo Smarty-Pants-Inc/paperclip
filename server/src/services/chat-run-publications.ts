@@ -530,8 +530,9 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
           // Heartbeat marks a run succeeded before the presentation resolver
           // finishes. Waiting for its durable decision prevents a generic
           // completion from racing an explicitly authored final comment.
-          // Only an unpublished succeeded run reads its result, once, outside
-          // the candidate fence; both conditions use that one copy.
+          // Only an unpublished succeeded run reads its result, outside the
+          // candidate fence: once per joined conversation row, and both
+          // conditions use that one copy.
           sql`case when ${chatPublications.id} is null then (
             ${heartbeatRuns.status} <> 'succeeded' or coalesce((
               select (settled.result -> 'presentationDecision') is not null and coalesce(

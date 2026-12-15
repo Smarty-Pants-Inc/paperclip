@@ -36,7 +36,7 @@ export const chatMilestoneRunColumns = {
  * (`|| '{}'` copies an object unchanged; key lookups on any other JSON value
  * stay NULL), instead of each predicate decompressing `context_snapshot`
  * again for every joined conversation. Neither JSON document leaves the fence;
- * the caller reads `result_json` only for the runs that still need it.
+ * the caller reads `result_json` only for the joined rows that still need it.
  */
 export function chatRunMilestoneSource(since: Date, scope?: ChatRunMilestoneSourceScope) {
   const selectedFields = {
