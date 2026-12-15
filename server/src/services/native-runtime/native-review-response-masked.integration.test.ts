@@ -15,9 +15,11 @@ import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { nativeSha256 } from "./canonical.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../heartbeat-run-summary.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse, recoverCommittedNativeReviewResponse } from "./native-run-finalizer.js";
 
 const support = await getEmbeddedPostgresTestSupport();
+const REGISTERED = "synthetic-registered-tool-value-7c2a";
 const suite = support.supported ? describe : describe.skip;
 
 // A governed review response posts the agent's whole summary, masked. The run keeps a copy bounded to the protocol's
@@ -33,6 +35,8 @@ suite("governed review response from a masked native result", () => {
   afterAll(async () => { await temporary?.cleanup(); });
 
   async function seedWaitTurn(summary: string, continuationKind: "response_wake" | "same_agent" = "response_wake") {
+    // A value registered by a tool for this run: the port redacts it where it accepts the result, and the run's
+    // registry lets every serve-side read redact it too.
     const provider = "telegram" as const;
     const companyId = randomUUID();
     const agentId = randomUUID();
@@ -257,7 +261,8 @@ suite("governed review response from a masked native result", () => {
       completionContractSha256: contractSha256,
       sourceInstanceId: runnerInstanceId,
       controlPlaneSourceInstanceId: `wait-control-${runId}`,
-    });
+    }, { secrets: [REGISTERED] });
+    await createRunSecretRedactionRegistry(db).register(companyId, runId, REGISTERED);
     await port.openRun({
       identity: { companyId, issueId, runId, agentId, sessionId },
       backendKind: "mock",
@@ -434,7 +439,8 @@ suite("governed review response from a masked native result", () => {
 
   it("posts the whole masked summary once, while the run's copy stays within the protocol limit", async () => {
     const ending = "Do not ship.";
-    const summary = `Set TOKEN=ab before sending. ${"Prepared the photo. ".repeat(700)}`.slice(0, 12_000 - ending.length - 1) + ` ${ending}`;
+    const summary = `Set TOKEN=ab and ${REGISTERED} before sending. ${"Prepared the photo. ".repeat(700)}`
+      .slice(0, 12_000 - ending.length - 1) + ` ${ending}`;
     expect(summary.length).toBe(12_000);
     const fixture = await seedWaitTurn(summary);
     await seedPriorCompletionReview(fixture);
@@ -449,9 +455,15 @@ suite("governed review response from a masked native result", () => {
 
     const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, fixture.runId));
     expect(comments).toHaveLength(1);
+    const reviewPublications = await db.select().from(chatPublications).where(eq(chatPublications.commentId, comments[0]!.id));
+    expect(reviewPublications).toHaveLength(1);
+    // What the chat receives: no copy of either secret, and the summary's end.
+    const reviewText = String((reviewPublications[0]!.payload as { text?: unknown }).text);
+    expect(reviewText.split(REGISTERED)).toHaveLength(1);
+    expect(reviewText.split("TOKEN=ab")).toHaveLength(1);
+    expect(reviewText.endsWith(ending)).toBe(true);
     expect(comments[0]!.body.endsWith(ending)).toBe(true);
     expect(comments[0]!.body).not.toContain("TOKEN=ab");
-    expect(await db.select().from(chatPublications).where(eq(chatPublications.commentId, comments[0]!.id))).toHaveLength(1);
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
     const stored = String((run!.resultJson as { nativeResult?: { summary?: string } }).nativeResult?.summary);
     expect(Array.from(stored).length).toBeLessThanOrEqual(12_000);
@@ -463,7 +475,7 @@ suite("governed review response from a masked native result", () => {
   // reused, so its text is never delivered unmasked; the masked summary is posted and delivered instead.
   it.each([
     ["the same text", "Prepared the photo and checked the album. I will continue in a fresh session."],
-    ["a secret as written", "Prepared the photo with TOKEN=ab set. I will continue in a fresh session."],
+    ["a secret as written", `Prepared the photo with TOKEN=ab and ${REGISTERED} set. I will continue in a fresh session.`],
   ])("delivers a recovered continuation once when the agent already posted %s", async (_case, summary) => {
     const fixture = await seedWaitTurn(summary, "same_agent");
     // The accepted result as the durable coordinator store keys it (the run's production coordinator path).
@@ -482,15 +494,21 @@ suite("governed review response from a masked native result", () => {
     await recoverCommittedNativeChatResponse(db, input);
 
     const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, fixture.runId));
-    const publications = await db.select({ commentId: chatPublications.commentId }).from(chatPublications)
+    const publications = await db.select({ commentId: chatPublications.commentId, payload: chatPublications.payload }).from(chatPublications)
       .where(inArray(chatPublications.commentId, comments.map(comment => comment.id)));
     expect(publications).toHaveLength(1);
+    // What the chat receives: no copy of either secret, and the summary's end.
+    const deliveredText = String((publications[0]!.payload as { text?: unknown }).text);
+    expect(deliveredText.split(REGISTERED)).toHaveLength(1);
+    expect(deliveredText.split("TOKEN=ab")).toHaveLength(1);
+    expect(deliveredText.endsWith("I will continue in a fresh session.")).toBe(true);
     const delivered = comments.find(comment => comment.id === publications[0]!.commentId)!;
     expect(delivered.body).not.toContain("TOKEN=ab");
     expect(delivered.body.endsWith("I will continue in a fresh session.")).toBe(true);
     // The delivered comment is the note when it says the same text, and a new masked comment when the note holds a
     // secret. It alone carries the chat presentation; a note left beside it does not.
     expect(delivered.id === note!.id).toBe(!summary.includes("TOKEN=ab"));
+    expect(delivered.body.split(REGISTERED)).toHaveLength(1);
     expect(delivered.metadata?.authorizationReason).toBe(CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON);
     if (delivered.id !== note!.id) {
       const [left] = await db.select().from(issueComments).where(eq(issueComments.id, note!.id));
