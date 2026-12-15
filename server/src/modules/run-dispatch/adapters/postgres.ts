@@ -1277,6 +1277,43 @@ export function createPostgresRunDispatchAdapter(
     return deferred?.id ?? null;
   }
 
+  /**
+   * A person's or an owner's request refused at the gate, before it started, only because the previous run's cleanup
+   * still owns the task (execution_owner_active: no recovery hold, nothing uncertain). Skipping its wake drops the
+   * request, and the stranded-work sweep then reads the never-started run as uncertain work and escalates it. Instead
+   * the wake waits as a saved receipt (cleanup_pending) and is admitted again through ordinary admission when the
+   * cleanup releases the task. Retries keep deferRetryForCleanupInTx; system wakes keep today's path.
+   */
+  async function deferWakeBehindCleanup(tx: Db, run: HeartbeatRun, issueId: string, now: Date) {
+    if (!run.wakeupRequestId || run.runtimeMode !== "legacy" || run.startedAt || run.processPid || run.processGroupId) return null;
+    const wait = parseObject(run.resultJson?.executionWait);
+    const ownerRunId = readNonEmptyString(wait.ownerRunId);
+    if (wait.recoveryActionId !== null || wait.cause !== "execution_owner_active" || !ownerRunId || ownerRunId === run.id) return null;
+    if (!await isPreDispatchExecutionWaitVerified(tx, run)) return null;
+    const [wake] = await tx.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
+      inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+    )).for("update");
+    if (!wake) return null;
+    const runContext = parseObject(run.contextSnapshot);
+    const commentIds = queuedCommentIdsFromRunContext(runContext);
+    if (!(wake.requestedByActorType === "user" || runContext.wakeReason === "issue_assigned" || commentIds.length > 0)) return null;
+    const [deferred] = await tx.update(agentWakeupRequests).set({
+      status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
+      payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify(withQueuedCommentIdsInWakePayload({
+        issueId, _paperclipWakeContext: runContext,
+        executionWait: { issueId, reason: "cleanup_pending", runId: ownerRunId,
+          message: "Waiting for the previous run to finish cleanup. Your message is saved." },
+      }, commentIds))}::jsonb`,
+      updatedAt: now,
+    }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.runId, run.id), inArray(agentWakeupRequests.status, ["queued", "claimed"])))
+      .returning({ id: agentWakeupRequests.id });
+    if (deferred) await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: deferred.id });
+    return deferred?.id ?? null;
+  }
+
   async function cancelStaleRunInTx(
     tx: Db,
     run: HeartbeatRun,
@@ -1330,7 +1367,8 @@ export function createPostgresRunDispatchAdapter(
       if (!row) return { outcome: "lost_race" };
 
       const deferredWakeRequestId = expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
-        ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await deferWakeBehindRecoveryHold(tx, row, issueId, now) : null;
+        ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await deferWakeBehindRecoveryHold(tx, row, issueId, now)
+          ?? await deferWakeBehindCleanup(tx, row, issueId, now) : null;
       // A retry's system receipt still settles when its user's message was
       // saved on the originating user receipt.
       if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {
@@ -1429,7 +1467,10 @@ export function createPostgresRunDispatchAdapter(
     });
     if (recovery) return { issueId, facts: null, executionBlocker: recovery, decision: { stale: true as const,
       errorCode: "execution_reconciliation_required" as const, reason: recovery.nextAction,
-      details: { issueId, recoveryActionId: recovery.recoveryActionId },
+      // A hold without a recovery action (the previous run's cleanup still owns the task) is named by its cause
+      // and run, so a request it refused can wait for exactly that release.
+      details: { issueId, recoveryActionId: recovery.recoveryActionId,
+        ...(recovery.recoveryActionId === null && recovery.runId ? { cause: recovery.cause, ownerRunId: recovery.runId } : {}) },
     } };
     const facts = await loadStalenessFacts(
       {
