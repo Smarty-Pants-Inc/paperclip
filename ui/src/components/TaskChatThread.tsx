@@ -3475,11 +3475,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           const replyEndMs = savedReplyCanSeal && sourceHasPresentationComment ? savedSealMs : finishedAtMs;
           const failed = !sourcePendingWait && (source.status !== "succeeded" || personStopped);
           const cancelled = failed && source.status === "cancelled";
-          const awaitingRunFinish = useFinalRunClock && savedSealMs !== undefined && finalRunClock?.finishedAtMs == null;
+          // A saved reply seals its turn at once: the run's later finish
+          // (post-answer saving) neither delays nor changes its "Worked for".
+          const sealedByReply = useFinalRunClock && savedSealMs !== undefined;
+          const runStartMs = finalRunClock?.startedAtMs ?? startedAtMs;
           const durationMs = replyEndMs !== undefined && replyEndMs > 0
-            ? finalRunClock?.finishedAtMs != null
-              ? finalRunClock.finishedAtMs - finalRunClock.startedAtMs
-              : !awaitingRunFinish && startedAtMs > 0 ? Math.max(0, replyEndMs - startedAtMs) : undefined
+            ? sealedByReply
+              ? runStartMs > 0 ? Math.max(0, replyEndMs - runStartMs) : undefined
+              : finalRunClock?.finishedAtMs != null
+                ? finalRunClock.finishedAtMs - finalRunClock.startedAtMs
+                : startedAtMs > 0 ? Math.max(0, replyEndMs - startedAtMs) : undefined
             : undefined;
           const turnId = sourceIsPaperclipRunner ? runnerSegmentId(source.id, 0) : `${source.id}:turn`;
           // Keep the response shell and its MCP views even when activity is
@@ -3513,7 +3518,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 : undefined,
               standaloneHeader: true,
               finishedAtMs: finishedAtMs > 0 ? finishedAtMs : null,
-              awaitingRunFinish,
               waitingLabel: sourceWaitLabel,
               animateFold: liveSeenRef.current.has(source.id),
               items: [],
@@ -3741,11 +3745,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const ownedItem = finalItemId ? savedReplyForNativeItem(finalItemId) : undefined;
         // Placement uses the question slot; the response clock still ends at
         // completion, never at that slot's opening timestamp.
-        if (ownedItem) return { ...ownedItem, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(ownedItem.createdAtIso) };
+        // A saved answer ends at its saved time in every view: a compact or cold read has no
+        // transcript, so the native completion would give the same answer a second clock.
+        if (ownedItem) return { ...ownedItem, nativeItemId: finalItemId, atMs: final?.atMs ?? toMs(ownedItem.createdAtIso) };
         // The server's reply map owns the saved answer even with empty/partial
         // history. A recovered transcript item uses that same question slot.
         if (mappedReply) {
-          return { ...mappedReply, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(mappedReply.createdAtIso) };
+          return { ...mappedReply, nativeItemId: nativeReplyKeysByCommentId.get(mappedReply.id)?.itemId ?? finalItemId,
+            atMs: final?.atMs ?? toMs(mappedReply.createdAtIso) };
         }
         if (deferredAnswer && segmentIndex === projectedSegments.length - 1) return sourcePresentationItem;
         if (openSegments && !final) return undefined;
@@ -3776,7 +3783,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               combinedBoardFinalId = final.id;
               // A standalone row retained under a different client key keeps its anchor.
               if ((comment.clientId ?? saved.id) === saved.id) combinedBoardCommentAnchor = saved.id;
-              return { ...saved, completedAtMs: final.completedAtMs, atMs: final.atMs ?? toMs(saved.createdAtIso) };
+              return { ...saved, nativeItemId: final.nativeItemId, atMs: final.atMs ?? toMs(saved.createdAtIso) };
             }
           }
         }
@@ -3797,7 +3804,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // A steering anchor puts an accepted response wake here too. With no saved reply and no
           // authored final, its whole-run answer below must still render (#26319).
           if (saved || final || !sourceAcceptedResponseWake) {
-            return saved ? { ...saved, completedAtMs: final?.completedAtMs, atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
+            return saved ? { ...saved, nativeItemId: final?.nativeItemId ?? nativeReplyKeysByCommentId.get(saved.id)?.itemId,
+              atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
           }
         }
         if (sourceYielded) {
@@ -3925,11 +3933,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           savedResponses: (continuousReplyPlacements.get(source.id)?.bySegment.get(segmentIndex) ?? []).flatMap(id => {
             const saved = messageItemsById.get(id);
             const atMs = replyPlacementByCommentId.get(id)?.atMs;
-            const itemId = nativeReplyKeysByCommentId.get(id)?.itemId;
-            const sealed = itemId ? entries.findLast(entry => entry.kind === "assistant" &&
-              entry.itemId === itemId && !entry.delta) : undefined;
-            const completedAtMs = sealed?.kind === "assistant" ? toMs(sealed.completedAt ?? sealed.ts) : undefined;
-            return saved ? [{ ...saved, completedAtMs, authoredAtMs: atMs }] : [];
+            return saved ? [{ ...saved, nativeItemId: nativeReplyKeysByCommentId.get(id)?.itemId, authoredAtMs: atMs }] : [];
           }),
           items: finalResponse && !paperclipRunnerFinalResponse(parsed, yieldedOptions)
             ? [...parsed, { ...finalResponse, channel: "final", interstitial: false }]
@@ -4587,6 +4591,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       normalizedMessageText(comment.body) === normalizedMessageText(tailFinalResponse?.text ?? ""));
     return commentItems.find((item): item is TaskChatMessageItem => item.kind === "message" && item.id === reply?.id);
   }, [tailReplyKey, tailRunId, tailFinalResponse?.text, projectedComments, commentItems]);
+  // A live native final is saved as a reply right after it completes; until that copy is on
+  // the page its footer waits (at most 2 s, then it keeps the native end), so the answer has one
+  // clock (the saved time) in every view. The run can end before the copy arrives: keep waiting.
+  const tailAwaitingSavedReply = Boolean(tailReplyKey) && !tailReadReceipt;
   // Match the runner turn's replay latch, including its yielded-wait reset.
   const tailFinalRef = useRef<{ runId: string | null; item?: TaskChatMessageItem; isStopMarker?: boolean }>({ runId: null });
   if (tailFinalRef.current.runId !== tailSegmentKey || (
@@ -4834,6 +4842,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       continuationLabel: tailContinuationLabel,
       pendingWaitLabel: tailPendingWait ?? segment.pendingWaitLabel,
       finalRunClock: useTailRunClock ? segment.finalRunClock : undefined,
+      awaitingSavedReply: tailAwaitingSavedReply,
     } : segment;
     const retryMarker = item.footerRetryMarker;
     const receiptRetry = item.footerNotice?.kind === "message" ? renderMessageActions(item.footerNotice) : null;
@@ -5844,8 +5853,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             <CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} />
                           </div>
                         ) : null}
-                        <div role={historyPending ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
-                          {historyPending ? "Loading task history…" : emptyMessage}
+                        {/* Only a first load says it is loading. Once this chat's
+                            history has settled, a new task's reads (a fresh chat's first
+                            send) keep the empty state until the message itself arrives. */}
+                        <div role={historyPending && !historySettled ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
+                          {historyPending && !historySettled ? "Loading task history…" : emptyMessage}
                         </div>
                         {bottomBlockerLinks ? (
                           <div
@@ -5940,6 +5952,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       items={tailItems}
                                       nativeStopMarkerId={tailIsStopMarker ? tailFinalRef.current.item?.id : undefined}
                                       readReceipt={tailReadReceipt}
+                                      awaitingSavedReply={tailAwaitingSavedReply}
                                       startupStage={liveRun?.id === tailRunId && "startupStage" in liveRun ? liveRun.startupStage ?? null : null}
                                       startupSessionResumed={liveRun?.id === tailRunId && "startupSessionResumed" in liveRun && liveRun.startupSessionResumed === true}
                                       allowSummaryFallback={!paperclipRunnerTail ||
@@ -5953,7 +5966,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       }
                                       startedAtMs={tailStartedAtMs}
                                       finishedAtMs={tailFinishedAtMs}
-                                      finalRunClock={tailStatus === "succeeded" && useTailRunClock ? runClocksById.get(tailRunId) : undefined}
+                                      finalRunClock={(tailStatus === "succeeded" || !isTerminalRunStatus(tailStatus)) && useTailRunClock ? runClocksById.get(tailRunId) : undefined}
                                       activityUnavailable={tailActivityUnavailable}
                                       awaitingContinuation={
                                         paperclipRunnerTailAwaitingContinuation
