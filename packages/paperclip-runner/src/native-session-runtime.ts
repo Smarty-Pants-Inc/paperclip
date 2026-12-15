@@ -39,6 +39,7 @@ import {
   NativeProviderProcessCrashedError,
   NativeProviderSideEffectPendingError,
   NativeProviderStateIncompatibleError,
+  NativeResumeRequirementUnmetError,
   NativeProviderTerminalFailure,
   NativeGovernedWaitSettlementPendingError,
   NativeSessionCloseUnrecoverableError,
@@ -409,6 +410,11 @@ export interface ExecuteNativeSessionOptions {
   dynamicTools?: readonly Readonly<Record<string, unknown>>[];
   persistedSession?: PersistedNativeSession | null;
   replaceAfterConfirmedProviderStateLoss?: boolean;
+  /** Set by the host for a conversation that was refused on resume: no replacement or fresh provider session may open for it,
+   * and a recovered session must be the refused provider session (read from the control plane at execution time). A requirement with
+   * no trusted owner (providerSessionId null: unknown or conflicting) matches nothing, so it stops every route before any attach,
+   * recovery or replay: only a person's own start-fresh leaves it. */
+  resumeRequirement?: { normalizedSessionId: string; providerSessionId: string | null; refusedRunId: string };
   keepSessionOpen?: boolean;
   /** Apply a structured session-goal control instead of starting an ordinary turn. */
   sessionGoalControl?: NativeSessionGoalControl | null;
@@ -2853,9 +2859,26 @@ export async function executeNativeSession(
     persistedSession = { ...persistedSession, terminal: null };
   }
   await options.onSessionAdmission?.();
+  // The requirement names one conversation; a run for any other normalized id is not what it constrains.
+  if (options.resumeRequirement && options.resumeRequirement.normalizedSessionId !== input.session.normalizedSessionId) {
+    throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "the run is not for the refused conversation");
+  }
   if (options.existingSession) {
     if (options.existingSession.attachRun === undefined) {
       throw new Error("native_session_multi_run_unavailable");
+    }
+    // Before any attach: a retained session of another provider identity (or one whose identity cannot be read) is not the refused
+    // conversation's; it is quarantined, never attached.
+    if (options.resumeRequirement) {
+      // A requirement without a trusted owner (unknown or conflicting) matches nothing: it stops here, before any attach.
+      let held: string | null | undefined;
+      try { held = options.resumeRequirement.providerSessionId ? (await options.existingSession.snapshot()).providerSessionId ?? null : undefined; }
+      catch { held = undefined; }
+      if (held === undefined || held !== options.resumeRequirement.providerSessionId) {
+        await quarantineRetainedSession(options.existingSession, options.onSession,
+          "native resume requirement: another or unreadable provider session", cleanupDomain);
+        throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "the retained session is not the refused provider session");
+      }
     }
     // Attaching can fail even after the retained session's identity passes the
     // static binding check (for example, when the provider lost multi-run
@@ -2903,6 +2926,11 @@ export async function executeNativeSession(
     session = options.existingSession;
     recovered = true;
   } else if (persistedSession) {
+    // Before any replay or recovery: the checkpoint must be the refused provider session's (an unknown identity holds too).
+    if (options.resumeRequirement
+        && (!options.resumeRequirement.providerSessionId || (persistedSession.providerSessionId ?? null) !== options.resumeRequirement.providerSessionId)) {
+      throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "the saved checkpoint is not the refused provider session");
+    }
     // A persisted checkpoint proves that this is recovery of an existing
     // durable run. Reconcile its cursor and prove provider continuity before
     // re-opening that run in the control plane: ControlPlanePort has no
@@ -3041,6 +3069,12 @@ export async function executeNativeSession(
         }
         throw withProviderFailure(failure);
       }
+      // Admission: a conversation refused on resume is never replaced, by any route above (the replacement policy, a governed
+      // wait, a confirmed state loss, a repeated crash) and whatever checkpoint this run holds.
+      if (options.resumeRequirement) {
+        throw withProviderFailure(new NativeResumeRequirementUnmetError(options.resumeRequirement,
+          `a replacement session was refused (${recovery.reason ?? "provider session is no longer recoverable"})`));
+      }
       continuityBreak = {
         reason: governedWaitFollowUpLostState || confirmedStateLoss
           ? `saved provider state is unavailable, so the follow-up continues in a fresh provider session without the earlier conversation context (${recovery.reason ?? "unknown"})`
@@ -3084,6 +3118,10 @@ export async function executeNativeSession(
     // A fresh provider session is part of admission. Prove that it exists
     // before opening durable run state because ControlPlanePort intentionally
     // exposes no rollback for an admitted run.
+    // Admission: a conversation refused on resume never opens a fresh session (no saved session was recovered for it).
+    if (options.resumeRequirement) {
+      throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "no saved session was recovered for it");
+    }
     const bootstrapTimeoutMs = options.startup ? Math.max(0, options.startup.deadlineAtMs - Date.now()) : options.timeoutMs ?? 900_000;
     const bootstrapInput = {
       identity,
@@ -3107,6 +3145,14 @@ export async function executeNativeSession(
     });
   }
   try {
+    // Admission: whatever route produced this session (recovered, retained, warm), it must be the refused provider session. Inside
+    // this guard, so a snapshot that throws or an identity that differs quarantines the unadmitted session like a failed admission.
+    if (options.resumeRequirement) {
+      const held = options.resumeRequirement.providerSessionId ? (await session.snapshot()).providerSessionId ?? null : undefined;
+      if (held === undefined || held !== options.resumeRequirement.providerSessionId) {
+        throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "the session held is not the refused provider session");
+      }
+    }
     await options.controlPlane.openRun({
       identity,
       backendKind: descriptor.kind,

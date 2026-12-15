@@ -69,6 +69,8 @@ import { applyConnectorSkills, resolveConnectorAssignments, annotateConnectorSki
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { canRetryStoppedRun } from "../services/cancelled-native-startup.js";
 import { rejectedModelRetryRefusal } from "../services/native-runtime/model-rejected-retry.js";
+import { explicitStartFreshIntent } from "../services/native-runtime/native-session-resume-refusal.js";
+import { deriveTaskKey } from "../services/heartbeat/run-preparation.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "../services/native-runtime/native-review-participant.js";
 import { paperclipRunnerTransitionConfig, normalizeLegacyRunnerProvider, isPaperclipRunnerProvider, PAPERCLIP_RUNNER_ACPX_PROFILES, PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL } from "@paperclipai/adapter-utils";
 import { applyMcpReasoningEffort } from "../services/public-mcp/agent-config.js";
@@ -6964,6 +6966,8 @@ export function agentRoutes(
         responsibleUserId: req.actor.type === "agent" ? req.actor.onBehalfOfUserId ?? null : req.actor.userId ?? null,
         actorId: req.actor.type === "agent" ? req.actor.agentId : req.actor.userId,
         forceFreshSession: req.body.forceFreshSession === true,
+        ...(req.actor.type === "board" && req.actor.userId && !req.body.failedRunId && req.body.forceFreshSession === true
+          ? { explicitStartFresh: await explicitStartFreshIntent(db, agent, deriveTaskKey(null, asRecord(wakePayload)), typeof asRecord(wakePayload)?.issueId === "string" ? asRecord(wakePayload)!.issueId as string : null, req.actor.userId) } : {}),
         ...(req.body.reason === "rerun_with_provider_trace" &&
         req.body.debug?.providerTrace === "raw"
           ? { resumeIntent: true }
@@ -7072,6 +7076,9 @@ export function agentRoutes(
     };
     if (body.forceFreshSession === true) {
       contextSnapshot.forceFreshSession = true;
+      if (req.actor.type === "board" && req.actor.userId) {
+        contextSnapshot.explicitStartFresh = await explicitStartFreshIntent(db, agent, deriveTaskKey(null, asRecord(body.payload)), typeof asRecord(body.payload)?.issueId === "string" ? asRecord(body.payload)!.issueId as string : null, req.actor.userId);
+      }
     }
     if (providerTraceRequested) {
       contextSnapshot.debug = { providerTrace: "raw" };

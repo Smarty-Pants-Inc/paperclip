@@ -3,7 +3,8 @@ import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
 import { preserveAcceptedRunUsageProjectionSql, runUsageAccountingFields } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { NativeProviderStateIncompatibleError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
+import { NativeProviderStateIncompatibleError, NativeResumeRequirementUnmetError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
 import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
@@ -23,6 +24,7 @@ import {
   isCloudTrialWorkRequiresModelError,
 } from "../cloud-trial-inference.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
+import { NativeSessionResumeBlockedError } from "../native-runtime/native-session-resume-refusal.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
 import { materializeCommittedSteeredChatReplies } from "../native-runtime/native-run-finalizer.js";
@@ -225,6 +227,9 @@ export interface FailHeartbeatRunSetupInput {
 
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
   if (error instanceof NativeProviderStateIncompatibleError) return error.code;
+  // A refused conversation that the runtime would not open a session for (or that preparation would not turn into a new one) is terminal:
+  // the refusal code, not adapter_failed, so no fresh retry follows and the next run stays held.
+  if (error instanceof NativeResumeRequirementUnmetError || error instanceof NativeSessionResumeBlockedError) return NATIVE_CHECKPOINT_RESUME_REFUSED;
   if (error instanceof ProjectAccessDeniedError) return PROJECT_ACCESS_DENIED;
   if (error instanceof PaperclipRunnerProviderProfileError && error.code === ANTIGRAVITY_SWARM_UNAVAILABLE) return ANTIGRAVITY_SWARM_UNAVAILABLE;
   if (error instanceof ChatControlRecoveryUnresolvedError)
@@ -1706,6 +1711,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ...(pluginTaskError ? { pluginTaskError } : {}),
           ...(nativePromptCauseFromError(err) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(err) } : {}),
           ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
+          // A refused conversation stopped before any provider work names the provider session it enforced, on the run itself: the refusal
+          // reader prefers it over whatever checkpoint the run happened to carry (an inherited or locked one of another session).
+          ...((err as { code?: unknown })?.code === "native_resume_requirement_unmet" ? { checkpointResumeRefusal: (() => {
+            // Explicit about the owner it enforced, null included (the requirement was checked and had NO trusted owner): the reader never
+            // reads such a stop's incidental or inherited checkpoint as an owner. A more specific typed reason recorded earlier is kept.
+            const earlier = parseObject(parseObject(stopSnapshot?.resultJson).checkpointResumeRefusal);
+            return { ...earlier, reason: earlier.reason ?? "pi_history_resume_refused", providerCode: earlier.providerCode ?? "native_resume_requirement_unmet",
+              boundProviderSessionId: (err as { requirement?: { providerSessionId?: string | null } }).requirement?.providerSessionId ?? null };
+          })() } : {}),
           ...(providerFailure ? { providerFailure: { ...providerFailure,
             message: redactCurrentUserText(identityRedactor.redact(providerFailure.message), currentUserRedactionOptions) } } : {}),
           ...(interruptedExactResume ? { nativeExactResumeRefusal: {
@@ -2091,6 +2105,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (isCloudTrialExhaustedError(outerErr) ? CLOUD_TRIAL_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialWorkRequiresModelError(outerErr) ? CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE : null) ??
       (outerErr instanceof NativeTurnPromptExceedsCommandBoundError ? outerErr.code : null) ??
+      (outerErr instanceof NativeSessionResumeBlockedError ? outerErr.code : null) ??
       (controllerLeaseLost && !ownedAiSelectionRejection ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??

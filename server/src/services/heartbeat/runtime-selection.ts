@@ -3,6 +3,7 @@ import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
 import { antigravityForcesSameSessionRecovery } from "../native-runtime/antigravity-release.js";
+import { readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
 import { readNativeWorkspaceMigration, migratedNativeExecutionCwd } from "../native-runtime/native-workspace-migration.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
@@ -579,6 +580,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     // normalized session. Find the newest exact-session authority instead.
     // Rows that already acquired provider authority are progress barriers,
     // even when they do not contain a usable checkpoint.
+    // Ours: a refused conversation resumes only a checkpoint of the refused provider session, never another provider identity
+    // under the same normalized id (selection reads requiredProviderSessionId; null = owner unknown or conflicting, which selects nothing; a spread so this compiles before that parameter).
+    const resumeRefusal = requestedNativeSessionId
+      ? await readNativeSessionResumeRefusal(db, agent.companyId, requestedNativeSessionId) : null;
     const previousNativeRun =
       requestedNativeSessionId &&
       isUnusedNativeSessionBootstrap(
@@ -592,6 +597,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             normalizedSessionId: requestedNativeSessionId,
             currentRunId: run.id,
             beforeCreatedAt: run.createdAt,
+            ...(resumeRefusal ? { requiredProviderSessionId: resumeRefusal.providerSessionId } : {}),
           }))
         : null;
     nativeRunnerInstanceId =
@@ -1031,6 +1037,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         nativeExecution = selectedNativeExecution.execution;
         nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
       }
+      // Ours: selection may rotate a refused conversation to a new id when it rejects the saved checkpoint. Keep the refused id with
+      // no checkpoint instead: the runtime then has nothing to resume and its admission stops by name (a refused conversation never
+      // opens a fresh session); a rotated id would start a new conversation unseen.
+      if (taskResumeSessionId !== null && nativeSessionId === taskResumeSessionId
+          && selectedNativeExecution.normalizedSessionId !== nativeSessionId
+          && await readNativeSessionResumeRefusal(db, agent.companyId, nativeSessionId)) {
+        selectedNativeExecution = { execution: buildExecution({ normalizedSessionId: nativeSessionId, resumedSession: false }),
+          checkpoint: null, normalizedSessionId: nativeSessionId };
+        nativeExecution = selectedNativeExecution.execution;
+        nativeResumeCheckpoint = null;
+      }
       if (
         nativeSessionId !==
         selectedNativeExecution.normalizedSessionId
@@ -1040,6 +1057,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       nativeSessionId = selectedNativeExecution.normalizedSessionId;
     }
     if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
+      nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
+    }
+    // Ours: a refused conversation resumes the SAME provider session or stops by name; the Runner never replaces it after a
+    // failed resume (same_session_only turns off its replacement routes; the executor's confirmed-state-loss route must
+    // honour the policy too, providerSessionReplaceableAfterStateLoss).
+    if (nativeResumeCheckpoint && nativeResumeCheckpoint.providerRecoveryPolicy !== "same_session_only" && nativeSessionId
+        && await readNativeSessionResumeRefusal(db, agent.companyId, nativeSessionId)) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
     }
     const nativeSandboxLifecycle = resolveNativeSandboxLifecycle({
