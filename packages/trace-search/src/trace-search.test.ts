@@ -106,6 +106,14 @@ describe("ingest guards", () => {
       ["product_argv_secret_flag", '[\\"--pass' + 'word\\", \\"' + alnum(9) + '\\"]'],
       // An escaped JSON secret field whose value holds an escaped backslash: only the product's real function takes it.
       ["product_redact_diagnostic_text", '{\\"connection' + 'String\\":\\"' + alnum(6) + '\\\\\\\\' + alnum(6) + '\\"}'],
+      // redaction.ts redactCredentialShapes' rules.
+      ["product_secret_assignment_anywhere", "SECRET_STORAGE=" + alnum(9)],
+      ["product_authorization_other_scheme", "authorizationReason = await " + alnum(9)],
+      ["product_authorization_known_scheme", "authorization: Digest " + "abcdefgh"],
+      ["product_url_password", "https://user:" + alnum(10) + "@example.test/x"],
+      ["product_authorization_continuation", "Authorization: ***REDACTED***\n  " + alnum(12)],
+      ["product_json_argv_secret_flag", '["--pass' + 'word", "' + alnum(10) + '"]'],
+      ["product_nested_secret_value", '{"apiKey": {"value": "' + alnum(10) + '"}}'],
     ];
     expect(new Set(inText.map(([name]) => name)))
       .toEqual(new Set([...SECRET_PATTERN_NAMES, ...PRODUCT_PATTERN_NAMES, "product_redact_diagnostic_text"]));
@@ -256,6 +264,9 @@ describe("search tool", () => {
     expect(literals.length).toBeGreaterThan(500);
     const changed = literals.filter(text => real(text) !== text);
     expect(changed.length).toBeGreaterThan(50);
+    // The mirror (credentialMatches) decides what the ingest stores, the query refusal and what the CLI prints: it must
+    // flag every literal the real function changes (it may flag more, never less).
+    expect(changed.filter(text => credentialMatches(text).length === 0)).toEqual([]);
     // The SERVED path refuses every one of them: search_traces withholds a hit whose stored text the product's own
     // redaction would change (server trace-search-redaction.ts, called in trace-search-tool.ts before a hit is shown),
     // so there is no mirror to fall behind the product's rules. It agrees with the real function on every literal.
@@ -281,11 +292,27 @@ describe("search tool", () => {
       ["product_invitation_link", "Open https://app.example.test/in" + "vite/" + alnum(10) + " now"],
       ["product_invitation_token", "token pcp_" + "invite_" + alnum(10)],
     ];
-    expect(new Set(perRule.map(([name]) => name))).toEqual(new Set(PRODUCT_PATTERN_NAMES.filter(name => name !== "product_argv_secret_flag")));
+    // redactCredentialShapes' rules: one case each, named by the mirror. (Where the product predates a rule its real
+    // function leaves the case alone; the mirror flags it anyway: more, never less.)
+    const shapes: Array<[string, string]> = [
+      ["product_secret_assignment_anywhere", "SECRET_STORAGE=" + alnum(9)],
+      ["product_authorization_other_scheme", "authorizationReason = await " + alnum(9)],
+      ["product_authorization_known_scheme", "authorization: Digest " + "abcdefgh"],
+      ["product_url_password", "https://user:" + alnum(10) + "@example.test/x"],
+      ["product_authorization_continuation", "Authorization: ***REDACTED***\n  " + alnum(12)],
+      ["product_json_argv_secret_flag", '["--pass' + 'word", "' + alnum(10) + '"]'],
+      ["product_nested_secret_value", '{"apiKey": {"value": "' + alnum(10) + '"}}'],
+    ];
+    const ruleNames = new Set([...perRule, ...shapes].map(([name]) => name));
+    expect(ruleNames).toEqual(new Set(PRODUCT_PATTERN_NAMES.filter(name => name !== "product_argv_secret_flag")));
     for (const [name, text] of perRule) {
       expect(real(text), name).not.toBe(text);
       expect(credentialMatches(text), name).toContain(name);
     }
+    for (const [name, text] of shapes) expect(credentialMatches(text), name).toContain(name);
+    // The product's public values stay unflagged by the assignment rule (a $-reference, digits only).
+    expect(credentialMatches("MAX_TOKENS=4096")).not.toContain("product_secret_assignment_anywhere");
+    expect(credentialMatches("TOKEN_FILE=$TOKEN_PATH")).not.toContain("product_secret_assignment_anywhere");
   });
 
   it("fails closed: withholds a hit whose run link does not resolve, and never sends a query carrying a credential", async () => {
