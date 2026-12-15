@@ -235,20 +235,24 @@ export async function retireSupersededTaskRetry(db: Db, input: {
   )).for("update");
   if (!wake) return false;
   if (wake.parked) {
-    // A person's verified interaction with a paused task answers that comment,
+    // A verified interaction with a paused task answers that comment,
     // not the parked Retry. Look past only those turns: another intervening
     // attempt must still supersede the click even if a comment came last.
     const run = heartbeatRuns;
     const context = run.contextSnapshot;
     const interaction = db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
       .innerJoin(issueComments, and(eq(issueComments.companyId, agentWakeupRequests.companyId),
-        eq(issueComments.issueId, input.issueId), eq(issueComments.authorUserId, agentWakeupRequests.requestedByActorId),
+        eq(issueComments.issueId, input.issueId),
+        or(and(eq(agentWakeupRequests.requestedByActorType, "user"),
+          eq(issueComments.authorUserId, agentWakeupRequests.requestedByActorId)),
+          and(eq(agentWakeupRequests.requestedByActorType, "agent"),
+            sql`${issueComments.authorAgentId}::text = ${agentWakeupRequests.requestedByActorId}`)),
         sql`${issueComments.id}::text = ${agentWakeupRequests.payload}->>'commentId'`))
       .innerJoin(issueTreeHolds, and(eq(issueTreeHolds.companyId, agentWakeupRequests.companyId),
         eq(issueTreeHolds.mode, "pause"), sql`${issueTreeHolds.id}::text = ${context}#>>'{activeTreeHold,holdId}'`))
       .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
         eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
-        eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.reason, "issue_commented"),
+        eq(agentWakeupRequests.reason, "issue_commented"),
         eq(run.agentId, wake.agentId), isNull(run.retryOfRunId), gte(run.createdAt, wake.requestedAt),
         lte(issueTreeHolds.createdAt, run.createdAt), or(isNull(issueTreeHolds.releasedAt), gte(issueTreeHolds.releasedAt, run.createdAt)),
         sql`${context}->'treeHoldInteraction' = 'true'::jsonb and ${context}->>'source' = 'issue.comment'
