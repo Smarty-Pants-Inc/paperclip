@@ -14,14 +14,28 @@ export function ownerBootHeldSql(bootId: string | null): SQL {
 }
 
 const attemptScope = new AsyncLocalStorage<{ owner?: RunAttemptOwner }>();
+// Covers executor entry/exit gaps too, after active execution teardown and before a same-wake
+// handoff. A terminal row alone doesn't prove its wake's owner is gone.
+const activeRunEntryScopes = new Map<string, number>();
+
+export function hasLocalRunAttempt(runId: string) {
+  return activeRunEntryScopes.has(runId);
+}
 
 /**
  * Runs one execution attempt in its own scope. Once the attempt claims a remote run with cross-process work,
  * writes for that run made inside the scope (run events, instruction copy saves) require that the run's
  * coordinator still names the attempt's boot and generation, in the same statement.
  */
-export function runInRunAttemptScope<T>(fn: () => Promise<T>): Promise<T> {
-  return attemptScope.run({}, fn);
+export async function runInRunAttemptScope<T>(runId: string, fn: () => Promise<T>): Promise<T> {
+  activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
+  try {
+    return await attemptScope.run({}, fn);
+  } finally {
+    const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;
+    if (remaining) activeRunEntryScopes.set(runId, remaining);
+    else activeRunEntryScopes.delete(runId);
+  }
 }
 
 /**

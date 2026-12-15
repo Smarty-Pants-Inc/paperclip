@@ -40,6 +40,7 @@ import { isConversation } from "../agent-conversations.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
 import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import type { CreateIssueThreadInteraction } from "@paperclipai/shared";
 import {
   agentWakeupRequests,
@@ -637,6 +638,8 @@ async function materializeDecisionEffect(input: {
   preMaterializedEffects?: ReadonlyMap<string, NativeMaterializedStatusEffect>;
   /** Terminal heartbeat_runs rows this effect wrote. The caller emits agent.task_run for each, after its transaction commits. */
   terminalRunsToEmit?: (typeof heartbeatRuns.$inferSelect)[];
+  /** Runs this effect took from running to terminal. The caller wakes their workspace-busy waiters after commit. */
+  endedRunningRunIds?: string[];
 }): Promise<NativeMaterializedStatusEffect> {
   const { effect } = input;
   if (effect.kind === "create_interaction") {
@@ -1247,7 +1250,7 @@ async function materializeDecisionEffect(input: {
         );
     }
     const [existingRun] = await input.tx
-      .select({ resultJson: heartbeatRuns.resultJson })
+      .select({ resultJson: heartbeatRuns.resultJson, status: heartbeatRuns.status })
       .from(heartbeatRuns)
       .where(
         and(
@@ -1291,6 +1294,7 @@ async function materializeDecisionEffect(input: {
       )
       .returning();
     if (!run) throw new Error("native_continuation_cancellation_run_missing");
+    if (existingRun?.status === "running") input.endedRunningRunIds?.push(run.id);
     await persistActivity(input.tx, {
       companyId: input.companyId,
       actorType: "system",
@@ -1860,6 +1864,7 @@ export async function commitNativeStatusDecision(input: {
   }
   const publications: ActivityPublication[] = [];
   const terminalRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
+  const endedRunningRunIds: string[] = [];
   let completedTask: Parameters<typeof emitAgentTaskCompleted>[1] | null = null;
   const committed = await input.db.transaction(async (tx) => {
     const retiredReview = input.requireReassessmentSource?.retiredAutomaticReview;
@@ -2598,6 +2603,7 @@ export async function commitNativeStatusDecision(input: {
           failpoint: input.failpoint,
           preMaterializedEffects,
           terminalRunsToEmit,
+          endedRunningRunIds,
         }),
       );
     }
@@ -2987,6 +2993,8 @@ export async function commitNativeStatusDecision(input: {
     throw error;
   });
 
+  // Wake first: the wake never throws, so a publication failure cannot skip it.
+  for (const runId of endedRunningRunIds) await wakeWorkspaceWaitersAfterRunEnded(input.db, runId);
   for (const publication of publications) publishActivity(publication);
   for (const terminalRun of terminalRunsToEmit)
     await emitAgentTaskRun(input.db, terminalRun);

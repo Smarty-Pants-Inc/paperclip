@@ -21,6 +21,7 @@ import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-pre
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
+import { notifyGitHubReviewSettlement } from "../chat-channels/github/review-projection-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import os from "node:os";
 import {
@@ -1682,6 +1683,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       const runId = patch?.runId ?? current.runId;
       if (current.status !== nextStatus || patch?.payload !== undefined || patch?.runId !== undefined) {
         const issueId = current.issueId && /^[0-9a-f-]{36}$/i.test(current.issueId) ? current.issueId : undefined;
+        // A long-running review can outlive the bounded check recovery window. This receipt may be
+        // the last live work, committed separately from the terminal run milestone.
+        if (current.status !== nextStatus && ["completed", "failed", "timed_out", "cancelled", "skipped"].includes(nextStatus)) {
+          await notifyGitHubReviewSettlement(tx, { companyId: current.companyId, issueId, runId: runId ?? undefined });
+        }
         await notifyExternalConversationSettlement(tx, issueId || runId
           ? { companyId: current.companyId, issueId, runId: runId ?? undefined } : { companyId: current.companyId });
       }

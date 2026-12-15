@@ -71,6 +71,7 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { closeWarmNativeSessionsForEnvironment } from "../services/native-runtime/native-session-executor.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
+import { hasBoundRemoteStopReceipt } from "../services/remote-execution-termination.js";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -99,6 +100,73 @@ function redactSecretLikeConfigKeys(value: Record<string, unknown>): Record<stri
   for (const [key, child] of Object.entries(value)) {
     if (SECRET_LIKE_CONFIG_KEY_PATTERN.test(key)) continue;
     result[key] = redactSecretLikeConfigValue(child);
+  }
+  return result;
+}
+
+// A lease's metadata is the environment's stored config spread whole plus the provider's receipt, so it can hold a
+// secret id, an inline credential or a setup script. Admin and local reads get only these fields, each of the type and
+// shape named; anything else (unknown keys, nested maps, JSON text, URLs, headers) is dropped, not filtered.
+const LEASE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const LEASE_PATH = /^(?:\.|\/[A-Za-z0-9._/+-]{0,511})$/;
+const LEASE_IMAGE = /^[a-z0-9][a-z0-9._/:-]{0,254}(?:@sha256:[a-f0-9]{64})?$/i;
+const LEASE_SENTINEL_RESULT = new Set(["written", "matched", "missing", "mismatch", "skipped"]);
+const LEASE_METADATA_FIELDS: Record<string, (value: unknown) => boolean> = Object.fromEntries([
+  ...["provider", "driver", "driverKey", "pluginId", "pluginKey", "agentId", "environmentId", "executionWorkspaceId", "projectlessIssueId",
+    "executionWorkspaceMode", "adapterType", "purpose", "loginCommandKey", "sandboxId", "sandboxName", "sandboxState", "resumedFromState",
+    "snapshot", "target", "shellCommand", "runnerTaskPreviousLeaseId", "portableTaskPreviousLeaseId"]
+    .map(key => [key, (value: unknown) => typeof value === "string" && LEASE_ID.test(value)]),
+  ...["remoteCwd", "remoteWorkspacePath"].map(key => [key, (value: unknown) => typeof value === "string" && LEASE_PATH.test(value)]),
+  ["image", (value: unknown) => typeof value === "string" && LEASE_IMAGE.test(value)],
+  ...["reuseLease", "resumedLease", "archiveOnRelease", "sandboxProviderPlugin", "runnerTaskLease", "runnerTaskReused",
+    "pendingCleanupInFlight", "runnerTaskDispatched", "runnerTaskExecutionStopped"]
+    .map(key => [key, (value: unknown) => typeof value === "boolean"]),
+  ...["timeoutMs", "ttlMinutes", "durationMs", "cpu", "memory", "disk", "gpu"]
+    .map(key => [key, (value: unknown) => typeof value === "number" && Number.isFinite(value)]),
+]);
+
+/** The workspace sentinel's ownership fingerprint is the provider's sha256 of non-secret ids and config shape, kept so
+ * readers can check a sandbox belongs to its lease. Only exactly 64 lowercase hex characters pass, so a raw token cannot. */
+function projectLeaseSentinel(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const result: Record<string, unknown> = {};
+  if (typeof value.path === "string" && LEASE_PATH.test(value.path)) result.path = value.path;
+  if (typeof value.token === "string" && /^[0-9a-f]{64}$/.test(value.token)) result.token = value.token;
+  if (typeof value.result === "string" && LEASE_SENTINEL_RESULT.has(value.result)) result.result = value.result;
+  for (const key of ["runId", "providerLeaseId"]) {
+    if (typeof value[key] === "string" && LEASE_ID.test(value[key] as string)) result[key] = value[key];
+  }
+  return result;
+}
+
+/** A plugin task's admitted identity: only its ids, each of the lease id shape. */
+function projectRunnerTaskIdentity(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const result: Record<string, unknown> = {};
+  for (const key of ["runnerId", "runId", "sessionId", "leaseId", "turnId", "itemId"]) {
+    if (typeof value[key] === "string" && LEASE_ID.test(value[key] as string)) result[key] = value[key];
+  }
+  return result;
+}
+
+type LeaseReceiptIdentity = {
+  id: string; companyId: string; heartbeatRunId: string | null; provider: string | null; providerLeaseId: string | null;
+};
+
+/** With the lease's own identity, the provider's stop receipt is kept only when it is bound to that exact company, run,
+ * lease, provider and physical task (hasBoundRemoteStopReceipt), and then only as its state, "stopped" or "destroyed". */
+function projectLeaseMetadata(value: Record<string, unknown>, lease?: LeaseReceiptIdentity): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, check] of Object.entries(LEASE_METADATA_FIELDS)) {
+    if (Object.hasOwn(value, key) && (value[key] === null || check(value[key]))) result[key] = value[key];
+  }
+  const sentinel = projectLeaseSentinel(value.workspaceSentinel);
+  if (sentinel) result.workspaceSentinel = sentinel;
+  const task = projectRunnerTaskIdentity(value.runnerTaskIdentity);
+  if (task) result.runnerTaskIdentity = task;
+  if (lease && hasBoundRemoteStopReceipt({ ...lease, metadata: value })) {
+    const state = (value.remoteExecutionTermination as Record<string, unknown>).state;
+    if (state === "stopped" || state === "destroyed") result.remoteExecutionTermination = { state };
   }
   return result;
 }
@@ -414,6 +482,13 @@ export function environmentRoutes(
     }
   }
 
+  /** The same rule as assertEnvironmentCompanyAccess, as a question: a lease belongs to one company, environments are instance-scoped. */
+  function actorCanAccessCompany(req: Request, companyId: string): boolean {
+    if (req.actor.type !== "board") return false;
+    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+    return (req.actor.companyIds ?? []).includes(companyId);
+  }
+
   function canReadFullInstanceEnvironment(req: Request) {
     return req.actor.type === "board"
       && (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin);
@@ -469,6 +544,23 @@ export function environmentRoutes(
     return canReadFullInstanceEnvironment(req)
       ? environment
       : redactEnvironmentForRestrictedView(environment);
+  }
+
+  /**
+   * The lease routes serve a lease to board readers of its company. Same posture as the environment's own restricted view: a reader
+   * without instance-admin access gets no `metadata`; an instance admin or local reader gets its typed safe fields
+   * (projectLeaseMetadata). The runtime reads the row through the service, not through these routes.
+   */
+  function presentLeaseForRead<T extends LeaseReceiptIdentity & { metadata: Record<string, unknown> | null }>(req: Request, lease: T): T {
+    if (!canReadFullInstanceEnvironment(req)) return { ...lease, metadata: null };
+    return { ...lease, metadata: lease.metadata ? projectLeaseMetadata(lease.metadata, lease) : null };
+  }
+
+  /** A sandbox probe's details carry the probe lease's metadata; it gets the same typed safe fields as a lease read. */
+  function presentProbeForRead<T extends { details?: unknown }>(probe: T): T {
+    const details = probe.details;
+    if (!isPlainRecord(details) || !isPlainRecord(details.metadata)) return probe;
+    return { ...probe, details: { ...details, metadata: projectLeaseMetadata(details.metadata) } };
   }
 
   async function assertCanReadSecretsForDraftProbe(req: Request, companyId: string) {
@@ -1180,17 +1272,19 @@ export function environmentRoutes(
     const leases = await svc.listLeases(environment.id, {
       status: req.query.status as string | undefined,
     });
-    res.json(leases);
+    // Environments are instance-scoped, leases are company-scoped: a member sees only the leases of their own companies, and never a credential.
+    res.json(leases.filter((lease) => actorCanAccessCompany(req, lease.companyId)).map((lease) => presentLeaseForRead(req, lease)));
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
     const lease = await svc.getLeaseById(req.params.leaseId as string);
-    if (!lease) {
+    // Another company's lease answers like a missing one (no existence oracle).
+    if (!lease || !actorCanAccessCompany(req, lease.companyId)) {
       res.status(404).json({ error: "Environment lease not found" });
       return;
     }
-    res.json(lease);
+    res.json(presentLeaseForRead(req, lease));
   });
 
   router.patch("/environments/:id", validate(updateEnvironmentSchema), async (req, res) => {
@@ -1533,7 +1627,7 @@ export function environmentRoutes(
         summary: probe.summary,
       },
     });
-    res.json(probe);
+    res.json(presentProbeForRead(probe));
   });
 
   router.post(
@@ -1591,7 +1685,7 @@ export function environmentRoutes(
           configTopLevelKeyCount: Object.keys(environment.config).length,
         },
       });
-      res.json(probe);
+      res.json(presentProbeForRead(probe));
     },
   );
 

@@ -147,6 +147,7 @@ import { visibleIssueCondition } from "../issue-visibility.js";
 import { projectGitAuthorizationService } from "../project-git-authorization.js";
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
@@ -7254,6 +7255,9 @@ export function recoveryService(
       return { terminalized: false, status: current?.status ?? run.status };
     }
 
+    // The run left running without writeRunStatus: wake its workspace-busy
+    // waiters now that the end has committed.
+    await wakeWorkspaceWaitersAfterRunEnded(db, run.id);
     // Telemetry is best-effort background work; it must not delay clearing
     // the stale lock below, so fire it and do not await it.
     void emitAgentTaskRun(db, updated);
@@ -7489,6 +7493,9 @@ export function recoveryService(
         for (const runId of new Set([locked.checkoutRunId, locked.executionRunId])) {
           if (runId && await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
             { companyId: issue.companyId, runId, issueId: issue.id })) return null;
+        }
+        if (owner?.errorCode === "process_lost" || owner?.errorCode === "server_shutdown_interrupted") {
+          await notifyChatRunMilestones(tx, { companyId: issue.companyId, issueId: issue.id });
         }
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
         await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });

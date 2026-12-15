@@ -184,6 +184,11 @@ export async function loadLatestInterruptionRuns(
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
       agentAdapter: agents.adapterType,
+      // A channel task can outlive its connection. Use the task's origin, not
+      // the presence of a live binding, and read only the wake policy we need.
+      cancelledChannelConfig: sql<Record<string, unknown> | null>`case when ${reqIssue.originKind} = 'chat_channel'
+        and ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.runtimeMode} = 'native'
+        then jsonb_build_object('heartbeat', ${agents.runtimeConfig}->'heartbeat') end`,
       error: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'setup_failed'
         and ${heartbeatRuns.error} = 'Project is outside this low-trust boundary.'
         or ${heartbeatRuns.errorCode} = 'workspace_validation_failed'
@@ -380,6 +385,7 @@ export type BatchedRecoveryActionRow = {
   systemRecoveryActiveAt: unknown;
   gitStateRestored: unknown;
   hasReplayBlocked: boolean;
+  preservedWithoutReplay: boolean;
   hasFreshContinuation: boolean;
   hasFreshSettlement: boolean;
   hasFreshCheck: boolean;
@@ -449,6 +455,9 @@ export async function loadBatchedRecoveryActions(
     systemRecoveryActiveAt: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecoveryActiveAt'`,
     gitStateRestored: sql<unknown>`${issueRecoveryActions.evidence}->'gitStateRestored'`,
     hasReplayBlocked: sql<boolean>`coalesce(${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked', false)`,
+    preservedWithoutReplay: sql<boolean>`coalesce(${issueRecoveryActions.outcome} = 'blocked'
+      and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
+      and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,runId}' = ${issueRecoveryActions.evidence}->>'runId', false)`,
     hasFreshContinuation: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuation'`,
     hasFreshSettlement: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuationSettlement'`,
     hasFreshCheck: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuationCheck'`,

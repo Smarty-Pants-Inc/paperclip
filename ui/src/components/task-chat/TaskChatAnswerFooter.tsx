@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useId, useState, type ReactNode } from "react";
+import { createContext, useContext, useId, useState, type ReactNode } from "react";
 import { AlertCircle, ChevronDown } from "lucide-react";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { SystemNoticeMetadataSections } from "@/components/SystemNotice";
@@ -26,10 +26,12 @@ export function TaskChatAnswerFooterScope({ questionId, children }: { questionId
 
 export { formatAnswerDuration };
 
-export function answerEndState({ duration, failed, cancelled, personStopped, waitingLabel }: {
-  duration?: string | null; failed?: boolean; cancelled?: boolean; personStopped?: boolean; waitingLabel?: string | null;
+export function answerEndState({ duration, failed, cancelled, personStopped, notSent, waitingLabel }: {
+  duration?: string | null; failed?: boolean; cancelled?: boolean; personStopped?: boolean; notSent?: boolean; waitingLabel?: string | null;
 }) {
   if (!failed && !cancelled && !personStopped && waitingLabel != null) return waitingLabel;
+  // It never ran, so it has no length; the person's message is still shown.
+  if (personStopped && notSent) return "Stopped · not sent";
   const label = personStopped ? "Stopped" : cancelled ? "Run cancelled" : failed ? "Couldn't finish" : "Worked";
   return duration ? `${label} ${personStopped || cancelled || failed ? "after" : "for"} ${duration}` : label;
 }
@@ -42,7 +44,7 @@ export function answerCopyText(items: readonly TaskChatItem[]): string {
 }
 
 /** A sealed answer or a recovery notice owns its complete ending line. */
-export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelled, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false }: {
+export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelled, waiting = false, state, duration, at, timestamp, copyText = "", actions, notice, retry, placedWithAnswer = false, endPending = false }: {
   runId?: string | null;
   answerId?: string;
   failed?: boolean;
@@ -57,6 +59,8 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
   notice?: TaskChatAnswerNotice;
   retry?: ReactNode;
   placedWithAnswer?: boolean;
+  /** A saved reply whose end is not proven yet: its time and Copy, without "Worked for". */
+  endPending?: boolean;
 }) {
   // A pending question survives independently; it cannot repaint a failed run.
   if (failed && waiting && !cancelled) state = answerEndState({ failed, duration });
@@ -85,12 +89,14 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
   const errorTone = waiting && state === "Paused." || !waiting && (marker?.tone === "error" || humanized?.tone === "danger" || failedTone);
   const alertIcon = errorTone ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null;
   const labelClass = wrap ? "min-w-0 whitespace-normal break-words" : "min-w-0 truncate";
+  // A saved reply always keeps its time and Copy; only "Worked for N" waits for a proven end.
+  const timeOnly = endPending && !failed && !waiting && state === "Worked" && !notice;
   // No padding-only ending or detached time line while the seal/time is absent.
-  if (!state || (!failed && !waiting && state === "Worked")) return null;
+  if (!state || (!failed && !waiting && state === "Worked" && !timeOnly)) return null;
   const footer = <div className="w-full min-w-0 pt-2 [&_[data-variant=outline]]:text-foreground" data-testid="task-chat-answer-footer" data-answer-id={answerId}>
     <div className={`flex w-full min-w-0 flex-nowrap ${wrap ? "items-baseline" : "items-center"} justify-between gap-2${wrap ? "" : " whitespace-nowrap"} px-1 text-xs text-muted-foreground`} data-testid="task-chat-answer-footer-line">
       <div className={`flex min-w-0 flex-1 gap-2${wrap ? " items-baseline flex-wrap whitespace-normal" : " items-center"}${errorTone ? " text-destructive" : ""}`}>
-        <>{override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
+        <>{timeOnly ? null : override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
           <span className={labelClass} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span><ChevronDown className={`size-3 shrink-0${open ? " rotate-180" : ""}`} aria-hidden />
         </button> : <span className={labelClass} title={wrap ? undefined : label} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span>}
         {override !== undefined && duration ? <span className="shrink-0" aria-label={`Run length: ${duration}`}>{duration}</span> : null}
@@ -116,48 +122,20 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
 
 export type TaskChatRunClock = { startedAtMs: number; finishedAtMs: number | null };
 
-/** How long a finished answer's footer waits for its saved copy before it uses the native completion. */
-export const SAVED_ANSWER_WAIT_MS = 2_000;
-
-// Answers whose saved copy came late on this screen keep the native end they showed, through the
-// copy's arrival and the run's settling, until the page reloads. Keyed by run and the native item,
-// which the native and the saved copy share.
-const lateSaveEnds = new Map<string, number>();
-const LATE_SAVE_ENDS_MAX = 200;
-
 /** The saved/native final's own seal, never the newest answer in its run. */
-export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false, awaitingSave = false }: {
+export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false }: {
   answer: TaskChatMessageItem;
   runId?: string | null;
   startedAtMs: number | null;
   runClock?: TaskChatRunClock;
   endingOwnedByRun?: boolean;
-  /** Its saved copy, whose time every view uses, has not arrived yet. */
-  awaitingSave?: boolean;
 }) {
   // A drawn answer shows its final state at once: "Worked for N" from
   // the run's start to this answer's own end. Saving after the answer is not
   // work the person waits for, so the run's later finish never changes it, and
   // a missing terminal event cannot leave a working label under the answer.
   const currentRunId = useTaskChatSessionRun();
-  // The wait for the saved copy is bounded: a late save (and a late run end) must never leave a
-  // finished answer without its ending. Past the bound the native completion ends the clock, and
-  // this screen keeps that number when the copy lands later; a reload reads the saved time.
-  const ownEnd = answer.completedAtMs ?? (answer.createdAtIso ? Date.parse(answer.createdAtIso) : undefined);
-  const lateSaveKey = runId && answer.nativeItemId ? `${runId}:${answer.nativeItemId}` : null;
-  const [, setLateSave] = useState(0);
-  const lateSaveEnd = lateSaveKey ? lateSaveEnds.get(lateSaveKey) : undefined;
-  useEffect(() => {
-    if (!awaitingSave || !lateSaveKey || lateSaveEnd != null || ownEnd == null || !Number.isFinite(ownEnd)) return;
-    const timer = window.setTimeout(() => {
-      console.warn("[task-chat] saved answer copy not received in time; using its native completion", { runId, answerId: answer.id });
-      if (lateSaveEnds.size >= LATE_SAVE_ENDS_MAX) lateSaveEnds.delete(lateSaveEnds.keys().next().value!);
-      lateSaveEnds.set(lateSaveKey, ownEnd);
-      setLateSave(value => value + 1);
-    }, Math.max(0, ownEnd + SAVED_ANSWER_WAIT_MS - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [awaitingSave, lateSaveKey, lateSaveEnd, ownEnd, runId, answer.id]);
-  const end = lateSaveEnd ?? (awaitingSave ? undefined : ownEnd);
+  const end = answer.completedAtMs ?? (answer.createdAtIso && !answer.nativeEndPending ? Date.parse(answer.createdAtIso) : undefined);
   const duration = end == null ? null
     : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs: runClock?.startedAtMs ?? startedAtMs, finishedAtMs: end }));
   const sealed = end != null && Number.isFinite(end) && duration != null;
@@ -165,6 +143,9 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runCloc
     data-status-pending={!sealed && currentRunId === runId || undefined}>
     {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
       placedWithAnswer state={answerEndState({ duration })} duration={duration}
-      at={end} timestamp={answer.timestamp} copyText={answer.text} /> : null}
+      at={end} timestamp={answer.timestamp} copyText={answer.text} />
+      : answer.nativeEndPending && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
+        placedWithAnswer endPending state={answerEndState({})} at={answer.createdAtIso}
+        timestamp={answer.timestamp} copyText={answer.text} /> : null}
   </div>;
 }

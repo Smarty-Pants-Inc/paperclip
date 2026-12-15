@@ -188,7 +188,15 @@ function toolArgumentsEncryptionKey(secret: string) {
   return Buffer.from(hkdfSync("sha256", secret, Buffer.alloc(0), TOOL_ARGUMENTS_ENCRYPTION_CONTEXT, 32));
 }
 
-function containsSensitiveToolArguments(canonicalArguments: string) {
+/** The identity the previous release gave arguments that are sensitive only for a provider secret, else null: a
+ * lookup-only key, so a write replayed across the upgrade finds its earlier invocation. */
+export function priorToolRequestIdentityHash(value: unknown) {
+  const canonical = canonicalToolArguments(value);
+  return containsSensitiveToolArguments(canonical) && !containsSensitiveToolArguments(canonical, false)
+    ? createHash("sha256").update(canonical).digest("hex") : null;
+}
+
+function containsSensitiveToolArguments(canonicalArguments: string, providerSecrets = true) {
   try {
     const value: unknown = JSON.parse(canonicalArguments);
     // Wrapping preserves recursive redaction for root arrays and strings too.
@@ -197,9 +205,12 @@ function containsSensitiveToolArguments(canonicalArguments: string) {
     // Keep transfer capability URLs classified as sensitive for request identity
     // hashing and approval encryption so side-effect idempotency keys stay
     // stable across display-redaction changes and bearer URLs stay encrypted.
+    // A provider secret (a 1Password item's secret field, a resolved value) makes the arguments sensitive: encrypted
+    // when signed, keyed in the request identity. The signed payload and signature are unchanged.
     return (
       containsTransferCapabilityUrl(serialized) ||
-      redactSensitiveText(stableSerialize(redacted)) !== serialized
+      redactSensitiveText(stableSerialize(redacted)) !== serialized ||
+      (providerSecrets && providerSecretValues(value).length > 0)
     );
   } catch {
     // Canonical arguments normally come from canonicalToolArguments. Never
@@ -391,15 +402,51 @@ function cutWholeCharacters(text: string, max: number): string {
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
 }
 
-export function summarizeToolValue(value: unknown) {
+// Audit summaries of 1Password payloads are content-free: an item (an object whose `fields` carry a `fieldType`, in a
+// result or in arguments) becomes its shape, and a stray secret-typed field or a resolved secret ({ value }) is masked,
+// also inside a JSON string such as a result's `content`. The hash and size still describe the value.
+const PROVIDER_SECRET_FIELD_TYPES = new Set(["Concealed", "Totp", "CreditCardNumber", "SshKey"]);
+/** The values maskProviderSecrets hides (secret-typed fields and a resolved { value }), for scrubbing free text. */
+export function providerSecretValues(value: unknown): string[] {
+  if (typeof value === "string") {
+    if (!/^\s*[[{]/.test(value)) return [];
+    try { return providerSecretValues(JSON.parse(value)); } catch { return []; }
+  }
+  if (!value || typeof value !== "object") return [];
+  const record = value as Record<string, unknown>, entries = Object.entries(record);
+  const own = !Array.isArray(value) && typeof record.value === "string"
+    && (PROVIDER_SECRET_FIELD_TYPES.has(String(record.fieldType)) || entries.length === 1) ? [record.value] : [];
+  return [...own, ...entries.flatMap(([, item]) => providerSecretValues(item))];
+}
+
+export function maskProviderSecrets(value: unknown): unknown {
+  if (typeof value === "string") {
+    if (!/^\s*[[{]/.test(value)) return value;
+    try { const parsed = JSON.parse(value), masked = maskProviderSecrets(parsed); return masked === parsed ? value : JSON.stringify(masked); } catch { return value; }
+  }
+  if (!value || typeof value !== "object" || value instanceof Date) return value;
+  const record = value as Record<string, unknown>, entries = Object.entries(record);
+  if (Array.isArray(record.fields) && record.fields.some(field => typeof (field as { fieldType?: unknown })?.fieldType === "string"))
+    return { onePasswordItem: "content withheld", keys: Object.keys(record).sort(), fieldCount: record.fields.length };
+  const secret = !Array.isArray(value) && typeof record.value === "string"
+    && (PROVIDER_SECRET_FIELD_TYPES.has(String(record.fieldType)) || entries.length === 1);
+  const masked = entries.map(([key, item]) => [key, secret && key === "value" ? REDACTED_EVENT_VALUE : maskProviderSecrets(item)] as const);
+  if (masked.every(([, item], index) => item === entries[index]![1])) return value;
+  return Array.isArray(value) ? masked.map(([, item]) => item) : Object.fromEntries(masked);
+}
+
+/** `display` masks more in the stored text, before it is cut (a run's registered values); hashes and sizes keep the value's. */
+export function summarizeToolValue(value: unknown, display?: (text: string) => string) {
   const redacted = isPlainObject(value) ? redactEventPayload(value) : value;
   const serialized = stableSerialize(redacted);
-  const redactedText = redactSensitiveText(serialized);
+  const masked = maskProviderSecrets(redacted); // A masked summary is never complete arguments (redactedFields says so).
+  const sanitized = redactSensitiveText(masked === redacted ? serialized : stableSerialize(masked));
+  const redactedText = display ? display(sanitized) : sanitized;
   return {
     summary: redactedText.length > 4000 ? `${cutWholeCharacters(redactedText, 3997)}...` : redactedText,
     sizeBytes: Buffer.byteLength(serialized, "utf8"),
     sha256: createHash("sha256").update(serialized).digest("hex"),
-    redactedFields: redactedText.includes(REDACTED_EVENT_VALUE) ? ["sensitive_value"] : [],
+    redactedFields: redactedText.includes(REDACTED_EVENT_VALUE) || masked !== redacted || redactedText !== sanitized ? ["sensitive_value"] : [],
   };
 }
 
@@ -415,6 +462,8 @@ export async function validateToolContent(input: {
    * file-upload tool. Defaults to `false`.
    */
   preserveNotionUploadGrant?: boolean;
+  /** Masks more in the returned summary's text before it is cut (a run's registered values); findings are unchanged. */
+  maskSummary?: (text: string) => string;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
@@ -513,7 +562,7 @@ export async function validateToolContent(input: {
   return {
     value: liveValue,
     auditValue,
-    summary: redactedSummary,
+    summary: input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary,
     findings,
     detectorMetadata,
   };
