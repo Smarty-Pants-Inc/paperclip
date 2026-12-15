@@ -643,9 +643,15 @@ export function activityService(db: Db) {
       options: {
         skipLivenessBackfill?: boolean;
         precomputedExecutionProjections?: Promise<ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>>;
+        /** Only the runs that these comments started (the run's wake or context comment). */
+        requestCommentIds?: string[];
       } = {},
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
+      const requestCommentIds = options.requestCommentIds;
+      if (requestCommentIds && !requestCommentIds.length) return [];
+      // One array bind, whatever the number of comments (as inUuidArray does for run ids).
+      const requestIds = requestCommentIds ? sql`${sql.param(requestCommentIds)}::text[]` : null;
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
       const runsQuery = db
         .select({
@@ -713,6 +719,10 @@ export function activityService(db: Db) {
               or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
                 ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
             ...(selectedRunIds ? [inUuidArray(heartbeatRuns.id, selectedRunIds)] : []),
+            ...(requestIds ? [sql`(${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId' = any(${requestIds})
+              or ${heartbeatRuns.contextSnapshot} ->> 'commentId' = any(${requestIds})
+              or jsonb_exists_any(case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds') = 'array'
+                then ${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds' else '[]'::jsonb end, ${requestIds}))`] : []),
             // The task's runs: linked directly, or through the task's activity.
             // Collect the candidate ids first, each half by its own index. An
             // OR with a per-run EXISTS walks every run of the company instead.

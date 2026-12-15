@@ -2,7 +2,7 @@ import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notificatio
 import { sessionUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { and, asc, desc, eq, getTableColumns, gte, isNull, lt, lte, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gte, isNotNull, isNull, lt, lte, ne, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -48,6 +48,7 @@ import {
   sanitizeFeedbackValue,
   sha256Digest,
 } from "./feedback-redaction.js";
+import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { readRunSpanEvents, runSpanEventSnapshotColumns } from "./heartbeat/run-span-events.js";
 import { isObjectJournalBusyError } from "./object-byte-journal.js";
@@ -160,6 +161,14 @@ function contentTypeForPath(filePath: string) {
   if (lower.endsWith(".json")) return "application/json";
   if (lower.endsWith(".md")) return "text/markdown; charset=utf-8";
   return "text/plain; charset=utf-8";
+}
+
+/** The instance's effective feedback-sharing preference, operator defaults applied; the row is read FOR SHARE. */
+async function effectiveFeedbackSharingPreference(db: Pick<Db, "select">) {
+  const settings = await db.select({ general: instanceSettings.general }).from(instanceSettings)
+    .where(eq(instanceSettings.singletonKey, DEFAULT_INSTANCE_SETTINGS_SINGLETON_KEY)).for("share").then((rows) => rows[0] ?? null);
+  return applyOperatorGeneralDefaults(normalizeInstanceGeneralSettings(settings?.general), getOperatorSettingDefaults())
+    .feedbackDataSharingPreference;
 }
 
 function normalizeInstanceGeneralSettings(raw: unknown) {
@@ -1489,6 +1498,11 @@ async function buildFeedbackTraceBundleFromRow(
   let rawAdapterTrace: Record<string, unknown> | null = null;
   let normalizedAdapterTrace: Record<string, unknown> | null = null;
   let adapterType: string | null = null;
+  // Values registered for the source run (secrets the run held, or a tool
+  // returned to it) are removed before the pattern sanitizer runs, and again
+  // from every file built for the bundle.
+  let runSecretValues: string[] = [];
+  const redactRun = <T>(value: T): T => runSecretValues.length > 0 ? redactRegisteredSecretValues(value, runSecretValues) : value;
 
   if (!sourceRunId) {
     appendNote(notes, "source_run_missing");
@@ -1547,6 +1561,7 @@ async function buildFeedbackTraceBundleFromRow(
       }));
     } else {
       adapterType = run.adapterType;
+      runSecretValues = await createRunSecretRedactionRegistry(db).redactionValuesForRun(run.companyId, run.id);
       const hasIndexedSpans = Boolean(run.logSpanIndex?.ranges.length);
       const events = await db
         .select()
@@ -1568,7 +1583,7 @@ async function buildFeedbackTraceBundleFromRow(
         }
         events.sort((a, b) => a.seq - b.seq);
       }
-      const logText = await readFullRunLog(db, run);
+      const logText = redactRun(await readFullRunLog(db, run));
       const logEntries = parseRunLogEntries(logText);
       const stdoutText = logEntries
         .filter((entry) => entry.stream === "stdout")
@@ -1576,7 +1591,7 @@ async function buildFeedbackTraceBundleFromRow(
         .join("");
 
       paperclipRun = sanitizeFeedbackValue(
-        {
+        redactRun({
           id: run.id,
           companyId: run.companyId,
           agentId: run.agentId,
@@ -1603,7 +1618,7 @@ async function buildFeedbackTraceBundleFromRow(
           logBytes: run.logBytes,
           logSha256: run.logSha256,
           eventCount: events.length,
-        },
+        }),
         state,
         "bundle.paperclipRun",
         MAX_TRACE_FILE_CHARS,
@@ -1617,7 +1632,7 @@ async function buildFeedbackTraceBundleFromRow(
       }));
 
       const sanitizedEvents = sanitizeFeedbackValue(
-        events,
+        redactRun(events),
         state,
         "bundle.paperclipRun.events",
         MAX_TRACE_FILE_CHARS,
@@ -1674,6 +1689,12 @@ async function buildFeedbackTraceBundleFromRow(
         appendNote(notes, "adapter_specific_trace_not_supported");
       }
     }
+  }
+
+  if (runSecretValues.length > 0) {
+    files.splice(0, files.length, ...files.map((file) => makeBundleFile({ ...file, contents: redactRun(file.contents) })));
+    rawAdapterTrace = redactRun(rawAdapterTrace);
+    normalizedAdapterTrace = redactRun(normalizedAdapterTrace);
   }
 
   const privacy = {
@@ -1757,6 +1778,10 @@ async function buildFeedbackTraceBundleFromRow(
   return bundle;
 }
 
+// A sendable export generation: shared (a destination) with an id. A row without them, such as one an older failed
+// upload once overwrote, is never pending, never selected and never written by the flush.
+const sendableFeedbackExport = and(isNotNull(feedbackExports.exportId), isNotNull(feedbackExports.destination));
+
 export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
   // Serialize explicit flushes and the worker's batches so callers cannot
   // upload the same trace concurrently. HTTP vote handlers only save and notify.
@@ -1839,11 +1864,13 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
     },
 
     hasPendingFeedbackTraces: async () => {
+      // Nothing is sent unless the instance allows sharing: idle instead of polling a held backlog.
+      if (await effectiveFeedbackSharingPreference(db) !== "allowed") return false;
       const pending = options.shareClient
         ? or(eq(feedbackExports.status, "pending"), eq(feedbackExports.status, "failed"))
         : eq(feedbackExports.status, "pending");
       return (await db.select({ id: feedbackExports.id }).from(feedbackExports)
-        .where(pending).limit(1)).length > 0;
+        .where(and(pending, sendableFeedbackExport)).limit(1)).length > 0;
     },
 
     flushPendingFeedbackTraces: async (input?: {
@@ -1856,7 +1883,7 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
       const shareClient = options.shareClient;
       input?.signal?.throwIfAborted();
       if (!shareClient) {
-        const filters = [eq(feedbackExports.status, "pending")];
+        const filters = [eq(feedbackExports.status, "pending"), sendableFeedbackExport];
         if (input?.companyId) {
           filters.push(eq(feedbackExports.companyId, input.companyId));
         }
@@ -1867,6 +1894,7 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
         const rows = await db
           .select({
             id: feedbackExports.id,
+            exportId: feedbackExports.exportId,
             attemptCount: feedbackExports.attemptCount,
           })
           .from(feedbackExports)
@@ -1875,8 +1903,9 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           .limit(Math.max(1, Math.min(input?.limit ?? 25, 200)));
 
         const attemptAt = input?.now ?? new Date();
+        let marked = 0;
         for (const row of rows) {
-          await db
+          const updated = await db
             .update(feedbackExports)
             .set({
               status: "failed",
@@ -1885,19 +1914,25 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
               failureReason: FEEDBACK_EXPORT_BACKEND_NOT_CONFIGURED,
               updatedAt: attemptAt,
             })
-            .where(eq(feedbackExports.id, row.id));
+            .where(and(
+              eq(feedbackExports.id, row.id),
+              eq(feedbackExports.exportId, row.exportId ?? ""),
+              eq(feedbackExports.status, "pending"),
+            ))
+            .returning({ id: feedbackExports.id });
+          marked += updated.length;
         }
 
         return {
-          attempted: rows.length,
+          attempted: marked,
           sent: 0,
-          failed: rows.length,
+          failed: marked,
         };
       }
-
       const limit = Math.max(1, Math.min(input?.limit ?? 25, 200));
       const filters = [
         or(eq(feedbackExports.status, "pending"), eq(feedbackExports.status, "failed")),
+        sendableFeedbackExport,
       ];
       if (input?.companyId) {
         filters.push(eq(feedbackExports.companyId, input.companyId));
@@ -1924,38 +1959,76 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
 
       for (const row of rows) {
         if (input?.signal?.aborted) break;
+        // A quick check before the bundle is built; the check that authorizes the upload is at dispatch, below.
+        if (await effectiveFeedbackSharingPreference(db) !== "allowed") break;
+        // Only a shared export with an id is ever sent.
+        const exportId = row.exportId;
+        if (!exportId || !row.destination) continue;
         const attemptAt = input?.now ?? new Date();
-        attempted += 1;
+        // Every write for this export names its generation, so a later vote's revision (a new exportId, or a refused
+        // share saved local_only) is never marked sent or failed by an older attempt.
+        const thisExport = and(eq(feedbackExports.id, row.id), eq(feedbackExports.exportId, exportId));
+        const failedWrite = (attemptCount: number, error: unknown) => ({
+          status: "failed",
+          attemptCount: attemptCount + 1,
+          lastAttemptedAt: attemptAt,
+          failureReason: truncateFailureReason(error),
+          updatedAt: attemptAt,
+        });
 
+        let bundle: Awaited<ReturnType<typeof buildFeedbackTraceBundleFromRow>>;
         try {
-          const bundle = await buildFeedbackTraceBundleFromRow(db, row);
-          await shareClient.uploadTraceBundle(bundle, input?.signal);
+          bundle = await buildFeedbackTraceBundleFromRow(db, row);
+        } catch (error) {
+          attempted += 1;
+          failed += 1;
+          await db.update(feedbackExports).set(failedWrite(row.attemptCount, error)).where(and(
+            thisExport,
+            or(eq(feedbackExports.status, "pending"), eq(feedbackExports.status, "failed")),
+          ));
+          continue;
+        }
 
-          await db
+        // Dispatch runs in one transaction. The settings row is read FOR SHARE, so a revocation committed while the
+        // bundle was built is seen here and nothing is sent; a revocation made during the upload waits until it settles
+        // (at most the upload timeout). The export row is locked SKIP LOCKED for this generation only, so one controller
+        // sends it; another skips it and then finds it sent. A crash rolls back and leaves the row unsent.
+        const outcome = await db.transaction(async (tx) => {
+          if (await effectiveFeedbackSharingPreference(tx) !== "allowed") return "stopped" as const;
+          const [claimed] = await tx
+            .select({ attemptCount: feedbackExports.attemptCount })
+            .from(feedbackExports)
+            .where(and(
+              thisExport,
+              isNotNull(feedbackExports.destination),
+              or(eq(feedbackExports.status, "pending"), eq(feedbackExports.status, "failed")),
+            ))
+            .for("update", { skipLocked: true });
+          if (!claimed) return "skipped" as const;
+          try {
+            await shareClient.uploadTraceBundle(bundle, input?.signal);
+          } catch (error) {
+            await tx.update(feedbackExports).set(failedWrite(claimed.attemptCount, error)).where(thisExport);
+            return "failed" as const;
+          }
+          await tx
             .update(feedbackExports)
             .set({
               status: "sent",
-              attemptCount: row.attemptCount + 1,
+              attemptCount: claimed.attemptCount + 1,
               lastAttemptedAt: attemptAt,
               exportedAt: attemptAt,
               failureReason: null,
               updatedAt: attemptAt,
             })
-            .where(eq(feedbackExports.id, row.id));
-          sent += 1;
-        } catch (error) {
-          await db
-            .update(feedbackExports)
-            .set({
-              status: "failed",
-              attemptCount: row.attemptCount + 1,
-              lastAttemptedAt: attemptAt,
-              failureReason: truncateFailureReason(error),
-              updatedAt: attemptAt,
-            })
-            .where(eq(feedbackExports.id, row.id));
-          failed += 1;
-        }
+            .where(thisExport);
+          return "sent" as const;
+        });
+        if (outcome === "stopped") break;
+        if (outcome === "skipped") continue;
+        attempted += 1;
+        if (outcome === "sent") sent += 1;
+        else failed += 1;
       }
 
       return {
@@ -2000,10 +2073,12 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           .where(eq(companies.id, issue.companyId))
           .then((rows) => rows[0] ?? null);
         if (!existingCompany) throw notFound("Company not found");
+        // Sharing needs the instance's "allowed"; otherwise the vote is kept locally only.
+        const sharingRefused = input.allowSharing === true && await effectiveFeedbackSharingPreference(tx) !== "allowed";
 
         const now = new Date();
         const normalizedReason = normalizeReason(input.vote, input.reason);
-        const sharedWithLabs = input.allowSharing === true;
+        const sharedWithLabs = input.allowSharing === true && !sharingRefused;
         let consentEnabledNow = false;
         let consentVersion = existingCompany.feedbackDataSharingTermsVersion ?? null;
         let persistedSharingPreference: "allowed" | "not_allowed" | null = null;
@@ -2062,7 +2137,7 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           normalizeInstanceGeneralSettings(currentInstanceSettings?.general),
           getOperatorSettingDefaults(),
         );
-        if (currentInstanceSettings && currentGeneral.feedbackDataSharingPreference === "prompt") {
+        if (currentInstanceSettings && currentGeneral.feedbackDataSharingPreference === "prompt" && !sharingRefused) {
           await announceInstanceSettingsChange(tx);
           const nextSharingPreference = sharedWithLabs ? "allowed" : "not_allowed";
           const currentGeneralRaw = asRecord(currentInstanceSettings.general) ?? {};
@@ -2197,6 +2272,7 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
           consentEnabledNow,
           persistedSharingPreference,
           sharingEnabled: sharedWithLabs,
+          sharingRefused,
         };
       }),
   };
