@@ -1,5 +1,5 @@
-import { and, asc, eq, gt, or, sql } from "drizzle-orm";
-import { chatActions, chatDeliveries, chatGitHubReviews, type Db } from "@paperclipai/db";
+import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
@@ -69,7 +69,8 @@ async function repairSuperseded(db: Db, id?: string) {
     .where(and(id ? eq(chatGitHubReviews.id, id) : undefined, unresolvedReview(), superseded()));
 }
 
-export async function repairSupersededGitHubReviews(db: Db, id?: string) {
+/** The projection's own repair: the guarded supersede, then the settlement of rows nothing will write again. */
+export async function settleGitHubReviewProjection(db: Db, id?: string) {
   await repairSuperseded(db, id);
   let cursor: string | undefined;
   for (;;) {
@@ -81,6 +82,62 @@ export async function repairSupersededGitHubReviews(db: Db, id?: string) {
     if (rows.length < 100) return;
     cursor = rows[rows.length - 1].id;
   }
+}
+
+/* The check service's stale-review repair (its processPending and publication maintenance), unchanged from
+ * upstream. The projection work below runs its own guarded repair and settlement instead. */
+// The check worker follows only the newest review row of a head. An older row of that head, left queued or
+// running when its own check action ended without writing it (cancelled, exhausted, or "assessment owns the
+// check"), is never advanced again. It is superseded once a newer row exists and no run of its own is live.
+function upstreamSupersededByNewerReview() {
+  return sql`(
+    exists (
+      select 1 from ${chatGitHubReviews} newer
+      where newer.endpoint_id = ${chatGitHubReviews.endpointId}
+        and newer.repository_id = ${chatGitHubReviews.repositoryId}
+        and newer.pull_number = ${chatGitHubReviews.pullNumber}
+        and newer.head_sha = ${chatGitHubReviews.headSha}
+        and (newer.created_at, newer.id) > (${chatGitHubReviews.createdAt}, ${chatGitHubReviews.id})
+    )
+    and not exists (
+      select 1 from ${heartbeatRuns} own_run
+      where own_run.id = ${chatGitHubReviews.runId}
+        and own_run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
+    )
+  )`;
+}
+
+// Only a webhook review row carries its delivery's UUID; manual and retry rows (run:<run>:<head>) never match here.
+function upstreamCancelledAsStaleHead() {
+  return sql`(${chatGitHubReviews.deliveryId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' and (
+    select action.id from ${chatActions} action
+    where action.company_id = ${chatGitHubReviews.companyId}
+      and action.endpoint_id = ${chatGitHubReviews.endpointId}
+      and action.kind = 'github_review_check' and action.status = 'cancelled'
+      and action.result->>'code' = 'stale_head'
+      and action.payload->'event'->>'deliveryId' = (
+        select delivery.normalized_event->'githubAutomatic'->'context'->>'deliveryId'
+        from ${chatDeliveries} delivery
+        where delivery.id = case
+          when ${chatGitHubReviews.deliveryId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          then ${chatGitHubReviews.deliveryId}::uuid end
+          and delivery.endpoint_id = ${chatGitHubReviews.endpointId}
+      )
+    limit 1
+  ) is not null)`;
+}
+
+function upstreamPendingProjection() {
+  return and(
+    sql`${chatGitHubReviews.state} in ('queued', 'running')`,
+    isNull(chatGitHubReviews.assessment),
+    or(upstreamCancelledAsStaleHead(), upstreamSupersededByNewerReview()),
+  );
+}
+
+export async function repairSupersededGitHubReviews(db: Db, id?: string) {
+  await db.update(chatGitHubReviews).set({ state: "superseded", updatedAt: new Date() })
+    .where(and(id ? eq(chatGitHubReviews.id, id) : undefined, upstreamPendingProjection()));
 }
 
 // Run completion and wake receipt settlement can be separate commits. Only bridge that gap for a concrete
