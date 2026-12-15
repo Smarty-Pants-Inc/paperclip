@@ -63,12 +63,13 @@ describe.skipIf(!support.supported)("an early resume-requirement hold settles th
   // Scheduled recovery leases the coordinator to this process for exactly this execution before it runs.
   it("settles this run's own scheduled resume lease, never another holder's", async () => {
     const own = await runWithCoordinator({ phase: "observed", attempt: 2, lease: { owner: "runner-1:resume:abc", bootId: "boot-1" } });
-    await settleHeldResumeRequirement(db, own, unmet(), { runnerInstanceId: "runner-1", controllerBootId: "boot-1" });
+    await settleHeldResumeRequirement(db, own, unmet(), { leaseOwner: "runner-1:resume:abc" });
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, own)))[0])
       .toMatchObject({ phase: "terminal_failure", failureCode: "native_checkpoint_resume_refused" });
-    const foreign = await runWithCoordinator({ phase: "observed", attempt: 2, lease: { owner: "runner-2:resume:abc", bootId: "boot-1" } });
+    // Another claim of the same runner in the same process (a different generation) is not this execution's.
+    const foreign = await runWithCoordinator({ phase: "observed", attempt: 2, lease: { owner: "runner-1:resume:other", bootId: "boot-1" } });
     const [before] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, foreign));
-    await settleHeldResumeRequirement(db, foreign, unmet(), { runnerInstanceId: "runner-1", controllerBootId: "boot-1" });
+    await settleHeldResumeRequirement(db, foreign, unmet(), { leaseOwner: "runner-1:resume:abc" });
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, foreign)))[0]).toEqual(before);
   });
 
