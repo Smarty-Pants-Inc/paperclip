@@ -150,12 +150,13 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
  * cannot name a company. Hits from runs the actor cannot read are dropped
  * before the agent sees anything; only the count can be smaller. Ranking and
  * the limit apply to the readable hits: up to ROUNDS searches, each excluding
- * the runs found unreadable so far, fill the limit in the index's order. Each kept
- * hit's text is redacted as that run's events are. Every failure is a failed
- * tool outcome with a fixed message: an argument the agent can fix gets its
- * own fixed message; anything else, including the search service's error
- * (its name and message, logged on the server only), is "Trace search
- * failed. Try again later."
+ * the runs found unreadable so far, fill the limit in the index's order.
+ * Each kept hit's text is redacted as that run's events are, and a hit whose
+ * final fields (redacted text, run link, agent name) carry a credential is
+ * withheld whole. Every failure is a failed tool outcome with a fixed
+ * message: an argument the agent can fix gets its own fixed message; anything
+ * else, including the search service's error (its name and message, logged on
+ * the server only), is "Trace search failed. Try again later."
  */
 export async function callSearchTraces(db: Db, binding: { companyId: string; runId: string }, actor: AuthorizationActor, input: unknown) {
   const search = traceSearch;
@@ -167,8 +168,9 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     const runs = new Map<string, { link: string | null; agent: string }>();
     const denied = new Set<string>();
     const seen = new Set<string>();
-    const kept: Awaited<ReturnType<TraceSearch["searchTraces"]>> = [];
-    for (let round = 0; round < ROUNDS && kept.length < args.limit; round++) {
+    let withheld = 0;
+    const results: Array<{ text: string; link: string | null; run_id: string | null; agent: string; role: string | null; ts: string | null; entry_id: string }> = [];
+    for (let round = 0; round < ROUNDS && results.length < args.limit; round++) {
       let hits: Awaited<ReturnType<TraceSearch["searchTraces"]>>;
       try {
         hits = await search.searchTraces({
@@ -194,16 +196,22 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         else if (UUID.test(id)) { denied.add(id); newlyDenied++; }
       }
       // Later rounds exclude denied runs, so their new hits rank below the ones already kept.
-      for (const hit of fresh) if (hit.run_id !== null && runs.has(hit.run_id)) kept.push(hit);
+      const kept = fresh.filter(hit => hit.run_id !== null && runs.has(hit.run_id));
+      const texts = await redactHitTexts(db, binding.companyId, kept.map(hit => ({ runId: hit.run_id!, text: hit.text })));
+      kept.forEach((hit, index) => {
+        const run = runs.get(hit.run_id!)!;
+        const final = { ...hit, text: texts[index]!, link: run.link, agent: run.agent };
+        // The resolved fields (redacted text, run link, agent name) are screened again:
+        // a hit with a credential in any of them is withheld whole, with no marker.
+        if (results.length >= args.limit) return;
+        if (!search.hitIsShowable(final)) { withheld++; return; }
+        results.push({ text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
+          role: hit.role, ts: hit.ts, entry_id: hit.key });
+      });
       if (hits.length < topK || newlyDenied === 0 || denied.size > MAX_EXCLUDED_RUNS) break;
     }
-    kept.splice(args.limit);
-    const texts = await redactHitTexts(db, binding.companyId, kept.map(hit => ({ runId: hit.run_id!, text: hit.text })));
-    const results = kept.map((hit, index) => {
-      const run = runs.get(hit.run_id!)!;
-      return { text: texts[index]!, link: run.link, run_id: hit.run_id, agent: run.agent,
-        role: hit.role, ts: hit.ts, entry_id: hit.key };
-    });
+    // The count goes to the server log only; the agent's result never mentions it.
+    if (withheld) logger.warn({ runId: binding.runId, withheld }, "search_traces withheld hits whose resolved fields carry a credential");
     return { mode: args.mode, results };
   } catch (error) {
     const code = (error instanceof Error ? error.message : "").split(":")[0]!;
