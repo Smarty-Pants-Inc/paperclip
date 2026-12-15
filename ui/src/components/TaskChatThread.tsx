@@ -5428,8 +5428,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       atMs: toMs(statusComment.serverCreatedAt ?? statusComment.createdAt), agentId: issueAssigneeAgentId } : null;
   const statusInputRunId = (statusComment ? requestRun?.id ?? statusComment.consumedByRunId ??
     statusComment.steeredIntoRunId ?? inputRunIds.get(statusComment.id) : undefined) ??
+    // A run that is newer than this send is still not its run when another message started it (for
+    // example the earlier message's run that a Resume created after this send).
     (localStatusSend && statusInput?.key === localStatusSend.clientRequestId ? runs.findLast(run =>
-      !localStatusSend.runIds.has(run.id) && linkedRunMetaById.get(run.id)?.agentId === localStatusSend.agentId)?.id : undefined);
+      !localStatusSend.runIds.has(run.id) && linkedRunMetaById.get(run.id)?.agentId === localStatusSend.agentId &&
+      (!requestCommentByRun.get(run.id) || requestCommentByRun.get(run.id) === statusComment?.id))?.id : undefined);
   const statusInputHeard = statusComment ? inputHeardPoints.get(statusComment.id) : undefined;
   const statusInputOpening = statusComment && statusInputRunId && openingInputsByRun.get(statusInputRunId)?.questionIds.has(statusComment.id);
   const statusInputAnswered = (statusLineRun && statusLineRun.id === statusInputRunId && statusLineFinished) ||
@@ -5440,9 +5443,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       entry.kind === "assistant" && entry.channel === "final" && !entry.delta &&
       (statusInputOpening ? toMs(entry.firstSeenAt ?? entry.ts) >= toMs(statusComment.createdAt)
         : statusInputHeard && !authoredBeforeHeard(toMs(entry.firstSeenAt ?? entry.ts), transcriptAuthoredCursor(entry), statusInputHeard))))));
-  const sealedStatusInput = useRef<{ scope: typeof historyKey; key: string } | null>(null);
-  if (statusInput && statusInputAnswered) sealedStatusInput.current = { scope: historyKey, key: statusInput.key };
-  const statusInputSealed = statusInput && sealedStatusInput.current?.scope === historyKey && sealedStatusInput.current.key === statusInput.key;
+  // The seal names the run that answered, so an answer bound to one run never hides another run's status.
+  const sealedStatusInput = useRef<{ scope: typeof historyKey; key: string; runId: string | undefined } | null>(null);
+  if (statusInput && statusInputAnswered) sealedStatusInput.current = { scope: historyKey, key: statusInput.key, runId: statusInputRunId };
+  const statusInputSealed = statusInput && sealedStatusInput.current?.scope === historyKey && sealedStatusInput.current.key === statusInput.key &&
+    (!sealedStatusInput.current.runId || sealedStatusInput.current.runId === statusInputRunId);
   // An answered input can close its own run's strip, or a successor already
   // present at its answer while the next input catches up. A later automatic
   // run has no new person input, but must still show its working status.
