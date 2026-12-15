@@ -371,6 +371,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
 
   it("a person's answer to the sender's question, given during recovery after a bare hand-over, runs once after the save", async () => {
     const f = await seedHandover();
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
     await queueCommentlessHandover(f);
     const hold = await openFileHold(f);
     for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
@@ -379,7 +380,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     // answer wakes the task's owner exactly as question-response delivery does, with its one durable key.
     const [question] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
       kind: "ask_user_questions", status: "answered", sourceCommentId: f.commentId, sourceRunId: f.senderRunId,
-      payload: { version: 1, questions: [] } as never }).returning();
+      resolvedByUserId: f.userId, resolvedAt: new Date(), payload: { version: 1, questions: [] } as never }).returning();
     const interaction = { issueId: f.issueId, interactionId: question!.id, interactionKind: "ask_user_questions",
       interactionStatus: "answered", sourceCommentId: f.commentId, sourceRunId: f.senderRunId, externalChatContinuation: false,
       wakeCommentId: f.commentId, wakeCommentIds: [f.commentId], mutation: "interaction" };
@@ -394,7 +395,89 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
     const live = (await receiverRuns(f)).filter(run => ["queued", "scheduled_retry"].includes(run.status));
     expect(live, "the receiver runs once").toHaveLength(1);
+    expect(live[0]!.contextSnapshot?.interactionId, "and that run delivers the answer").toBe(question!.id);
     expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
+  }, 60_000);
+
+  it("a person's answer with no source note, given during recovery after a bare hand-over, reaches the new owner once", async () => {
+    const f = await seedHandover();
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    await queueCommentlessHandover(f);
+    const hold = await openFileHold(f);
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    const refused = new Set((await receiverRuns(f)).map(run => run.id));
+    // The sender asked a question in a run started without a comment, so the answer carries no source comment.
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      kind: "ask_user_questions", status: "answered", sourceRunId: f.senderRunId, resolvedByUserId: f.userId, resolvedAt: new Date(),
+      payload: { version: 1, questions: [] } as never }).returning();
+    const interaction = { issueId: f.issueId, interactionId: question!.id, interactionKind: "ask_user_questions",
+      interactionStatus: "answered", sourceCommentId: null, sourceRunId: f.senderRunId, externalChatContinuation: false,
+      mutation: "interaction" };
+    await heartbeat.wakeup(f.receiverId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented", payload: interaction,
+      idempotencyKey: `question-response:${question!.id}`, allowRunCoalescing: true,
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { ...interaction, taskId: f.issueId, wakeReason: "issue_commented", source: "issue.interaction.respond" },
+    });
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued" && !refused.has(run.id))) await refuseAtGate(f, run.id);
+    await saveFiles(f, hold);
+    for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    const live = (await receiverRuns(f)).filter(run => ["queued", "scheduled_retry"].includes(run.status));
+    expect(live, "the new owner runs once").toHaveLength(1);
+    expect(live[0]!.contextSnapshot?.interactionId, "and that run delivers the answer").toBe(question!.id);
+  }, 60_000);
+
+  it("a hand-over saved behind a hold recorded first, then waiting on a blocking task, keeps one saved request", async () => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    await heartbeat.wakeup(f.receiverId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: f.issueId, commentId: f.commentId, mutation: "update", interruptedRunId: f.senderRunId },
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: f.commentId, wakeCommentId: f.commentId,
+        source: "issue.update", interruptedRunId: f.senderRunId },
+    });
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    const refused = new Set((await receiverRuns(f)).map(run => run.id));
+    const [blocking] = await db.insert(issues).values({ companyId: f.companyId, title: "Prerequisite", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: blocking!.id, relatedIssueId: f.issueId, type: "blocks" });
+    await saveFiles(f, hold);
+    await pass();
+    const before = (await receiverWakes(f)).length;
+    for (let i = 0; i < 3; i++) await pass();
+    expect((await receiverWakes(f)).length, "rechecks update the saved request; they add no rows").toBe(before);
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "the hand-over is still saved").toHaveLength(1);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blocking!.id));
+    for (let i = 0; i < 3; i++) await pass();
+    const after = (await receiverRuns(f)).filter(run => !refused.has(run.id) && ["queued", "scheduled_retry"].includes(run.status));
+    expect(after, "the hand-over runs once the blocking task is done").toHaveLength(1);
+    expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId]).toContain(f.commentId);
+  }, 60_000);
+
+  it("a parked hand-over refused at the receiver's daily run limit keeps one saved request, then runs once the limit allows", async () => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    // While the files are saved, the receiver uses its last daily run on another task.
+    const setDailyRuns = (max: number | null) => db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true,
+      maxConcurrentRuns: 1, ...(max === null ? {} : { maxDailyRuns: max }) } } }).where(eq(agents.id, f.receiverId));
+    await setDailyRuns(1);
+    const [other] = await db.insert(issues).values({ companyId: f.companyId, title: "Other work", status: "todo" }).returning();
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.receiverId, invocationSource: "assignment",
+      status: "succeeded", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: other!.id } });
+    await saveFiles(f, hold);
+    await pass();
+    const before = (await receiverWakes(f)).length;
+    for (let i = 0; i < 3; i++) await pass();
+    expect((await receiverWakes(f)).length, "rechecks update the saved request; they add no rows").toBe(before);
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "the hand-over is still saved").toHaveLength(1);
+    await setDailyRuns(null);
+    for (let i = 0; i < 3; i++) await pass();
+    const after = (await receiverRuns(f)).filter(run => run.id !== queued.id && ["queued", "scheduled_retry"].includes(run.status)
+      && run.contextSnapshot?.issueId === f.issueId);
+    expect(after, "the hand-over runs once the limit allows").toHaveLength(1);
+    expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId]).toContain(f.commentId);
   }, 60_000);
 
   it("a parked hand-over waiting on an unfinished blocking task keeps one saved request, then runs once", async () => {
