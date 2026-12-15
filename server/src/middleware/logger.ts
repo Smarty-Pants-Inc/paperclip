@@ -73,7 +73,8 @@ function prettyTransport() {
 // message, fields or cause. Any other error gets pino's standard error serializer
 // unchanged: its message, stack, causes and every own enumerable field. That
 // serializer is not bounded.
-const errorSerializer = boundedErrorSerializer(pino.stdSerializers.err);
+// Read pino's serializer when an error is logged, not when this module loads.
+const errorSerializer = boundedErrorSerializer((error: unknown) => pino.stdSerializers.err(error as Error));
 
 export const logger = isProduction
   ? pino({
