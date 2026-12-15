@@ -105,6 +105,19 @@ function samePath(left: readonly ProtectedPathSegment[], right: readonly Protect
  * Protected text is masked as whole values only: prose is never split into lines, so ordinary
  * lines are not masks. A form that is protocol vocabulary (a schema enum or const) is never a mask.
  */
+/** protectedOutputForms without the length floor: a provider's classified secret (item notes) is masked at any length. */
+export function exactProtectedOutputForms(texts: readonly string[]): string[] {
+  const forms = new Set<string>();
+  for (const text of texts) {
+    for (const form of [text, text.trim()]) {
+      if (form.trim().length === 0) continue;
+      forms.add(form);
+      forms.add(JSON.stringify(form).slice(1, -1));
+    }
+  }
+  return [...forms].sort((a, b) => b.length - a.length);
+}
+
 export function protectedOutputForms(texts: readonly string[]): string[] {
   const forms = new Set<string>();
   for (const text of texts) {
@@ -179,8 +192,9 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
      * `secretSources`, which run preparation persists. Masked in free text, output streams and
      * content references (`ref`, `*Ref`); typed protocol fields keep their values.
      */
-    addProtectedValues(texts: readonly string[]) {
-      const added = protectedOutputForms(texts).filter((form) => !protectedValues.includes(form));
+    addProtectedValues(texts: readonly string[], options: { exact?: boolean } = {}) {
+      const added = (options.exact ? exactProtectedOutputForms(texts) : protectedOutputForms(texts))
+        .filter((form) => !protectedValues.includes(form));
       if (added.length === 0) return;
       protectedValues.push(...added);
       protectedValues.sort((a, b) => b.length - a.length);
