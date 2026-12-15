@@ -18,6 +18,7 @@ import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeS
 import { nativeCommandOwnerLiveCondition, readActiveNativeTurn, type NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
+import { isReviewStageRestoreWake } from "../../../services/heartbeat/review-stage-restore-admission.js";
 import { acceptSteeredIdentity, PendingSteeredIdentityError, rejectSteeredIdentity, reserveSteeredIdentity,
   reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
 import {
@@ -855,7 +856,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             let nextWake: IssueQueueWake | null = null;
             if (command && (wake.status !== "deferred_issue_execution" || acknowledgedRun.status !== "running")) {
               nextWake = null;
-            } else if (remainingIds.length === 0 || spentQuestionResponse) {
+            } else if ((remainingIds.length === 0 && !isReviewStageRestoreWake(wake)) || spentQuestionResponse) {
               await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(wakeScope);
             } else {
               const reservations = { ...parseObject(wake.payload?.queuedSteeringReservations) };
@@ -864,10 +865,11 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
               if (payload.pendingManualSteers) {
                 payload.pendingManualSteers = manualSteers(payload).filter(intent => intent.commentId !== commentId);
               }
+              // A Send for review's ask loses only the delivered message.
               const [updated] = await tx.update(agentWakeupRequests).set({
                 payload: { ...payload, queuedSteeringReservations: reservations }, updatedAt: now,
               }).where(wakeScope).returning();
-              nextWake = updated ?? wake;
+              nextWake = remainingIds.length > 0 ? updated ?? wake : null;
             }
             const receipt = tx.update(heartbeatRuns).set({
               resultJson: {

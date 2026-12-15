@@ -6,6 +6,8 @@
 // must not block the stage again on the refusal the person just answered.
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import express, { type Request } from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
@@ -22,7 +24,9 @@ import { REVIEWER_NEEDS_BOUNDARY_NEXT_ACTION } from "../services/recovery/strand
 import { startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { reviewerBoundaryRecoveryAction } from "../../../ui/src/lib/reviewer-boundary-recovery.ts";
 import { logger } from "../middleware/logger.js";
+import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { isMissingLowTrustBoundaryFailure } from "../services/trust-preset-resolver.js";
+import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("Send for review on a reviewer-needs-a-boundary stage", () => {
@@ -141,6 +145,15 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(page.status, JSON.stringify(page.body)).toBe(200);
     return reviewerBoundaryRecoveryAction(page.body);
   };
+  /** The task page's queue once the comment's wake is saved (it is queued after the comment response). */
+  const queuedComment = async (f: Fixture, commentId: string) => {
+    await vi.waitFor(async () => expect((await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, f.reviewer.id))).some(row => (row.payload as Record<string, unknown> | null)?.commentId === commentId))
+      .toBe(true), { timeout: 10_000 });
+    const queue = await request(app(f.board)).get(`/api/issues/${f.issueId}/queued-comments`);
+    expect(queue.body.queueId, JSON.stringify(queue.body)).toBeTruthy();
+    return queue.body as { queueId: string; revision: string };
+  };
   it("keeps the stage in review with one reviewer run when the stranded check runs before the reviewer wake", async () => {
     const f = await blockedForBoundary();
     startTaskDrain();
@@ -231,6 +244,184 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await sendActivity(f)).toEqual({ restores: 1, resolutions: 1 });
   });
 
+  /**
+   * A real turn of the reviewer on this task: a local process that holds the
+   * task's execution until the case ends it. It runs under a standard preset,
+   * so its setup does not stop at the low-trust checks.
+   */
+  async function liveReviewerTurn(f: Fixture) {
+    const started = path.join(os.tmpdir(), `review-turn-started-${randomUUID()}`);
+    const release = path.join(os.tmpdir(), `review-turn-release-${randomUUID()}`);
+    releases.push(started, release);
+    await db.update(agents).set({ permissions: {}, adapterConfig: { command: process.execPath, cwd: process.cwd(),
+      args: ["-e", "const fs = require('fs'); fs.writeFileSync(process.argv[2], ''); "
+        + "const t = setInterval(() => { if (fs.existsSync(process.argv[1])) clearInterval(t); }, 20);", release, started] } })
+      .where(eq(agents.id, f.reviewer.id));
+    const turn = await heartbeat.wakeup(f.reviewer.id, { source: "on_demand", triggerDetail: "manual", reason: "task_retry",
+      payload: { issueId: f.issueId }, requestedByActorType: "user", requestedByActorId: boardUser,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "task_retry" } });
+    await vi.waitFor(async () => expect(await fs.access(started).then(() => true, () => false)).toBe(true), { timeout: 20_000 });
+    expect(await executionRunId(f)).toBe(turn!.id);
+    return { turn: turn!, end: () => fs.writeFile(release, "") };
+  }
+  const executionRunId = async (f: Fixture) =>
+    (await db.select({ executionRunId: issues.executionRunId }).from(issues).where(eq(issues.id, f.issueId)))[0]?.executionRunId;
+  const comment = async (f: Fixture, actor: Request["actor"], body: string) => {
+    const posted = await request(app(actor)).post(`/api/issues/${f.issueId}/comments`).send({ body });
+    expect(posted.status, JSON.stringify(posted.body)).toBeLessThan(300);
+    return posted.body.id as string;
+  };
+  const discard = async (f: Fixture, commentId: string, queue: { queueId: string; revision: string }) => {
+    const discarded = await request(app(f.board)).delete(`/api/issues/${f.issueId}/queued-comments/${commentId}`)
+      .send({ queueId: queue.queueId, revision: queue.revision });
+    expect(discarded.status, JSON.stringify(discarded.body)).toBeLessThan(300);
+  };
+  /** The Send's wake once the reviewer's turn ended and it became a run. */
+  const promotedAsk = async (f: Fixture) => {
+    await vi.waitFor(async () => expect((await sendWakes(f))[0]?.runId).toBeTruthy(), { timeout: 20_000 });
+    const [ask] = await sendWakes(f);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, ask!.runId!));
+    return { ask: ask!, run: run! };
+  };
+  const forTheStage = (f: Fixture) => expect.objectContaining({ recoveryActionId: f.action.id,
+    executionStage: expect.objectContaining({ stageId: f.stageId }) });
+
+  it("keeps the review ask when a person's comment joins it behind the reviewer's turn and is then discarded, and asks the reviewer once", async () => {
+    const f = await blockedForBoundary();
+    const live = await liveReviewerTurn(f);
+    try {
+      // Later runs are held from starting; the boundary is set for the review.
+      startTaskDrain();
+      await setBoundary(f.reviewer.id, f.projectId);
+
+      // Send for review while that turn runs: its wake waits behind the turn.
+      expect((await send(f, realWake)).status).toBe(200);
+      const [ask] = await sendWakes(f);
+      expect(ask).toMatchObject({ status: "deferred_issue_execution", runId: null });
+
+      // A person's comment joins the waiting ask: the task's queue is the ask.
+      const commentId = await comment(f, f.board, "One more thing to check.");
+      const queue = await queuedComment(f, commentId);
+      expect(queue.queueId).toBe(ask!.id);
+      await discard(f, commentId, queue);
+
+      // The discard took only the comment: the ask still waits behind the turn.
+      const [kept, ...others] = await sendWakes(f);
+      expect(others).toEqual([]);
+      expect(kept).toMatchObject({ id: ask!.id, status: "deferred_issue_execution", runId: null });
+      expect(JSON.stringify(kept!.payload)).not.toContain(commentId);
+      expect((await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, live.turn.id)))[0])
+        .toEqual({ status: "running" });
+
+      // When the turn ends, the review ask becomes exactly one reviewer run for the stage.
+      await live.end();
+      const promoted = await promotedAsk(f);
+      expect((await reviewerRuns(f)).filter(run => run.id !== live.turn.id).map(run => run.id)).toEqual([promoted.run.id]);
+      expect(promoted.run).toMatchObject({ status: "queued", contextSnapshot: forTheStage(f) });
+    } finally {
+      await live.end();
+    }
+  }, 60_000);
+
+  it("keeps the queued review run when a comment that joined the ask is discarded after the ask became that run", async () => {
+    const f = await blockedForBoundary();
+    const live = await liveReviewerTurn(f);
+    try {
+      startTaskDrain();
+      await setBoundary(f.reviewer.id, f.projectId);
+      expect((await send(f, realWake)).status).toBe(200);
+      const [ask] = await sendWakes(f);
+      const commentId = await comment(f, f.board, "One more thing to check.");
+      expect((await queuedComment(f, commentId)).queueId).toBe(ask!.id);
+
+      // The turn ends: the ask, carrying the comment, becomes the queued review run.
+      await live.end();
+      const promoted = await promotedAsk(f);
+      expect(queuedCommentIdsFromRunContext(promoted.run.contextSnapshot)).toEqual([commentId]);
+      expect(await executionRunId(f)).toBe(promoted.run.id);
+      const queue = await request(app(f.board)).get(`/api/issues/${f.issueId}/queued-comments`);
+      expect(queue.body, JSON.stringify(queue.body)).toMatchObject({ queueId: ask!.id, state: "queued",
+        entries: [expect.objectContaining({ comment: expect.objectContaining({ id: commentId }) })] });
+      await discard(f, commentId, queue.body);
+
+      // The review run stays queued for the stage and keeps the task, without the comment.
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, promoted.run.id));
+      expect(run).toMatchObject({ status: "queued", contextSnapshot: forTheStage(f) });
+      expect(queuedCommentIdsFromRunContext(run!.contextSnapshot)).toEqual([]);
+      expect(await sendWakes(f)).toEqual([expect.objectContaining({ id: ask!.id, status: "queued", runId: promoted.run.id })]);
+      expect(await executionRunId(f)).toBe(promoted.run.id);
+      expect((await reviewerRuns(f)).filter(row => row.id !== live.turn.id).map(row => row.id)).toEqual([promoted.run.id]);
+    } finally {
+      await live.end();
+    }
+  }, 60_000);
+
+  it("blocks again on the same stage when the ask a comment joined is refused, so the card and Send stay offered", async () => {
+    const f = await blockedForBoundary();
+    const live = await liveReviewerTurn(f);
+    try {
+      // Low trust again with no boundary: the reviewer's next run on this task is refused at setup.
+      await db.update(agents).set({ permissions: { trustPreset: "low_trust_review" } }).where(eq(agents.id, f.reviewer.id));
+      expect((await send(f, realWake)).status).toBe(200);
+      const [ask] = await sendWakes(f);
+      expect(ask).toMatchObject({ status: "deferred_issue_execution" });
+      const commentId = await comment(f, f.board, "One more thing to check.");
+      expect((await queuedComment(f, commentId)).queueId).toBe(ask!.id);
+
+      // The ask, with the comment, runs after the turn and is refused at setup.
+      await live.end();
+      const { run: refusedRun } = await promotedAsk(f);
+      await vi.waitFor(async () => expect(isMissingLowTrustBoundaryFailure((await promotedAsk(f)).run)).toBe(true), { timeout: 20_000 });
+      // Once its executor has settled the refusal, the stranded check blocks the stage again on it: it carries the stage.
+      await heartbeat.drainActiveRunExecutions();
+      expect((await sweep(f)).escalated).toBe(1);
+      const again = await waitForBoundaryBlock({ issueId: f.issueId, reviewerId: f.reviewer.id, stageId: f.stageId, after: f.refusal.id });
+      const [refused] = await sendWakes(f);
+      expect(again.refusal.id).toBe(refusedRun.id);
+      expect(refused!.runId).toBe(refusedRun.id);
+      expect(again.refusal.contextSnapshot).toEqual(forTheStage(f));
+      expect(queuedCommentIdsFromRunContext(again.refusal.contextSnapshot)).toEqual([commentId]);
+      // The comment has no run of its own: the reviewer ran the turn, then the ask.
+      expect((await reviewerRuns(f)).map(run => run.id).sort()).toEqual([live.turn.id, refused!.runId].sort());
+      expect(await cardAction(f)).toMatchObject({ id: again.action.id });
+    } finally {
+      await live.end();
+    }
+  }, 60_000);
+
+  it("delivers a second person's comment that joins the ask in the review run, leaving nothing to ask again", async () => {
+    const f = await blockedForBoundary();
+    const secondUser = `second-board-user-${randomUUID()}`;
+    await db.insert(authUsers).values({ id: secondUser, name: "Second", email: `${secondUser}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: secondUser, principalType: "user",
+      status: "active", membershipRole: "member" });
+    const second = { type: "board", userId: secondUser, companyIds: [f.companyId], isInstanceAdmin: false,
+      source: "session" } as Request["actor"];
+    // The reviewer stays on the standard preset its turn runs under, so the ask really runs to the end.
+    const live = await liveReviewerTurn(f);
+    try {
+      expect((await send(f, realWake)).status).toBe(200);
+      const [ask] = await sendWakes(f);
+      const commentId = await comment(f, second, "Please also check the totals.");
+      expect((await queuedComment(f, commentId)).queueId).toBe(ask!.id);
+
+      await live.end();
+      await vi.waitFor(async () => expect((await promotedAsk(f)).run.status).toBe("succeeded"), { timeout: 30_000 });
+      const { run } = await promotedAsk(f);
+      expect(run.contextSnapshot).toEqual(forTheStage(f));
+      expect(queuedCommentIdsFromRunContext(run.contextSnapshot)).toEqual([commentId]);
+      // The review run delivered the comment, and no other wake holds it to ask the reviewer again.
+      expect(await deliveredQueuedCommentIds(db, { companyId: f.companyId, issueId: f.issueId, agentId: f.reviewer.id,
+        commentIds: [commentId] })).toEqual(new Set([commentId]));
+      const holding = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.reviewer.id)))
+        .filter(wake => wake.id !== run.wakeupRequestId && ["deferred_issue_execution", "queued", "claimed"].includes(wake.status)
+          && JSON.stringify(wake.payload).includes(commentId));
+      expect(holding).toEqual([]);
+    } finally {
+      await live.end();
+    }
+  }, 60_000);
   it("logs ids and an error class, never the error text, when the reviewer wake cannot be queued", async () => {
     const f = await blockedForBoundary();
     startTaskDrain();

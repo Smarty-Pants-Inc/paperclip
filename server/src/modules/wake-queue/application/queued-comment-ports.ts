@@ -55,6 +55,11 @@ export type QueuedCommentWakeRow = {
   status: string;
   runId: string | null;
   payload: Record<string, unknown>;
+  /**
+   * The wake carries a request of its own (a Send for review's ask) that its
+   * queued messages joined. Removing its last message keeps the wake and its run.
+   */
+  carriesOwnRequest?: boolean;
 };
 
 export type QueuedCommentRunRow = {
