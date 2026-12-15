@@ -98,6 +98,21 @@ describe("a person's Stop under the retained-source fallback", () => {
     expect((await action(f.actionId)).evidence.continuationDelivery).toBe("pending");
   }, 60_000);
 
+  // A company pause (by a person) stops runs through the control plane: a system cancellation, the pause's own record and the
+  // startup fence run-control writes (no requestedBy; only a run's own Stop click carries a cancellation request). A pause is not a Stop:
+  // after the unpause the preserved work continues.
+  it("still continues a run a company pause cancelled (a pause is not a person's Stop)", async () => {
+    const f = await unverifiableRetainedSource();
+    const source = await run(f.runId);
+    const at = new Date(source.finishedAt!.getTime() - 2_000).toISOString();
+    await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", resultJson: { ...source.resultJson, stopReason: "cancelled",
+      cancellation: { source: "control_plane", expected: true, initiator: { type: "system" }, reason: "Cancelled due to agent lifecycle stop", recordedAt: at },
+      pauseStop: { holds: ["company_paused"], companyPauseReason: null },
+      startupCancellation: { requestedAt: at, errorCode: "cancelled", beforeNativeSelection: false } } }).where(eq(heartbeatRuns.id, f.runId));
+    await recoverRetainedWorkspace(f.input);
+    expect((await action(f.actionId)).evidence.continuationDelivery).toBe("pending");
+  }, 60_000);
+
   it("still continues a run that no person stopped (the fallback's own purpose)", async () => {
     const f = await unverifiableRetainedSource();
     await recoverRetainedWorkspace(f.input);
