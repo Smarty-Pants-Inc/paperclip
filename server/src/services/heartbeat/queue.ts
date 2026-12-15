@@ -4,7 +4,7 @@ import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, WAKE_DISPATCH_SLOT, isAutomaticSteeringWake,
-  waitedOnSettledHoldSql, wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
+  waitedOnSettledHoldSql, wakeDispatchesBeforeIncomingReceipt, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
@@ -6131,7 +6131,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
               eq(agentWakeupRequests.requestedByActorType, "user"),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-              incomingReceiptId ? wakeDispatchesBefore(incomingReceiptId, issue.companyId)
+              incomingReceiptId
+                ? wakeDispatchesBeforeIncomingReceipt({ id: incomingReceiptId, requestedAt: incomingRequestedAt }, issue.companyId)
                 : wakeDispatchesBeforeNewReceipt(incomingRequestedAt),
               // Input-only handbacks join this run's first turn; they do not
               // block a new person's request behind an exhausted retry budget.
@@ -6163,7 +6164,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(agentWakeupRequests.requestedByActorType, "user"),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
               sql`${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}`,
-              incomingReceiptId ? wakeDispatchesBefore(incomingReceiptId, issue.companyId)
+              incomingReceiptId
+                ? wakeDispatchesBeforeIncomingReceipt({ id: incomingReceiptId, requestedAt: incomingRequestedAt }, issue.companyId)
                 : wakeDispatchesBeforeNewReceipt(incomingRequestedAt),
               incomingReceiptId ? ne(agentWakeupRequests.id, incomingReceiptId) : undefined,
             )).orderBy(...wakeDispatchOrder);

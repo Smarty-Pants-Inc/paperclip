@@ -1,0 +1,243 @@
+// test-budget:allow-standalone-db: fork-only caught RED: a linked chat message overtook a hand-over parked behind a hold
+import { randomUUID } from "node:crypto";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agents, agentWakeupRequests, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals,
+  chatIdentityLinks, chatMessageLinks, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases,
+  environments, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, toolApplications, toolConnections,
+  workspaceOperations,
+} from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { chatChannelService } from "../services/chat-channels.js";
+import { credentialFingerprint } from "../services/chat-channels/credential-fingerprint.js";
+import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
+import { adoptSystemRecovery, updateSystemRecovery } from "../services/system-recovery.js";
+import { readSystemRecovery } from "../services/system-recovery-state.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
+import { PARKED_BEHIND_RECOVERY_HOLD_KEY } from "../services/deferred-execution-notifications.js";
+import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+
+// A Board hand-over's note is refused at the dispatch gate behind the sender's file hold and parked for the new
+// owner. The files are saved. Before the parked note is admitted again, the person sends another message on the
+// task's linked chat. The chat message's receipt has an id but no row yet when admission orders it against the parked
+// note. It must wait behind the parked note, not start a run ahead of it.
+const support = await getEmbeddedPostgresTestSupport();
+
+describe.skipIf(!support.supported)("a linked chat message after a parked hand-over's hold clears", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let heartbeat: ReturnType<typeof heartbeatService>;
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("board-handover-linked-chat-order-");
+    db = createDb(database.connectionString);
+    heartbeat = heartbeatService(db);
+    closeProcessRunAdmission();
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterAll(async () => {
+    resetProcessRunAdmissionForTests();
+    await db?.$client.end({ timeout: 5 });
+    await database?.cleanup();
+  });
+
+  async function seedHandover() {
+    const companyId = randomUUID(), senderId = randomUUID(), receiverId = randomUUID(), issueId = randomUUID();
+    const userId = `user-${randomUUID()}`, senderRunId = randomUUID(), leaseId = randomUUID(), commentId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Board", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Hand-over", issuePrefix: `H${companyId.replaceAll("-", "").slice(0, 7)}`,
+      defaultResponsibleUserId: userId, requireBoardApprovalForNewAgents: false });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    for (const [id, name] of [[senderId, "Sender"], [receiverId, "Receiver"]] as const)
+      await db.insert(agents).values({ id, companyId, name, role: "engineer", status: "idle",
+        adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" },
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
+    const startedAt = new Date(Date.now() - 90_000), stoppedAt = new Date(Date.now() - 20_000);
+    await db.insert(issues).values({ id: issueId, companyId, title: "Build count.md in five verified append steps",
+      status: "todo", assigneeAgentId: receiverId, responsibleUserId: userId });
+    await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "Board hand-over: receiver, take this task when the sender is done.", createdAt: stoppedAt });
+    const [environment] = await db.insert(environments).values({ name: `env-${senderRunId}`, driver: "sandbox" }).returning();
+    const remoteCwd = `/home/user/paperclip-workspace/.paperclip-workspaces/${senderRunId}`;
+    // The sender's run, Stopped by the hand-over and acknowledged by its Runner, its remote workspace not yet saved.
+    await db.insert(heartbeatRuns).values({ id: senderRunId, companyId, agentId: senderId, status: "cancelled",
+      errorCode: "issue_reassigned", error: "Cancelled before issue reassignment", invocationSource: "assignment",
+      runtimeMode: "native", runtimeModeResolvedAt: startedAt, nativeIssueId: issueId, issueId, responsibleUserId: userId,
+      contextSnapshot: { issueId }, createdAt: startedAt, startedAt, finishedAt: stoppedAt,
+      runnerProfileJson: { mode: "native", backend: "pi_rpc", remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1",
+        workspaceId: randomUUID(), leaseId, providerLeaseId: `bx_${senderRunId.slice(0, 8)}`, remoteCwd, epoch: 1,
+        state: "prepared", snapshotId: randomUUID() } },
+      resultJson: { stopReason: "cancelled", reassignmentStopConfirmed: true, reassignmentStopRequested: true,
+        cancellation: { reason: "Cancelled before issue reassignment", source: "control_plane", expected: true,
+          initiator: { type: "system" }, recordedAt: stoppedAt.toISOString() },
+        nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId: senderRunId, companyId, issueId, scope: "run",
+          effects: ["release_run_resources"], reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: true,
+          intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID(),
+          recordedAt: stoppedAt.toISOString(), acknowledgedAt: stoppedAt.toISOString() } } });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: senderRunId, phase: "terminal_failure" });
+    await db.insert(environmentLeases).values({ id: leaseId, companyId, issueId, heartbeatRunId: senderRunId,
+      environmentId: environment!.id, provider: "sandbox-test", providerLeaseId: `bx_${senderRunId.slice(0, 8)}`,
+      leasePolicy: "reuse_by_environment", status: "active", metadata: { remoteCwd } });
+    return { companyId, senderId, receiverId, issueId, userId, senderRunId, leaseId, commentId };
+  }
+  type Handover = Awaited<ReturnType<typeof seedHandover>>;
+
+  const receiverRuns = (f: Handover) => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+    eq(heartbeatRuns.agentId, f.receiverId))).orderBy(asc(heartbeatRuns.createdAt));
+  const receiverWakes = (f: Handover) => db.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, f.receiverId)))
+    .orderBy(asc(agentWakeupRequests.requestedAt));
+  const pass = () => heartbeat.resumeDeferredExecutionReceipts({});
+
+  /** The hand-over's wake as the issue update route queues it. */
+  async function queueReceiverWake(f: Handover) {
+    await heartbeat.wakeup(f.receiverId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: f.issueId, commentId: f.commentId, mutation: "update", interruptedRunId: f.senderRunId },
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: f.commentId, wakeCommentId: f.commentId,
+        source: "issue.update", interruptedRunId: f.senderRunId },
+    });
+    const runs = await receiverRuns(f);
+    expect(runs, "the hand-over queues one receiver run").toHaveLength(1);
+    return runs[0]!;
+  }
+
+  /** The cancelled-workspace sweep records the Stopped run's files, and system recovery adopts the hold. */
+  async function openFileHold(f: Handover) {
+    const [sender] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.senderRunId));
+    await preserveNativeFailedWorkspace(db, sender!, { allowPreterminal: true, requireCancelledStop: true });
+    const [action] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, f.companyId),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${f.senderRunId}`));
+    await adoptSystemRecovery(db, { companyId: f.companyId, issueId: f.issueId, runId: f.senderRunId, actionId: action!.id });
+    return (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id)))[0]!;
+  }
+
+  /** System recovery saves the Stopped run's files and completes. */
+  async function saveFiles(f: Handover, hold: typeof issueRecoveryActions.$inferSelect) {
+    const now = new Date();
+    const [copyback] = await db.insert(workspaceOperations).values({ companyId: f.companyId, issueId: f.issueId,
+      heartbeatRunId: f.senderRunId, phase: "workspace_recovery", status: "succeeded", finishedAt: now,
+      metadata: { recoveryActionId: hold.id, leaseId: f.leaseId, storage: "remote_workspace", generation: 1 } }).returning();
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.senderRunId,
+      phase: "workspace_finalize", status: "succeeded", finishedAt: now,
+      metadata: { owningService: "workspace_recovery", preservationOperationIds: [copyback!.id] } });
+    const [current] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id));
+    const state = readSystemRecovery(current!.evidence)!;
+    expect(await updateSystemRecovery(db, { companyId: f.companyId, issueId: f.issueId, runId: f.senderRunId, actionId: hold.id },
+      state, { ...state, state: "complete", phase: "reconcile_effects", revision: state.revision + 1,
+        preservationOperationIds: [copyback!.id] }), "the hold completes").toBeTruthy();
+  }
+
+  /** The task's direct-message chat with the person, linked after the hand-over (a task bound to a channel cannot be
+   * reassigned). */
+  async function linkChat(f: Handover) {
+    const { companyId, userId, issueId, receiverId } = f;
+    const provider = "slack", externalThreadId = "slack:DM:123";
+    const [app] = await db.insert(toolApplications).values({ companyId, name: "Channel", type: "mcp_http" }).returning();
+    const [conn] = await db.insert(toolConnections).values({ companyId, applicationId: app!.id, uid: randomUUID(), name: "Channel",
+      transport: "rest_api" }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: conn!.id, provider, publicId: randomUUID(),
+      assignedAgentId: receiverId, status: "active", allowDirectMessages: true }).returning();
+    const [principal] = await db.insert(chatExternalPrincipals).values({ companyId, provider, providerAccountId: "local",
+      externalId: "U101", kind: "user" }).returning();
+    await db.insert(chatIdentityLinks).values({ companyId, endpointId: endpoint!.id, principalId: principal!.id,
+      paperclipUserId: userId, status: "linked", confirmedAt: new Date() });
+    const [conversation] = await db.insert(chatConversations).values({ companyId, endpointId: endpoint!.id, issueId,
+      externalConversationId: "DM", externalThreadId, externalLabel: "Test DM", state: "active", isDirectMessage: true }).returning();
+    return { endpoint: endpoint!, principal: principal!, conversation: conversation!, externalThreadId };
+  }
+
+  /** The person's message on the linked chat, accepted by the real chat channel service. */
+  async function chatMessage(f: Handover, chat: Awaited<ReturnType<typeof linkChat>>,
+    service: ReturnType<typeof chatChannelService>, body: string) {
+    const { companyId, userId, issueId, receiverId } = f;
+    const commentId = randomUUID(), providerMessageId = String(Math.floor(Math.random() * 1e9));
+    await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: userId, body });
+    const [delivery] = await db.insert(chatDeliveries).values({ companyId, endpointId: chat.endpoint.id,
+      conversationId: chat.conversation.id, principalId: chat.principal.id, providerEventId: randomUUID(),
+      deduplicationKey: randomUUID(), eventKind: "message", state: "processed",
+      normalizedEvent: { message: { providerMessageId, mentionedBot: true }, conversation: { externalThreadId: chat.externalThreadId },
+        runtimeContext: { generation: 0, credentialFingerprint: credentialFingerprint([]) } } as never }).returning();
+    await db.insert(chatMessageLinks).values({ companyId, endpointId: chat.endpoint.id, conversationId: chat.conversation.id,
+      deliveryId: delivery!.id, commentId, providerMessageId, direction: "inbound" });
+    const [action] = await db.insert(chatActions).values({ companyId, endpointId: chat.endpoint.id,
+      conversationId: chat.conversation.id, deliveryId: delivery!.id, principalId: chat.principal.id, kind: "inbound_wakeup",
+      providerActionId: `inbound_wakeup:${delivery!.id}`, status: "issued", updatedAt: new Date(),
+      payload: { version: 1, agentId: receiverId, issueId, commentId, sessionGeneration: chat.conversation.sessionGeneration,
+        requestedByActorType: "user", requestedByActorId: userId } as never }).returning();
+    await service.processPendingDeliveries(1, delivery!.id, false);
+    const [processed] = await db.select().from(chatActions).where(eq(chatActions.id, action!.id));
+    expect(processed!.status, "the chat message is accepted").toBe("processed");
+    // The chat message's receipt takes the action's id: no wake row with that id existed before this admission.
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, action!.id));
+    expect(receipt?.idempotencyKey?.startsWith("chat-inbound:"), "the chat message's receipt is the action").toBe(true);
+    return { commentId, receipt: receipt! };
+  }
+
+  /** The hand-over parked behind the hold, the hold cleared, the parked note not yet admitted again. */
+  async function parkedAndCleared() {
+    const f = await seedHandover();
+    const refused = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId, runId: refused.id,
+      expectedStatus: "queued", now: new Date() });
+    const [parked] = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+    expect(parked?.payload?.[PARKED_BEHIND_RECOVERY_HOLD_KEY], "the hand-over is parked behind the hold").toBeTruthy();
+    await saveFiles(f, hold);
+    return { f, refused, parked: parked! };
+  }
+
+  const carried = (run: typeof heartbeatRuns.$inferSelect) => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)
+    ?? [run.contextSnapshot?.wakeCommentId as string];
+
+  /** No run has started without the parked hand-over: a later message never takes the turn before it. */
+  async function expectNoRunAhead(f: Handover, refusedId: string, label: string) {
+    const started = (await receiverRuns(f)).filter(run => run.id !== refusedId);
+    expect(started.filter(run => !carried(run).includes(f.commentId)),
+      `${label}: ${JSON.stringify(started.map(run => [run.status, carried(run).map(id => id === f.commentId ? "hand-over" : "later")]))}`)
+      .toEqual([]);
+  }
+
+  /** Runs the passes, then: the parked hand-over had the next turn, and each message is in a run or still saved, once. */
+  async function expectHandoverFirst(f: Handover, refusedId: string, chatCommentId: string) {
+    for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    const runs = (await receiverRuns(f)).filter(run => run.id !== refusedId);
+    expect(runs.length, "a run starts for the saved requests").toBeGreaterThan(0);
+    expect(carried(runs[0]!), "the first run after the hold carries the parked hand-over").toContain(f.commentId);
+    const saved = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")
+      .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload));
+    for (const id of [f.commentId, chatCommentId]) {
+      const inRuns = runs.filter(run => carried(run).includes(id)).length;
+      expect(inRuns + (saved.includes(id) ? 1 : 0), `message ${id === f.commentId ? "hand-over" : "chat"} is in one run or saved, once`)
+        .toBe(1);
+    }
+  }
+
+  it("a second linked chat message waits behind the parked hand-over instead of starting first", async () => {
+    const { f, refused } = await parkedAndCleared();
+    const chat = await linkChat(f);
+    const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
+    try {
+      const message = await chatMessage(f, chat, service, "Also add a heading to count.md.");
+      await expectNoRunAhead(f, refused.id, "no run starts for the chat message ahead of the parked hand-over");
+      await expectHandoverFirst(f, refused.id, message.commentId);
+    } finally { await service.shutdown(); }
+  }, 60_000);
+
+  it("control: the person's ordinary comment (no receipt id) waits behind the parked hand-over", async () => {
+    const { f, refused } = await parkedAndCleared();
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Also add a heading to count.md." });
+    await heartbeat.wakeup(f.receiverId, {
+      source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] },
+    });
+    await expectNoRunAhead(f, refused.id, "no run starts for the comment ahead of the parked hand-over");
+    await expectHandoverFirst(f, refused.id, commentId);
+  }, 60_000);
+});
