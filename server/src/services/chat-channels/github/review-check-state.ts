@@ -59,6 +59,24 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     .orderBy(desc(chatGitHubReviews.createdAt))
     .limit(1);
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
+  if (review && review.event.deliveryId !== event.deliveryId) {
+    // This check's own review exists, and a newer review of the same head has
+    // its own check. This check must not write the newer review's state.
+    const [own] = await db
+      .select({ id: chatGitHubReviews.id })
+      .from(chatGitHubReviews)
+      .where(
+        and(
+          eq(chatGitHubReviews.endpointId, action.endpointId),
+          eq(chatGitHubReviews.repositoryId, event.repositoryId),
+          eq(chatGitHubReviews.pullNumber, event.pullNumber),
+          eq(chatGitHubReviews.headSha, event.headSha),
+          sql`${chatGitHubReviews.event}->>'deliveryId' = ${event.deliveryId}`,
+        ),
+      )
+      .limit(1);
+    if (own) return { disposition: "superseded" as const, reviewId: review.id };
+  }
   let run = review?.runId
     ? (
         await db

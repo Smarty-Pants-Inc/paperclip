@@ -43,42 +43,56 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
       }
       return undefined;
     });
-    const delivery = randomUUID();
-    const admitted = await f.service.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
-      event: "pull_request", delivery, webhookSecret: f.webhookSecret, payload: { action: "opened",
-        installation: { id: 2468 }, sender: { id: 42, login: "octocat" }, pull_request: pull,
-        repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } }));
-    expect(admitted.status).toBe(202);
-    const reviews = () => db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
-    await expect.poll(async () => (await reviews()).length, { timeout: 10_000 }).toBe(1);
-    const [review] = await reviews();
-    expect(review).toMatchObject({ state: "queued", runId: null });
-    // The run is found through the delivery's wake comment, linked once admission finishes.
-    await expect.poll(async () => (await db.select({ commentId: chatMessageLinks.commentId }).from(chatMessageLinks)
-      .where(eq(chatMessageLinks.deliveryId, review.deliveryId))).some(link => link.commentId), { timeout: 10_000 }).toBe(true);
-    // Admission's own GitHub work (its acknowledgement) holds the endpoint's leases until it finishes.
-    await expect.poll(async () => (await db.select({ id: chatEndpointLeases.id }).from(chatEndpointLeases)
-      .where(eq(chatEndpointLeases.endpointId, f.endpoint.id))).length, { timeout: 10_000 }).toBe(0);
     const worker = githubReviewCheckService(db, f.providerFetch);
-    const action = async () => (await db.select().from(chatActions).where(and(
-      eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"))))[0];
-    // Stands in for the wait until the action's saved retry time.
-    const due = async () => {
-      const current = await action();
-      await db.update(chatActions).set({ result: { ...current.result, retryAt: new Date(0).toISOString() } })
-        .where(eq(chatActions.id, current.id));
+    // Admits one pull request event and waits until its review, wake comment and acknowledgement are settled.
+    const admit = async (event: string) => {
+      const delivery = randomUUID();
+      const admitted = await f.service.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
+        event: "pull_request", delivery, webhookSecret: f.webhookSecret, payload: { action: event,
+          installation: { id: 2468 }, sender: { id: 42, login: "octocat" }, pull_request: pull,
+          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } }));
+      expect(admitted.status).toBe(202);
+      const own = async () => (await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id)))
+        .find(row => row.event.deliveryId === delivery);
+      await expect.poll(async () => !!(await own()), { timeout: 10_000 }).toBe(true);
+      const review = (await own())!;
+      expect(review).toMatchObject({ state: "queued", runId: null });
+      // The run is found through the delivery's wake comment, linked once admission finishes.
+      await expect.poll(async () => (await db.select({ commentId: chatMessageLinks.commentId }).from(chatMessageLinks)
+        .where(eq(chatMessageLinks.deliveryId, review.deliveryId))).some(link => link.commentId), { timeout: 10_000 }).toBe(true);
+      // Admission's own GitHub work (its acknowledgement) holds the endpoint's leases until it finishes.
+      await expect.poll(async () => (await db.select({ id: chatEndpointLeases.id }).from(chatEndpointLeases)
+        .where(eq(chatEndpointLeases.endpointId, f.endpoint.id))).length, { timeout: 10_000 }).toBe(0);
+      const action = async () => (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_review_check"), eq(chatActions.providerActionId, `github-check:${delivery}`))))[0];
+      // Stands in for the wait until the action's saved retry time.
+      const due = async () => {
+        const current = await action();
+        await db.update(chatActions).set({ result: { ...current.result, retryAt: new Date(0).toISOString() } })
+          .where(eq(chatActions.id, current.id));
+      };
+      const pass = async () => { await due(); await worker.processPending(); };
+      const startRun = async (status: string) => (await db.insert(heartbeatRuns).values({ companyId: f.companyId,
+        agentId: f.assignedAgentId, status, runtimeMode: "native", contextSnapshot: await h.chatWakeContext({
+          endpointId: f.endpoint.id, issueId: review.issueId, provider: "github", providerMessageId: `pr-event:${delivery}` }) })
+        .returning())[0];
+      const read = async () => (await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.id, review.id)))[0];
+      return { review, action, due, pass, startRun, read };
     };
-    const pass = async () => { await due(); await worker.processPending(); };
+    const first = await admit("opened");
     // Before the run starts, the check says the review is waiting.
-    await pass();
+    await first.pass();
     expect(checks.at(-1)).toMatchObject({ status: "queued" });
-    const startRun = async (status: string) => (await db.insert(heartbeatRuns).values({ companyId: f.companyId,
-      agentId: f.assignedAgentId, status, runtimeMode: "native", contextSnapshot: await h.chatWakeContext({
-        endpointId: f.endpoint.id, issueId: review.issueId, provider: "github", providerMessageId: `pr-event:${delivery}` }) })
-      .returning())[0];
-    const read = async () => (await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.id, review.id)))[0];
-    return { ...f, pull, review, worker, action, due, pass, startRun, read, checks, calls,
+    const { review, action, due, pass, startRun, read } = first;
+    return { ...f, pull, review, worker, action, due, pass, startRun, read, checks, calls, admit,
       setOutage: (status: number | null) => { outage = status; } };
+  }
+
+  async function reconnectWithNewKey(f: Awaited<ReturnType<typeof admittedReview>>) {
+    const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
+      .privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    await f.service.configure(f.endpoint.id, { action: "reconnect",
+      credentials: { appId: String(f.endpoint.botExternalId), privateKey } }, "owner-user");
   }
 
   it.each([401, 429])("settles a review whose run ended while every GitHub call got HTTP %s, once GitHub answers again", async status => {
@@ -112,15 +126,36 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     expect((await f.read()).state).toBe("queued");
     // The person replaces the App's private key through Reconnect, which starts a new connection generation.
     f.setOutage(null);
-    const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
-      .privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    await f.service.configure(f.endpoint.id, { action: "reconnect",
-      credentials: { appId: String(f.endpoint.botExternalId), privateKey } }, "owner-user");
+    await reconnectWithNewKey(f);
     await f.pass();
     expect(await f.read()).toMatchObject({ state: "incomplete", assessment: null });
     expect(f.checks.at(-1)).toMatchObject({ status: "completed", conclusion: "action_required",
       title: "Agent finished without a complete assessment" });
     expect(await f.action()).toMatchObject({ status: "processed" });
+  });
+
+  it("ends an older check instead of writing a newer review of the same head", async () => {
+    const f = await admittedReview();
+    f.setOutage(401);
+    await f.startRun("succeeded");
+    for (let attempt = 0; attempt < 8; attempt++) await f.pass();
+    f.setOutage(null);
+    await reconnectWithNewKey(f);
+    // The pull request is reopened on the same head during the hourly wait: a newer review with its own check.
+    const newer = await f.admit("reopened");
+    await newer.pass();
+    expect(f.checks.at(-1)).toMatchObject({ status: "queued" });
+    // Then the older check's retry time arrives, before the newer review's run starts.
+    await f.pass();
+    expect(await f.action()).toMatchObject({ status: "cancelled", result: { code: "superseded" } });
+    expect(await f.read()).toMatchObject({ state: "superseded", assessment: null });
+    expect(await newer.read()).toMatchObject({ state: "queued", runId: null, assessment: null });
+    expect(f.checks.at(-1)).toMatchObject({ status: "queued" });
+    // The newer review's own check follows its own run.
+    const run = await newer.startRun("running");
+    await newer.pass();
+    expect(await newer.read()).toMatchObject({ state: "running", runId: run.id });
+    expect(f.checks.at(-1)).toMatchObject({ status: "in_progress" });
   });
 
   it("still ends the check when the connection stops serving the repository", async () => {

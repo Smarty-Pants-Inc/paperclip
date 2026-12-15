@@ -139,10 +139,15 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
             await lease.commit(async tx => {
+              // The projection worker then supersedes this check's own older review.
+              if (currentState.disposition === "superseded")
+                await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
               await tx.update(chatActions).set({
-                status: currentState.disposition === "connection_changed" ? "cancelled" : "processed",
+                status: currentState.disposition === "connection_changed" || currentState.disposition === "superseded"
+                  ? "cancelled" : "processed",
                 result: { code: currentState.disposition,
-                  ...(currentState.disposition === "assessment_owns_check" ? { reviewId: currentState.reviewId } : {}) },
+                  ...(currentState.disposition === "assessment_owns_check" || currentState.disposition === "superseded"
+                    ? { reviewId: currentState.reviewId } : {}) },
                 updatedAt: new Date(),
               }).where(eq(chatActions.id, id));
             });
