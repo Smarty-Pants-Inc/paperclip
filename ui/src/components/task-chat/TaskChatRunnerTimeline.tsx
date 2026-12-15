@@ -186,8 +186,7 @@ function RunnerWorkFold({ turnId, rows, completed, history, renderChild, expande
       </ActivityDisclosureButton>}
       <div id={controls} className="contents">
         {expanded && historyMessage && <div role="status" className="text-xs text-muted-foreground">{historyMessage}</div>}
-        {groupImageResources(rows).map(row => fold && !expanded && isRunnerWorkRow(row)
-          && !(row.kind === "activity_phase" && row.interstitial) ? null : (
+        {groupImageResources(rows).map(row => fold && !expanded && isRunnerWorkRow(row) ? null : (
           <div key={row.id} className="min-w-0" data-testid="task-chat-turn-timeline-row"
             data-timeline-row-id={row.id} data-thread-anchor={row.id}>
             {(fold || inlineFragment) && row.kind === "activity_phase" ? <>

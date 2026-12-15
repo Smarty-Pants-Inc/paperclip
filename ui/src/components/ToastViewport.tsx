@@ -105,39 +105,46 @@ function AnimatedToast({
 }
 
 /**
- * On a phone chat page, the bottom of the toast stack sits above the chat
- * composer (measured) instead of over it. Elsewhere, and from md up, the class default holds.
+ * On a phone, the toast stack sits at the top, just under the app header, over older content, so the
+ * composer and the newest messages stay clear (#26333). From md up, the class default holds.
  */
-function useComposerToastBottom(active: boolean): CSSProperties | undefined {
-  const [bottom, setBottom] = useState<string | undefined>();
+function usePhoneHeaderToastTop(active: boolean): CSSProperties | undefined {
+  const [top, setTop] = useState<string | undefined>();
   useLayoutEffect(() => {
     if (!active || typeof window === "undefined" || !window.matchMedia) return;
     const phone = window.matchMedia("(max-width: 767.98px)");
-    const dock = document.querySelector<HTMLElement>('[data-testid="task-chat-composer-dock"]');
-    if (!dock) { setBottom(undefined); return; }
+    const header = document.querySelector<HTMLElement>(".app-breadcrumb");
+    let frame = 0;
     const measure = () => {
-      const rect = dock.getBoundingClientRect();
-      setBottom(phone.matches && rect.height > 0
-        ? `calc(${Math.max(0, window.innerHeight - rect.top)}px + var(--toast-composer-gap))` : undefined);
+      frame = 0;
+      if (!phone.matches) { setTop(undefined); return; }
+      // The sticky header's bottom edge; a banner above it scrolls away.
+      const rect = header?.getBoundingClientRect();
+      const edge = rect && rect.height > 0 ? Math.max(0, rect.bottom) : 0;
+      setTop(`calc(max(${edge}px, var(--sz-safe-top)) + var(--toast-header-gap))`);
     };
+    const schedule = () => { if (!frame) frame = window.requestAnimationFrame(measure); };
     measure();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
-    observer?.observe(dock);
-    window.addEventListener("resize", measure);
-    phone.addEventListener?.("change", measure);
+    const observer = typeof ResizeObserver === "undefined" || !header ? null : new ResizeObserver(schedule);
+    if (header) observer?.observe(header);
+    window.addEventListener("resize", schedule);
+    window.addEventListener("scroll", schedule, { passive: true, capture: true });
+    phone.addEventListener?.("change", schedule);
     return () => {
+      if (frame) window.cancelAnimationFrame(frame);
       observer?.disconnect();
-      window.removeEventListener("resize", measure);
-      phone.removeEventListener?.("change", measure);
+      window.removeEventListener("resize", schedule);
+      window.removeEventListener("scroll", schedule, { capture: true });
+      phone.removeEventListener?.("change", schedule);
     };
   }, [active]);
-  return bottom ? { bottom } : undefined;
+  return top ? { top, bottom: "auto" } : undefined;
 }
 
 export function ToastViewport() {
   const toasts = useToastState();
   const { dismissToast } = useToastActions();
-  const composerBottom = useComposerToastBottom(toasts.length > 0);
+  const phoneTop = usePhoneHeaderToastTop(toasts.length > 0);
 
   if (toasts.length === 0) return null;
 
@@ -145,7 +152,7 @@ export function ToastViewport() {
     <aside
       aria-live="polite"
       aria-atomic="false"
-      style={composerBottom}
+      style={phoneTop}
       className="pointer-events-none fixed inset-x-3 bottom-(--mobile-nav-overlay-bottom) z-(--z-120) max-w-sm px-1 sm:inset-x-auto sm:left-3 sm:w-full md:bottom-3"
     >
       <ol className="flex w-full flex-col-reverse gap-2">

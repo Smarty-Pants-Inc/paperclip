@@ -530,6 +530,8 @@ function TaskChatQueuedMessageQueue({
   const [reordering, setReordering] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const [visibleError, setVisibleError] = useState<string | null>(null);
+  // The message a delivery error is about. It stays shown while that message is still queued (#26309).
+  const errorCommentId = useRef<string | null>(null);
   // One failed attempt per message revision, never a single last-error slot.
   // Succeeding B cannot clear A; editing A cannot retry its superseded body.
   const [deliveryFailures, setDeliveryFailures] = useState<ReadonlyMap<string, string>>(() => new Map());
@@ -540,7 +542,10 @@ function TaskChatQueuedMessageQueue({
       const next = new Map([...current].filter(([key]) => currentKeys.has(key)));
       return next.size === current.size ? current : next;
     });
-    if (entries.length === 0) setVisibleError(null);
+    if (errorCommentId.current ? !queue.entries.some(entry => entry.comment.id === errorCommentId.current) : entries.length === 0) {
+      errorCommentId.current = null;
+      setVisibleError(null);
+    }
   }, [queue.entries, entries.length]);
   const [deferredStatus, setDeferredStatus] = useState<{ queueId: string | null; message: string } | null>(null);
   const sensors = useSensors(
@@ -649,6 +654,7 @@ function TaskChatQueuedMessageQueue({
     const to = next.findIndex((entry) => entry.comment.id === activeCommentId);
     setEntries(next);
     setReordering(true);
+    errorCommentId.current = null;
     setVisibleError(null);
     setAnnouncement(
       `Moved queued message to position ${to + 1} of ${next.length}.`,
@@ -695,6 +701,7 @@ function TaskChatQueuedMessageQueue({
       : [];
     // Pending is not delivered. Keep deliberate waits until the response.
     setPending({ commentId, action });
+    errorCommentId.current = null;
     setVisibleError(null); setDeferredStatus(null);
     setAnnouncement(
       action === "steer"
@@ -754,6 +761,7 @@ function TaskChatQueuedMessageQueue({
       }
       setAnnouncement("");
       if (action === "steer" && queueActionErrorCode(error) === "queued_comment_order_mismatch") {
+        errorCommentId.current = commentId;
         setVisibleError("An earlier message is waiting. Send or discard it first. Your message is still queued.");
         return;
       }
@@ -767,6 +775,7 @@ function TaskChatQueuedMessageQueue({
       }
       if (automatic && error instanceof ApiError && error.status === 409) return;
       const code = queueActionErrorCode(error);
+      errorCommentId.current = commentId;
       setVisibleError(
         code === "queued_comment_already_dispatching"
           ? "Too late to discard: this message is already being sent."
