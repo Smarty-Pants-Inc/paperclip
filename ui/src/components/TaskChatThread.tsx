@@ -3636,7 +3636,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A finished run that did work keeps that work openable after a reload, even when it failed
       // or has no answer: the compact read leaves its tool activity out.
       const finishedWithWork = isTerminalRunStatus(source.status) && (meta?.workPreview?.length ?? 0) > 0;
-      const inspectableHistory = sourceIsPaperclipRunner && !sourceYielded &&
+      // A run that yielded to a card (it asked the person) still did its work; that work stays openable.
+      const inspectableHistory = sourceIsPaperclipRunner && (!sourceYielded || finishedWithWork) &&
         (source.status === "succeeded" || hasFinalTranscript || finishedWithWork) &&
         (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
       const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
@@ -4163,7 +4164,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const startMs = segmentIndex === 0 ? -Infinity : segment.startMs;
         const endMs = projectedSegments[segmentIndex + 1]?.segment.startMs ?? Infinity;
         // A failed run's last segment offers its work even without an answer to carry it.
-        const failedWorkSegment = failed && !personStopped && segmentIndex === projectedSegments.length - 1;
+        // A failed run, or one that yielded to a card, has no answer to carry its work: its last
+        // segment offers the work on its own.
+        const failedWorkSegment = (failed && !personStopped || sourceYielded && !failed) &&
+          segmentIndex === projectedSegments.length - 1;
         const segmentWorkHistory = (savedReplySegment || finalResponse || failedWorkSegment) && workHistory ? {
           ...workHistory,
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
