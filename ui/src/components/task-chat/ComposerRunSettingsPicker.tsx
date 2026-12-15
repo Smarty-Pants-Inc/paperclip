@@ -150,7 +150,7 @@ export function ComposerRunSettingsPicker({
   );
   const nativeCatalogScope = JSON.stringify(nativeCatalog ?? null);
   const requestNativeModels = Boolean(nativeCatalog && open && view !== "agents" && !modelOptionsOverride);
-  const { data: fetchedModels = [], isPending: modelsPending, refetch: refreshModels } = useQuery({
+  const { data: fetchedData, isPending: modelsPending, isError: modelsError, refetch: refreshModels } = useQuery({
     queryKey: agent && modelSupported
       ? [...queryKeys.agents.adapterModels(companyId, agent.adapterType, agent.defaultEnvironmentId ?? null, provider), poolId ?? null, nativeCatalog ?? null, acpxAgent ?? null]
       : ["agents", "composer-models", "none"],
@@ -164,16 +164,25 @@ export function ComposerRunSettingsPicker({
   useEffect(() => {
     if (requestNativeModels) void refreshModels();
   }, [requestNativeModels, nativeCatalogScope, companyId, agent?.defaultEnvironmentId, refreshModels]);
+  const fetchedModels = fetchedData ?? [];
+  // Pi levels are unknown until discovery answers once; a failed discovery retries when the picker opens.
+  const piLevelsFailed = provider === "pi_rpc" && !modelOptionsOverride && modelsError && fetchedData === undefined;
+  useEffect(() => {
+    if (open && piLevelsFailed) void refreshModels();
+  }, [open, piLevelsFailed, refreshModels]);
   // The server resolves instance-declared models first and otherwise returns the
   // adapter's curated catalog. Do not replace a declared Codex list locally.
   const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
     ?? connectionModels?.models ?? fetchedModels;
   const catalogPending = (connectionModels ? connectionModels.isLoading : modelsPending) && !modelOptionsOverride;
+  // undefined: not known yet (discovery pending or failed); null: the server lists no pinned catalog.
   const piLevels = useMemo(() => {
+    const source = modelOptionsOverride ?? fetchedData;
+    if (provider !== "pi_rpc" || !source) return provider === "pi_rpc" ? undefined : null;
     // An empty list is known (the model offers no level both protocols accept), not unknown.
-    const listed = (modelOptionsOverride ?? fetchedModels).filter(item => Array.isArray(item.levels));
-    return provider === "pi_rpc" && listed.length ? new Map(listed.map(item => [item.id, item.levels!])) : null;
-  }, [provider, modelOptionsOverride, fetchedModels]);
+    const listed = source.filter(item => Array.isArray(item.levels));
+    return listed.length ? new Map(listed.map(item => [item.id, item.levels!])) : null;
+  }, [provider, modelOptionsOverride, fetchedData]);
   const base = assigneeValue === currentAssigneeValue
     ? readComposerRunSettings(overrides, agent?.adapterType, agent?.adapterConfig)
     : DEFAULT_COMPOSER_RUN_SETTINGS;
@@ -381,6 +390,9 @@ export function ComposerRunSettingsPicker({
           <p>Earlier messages are unchanged.</p>
           {replyRunning ? <p>The current reply is unchanged.</p> : null}
         </div>
+      </div> : provider === "pi_rpc" ? <div role="status" data-testid="composer-run-effort-unknown" className="mt-3 flex items-center gap-2 px-1 text-xs text-muted-foreground">
+        <span className="min-w-0 flex-1">{piLevelsFailed ? "Couldn't load this model's reasoning levels." : piLevels === undefined ? "Loading reasoning levels…" : "This model is not in this chat's model catalog."}</span>
+        {piLevelsFailed ? <button type="button" onClick={() => void refreshModels()} className="rounded-md px-2 py-1 text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">Retry</button> : null}
       </div> : null}
     </> : agent ? <div className="mt-3 rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground" data-testid="model-unavailable">{unavailableModelReason(agent)}</div> : null}
     {reasoning.supported ? <label className="mt-3 flex items-center gap-2 px-1 text-sm">

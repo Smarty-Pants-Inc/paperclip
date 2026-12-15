@@ -62,19 +62,23 @@ export function composerCatalogProvider(agent: Agent | undefined): string | unde
     ? "openrouter" : undefined;
 }
 
-/** `piLevels`: the pinned pack's levels per Pi chat model, when the server lists them. */
+/** `piLevels`: the pinned pack's levels per Pi chat model; null when the server lists no pinned catalog;
+ * undefined while discovery has not answered. */
 export function composerEfforts(agent: Agent | undefined, model: string, catalogIds: readonly string[],
   piLevels?: ReadonlyMap<string, readonly string[]> | null): readonly string[] {
   if (!agent) return [];
   const effectiveModel = model.trim() || (agent.adapterType === "grok_local" ? DEFAULT_GROK_LOCAL_MODEL
     : agent.adapterType === "kimi_local" ? DEFAULT_KIMI_LOCAL_MODEL : "");
   if (!effectiveModel) return [];
-  // Pi RPC offers a listed model's pack levels; without them, startup admits the exact requested level.
+  // Pi RPC offers a listed model's pack levels. Only a confirmed absent catalog offers every level (startup admits
+  // the exact requested one); unknown levels, or a model the catalog does not list, offer none.
   if (composerCatalogProvider(agent) === "pi_rpc") {
     // A bare chat model takes the saved model's provider, as the server qualifies it.
     const saved = typeof agent.adapterConfig.model === "string" ? agent.adapterConfig.model : "";
     const qualified = /[\s/]/.test(effectiveModel) || !/^[^/\s]+\/\S+$/.test(saved) ? effectiveModel : `${saved.slice(0, saved.indexOf("/"))}/${effectiveModel}`;
-    return piLevels?.get(qualified) ?? ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    // The pinned catalog governs only managed (paperclip/) models.
+    if (piLevels === null || (piLevels && !qualified.startsWith("paperclip/"))) return ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    return piLevels?.get(qualified) ?? [];
   }
   const pool = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).data?.mode === "router";
   if (pool && agent.adapterType === "paperclip_runner") return isCodexLocalKnownModel(effectiveModel) ? codexLocalReasoningEffortsForModel(effectiveModel) : /^claude-/.test(effectiveModel) ? claudeLocalReasoningEffortsForModel(effectiveModel) : [];
