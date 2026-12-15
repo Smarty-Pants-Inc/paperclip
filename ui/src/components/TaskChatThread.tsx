@@ -2348,7 +2348,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const runId = comment.steeredIntoRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id);
       // Without answer credit, a finished UNKNOWN run keeps ordinary time order.
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
-      if (runId && finishedUnknownRunIds.has(runId)) continue;
+      const afterStop = queuedMessageQueue?.afterStopCommentIds?.has(comment.id);
+      if (!afterStop && runId && finishedUnknownRunIds.has(runId)) continue;
       const openingRunId = comment.consumedByRunId;
       const heardOpening = openingRunId && deliveryPointsByRun.get(openingRunId)?.opening &&
         openingInputsByRun.get(openingRunId)?.questionIds.has(comment.id);
@@ -2358,7 +2359,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         toMs(comment.createdAt) > toMs(run.createdAt);
       // An admission (or a newer send with no run yet) is not its own receipt.
       // Until heard, later inputs join the same send-ordered pending tail.
-      if (midRun || olderUnheard) {
+      if (afterStop || midRun || olderUnheard) {
         pinned.add(comment.id);
         olderUnheard = true;
       }
@@ -4764,7 +4765,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // an answered turn must never light the working line.
   // The session dock owns live feedback. An exact saved Stop marker retires
   // only its own run's stale line, without changing execution or tail routing.
-  const statusLineRun = liveRun && !stopMarkerRunIds.has(liveRun.id) && !tailEnded &&
+  const waitingAfterStop = latestUserComment && latestUserComment.authorUserId === currentUserId &&
+    !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId &&
+    queuedMessageQueue?.afterStopCommentIds?.has(latestUserComment.id) &&
+    (!liveRun || queuedMessageQueue.targetRunId === liveRun.id);
+  const statusLineRun = liveRun && !waitingAfterStop && !stopMarkerRunIds.has(liveRun.id) && !tailEnded &&
     !failureNoticeIds.has(liveRun.id) &&
     ["queued", "running"].includes(terminalStatuses.get(liveRun.id) ?? linkedRunMetaById.get(liveRun.id)?.status ?? liveRun.status)
     ? liveRun : null;
@@ -5282,9 +5287,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Another device has no local submission. Only the server's admission for
   // this person's exact saved message can own the runless line. A comment by
   // itself is not a promise to start, and a named hold owns its notice instead.
-  const admittedStatusPending = !statusLineRun && !liveRun && latestUserComment != null &&
+  const admittedStatusPending = !statusLineRun && (!liveRun || waitingAfterStop) && latestUserComment != null &&
     currentUserId != null && latestUserComment.authorUserId === currentUserId &&
-    hasAgentAssignee && !startupBlocked && !requestAnswered &&
+    hasAgentAssignee && !startupBlocked && (!requestAnswered || waitingAfterStop) &&
     !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId &&
     queuedMessageQueue != null && ["queued", "deferred", "first_turn_pending"].includes(queuedMessageQueue.state ?? "") &&
     !queuedMessageQueue.executionWait &&
@@ -5337,7 +5342,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     clockKey={`send:${latestUserComment!.id}`}
     startedAtMs={null}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
-    state={{ label: queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: true }}
+    state={{ label: waitingAfterStop && liveRun ? "Waiting for the previous run to stop"
+      : queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: true }}
   /> : runlessRequestPending ? <TaskChatStatusLine
     clockKey={retryStartup ? `retry:${retryStartRef.current?.atMs ?? null}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
     startedAtMs={null}

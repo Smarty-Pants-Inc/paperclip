@@ -168,6 +168,7 @@ import {
   hasIssueReadBody,
   normalizeIssueQueuedCommentQueue,
   startingQueuedCommentIds,
+  messagesAfterStop,
   type QueuedStartRun,
 } from "../lib/issue-queued-comment-queue";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
@@ -2549,6 +2550,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     locallyQueuedCommentRunIds,
     queuedCommentQueueEnabled,
   ]);
+  const deferredQueue = conversationMode && authoritativeQueuedCommentQueue?.state === "deferred"
+    ? authoritativeQueuedCommentQueue : null;
+  const deferredMessageId = deferredQueue?.targetRunId && !deferredQueue.executionWait &&
+    !resolvedLinkedRuns.some(run => run.runId === deferredQueue.targetRunId && run.resultJson?.personStop)
+    ? deferredQueue.entries.findLast(({ comment, source }) => !source && comment.authorType === "user" && !comment.chatDeliveryIntent)?.comment.id
+    : null;
+  useEffect(() => {
+    if (deferredMessageId) void invalidateAfterInFlightRead(queryClient, queryKeys.issues.runs(issueQueryRef));
+  }, [deferredMessageId, queryClient, issueQueryRef]);
   const [retainedSubmissionId, setRetainedSubmissionId] = useState<string | null>(null);
   // Retain committed rows independently of queue/history refresh order.
   const showPausedQueueInThread = Boolean(composerPause) && !classicTaskInterfaceEnabled;
@@ -2581,6 +2591,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (restoredStoppedCommentIds.has(`${issueId}:${comment.id}`)) returnedIds.add(comment.id);
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
+    const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
       (Boolean(comment.authorAgentId ?? comment.derivedAuthorAgentId) || comment.authorType === "agent")).map(entry => entry.comment.id));
@@ -2615,7 +2626,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId) ||
         (retriedIds.has(comment.id) && !returnedIds.has(comment.id)) ||
         steerReceipts.has(comment.id);
-      const inThread = sent || incomingIds.has(comment.id);
+      const inThread = sent || incomingIds.has(comment.id) || afterStopCommentIds.has(comment.id);
       const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment &&
         (comment.chatDeliveryPreview === "interrupt" ||
           (comment.chatDeliveryPreview === "steer" && queuedMessageAutoSteerDelayMs === 0));
@@ -2653,6 +2664,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       (!classicTaskInterfaceEnabled || !hiddenQueuedCommentIds.has(entry.comment.id));
     const visibleQueuedCommentQueue = effectiveQueuedCommentQueue ? {
       ...effectiveQueuedCommentQueue,
+      afterStopCommentIds,
       entries: effectiveQueuedCommentQueue.entries.filter(keepEntry),
       pendingQueue: effectiveQueuedCommentQueue.pendingQueue ? {
         ...effectiveQueuedCommentQueue.pendingQueue,
@@ -2663,7 +2675,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments, showPausedQueueInThread,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
     classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, queuedMessageAutoSteerDelayMs,
-    expectedSteerCommentRunIds, liveRunIds, authoritativeQueuedCommentQueue]);
+    expectedSteerCommentRunIds, liveRunIds, authoritativeQueuedCommentQueue, deferredQueue]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
