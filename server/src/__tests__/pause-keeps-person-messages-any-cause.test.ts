@@ -65,10 +65,10 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause of 
     const before = new Date(Date.now() - 20_000);
     // The person's task message, queued and never started.
     const taskMessage = await comment("the person's task message", { userId });
-    const [taskWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+    const [taskWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
       reason: "issue_commented", status: "queued", requestedByActorType: "user", requestedByActorId: userId, createdAt: before, requestedAt: before,
       idempotencyKey: `conversation-comment:${taskMessage.id}`,
-      payload: { issueId: task!.id, commentId: taskMessage.id, mutation: "comment",
+      payload: { issueId: task!.id, commentId: taskMessage.id,
         _paperclipWakeContext: context(taskMessage.id, { source: "issue.comment", wakeReason: "issue_commented" }) } }).returning();
     // The person's chat message: its durable receipt, saved behind the task's run.
     const chatMessage = await comment("the person's chat message", { userId });

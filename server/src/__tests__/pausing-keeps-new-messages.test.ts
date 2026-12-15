@@ -67,7 +67,7 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
     // A wake saved before the Pause (an ordinary queued request of the person's, never started).
     const [early] = await db.insert(issueComments).values({ companyId, issueId: task!.id, authorType: "user", authorUserId: userId,
       body: "sent before the Pause", createdAt: new Date(Date.now() - 30_000) }).returning();
-    const [earlyWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+    const [earlyWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
       reason: "issue_commented", status: "queued", requestedByActorType: "user", requestedByActorId: userId,
       createdAt: new Date(Date.now() - 30_000), requestedAt: new Date(Date.now() - 30_000),
       payload: { issueId: task!.id, commentId: early!.id, _paperclipWakeContext: { issueId: task!.id, wakeCommentId: early!.id,
@@ -308,10 +308,10 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
     const f = await pausingAgent();
     const [message] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.task.id, authorType: "user",
       authorUserId: f.userId, body: "queued while pausing" }).returning();
-    const [queued] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
-      triggerDetail: "system", reason: "issue_commented", status: "queued", requestedByActorType: "user", requestedByActorId: f.userId,
+    const [queued] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",
+      triggerDetail: "manual", reason: "issue_commented", status: "queued", requestedByActorType: "user", requestedByActorId: f.userId,
       idempotencyKey: `conversation-comment:${message!.id}`,
-      payload: { issueId: f.task.id, commentId: message!.id, mutation: "comment", _paperclipWakeContext: { issueId: f.task.id,
+      payload: { issueId: f.task.id, commentId: message!.id, _paperclipWakeContext: { issueId: f.task.id,
         taskId: f.task.id, commentId: message!.id, wakeCommentId: message!.id, wakeCommentIds: [message!.id], source: "issue.comment",
         wakeReason: "issue_commented" } } }).returning();
     await retryPass(f);
