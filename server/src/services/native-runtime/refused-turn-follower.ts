@@ -23,8 +23,8 @@ export async function inheritedSessionId(db: Pick<Db, "select">, companyId: stri
 }
 
 /** The follower's own journal proves no turn of it reached the Runner; a missing or unreadable one proves nothing. */
-export async function journalShowsNoTurn(db: Pick<Db, "select">, run: Pick<Run, "companyId" | "id">,
-  issueId: string, inherited: string, suspended: boolean): Promise<boolean> {
+async function journalShowsNoTurn(db: Pick<Db, "select">, run: Run, issueId: string, inherited: string,
+  suspended: boolean): Promise<boolean> {
   const journal = await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId, runId: run.id }).catch(() => null);
   if (!journal) return false;
   // A compacted journal may have dropped a turn command it once held.
