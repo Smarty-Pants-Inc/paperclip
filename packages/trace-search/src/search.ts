@@ -50,6 +50,10 @@ export type SearchHit = {
 export type SearchDeps = { client: VectorsClient; embedder?: Embedder; bucket?: string };
 /** The hits that passed the output check, and how many were withheld (fail closed). */
 export type SearchResult = { hits: SearchHit[]; withheld: number };
+/** Where a ranked query continues: the same request with this token, and the same query vector. */
+export type SearchContinuation = { nextToken: string; queryVector: Float32Array | null };
+/** One page of a ranked query: its hits, the withheld count, how many it returned in all, and its continuation. */
+export type SearchPage = SearchResult & { returned: number; next: SearchContinuation | null };
 
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 
@@ -86,9 +90,10 @@ export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "r
 }
 
 /** The QueryVectors input for one search; the query vector is supplied for vector and hybrid modes. */
-export function queryInput(request: SearchRequest, queryVector: Float32Array | null, bucket: string): QueryVectorsCommandInput {
+export function queryInput(request: SearchRequest, queryVector: Float32Array | null, bucket: string,
+  maxTopK: number = LIMITS.maxTopK): QueryVectorsCommandInput {
   const mode = request.mode ?? "hybrid";
-  const topK = Math.min(Math.max(Math.trunc(request.topK ?? 10), 1), LIMITS.maxTopK);
+  const topK = Math.min(Math.max(Math.trunc(request.topK ?? 10), 1), maxTopK);
   const filter = searchFilter(request);
   return {
     vectorBucketName: bucket,
@@ -147,19 +152,34 @@ export async function searchTraces(request: SearchRequest, deps: SearchDeps): Pr
 
 /** searchTraces, with the number of hits withheld by the output check. */
 export async function searchTracesCounted(request: SearchRequest, deps: SearchDeps): Promise<SearchResult> {
+  const { hits, withheld } = await searchTracesPage(request, deps, undefined, LIMITS.maxTopK);
+  return { hits, withheld };
+}
+
+/**
+ * One page of a ranked query. The first call (no continuation) checks the query, embeds it and asks for up to
+ * request.topK candidates (at most maxTopK, by default LIMITS.maxCandidates). A later call repeats the same request
+ * with the page's continuation: its nextToken and the same query vector, so the ranking is the same one. The
+ * output check applies to every page; next is null when the index has no further candidates for this query.
+ */
+export async function searchTracesPage(request: SearchRequest, deps: SearchDeps, continuation?: SearchContinuation,
+  maxTopK: number = LIMITS.maxCandidates): Promise<SearchPage> {
   const mode = request.mode ?? "hybrid";
   if (!request.query.trim()) throw new Error("trace_search_query_empty");
   // A query that carries a credential, by the product's or the scanner's rules, is never embedded or sent.
   if (credentialMatches(request.query).length) throw new Error("trace_search_query_refused");
-  let queryVector: Float32Array | null = null;
-  if (mode !== "bm25") {
+  let queryVector: Float32Array | null = continuation ? continuation.queryVector : null;
+  if (!continuation && mode !== "bm25") {
     if (!deps.embedder) throw new Error("trace_search_embedder_required");
     [queryVector] = await deps.embedder.embed([request.query]);
   }
-  const output = await deps.client.send(new QueryVectorsCommand(queryInput(request, queryVector, deps.bucket ?? traceSearchBucket()))) as {
+  const input = queryInput(request, queryVector, deps.bucket ?? traceSearchBucket(), maxTopK);
+  const output = await deps.client.send(new QueryVectorsCommand(continuation ? { ...input, nextToken: continuation.nextToken } : input)) as {
     vectors?: Parameters<typeof toHit>[0][];
+    nextToken?: string;
   };
   const all = (output.vectors ?? []).map(toHit);
   const hits = all.filter(hitIsShowable);
-  return { hits, withheld: all.length - hits.length };
+  return { hits, withheld: all.length - hits.length, returned: all.length,
+    next: output.nextToken ? { nextToken: output.nextToken, queryVector } : null };
 }
