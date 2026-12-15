@@ -161,9 +161,7 @@ task owning that thread.
 
 When Paperclip stops a review because a newer review is queued, it can start
 the saved request after the old run settles. The request must still be
-authorized for the same conversation and must be new to the agent. When
-several saved requests wait, the newest one starts first, after the old run has
-stopped; the others stay saved.
+authorized for the same conversation and must be new to the agent.
 
 A successful native execution can still be resolving its visible response.
 Without a confirmed reply for that run, maintenance waits for its committed

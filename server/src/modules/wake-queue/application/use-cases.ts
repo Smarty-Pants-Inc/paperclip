@@ -902,8 +902,6 @@ export type AdmitWakeBehindIssueExecutionInput = {
   activeExecutionRun: WakeAdmissionActiveExecutionRun;
   allowRunCoalescing?: boolean;
   durableReceipt?: DurableWakeAdmissionReceipt;
-  /** The durable receipt is an existing deferred wake its owner is reconsidering. */
-  resumedReceipt?: boolean;
   reason?: string | null;
   /** Tracks which runs are still live in this process, for the zombie-run filter. */
   liveRunExecutions: { has(id: string): boolean };
@@ -1001,10 +999,6 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     });
 
     if (decision.kind === "proceed") return { kind: "proceed" };
-    // A reconsidered saved receipt is already the deferred wake. Writing it
-    // again (merged, coalesced or inserted under its own id) would fail on that
-    // id and drop the request, so it keeps waiting as it is.
-    if (input.resumedReceipt) return { kind: "deferred" };
 
     if (decision.kind === "coalesce") {
       const target = availableActiveExecutionRun!;
