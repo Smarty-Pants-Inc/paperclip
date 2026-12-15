@@ -200,6 +200,11 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
 /** A person's Stop of a run still waiting in line (seam 0254): the messages that woke it go back to them. */
 export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
   await returnWakeComments(db, queued, stop);
+  // The run can start between the request's read and that write, which then matches no row. Settle the same
+  // press as a Stop before the first turn, so the person gets the same outcome whichever side won.
+  const [current] = await db.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, queued.companyId), eq(heartbeatRuns.id, queued.id)));
+  if (current && current.status !== "queued" && !current.resultJson?.personStop) await settleStartupStop(db, queued, stop);
 }
 
 /** A provider's clear_queue receipt cannot move the person's click cutoff. */
