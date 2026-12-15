@@ -4843,12 +4843,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       data-testid="task-chat-run-failed-try-again" disabled={!canRetryFailedRun || !!liveRun || !!retryFailedRunId || props.retryPreparing || tryAgainNoLiveExecutionPathPending}
       onClick={() => { void Promise.resolve().then(retryFooterNotice).catch(() => undefined); }}>
       {(retryMarker?.runId ? retryFailedRunId === retryMarker.runId : tryAgainNoLiveExecutionPathPending) ? "Trying again..." : "Try again"}</Button> : undefined);
-    const stopRequestedAt = item.summary.personStopped && segment.runId
-      ? (linkedRunMetaById.get(segment.runId)?.resultJson?.personStop as { requestedAt?: unknown } | undefined)?.requestedAt : undefined;
-    const personStopRequestedAtMs = typeof stopRequestedAt === "string" ? Date.parse(stopRequestedAt) : NaN;
     return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
-      <TaskChatRunnerSegment presentation={Number.isFinite(personStopRequestedAtMs) ? { ...presentation, personStopRequestedAtMs } : presentation}
-        agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+      <TaskChatRunnerSegment presentation={presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
         personStopped={item.summary.personStopped === true} footerNotice={item.footerNotice} footerRetry={footerRetry ?? renderStoppedRunPause(item)}
         onRuntimeRequestDecision={handleRuntimeRequestDecision} />
     </div>;
