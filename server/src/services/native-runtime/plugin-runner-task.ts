@@ -107,6 +107,8 @@ export async function verifyPluginRunnerTaskReattachment(
  */
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
+  /** The runner connection's state for the run attached now (rebind replaces it). */
+  onTransportState?: (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => void;
   taskId: string;
   task: (operation: unknown, options?: { expectedTaskId?: string }) => Promise<unknown>;
   projectIds: readonly string[];
@@ -517,7 +519,11 @@ export function createPluginRunnerTaskOwner(input: {
           outbound = connectRunnerPrpIngress({
             authority,
             endpoint: ingress,
-            onStateChange: state => {
+            onStateChange: (state, failureCode) => {
+              if (canRecord()) {
+                const reported = state === "connecting" ? (authenticatedOnce ? "reconnecting" : null) : state === "closed" ? null : state;
+                if (reported) input.onTransportState?.(reported, failureCode);
+              }
               if (state === "authenticated") {
                 authenticatedOnce = true;
                 return;

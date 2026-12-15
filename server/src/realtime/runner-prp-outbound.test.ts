@@ -504,7 +504,8 @@ describe("runner provider-ingress WebSocket wire", () => {
       expect(halfOpen.ping).toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(11_000);
       expect(halfOpen.terminate).toHaveBeenCalledOnce();
-      expect(states).toContain("reconnecting");
+      // The episode starts on the authenticated loss itself, before any redial reports "connecting".
+      expect(states.indexOf("reconnecting")).toBeGreaterThan(states.lastIndexOf("authenticated"));
       await vi.advanceTimersByTimeAsync(61_000);
       expect(failure).toHaveBeenCalledWith(
         expect.objectContaining({ code: "runner_ingress_unavailable" }),

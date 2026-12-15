@@ -415,10 +415,10 @@ export function connectRunnerPrpIngress(input: {
         if (abort.signal.aborted) return;
         recoveryDeadline = Date.now() + recoveryGraceMs;
         const leaseFailure = input.authority.connectionLeaseFailure ?? null;
-        if (leaseFailure) {
-          leaseFailureCode = "runner_connection_lease_expired";
-          input.onStateChange?.("reconnecting", leaseFailureCode);
-        }
+        if (leaseFailure) leaseFailureCode = "runner_connection_lease_expired";
+        // An authenticated connection was lost: the episode starts here, once, before any redial (whose first
+        // attempt reports "connecting"), with the lease cause when the runner's lease lapsed.
+        input.onStateChange?.("reconnecting", leaseFailureCode ?? undefined);
       } catch (error) {
         // close() owns intentional shutdown. openEndpoint rejects its pending
         // handshake when the abort signal fires, but that cancellation is not

@@ -1212,6 +1212,7 @@ function runAfterIdleClose(entry: WarmNativeSession): void {
 function forgetWarmNativeSession(scope: string, entry: WarmNativeSession) {
   if (warmNativeSessions.get(scope) !== entry) return;
   warmNativeSessions.delete(scope);
+  runnerConnectionListeners.delete(scope);
   entry.onReleased();
   releaseIdleSessionToolAuthority(scope);
 }
@@ -10098,13 +10099,33 @@ function loadWarmNativeCheckpoint(
  * deleted or stopped is 'lost' (runner_sandbox_lost). The chat surface reads eventType native.runner_connection and
  * payload.state.
  */
+export type RunnerConnectionEpisode = { authenticated: boolean; degraded: boolean };
+
+/** Per session scope: the runner connection's episode and the run attached now (see onTransportState). An attempt
+ * detaches its sink when it ends; the entry lives only while a kept warm runner of the scope does. */
+const runnerConnectionListeners = new Map<string, { episode: RunnerConnectionEpisode;
+  sink: ((event: AdapterRuntimeEvent) => Promise<void>) | undefined; emitted: Promise<void> }>();
+
 export function nativeRunnerConnectionEvent(state: "authenticated" | "reconnecting" | "failed", failureCode: string | undefined,
-  wasDegraded: boolean): AdapterRuntimeEvent | null {
-  if (state === "authenticated") return wasDegraded ? { eventType: "native.runner_connection", stream: "system", level: "info",
-    message: "Reconnected to this conversation's computer.", payload: { state: "restored" } } : null;
-  if (state === "reconnecting") return wasDegraded ? null : { eventType: "native.runner_connection", stream: "system",
-    level: "warn", message: "Lost connection to this conversation's computer; reconnecting.",
-    payload: { state: "reconnecting", ...(failureCode ? { code: failureCode } : {}) } };
+  episode: RunnerConnectionEpisode): AdapterRuntimeEvent | null {
+  if (state === "authenticated") {
+    const restored = episode.degraded;
+    episode.authenticated = true;
+    episode.degraded = false;
+    return restored ? { eventType: "native.runner_connection", stream: "system", level: "info",
+      message: "Reconnected to this conversation's computer.", payload: { state: "restored" } } : null;
+  }
+  // Before the first authenticated connection this is startup, not a lost connection: its own failure path reports it.
+  if (!episode.authenticated) return null;
+  if (state === "reconnecting") {
+    if (episode.degraded) return null;
+    episode.degraded = true;
+    return { eventType: "native.runner_connection", stream: "system", level: "warn",
+      message: "Lost connection to this conversation's computer; reconnecting.",
+      payload: { state: "reconnecting", ...(failureCode ? { code: failureCode } : {}) } };
+  }
+  episode.authenticated = false;
+  episode.degraded = false;
   const lost = failureCode === "runner_sandbox_lost";
   return { eventType: "native.runner_connection", stream: "system", level: "error",
     message: lost ? "The computer running this conversation was lost." : "Could not reconnect to this conversation's computer.",
@@ -14471,11 +14492,22 @@ async function executePaperclipNativeSessionAttempt(
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
     };
-    let runnerConnectionDegraded = false;
+    // A kept warm runner outlives the run that started it: its connection events go to the run attached NOW, and its
+    // episode (authenticated, degraded) carries across runs of the same session scope.
+    const runnerConnectionScope = nativeSessionScopeKey(input.execution);
+    const keptConnection = existingWarmSession ? runnerConnectionListeners.get(runnerConnectionScope) : undefined;
+    // Only a kept warm runner carries its episode into this run; anything else starts fresh, so an earlier run's
+    // state can never make this run's first startup redial look like a lost connection.
+    const runnerConnection = { episode: keptConnection?.episode ?? { authenticated: false, degraded: false },
+      sink: input.onEvent, emitted: keptConnection?.emitted ?? Promise.resolve() };
+    runnerConnectionListeners.set(runnerConnectionScope, runnerConnection);
     const onTransportState = (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => {
-      const event = nativeRunnerConnectionEvent(state, failureCode, runnerConnectionDegraded);
-      runnerConnectionDegraded = state === "reconnecting";
-      if (event) void input.onEvent?.(event).catch(() => undefined);
+      const current = runnerConnectionListeners.get(runnerConnectionScope);
+      if (!current?.sink) return;
+      const event = nativeRunnerConnectionEvent(state, failureCode, current.episode);
+      const sink = current.sink;
+      // In order: a 'reconnecting' is written before the 'lost' that may follow it at once.
+      if (event) current.emitted = current.emitted.then(() => sink(event)).catch(() => undefined);
     };
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
@@ -16569,6 +16601,13 @@ async function executePaperclipNativeSessionAttempt(
     postExecutionCleanupFailed = !(error instanceof NativeControllerDetachedForRestartError);
     throw error;
   } finally {
+    {
+      // This run's connection events end with it: detach its sink; drop the scope unless a kept warm runner remains.
+      const scope = nativeSessionScopeKey(input.execution);
+      const connection = runnerConnectionListeners.get(scope);
+      if (connection && connection.sink === input.onEvent) connection.sink = undefined;
+      if (connection && !warmNativeSessions.has(scope)) runnerConnectionListeners.delete(scope);
+    }
     let renewalStopFailed = false;
     try {
       try {
@@ -19848,6 +19887,7 @@ async function createRunnerdBackendWithinSessionClaim(
           savePluginRunnerCheckpoint(root, state, state);
         });
       }, onDispatched: input.onTaskDispatched,
+      onTransportState: input.onTransportState,
       mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
     };
     if (input.remoteWarmRecovery?.releasedSource && description.releaseResumeVersion !== 1) throw new Error("Plugin Runner release/resume unavailable");
@@ -22369,6 +22409,7 @@ async function createRunnerdBackendWithinSessionClaim(
           checkpoint: checkpointRemoteRunner,
           trace: input.trace,
           onLog: input.onLog,
+          onTransportState: input.onTransportState,
           mapCaBundle: sourcePath => {
             if (!remoteBinary) return sourcePath;
             const targetPath = posix.join(posix.dirname(remoteBinary), "runner-ca-bundle.pem");
