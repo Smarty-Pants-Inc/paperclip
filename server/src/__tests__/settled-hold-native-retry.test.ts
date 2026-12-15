@@ -3,7 +3,8 @@ import { and, asc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
+  completionContracts, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisionEffects,
+  statusDecisions, workAssessments,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -50,13 +51,32 @@ describe.skipIf(!support.supported)("a failed-turn retry saved behind its run's 
       assigneeAgentId: agentId, responsibleUserId: userId });
     const wakeAt = new Date(Date.now() - 60 * 60_000);
     const finishedAt = new Date(wakeAt.getTime() + 870), holdAt = new Date(wakeAt.getTime() + 5_140);
+    const assessmentId = randomUUID(), contractId = randomUUID(), resultId = randomUUID();
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "low", completionAuthority: "agent_claim_policy",
+      incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: { revision: 1, objective: "Write the weekly report",
+        criteria: [{ id: "objective", requirement: "Write the weekly report" }] },
+      canonicalSha256: "contract", createdByActorType: "system", createdByActorId: "test" });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "failed", errorCode: "adapter_failed",
+      completionContractId: contractId,
       error: "The history store could not verify the turn", invocationSource: "assignment", runtimeMode: "native",
       runtimeModeResolvedAt: new Date(wakeAt.getTime() - 120_000), nativeIssueId: issueId, issueId, responsibleUserId: userId,
       contextSnapshot: { issueId }, createdAt: new Date(wakeAt.getTime() - 120_000), startedAt: new Date(wakeAt.getTime() - 119_000),
       finishedAt });
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure",
       failureCode: "native_continuation_requires_reconciliation", recoveryState: "blocked" });
+    // The status arbiter's decision for that run scheduled the retry (its delivered effect names the retry's intent).
+    await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
+      schemaStatus: "accepted", serverFingerprint: "result", canonicalSha256: "result", resultJson: {} });
+    await db.insert(workAssessments).values({ id: assessmentId, companyId, issueId, runId, contractId, resultId,
+      triggerKind: "native_result", triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: 0,
+      policyVersion: "test", assessmentJson: {}, inputDigest: assessmentId });
+    await db.insert(statusDecisions).values({ id: decisionId, companyId, issueId, runId, assessmentId, decisionVersion: 1,
+      policyVersion: "test", fromStatus: "in_progress", toStatus: "in_progress", reasonCode: "native_run_failed", decisionJson: {},
+      decisionDigest: decisionId, applicationState: "applied", appliedAt: wakeAt });
+    await db.insert(statusDecisionEffects).values({ companyId, issueId, decisionId, ordinal: 0, effectKind: "schedule_retry",
+      targetType: "agent_wakeup_request", targetId: intentId, idempotencyKey: `effect:${decisionId}:0`,
+      payload: { cause: "native_run_failed" }, deliveryState: "delivered", deliveredAt: wakeAt });
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
       reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
       requestedByActorId: `native-status-wake-dispatch:${intentId}`, idempotencyKey: `native-status:${decisionId}:retry`,
@@ -130,6 +150,37 @@ describe.skipIf(!support.supported)("a failed-turn retry saved behind its run's 
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake.id));
     expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
     expect((await ownerRuns(f)).map(run => run.id)).toEqual([f.runId]);
+  }, 60_000);
+
+  it("a newer settled hold of another run, or one that names no run, neither shadows nor releases the retry", async () => {
+    const f = await seed();
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+    await cancelHold(f);
+    // A newer settled hold on the same task that names no run, and one of another run.
+    for (const evidence of [{}, { runId: randomUUID() }])
+      await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+        status: "resolved", outcome: "blocked", ownerType: "board", cause: "native_continuation_requires_reconciliation",
+        fingerprint: `unrelated:${randomUUID()}`, nextAction: "Settled.", evidence, createdAt: new Date(), updatedAt: new Date(),
+        resolvedAt: new Date() });
+    await passes(f.companyId);
+    const started = (await ownerRuns(f)).filter(run => run.id !== f.runId);
+    expect(started.map(run => run.wakeupRequestId), "released once, by its own run's hold").toEqual([f.wake.id]);
+  }, 60_000);
+
+  it("a retry of one run is not released by another run's settled hold", async () => {
+    const f = await seed();
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+    // The hold that settles is a later run's; the retry belongs to the failed run, whose own hold stays open.
+    const [later] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed",
+      errorCode: "adapter_failed", runtimeMode: "native", nativeIssueId: f.issueId, issueId: f.issueId, contextSnapshot: { issueId: f.issueId },
+      createdAt: new Date(), finishedAt: new Date() }).returning();
+    await db.update(issueRecoveryActions).set({ evidence: { runId: later!.id, originalFailureCode: "adapter_failed" } })
+      .where(eq(issueRecoveryActions.id, f.hold.id));
+    await cancelHold(f);
+    await passes(f.companyId);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake.id));
+    expect(wake!.status, "left for its own run").toBe("deferred_issue_execution");
+    expect((await ownerRuns(f)).filter(run => ![f.runId, later!.id].includes(run.id))).toEqual([]);
   }, 60_000);
 
   it("on an open task whose hold is cancelled, the retry is released once", async () => {
