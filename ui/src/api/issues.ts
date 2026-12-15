@@ -778,10 +778,12 @@ export const issuesApi = {
     clientRequestId?: string,
     nativeCommand?: "swarm",
     chatDelivery?: ChatDelivery,
+    literalBody?: boolean,
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment | { comment: IssueComment }>(`/issues/${id}/comments`, {
         body,
+        ...(literalBody ? { literalBody: true } : {}),
         ...(nativeCommand ? { nativeCommand } : {}),
         ...(chatDelivery ? { chatDelivery } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),

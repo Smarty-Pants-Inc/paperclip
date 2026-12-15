@@ -46,23 +46,29 @@ function resumedSuffixLength(text: string, candidates: readonly string[]): numbe
 const CONTENT_REF_KEY = /^(?:ref|refs)$|(?:Ref|Refs)$/;
 /** A single identifier token, the shape of a discriminator value. */
 const IDENTIFIER_TOKEN = /^[A-Za-z][A-Za-z0-9_]*$/;
+/** Path segment for any array element. A symbol, so no object key (not even "[]") can equal it. */
+export const ARRAY_ITEM: unique symbol = Symbol("array item");
+export type ProtectedPathSegment = string | typeof ARRAY_ITEM;
+
 /**
  * A trusted position where a value keeps its value. The caller passes these only for values whose
  * shape it knows (a structured result, a checkpoint, a typed event), as full paths from the
- * redacted value's root; `[]` stands for any array element. `anyShape` keeps any string;
+ * redacted value's root; ARRAY_ITEM stands for any array element. `anyShape` keeps any string;
  * otherwise only a single identifier token is kept.
  */
-export type ProtectedExemption = { readonly path: readonly string[]; readonly anyShape?: boolean };
+export type ProtectedExemption = { readonly path: readonly ProtectedPathSegment[]; readonly anyShape?: boolean };
 
 /**
  * Positions in a structured run result that routing reads:
- * - `blocker.owner.name`, any shape: the blocker owner that finalization resolves to a member;
+ * - `blocker.owner.name`, any shape, only when the result reports `blocked`: the blocker owner that
+ *   finalization resolves to a member. A blocker in a result with another disposition does not route;
  * - `attentionRequests[].requestedCapability`: a legacy attention-request kind (result normalization).
  */
-export function protectedResultExemptions(root: readonly string[]): ProtectedExemption[] {
+export function protectedResultExemptions(root: readonly ProtectedPathSegment[], result: unknown): ProtectedExemption[] {
+  const blocked = (result as { reportedWorkDisposition?: unknown } | null)?.reportedWorkDisposition === "blocked";
   return [
-    { path: [...root, "blocker", "owner", "name"], anyShape: true },
-    { path: [...root, "attentionRequests", "[]", "requestedCapability"] },
+    ...(blocked ? [{ path: [...root, "blocker", "owner", "name"], anyShape: true }] : []),
+    { path: [...root, "attentionRequests", ARRAY_ITEM, "requestedCapability"] },
   ];
 }
 
@@ -71,25 +77,27 @@ export function protectedResultExemptions(root: readonly string[]): ProtectedExe
  * - `run.result.proposed`: the payload is a structured result;
  * - `provider.notice.recorded`: the notice `category` and its `details[].name`, which the native port compares.
  */
-export function protectedEventExemptions(eventType: unknown, payloadRoot: readonly string[]): ProtectedExemption[] {
-  if (eventType === "run.result.proposed") return protectedResultExemptions(payloadRoot);
+export function protectedEventExemptions(eventType: unknown, payloadRoot: readonly ProtectedPathSegment[], payload: unknown): ProtectedExemption[] {
+  if (eventType === "run.result.proposed") return protectedResultExemptions(payloadRoot, payload);
   if (eventType === "provider.notice.recorded") {
-    return [{ path: [...payloadRoot, "category"] }, { path: [...payloadRoot, "details", "[]", "name"] }];
+    return [{ path: [...payloadRoot, "category"] }, { path: [...payloadRoot, "details", ARRAY_ITEM, "name"] }];
   }
   return [];
 }
 
 /** Positions in a native session checkpoint: its semantic result, and a governed wait's result and source event. */
 export function protectedCheckpointExemptions(snapshot: unknown): ProtectedExemption[] {
-  const sourceEvent = (snapshot as { governedWait?: { sourceEvent?: { eventType?: unknown } } } | null)?.governedWait?.sourceEvent;
+  const checkpoint = snapshot as { semanticResult?: unknown;
+    governedWait?: { result?: unknown; sourceEvent?: { eventType?: unknown; payload?: unknown } } } | null;
+  const sourceEvent = checkpoint?.governedWait?.sourceEvent;
   return [
-    ...protectedResultExemptions(["semanticResult"]),
-    ...protectedResultExemptions(["governedWait", "result"]),
-    ...protectedEventExemptions(sourceEvent?.eventType, ["governedWait", "sourceEvent", "payload"]),
+    ...protectedResultExemptions(["semanticResult"], checkpoint?.semanticResult),
+    ...protectedResultExemptions(["governedWait", "result"], checkpoint?.governedWait?.result),
+    ...protectedEventExemptions(sourceEvent?.eventType, ["governedWait", "sourceEvent", "payload"], sourceEvent?.payload),
   ];
 }
 
-function samePath(left: readonly string[], right: readonly string[]) {
+function samePath(left: readonly ProtectedPathSegment[], right: readonly ProtectedPathSegment[]) {
   return left.length === right.length && left.every((part, index) => part === right[index]);
 }
 
@@ -116,15 +124,15 @@ export function protectedOutputForms(texts: readonly string[]): string[] {
  * value at a trusted position the caller passed (see ProtectedExemption).
  */
 function redactProtectedValues<T>(input: T, values: readonly string[], key: string | undefined,
-  path: readonly string[], exemptions: readonly ProtectedExemption[]): T {
+  path: readonly ProtectedPathSegment[], exemptions: readonly ProtectedExemption[]): T {
   if (values.length === 0 || (key !== undefined && PROTOCOL_KEY.test(key) && !CONTENT_REF_KEY.test(key))) return input;
   if (typeof input === "string") {
     const kept = protocolEnumValues.has(input) || exemptions.some((exemption) => samePath(exemption.path, path)
       && (exemption.anyShape === true || IDENTIFIER_TOKEN.test(input)));
     return (kept ? input : replaceValues(input, values)) as T;
   }
-  // An array element keeps its array's key and adds `[]` to the path.
-  if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key, [...path, "[]"], exemptions)) as T;
+  // An array element keeps its array's key and adds ARRAY_ITEM to the path.
+  if (Array.isArray(input)) return input.map((entry) => redactProtectedValues(entry, values, key, [...path, ARRAY_ITEM], exemptions)) as T;
   if (!input || typeof input !== "object" || input instanceof Date) return input;
   return Object.fromEntries(Object.entries(input).map(([entryKey, entry]) =>
     [entryKey, redactProtectedValues(entry, values, entryKey, [...path, entryKey], exemptions)])) as T;
