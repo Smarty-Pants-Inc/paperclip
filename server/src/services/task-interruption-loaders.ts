@@ -378,7 +378,6 @@ export type BatchedRecoveryActionRow = {
   systemRecovery: unknown;
   systemRecoveryState: string | null;
   systemRecoveryActiveAt: unknown;
-  gitStateRestored: unknown;
   hasReplayBlocked: boolean;
   hasFreshContinuation: boolean;
   hasFreshSettlement: boolean;
@@ -447,7 +446,6 @@ export async function loadBatchedRecoveryActions(
     systemRecovery: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecovery'`,
     systemRecoveryState: sql<string | null>`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}'`,
     systemRecoveryActiveAt: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecoveryActiveAt'`,
-    gitStateRestored: sql<unknown>`${issueRecoveryActions.evidence}->'gitStateRestored'`,
     hasReplayBlocked: sql<boolean>`coalesce(${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked', false)`,
     hasFreshContinuation: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuation'`,
     hasFreshSettlement: sql<boolean>`${issueRecoveryActions.evidence} ? 'freshContinuationSettlement'`,
@@ -506,15 +504,12 @@ export function deriveRecoveryActionViews(params: {
   const actionMap = new Map<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">>();
   for (const row of recoveryRows) {
     if (!row.hasSystemRecovery || !row.runId || !runIdSet.has(row.runId)) continue;
-    // R53: the hold left active as the person's wait after a restore wins the projection.
-    const restoredWait = row.gitStateRestored !== null && ["active", "escalated"].includes(row.status);
-    if (!actionMap.has(row.sourceIssueId) || restoredWait) {
+    if (!actionMap.has(row.sourceIssueId)) {
       actionMap.set(row.sourceIssueId, {
         updatedAt: row.updatedAt,
         evidence: {
           systemRecovery: row.systemRecovery,
           ...(row.systemRecoveryActiveAt !== null ? { systemRecoveryActiveAt: row.systemRecoveryActiveAt } : {}),
-          ...(restoredWait ? { gitStateRestored: row.gitStateRestored } : {}),
         },
       });
     }

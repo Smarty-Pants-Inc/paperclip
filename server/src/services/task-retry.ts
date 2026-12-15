@@ -3,7 +3,6 @@ import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js"
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
-import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { z } from "zod";
 import { userStopBoundaryAt } from "./run-cancellation.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
@@ -68,7 +67,7 @@ const taskRetryIntentSchema = z.object({
   chatActionId: z.string().uuid().optional(), canonicalIntentId: z.string().uuid().optional(),
   queuedChatRequestId: z.string().uuid().optional(),
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
-  initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
+  initiatedBy: z.enum(["restart_recovery", "provider_limit_reset"]).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({
     interactionId: z.string().uuid(),
@@ -264,9 +263,8 @@ type TaskRetryRequest = {
   retryAction?: "move_forward";
   modelCorrection?: TaskRetryModelCorrection;
   /** Paperclip requests the user's Retry itself: after a restart lost an
-   * unstarted turn, once a provider usage limit it waited on has reset, or
-   * when a person's comment meets a hold that only a Retry clears. */
-  initiatedBy?: "restart_recovery" | "provider_limit_reset" | "person_comment";
+   * unstarted turn, or once a provider usage limit it waited on has reset. */
+  initiatedBy?: "restart_recovery" | "provider_limit_reset";
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
     failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
 };
@@ -275,31 +273,7 @@ type TaskRetryRequest = {
 function automaticRetryActor(input: Pick<TaskRetryRequest, "initiatedBy" | "actorId">) {
   if (!input.initiatedBy) return { actorType: "user" as const, actorId: input.actorId };
   return { actorType: "system" as const,
-    actorId: input.initiatedBy === "restart_recovery" ? "restart-recovery"
-      : input.initiatedBy === "person_comment" ? "person-comment-retry" : "provider-limit-reset" };
-}
-
-/** Waits a person's message clears by the same Retry a click sends: a save the
- * workspace's Git state refuses, where Retry continues from the last saved state. */
-export const PERSON_COMMENT_RETRY_WAITS: ReadonlySet<string> = new Set(["saved_work_user_action_required"]);
-
-/** R53: a person's comment held by such a wait asks for the Retry that clears
- * it, for that person, under the same task-change authority a Retry click
- * needs. Without that authority the comment keeps its saved wait. The Retry's
- * own admission still decides; the comment itself is the continuation's input. */
-export async function requestPersonCommentRetry(input: {
-  db: Db; companyId: string; issueId: string; userId: string; commentId: string; holdRunId: string;
-  resume: (companyId: string, requestId: string) => Promise<unknown>;
-}) {
-  if (!await taskRetryMutationAllowed(input.db, { companyId: input.companyId, issueId: input.issueId,
-    actorId: input.userId, actorSource: "session" })) return { requested: false as const, reason: "retry_authority_denied" };
-  const receipt = await requestTaskRetry({ db: input.db, companyId: input.companyId, issueId: input.issueId,
-    actorId: input.userId, actorSource: "session", idempotencyKey: `person-comment:${input.commentId}`,
-    observedRunId: input.holdRunId, initiatedBy: "person_comment" });
-  if (!receipt.accepted || !receipt.requestId) return { requested: false as const, reason: "retry_stale" };
-  if (!("finalizeRunId" in receipt && receipt.finalizeRunId) && !receipt.chatActionId)
-    await input.resume(input.companyId, receipt.requestId);
-  return { requested: true as const, requestId: receipt.requestId };
+    actorId: input.initiatedBy === "restart_recovery" ? "restart-recovery" : "provider-limit-reset" };
 }
 
 const TASK_RETRY_CONTENTION_ATTEMPTS = 10;
@@ -312,15 +286,6 @@ function isExactChatReplayRefusal(error: unknown) {
 
 function isTaskRetryContention(error: unknown) {
   return error instanceof NativeChatReviewPresentationContentionError || isExternalChatWaitAuthorizationContention(error);
-}
-
-/** A task under a board hold (a paused subtree on it or an ancestor, such as a custody hold)
- * refuses every Retry by code, a click or an automatic one, and names the hold: Retry never
- * touches work the hold keeps stopped. The page shows the same words (task-interruption-presentation). */
-export async function assertTaskNotHeld(db: Db, issue: { id: string; companyId: string }) {
-  const { readTaskRetryHold, taskRetryHoldMessage, TASK_RETRY_HELD_CODE, visibleTaskRetryHold } = await import("./task-retry-hold.js");
-  const hold = await readTaskRetryHold(db, issue);
-  if (hold) throw conflict(taskRetryHoldMessage(hold), { code: TASK_RETRY_HELD_CODE, hold: visibleTaskRetryHold(hold) });
 }
 
 /** Persist a deliberate click under dispatch's issue-first lock order. This
@@ -347,14 +312,6 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId))).for("update");
     if (!issue) throw notFound("Task not found");
-    await assertTaskNotHeld(db, issue);
-    // R53: a refused Git-state Retry already restored the last saved files; a turn
-    // with no new message would repeat the last request. The person's message continues.
-    const [restored] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-      eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
-      inArray(issueRecoveryActions.status, ["active", "escalated"]),
-      sql`${issueRecoveryActions.evidence} ? ${GIT_STATE_RESTORED_KEY}`)).limit(1);
-    if (restored) throw conflict(GIT_STATE_RESTORED_TEXT, { code: "task_retry_saved_files_restored" });
     assertTaskRetryConversationAllowed(issue, input.actorId);
     const key = `task-retry:${input.idempotencyKey}`;
     const [sameRequest] = await tx.select().from(agentWakeupRequests).where(and(
@@ -476,19 +433,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const records = await tx.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       inArray(sql`${issueRecoveryActions.evidence}->>'runId'`, retrySources ?? [latest.id]))).for("update");
-    // One physical recovery owner per source run: the newest hold, the one
-    // preserved-result finalization reads. Sibling holds of the same run never
-    // get a second generation, so one Retry does one physical save (R53).
-    const recoveryOwner = new Map<string, string>();
-    for (const action of [...records].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id))) {
-      const runId = String(action.evidence.runId);
-      if (!recoveryOwner.has(runId) && (hasRequiredWorkspaceRecovery(action.evidence) || readSystemRecovery(action.evidence)))
-        recoveryOwner.set(runId, action.id);
-    }
     for (let index = 0; !busy && index < records.length; index++) {
       const action = records[index];
       if (!hasRequiredWorkspaceRecovery(action.evidence) || readSystemRecovery(action.evidence)) continue;
-      if (recoveryOwner.get(String(action.evidence.runId)) !== action.id) continue;
       await adoptSystemRecovery(db, { companyId: issue.companyId, issueId: issue.id,
         runId: String(action.evidence.runId), actionId: action.id });
       [records[index]] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
@@ -603,23 +550,10 @@ function admitTaskRetry(input: TaskRetryRequest) {
           .where(eq(agentWakeupRequests.id, id));
       }
     }
-    if (!busy && records.length) {
-      // A new Retry is new person intent: an earlier fallback decision that the
-      // task waits for a Retry is due again at once (R53).
-      await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'freshContinuationCheck'` })
-        .where(and(eq(issueRecoveryActions.companyId, issue.companyId), inArray(issueRecoveryActions.id, records.map(action => action.id)),
-          sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'person_owned'`));
-    }
     if (!busy) {
-      // One new generation per source run: sibling holds of the same run (the
-      // export hold and its restore hold) would each repeat the same physical save.
-      const renewedSources = new Set<string>();
       for (const action of records) {
         const previous = readSystemRecovery(action.evidence);
         if (!previous || previous.sourceRunId !== action.evidence.runId) continue;
-        const bindsOnly = previous.state === "complete" || previous.state === "running" || savedFilesUnrecoverable(previous)
-          || (previous.state === "exhausted" && previous.failure?.retryClass === "use_alternative_strategy" && !previous.freshAttemptRunId);
-        if (!bindsOnly && (recoveryOwner.get(String(action.evidence.runId)) !== action.id || renewedSources.has(previous.sourceRunId))) continue;
         // A completed preservation still owns its snapshot evidence. Bind the
         // new intent so sibling holds can select that same continuation, without
         // repeating recovery or renewing its attempt budget.
@@ -639,7 +573,6 @@ function admitTaskRetry(input: TaskRetryRequest) {
             // Retry may advance our backoff, never a provider's cooldown and
             // never an operation whose physical owner is still running.
             nextAttemptAt: Math.max(Date.now(), previous.providerCooldownAt ?? 0) };
-        if (previous.state === "exhausted") renewedSources.add(previous.sourceRunId);
         if (next.generationId !== previous.generationId) await persistActivity(db, {
           companyId: issue.companyId, actorType: "system", actorId: "task-retry", entityType: "issue", entityId: issue.id,
           action: "issue.recovery_generation_replaced", runId: latest.id,

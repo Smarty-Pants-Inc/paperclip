@@ -1397,7 +1397,6 @@ export function heartbeatService(
     setWakeupStatus,
     appendRunEvent,
     releaseIssueExecutionAndPromote,
-    resumeTaskRetry: (companyId: string, requestId: string) => runControl.resumeTaskRetry(companyId, requestId),
     issuesSvc,
     options,
     publishRunLifecyclePluginEvent,

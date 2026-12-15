@@ -14,8 +14,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
-import { PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, reconcileTaskChatRetryReceipts, requestPersonCommentRetry } from "../task-retry.js";
-import { GIT_STATE_RESTORED_KEY } from "../git-state-restore.js";
+import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
@@ -839,8 +838,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
         ));
         if (!comment?.body.trim()) continue;
-      } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
-        && await gitStateRestoredWait(run.companyId, issueId))) {
+      } else {
         let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
@@ -850,15 +848,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         });
         if (!admitted) {
           await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, wait);
-          // R53: a person's message saved while recovery ran asks for the Retry that
-          // clears a Git-state save rest once it reaches that wait, as a new message does.
-          if (PERSON_COMMENT_RETRY_WAITS.has(wait.reason) && commentId && requestedByActorId
-              && wake.requestedByActorType === "user") {
-            const scope = { companyId: run.companyId, issueId, userId: requestedByActorId, commentId, holdRunId: run.id };
-            await requestPersonCommentRetry({ db, ...scope, resume: resumeTaskRetry })
-              .then(outcome => logger.info({ ...scope, ...outcome }, "saved message on an export-repair hold"),
-                error => logger.warn({ ...scope, err: error }, "saved message could not request the Retry"));
-          }
           continue;
         }
       }
@@ -872,16 +861,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
-  }
-
-  /** R53: the task waits for a person's message after a refused Git-state Retry restored
-   * its saved files; a saved message then goes straight to ordinary admission, which ends the wait. */
-  async function gitStateRestoredWait(companyId: string, issueId: string) {
-    const [row] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-      inArray(issueRecoveryActions.status, ["active", "escalated"]),
-      sql`${issueRecoveryActions.evidence} ? ${GIT_STATE_RESTORED_KEY}`)).limit(1);
-    return Boolean(row);
   }
 
   async function resumeQueuedCommentInterrupt(companyId: string, queueId: string, opts?: { retryCleanup?: boolean }) {
