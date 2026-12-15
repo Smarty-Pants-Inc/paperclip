@@ -54,6 +54,8 @@ export type PagesReceipt = {
   published: string | null; unavailable: string | null; counts_as_7b_success: boolean;
   generation_id: string | null; generation_digest: string | null;
   refresh_stamps?: Record<string, string>; stale_pages?: string[]; replaced?: string; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
+  /** guard_ms in parts: waiting for an earlier guard on this box, the record read, and calls into the box. */
+  guard_wait_ms?: number; guard_read_ms?: number; guard_box_ms?: number;
 };
 
 export type PagesRunStart = { receipt: PagesReceipt; background: Promise<unknown> };
@@ -347,11 +349,21 @@ async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRec
  * can read another scope's pages. On this owner's box, a selected generation the record already rejects (expired or
  * distrusted) is deselected first, so the first input never points at it. Null when the box is ready; otherwise why not. */
 export async function guardHindsightPagesBox(input: { runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
-  box: string; leaseId: string; agentId: string; scope: string }): Promise<string | null> {
+  box: string; leaseId: string; agentId: string; scope: string; timing?: { read_ms?: number; box_ms?: number } }): Promise<string | null> {
+  const timing = input.timing ?? {}, readStarted = Date.now();
   const loaded = await input.store.load().catch(() => null);
+  timing.read_ms = Date.now() - readStarted;
   if (!loaded) return "record_unreadable";
   const record = loaded.record, lease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
   if (record?.isolated) return `box_isolated:${record.isolated}`;
+  // A record-less box is retired here too, also when the provider reports it just created: every box starts from a saved
+  // image, and an image saved from a box with Pages carries that box's generations and link.
+  const boxStarted = Date.now();
+  try { return await guardBox(input, record, loaded.maxEpoch, lease8); } finally { timing.box_ms = Date.now() - boxStarted; }
+}
+
+async function guardBox(input: { runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
+  box: string; leaseId: string; agentId: string; scope: string }, record: PagesBoxRecord | null, maxEpoch: number, lease8: string): Promise<string | null> {
   if (record && record.owner.agentId === input.agentId && record.owner.scope === input.scope && typeof record.lease8 === "string") {
     const accepted = record.accepted;
     const rejected = !accepted ? null : record.distrusted === accepted.gen ? "distrusted" : Date.now() > accepted.validUntil ? "expired" : null;
@@ -365,7 +377,7 @@ export async function guardHindsightPagesBox(input: { runner: PagesGuestRunner; 
     return null;
   }
   if (lease8.length !== 8) return "lease_id_unusable";
-  const retired = await retireBox(new Guest(input.runner, input.program), input.store, record, loaded.maxEpoch,
+  const retired = await retireBox(new Guest(input.runner, input.program), input.store, record, maxEpoch,
     { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope }, input.box, lease8);
   return typeof retired === "string" ? retired : null;
 }
@@ -543,9 +555,17 @@ export async function prepareHindsightPagesTurnInput(input: {
   // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped
   // first. With no page tools left (or an unreadable listing), a box that still holds pages is wiped, and nothing published.
   const boxKey = `${environmentId}:${box}`, guardStarted = Date.now(), scope = !tools ? "unknown" : tools.toolSets.length ? tools.scope : "none";
-  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(async () => typeof program === "string" ? program
-    : scope !== tools?.scope && !(await store.load()).record ? null
-    : guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope })).catch(error => `guard:${reason(error)}`);
+  const timing: { wait_ms?: number; read_ms?: number; box_ms?: number } = {};
+  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(async () => {
+    timing.wait_ms = Date.now() - guardStarted;
+    if (typeof program === "string") return program;
+    if (scope !== tools?.scope) {
+      const readStarted = Date.now(), record = (await store.load()).record;
+      timing.read_ms = Date.now() - readStarted;
+      if (!record) return null;
+    }
+    return guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope, timing });
+  }).catch(error => `guard:${reason(error)}`);
   pagesGuardsByBox.set(boxKey, guarded);
   void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
   if (tools && tools.toolSets.length === 0) return (await guarded, skip(binding ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike }));
@@ -578,7 +598,7 @@ export async function prepareHindsightPagesTurnInput(input: {
     void start.background.then(result => input.log.info({ hindsightPages: { runId: input.binding.runId, box, background: result } }, "hindsight_pages.background"),
       error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.background_failed"));
     await (input.afterFirstInput ?? Promise.resolve()).catch(() => undefined);
-    await report({ ...start.receipt, guard_ms: guardMs });
+    await report({ ...start.receipt, guard_ms: guardMs, guard_wait_ms: timing.wait_ms, guard_read_ms: timing.read_ms, guard_box_ms: timing.box_ms });
   }).catch(error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.report_failed"));
   return refused ? (input.log.warn({ hindsightPages: { runId: input.binding.runId, box, refused } }, "hindsight_pages.guard_refused"), null) : HINDSIGHT_PAGES_LINE;
 }
