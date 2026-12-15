@@ -98,6 +98,8 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
     payload.preDispatchInputOnly !== true &&
+    // A Pause's handback stands for the stopped run's own request: it runs by its own wake, never folded into another run.
+    parseObject(payload.executionWait).savedAtPauseStop !== true &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
