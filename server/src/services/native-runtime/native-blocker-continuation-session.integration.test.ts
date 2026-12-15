@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: fork-only caught RED for paperclip#1718; the owning suite native-agent-blocker.integration.test.ts is an upstream file that fork cases may not extend
 // Fork-only (paperclip#1718): Paperclip's own continuation after an environment or agent blocker keeps the task
 // session. Its scheduled retry carries no forceFreshSession, so session preparation does not reset the task session for
 // the wake (shouldResetTaskSessionForWake). The provider-capacity and tool-receipt-limit lanes still start fresh.
