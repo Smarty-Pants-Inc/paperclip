@@ -536,9 +536,17 @@ function RunnerTurnContent({
   // The compact disclosure can fetch omitted work, but that work must render
   // back through its authored slots, not as one block above the reply.
   if (compactWorkDisclosure && !historyDisclosurePhaseId) {
-    parts.push({ key: "inspect-work-history", content: <TaskChatRunnerTimeline
-      key={turnId} turnId={turnId} rows={[]} completed history={workHistory} renderChild={() => null}
-      expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
+    // Compactions split the folded work: each span opens the full history, and each divider is drawn
+    // where it happened, as in the full read.
+    const spans = workHistory?.spans?.length ? workHistory.spans : [{ label: workHistory?.label, divider: undefined }];
+    for (const [index, span] of spans.entries()) {
+      if (span.label) parts.push({ key: index ? `inspect-work-history:${index}` : "inspect-work-history", content: <TaskChatRunnerTimeline
+        key={`${turnId}:${index}`} turnId={index ? `${turnId}:span:${index}` : turnId} rows={[]} completed
+        history={workHistory && { ...workHistory, label: span.label }} renderChild={() => null}
+        expanded={workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} /> });
+      if (span.divider) parts.push({ key: span.divider.id, authoredAtMs: taskChatAuthoredAt(span.divider), timeline: true,
+        content: renderRow(span.divider) });
+    }
   }
   // A failed run read in compact form keeps only its prose: all of it, in authored order, sits once
   // under the one disclosure that can read the run's full history.
