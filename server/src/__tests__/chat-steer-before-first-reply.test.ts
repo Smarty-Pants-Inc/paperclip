@@ -4,6 +4,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { automaticSteeringInput } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
+import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
+import { externalObjectService } from "../services/external-objects.js";
+import { issueReferenceService } from "../services/issue-references.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, FIRST_TURN_QUEUED_INPUT_SCHEMA } from "../services/native-runtime/first-turn-queued-input.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -49,18 +52,19 @@ const support = await getEmbeddedPostgresTestSupport();
       authorType: "agent", authorAgentId: agentId, createdByRunId: runId, body: "ALPHA-answer", createdAt: at(input.replyAfterMs) });
     await db.insert(issueComments).values({ id: kiwiId, companyId, issueId: issue!.id, authorType: "user",
       authorUserId: userId, body: "reply with KIWI", createdAt: at(input.kiwiAfterMs) });
-    // A later message joins KIWI's saved wake, as admission coalesces a person's queued messages.
     const laterId = randomUUID();
     if (input.laterAfterMs !== undefined) await db.insert(issueComments).values({ id: laterId, companyId, issueId: issue!.id,
       authorType: "user", authorUserId: userId, body: "and LATER", createdAt: at(input.laterAfterMs) });
-    const queued = input.laterAfterMs !== undefined ? [kiwiId, laterId] : [kiwiId];
-    // KIWI's wake waits behind the run, as admission saves it.
-    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
-      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
-      requestedAt: at(input.kiwiAfterMs), idempotencyKey: `conversation-comment:${kiwiId}`,
-      payload: { issueId: issue!.id, commentId: kiwiId, _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id,
-        source: "issue.comment", wakeReason: "issue_commented", commentId: kiwiId, wakeCommentId: kiwiId,
-        wakeCommentIds: queued } } });
+    // Each message's wake waits behind the run, as chat admission saves it: one receipt per message, never coalesced.
+    for (const [commentId, afterMs] of [[kiwiId, input.kiwiAfterMs], [laterId, input.laterAfterMs]] as const) {
+      if (afterMs === undefined) continue;
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
+        reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+        requestedAt: at(afterMs), idempotencyKey: `conversation-comment:${commentId}`,
+        payload: { issueId: issue!.id, commentId, _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id,
+          source: "issue.comment", wakeReason: "issue_commented", commentId, wakeCommentId: commentId,
+          wakeCommentIds: [commentId] } } });
+    }
     const [current] = await db.select().from(issues).where(eq(issues.id, issue!.id));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     return { issue: current!, run: run!, kiwiId, laterId };
@@ -147,6 +151,26 @@ const support = await getEmbeddedPostgresTestSupport();
     const parkedBoard = await readBoardQueuedComments({ executor: db, issue: parked.issue, activeRun: parked.run, actor });
     expect(parkedBoard.entries.find(entry => entry.comment.id === parked.kiwiId)?.automaticHold).toBeUndefined();
     expect(await findAutomaticSteeringHead(db, parked.issue, parked.run, false)).toMatchObject({ commentId: parked.kiwiId });
+  }, 60_000);
+
+  // An edit of the held message answers with the queue the chat then shows. The route passes only the issue's four
+  // queue fields, so the answer must still carry the hold (else the row says it joins this turn).
+  it("keeps the hold on the queue an edit of the held message returns", async () => {
+    const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
+    const f = await seed({ kiwiAfterMs: 70_000 });
+    const queues = createQueuedCommentQueue(db, {
+      syncCommentReferences: (commentId, tx) => issueReferenceService(db).syncComment(commentId, tx),
+      deleteCommentReferenceSource: (commentId, tx) => issueReferenceService(db).deleteCommentSource(commentId, tx),
+      syncCommentExternalObjectsSafely: (commentId, tx) => externalObjectService(db, { enabled: false }).syncCommentSafely(commentId, tx),
+    });
+    const board = await readBoardQueuedComments({ executor: db, issue: f.issue, activeRun: f.run, actor });
+    const { queue } = await queues.editQueuedComment({ issue: { id: f.issue.id, companyId: f.issue.companyId,
+      assigneeAgentId: f.issue.assigneeAgentId, executionRunId: f.issue.executionRunId ?? null }, actor,
+      commentId: f.kiwiId, queueId: board.queueId!, revision: board.revision, body: "reply with KIWI, edited", now: new Date() });
+    process.stdout.write(`EDIT_HELD ${JSON.stringify({ revision: board.revision, entries: queue.entries.map(entry => ({ id: entry.comment.id ===
+      f.kiwiId ? "KIWI" : entry.comment.id, body: entry.comment.body, automaticHold: entry.automaticHold ?? null })) })}\n`);
+    expect(queue.entries.find(entry => entry.comment.id === f.kiwiId)).toMatchObject({
+      comment: { body: "reply with KIWI, edited" }, automaticHold: "next_run" });
   }, 60_000);
 
   it("still steers a task's message sent while its run was starting", async () => {

@@ -359,7 +359,12 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   | "assigneeAgentId" | "conversationAgentId">, activeRunId: string, wake: Pick<IssueQueueWake, "payload"> | null,
   queue: Pick<IssueQueuedCommentQueue, "entries">) {
   // Parked input left out of the run's opening keeps its steer, so it is not held.
-  if (!wake || !issue.conversationAgentId || parseObject(wake.payload).preDispatchInputOnly === true) return;
+  if (!wake || parseObject(wake.payload).preDispatchInputOnly === true) return;
+  // A queue mutation's issue context (the four queue fields a route passes) has no chat binding: read it.
+  const conversationAgentId = issue.conversationAgentId !== undefined ? issue.conversationAgentId
+    : await executor.select({ conversationAgentId: issues.conversationAgentId }).from(issues)
+      .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).then(rows => rows[0]?.conversationAgentId ?? null);
+  if (!conversationAgentId) return;
   const [run] = await executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
     createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, activeRunId), eq(heartbeatRuns.companyId, issue.companyId)));
