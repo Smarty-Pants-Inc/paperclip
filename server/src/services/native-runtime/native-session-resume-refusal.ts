@@ -9,9 +9,9 @@ import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-sto
  *
  * No new state: the control plane already holds the evidence. A typed refusal (stale or missing checkpoint, a restore the
  * store could not serve) fails its run with NATIVE_CHECKPOINT_RESUME_REFUSED (native-checkpoint-resume-stop.ts), and only
- * that typed code sets it. The conversation is refused from the newest such run until a later run RESUMES THAT SAME PROVIDER
- * SESSION and succeeds (a session.resumed event, no session.started, and the same providerSessionId in its run checkpoint as the
- * owner a refusal established, carried across later refusals that recorded none): a success that opened a fresh or replacement provider session, or resumed another one under the same
+ * that typed code sets it. The conversation is refused from the newest such run until a later run succeeds ON THAT SAME PROVIDER
+ * SESSION: the owner is the first provider session any refusal recorded (carried across later refusals that recorded none) and the
+ * receipt is the success run's own checkpoint providerSessionId, with the same agent and driver (no event name is relied on): a success that opened a fresh or replacement provider session, or resumed another one under the same
  * normalized id, restored nothing and lifts nothing. A run that failed for another reason, was cancelled, or is still queued or
  * running neither sets nor lifts it. A /new or a reset session has another id.
  */
@@ -23,45 +23,51 @@ export type NativeSessionResumeRefusal = { runId: string; normalizedSessionId: s
   driverKind: string | null; ownerAgentId: string; identityConflict: boolean };
 
 const checkpointProviderSessionId = sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}'`;
-const REFUSAL_RUNS = 50;
-const LIFT_RUNS = 200;
+// Microsecond, database-side ordering keys: a JS Date is millisecond and would put a same-millisecond success on either side of a refusal.
+const finishedKey = sql<string>`to_char(${heartbeatRuns.finishedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US')`;
+const createdKey = sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US')`;
+// A conversation with more refusals or later successes than this cannot be read whole; it holds rather than be guessed from a window.
+const HISTORY_CAP = 1000;
 
 export async function readNativeSessionResumeRefusal(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string,
   normalizedSessionId: string | null | undefined): Promise<NativeSessionResumeRefusal | null> {
   if (!normalizedSessionId) return null;
-  const columns = { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, agentId: heartbeatRuns.agentId,
-    driverKind: heartbeatRuns.driverKind, providerSessionId: checkpointProviderSessionId };
+  const columns = { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, agentId: heartbeatRuns.agentId, driverKind: heartbeatRuns.driverKind,
+    providerSessionId: checkpointProviderSessionId, finished: finishedKey, created: createdKey };
   const scope = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), isNotNull(heartbeatRuns.finishedAt));
-  const newest = [sql`${heartbeatRuns.finishedAt} desc`, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)] as const;
   const refusals = await db.select(columns).from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "failed"),
-    eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED))).orderBy(...newest).limit(REFUSAL_RUNS);
-  const oldest = refusals.at(-1)?.finishedAt;
-  if (!oldest) return null;
-  // A success after the oldest refusal in view, newest first like the refusals. Its own checkpoint's provider session is its
-  // receipt: the session.resumed event can be absent (compacted or delayed), and a replacement can never carry the owner's id.
+    eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED))).orderBy(sql`${heartbeatRuns.finishedAt} asc`).limit(HISTORY_CAP + 1);
+  const first = refusals[0]?.finishedAt;
+  if (!first) return null;
+  // Successes from the first refusal on, each with its own checkpoint's provider session as its receipt: the session.resumed event
+  // can be absent (compacted or delayed), and a replacement can never carry the owner's id.
   const successes = await db.select(columns).from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "succeeded"),
-    gte(heartbeatRuns.finishedAt, oldest), isNotNull(checkpointProviderSessionId))).orderBy(...newest).limit(LIFT_RUNS);
+    gte(heartbeatRuns.finishedAt, first), isNotNull(checkpointProviderSessionId))).orderBy(sql`${heartbeatRuns.finishedAt} asc`).limit(HISTORY_CAP + 1);
+  const tooLong = refusals.length > HISTORY_CAP || successes.length > HISTORY_CAP;
+  // Oldest to newest by the database's own microsecond keys; on an exact tie a refusal sorts AFTER a success, so an order that cannot be
+  // proven never lifts.
   const history = [...refusals.map(row => ({ ...row, refused: true })), ...successes.map(row => ({ ...row, refused: false }))]
-    .sort((a, b) => a.finishedAt!.getTime() - b.finishedAt!.getTime());
-  // One pass, oldest to newest: a refusal opens (or keeps) the conversation refused and fixes its owner on first sight; a success
-  // of exactly that owner, by the same agent and driver, closes it. An unknown or conflicting owner is never closed.
+    .sort((a, b) => a.finished < b.finished ? -1 : a.finished > b.finished ? 1 : a.refused === b.refused ? (a.created < b.created ? -1 : a.created > b.created ? 1 : 0)
+      : a.refused ? 1 : -1);
+  // One pass: a refusal opens (or keeps) the conversation refused and fixes its owner, with the agent and driver that recorded it, on first
+  // sight; a success of exactly that owner by that agent and driver closes it. An unknown or conflicting owner is never closed.
   let open: NativeSessionResumeRefusal | null = null;
-  let owner: string | null = null;
-  let conflict = false;
+  let owner: { id: string; agentId: string; driverKind: string | null } | null = null;
+  let conflict = tooLong;
   for (const row of history) {
     if (row.refused) {
       if (row.providerSessionId) {
-        if (owner === null && !conflict) owner = row.providerSessionId;
-        else if (owner !== row.providerSessionId) { owner = null; conflict = true; }
+        if (owner === null && !conflict) owner = { id: row.providerSessionId, agentId: row.agentId, driverKind: row.driverKind };
+        else if (owner?.id !== row.providerSessionId) { owner = null; conflict = true; }
       }
-      open = { runId: row.id, normalizedSessionId, finishedAt: row.finishedAt, providerSessionId: owner,
-        driverKind: row.driverKind, ownerAgentId: row.agentId, identityConflict: conflict };
-    } else if (open && !conflict && owner !== null && row.providerSessionId === owner
-        && row.agentId === open.ownerAgentId && row.driverKind === open.driverKind) {
+      open = { runId: row.id, normalizedSessionId, finishedAt: row.finishedAt, providerSessionId: owner?.id ?? null,
+        driverKind: owner?.driverKind ?? row.driverKind, ownerAgentId: owner?.agentId ?? row.agentId, identityConflict: conflict };
+    } else if (open && !conflict && owner !== null && row.providerSessionId === owner.id
+        && row.agentId === owner.agentId && row.driverKind === owner.driverKind) {
       open = null; owner = null; conflict = false;
     }
   }
-  return open ? { ...open, providerSessionId: owner, identityConflict: conflict } : null;
+  return open ? { ...open, providerSessionId: owner?.id ?? null, identityConflict: conflict } : null;
 }
 
 /** A refused conversation whose saved session cannot be resumed as it is (the workspace, configuration or credential no longer
