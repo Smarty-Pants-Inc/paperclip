@@ -300,6 +300,59 @@ export function readPlainText(editor: LexicalEditor): string {
   return editor.getEditorState().read($readPlainText);
 }
 
+/** The caret as an offset in the text, while the person is in the editor; null otherwise. */
+export function readPlainCaret(editor: LexicalEditor): number | null {
+  const root = editor.getRootElement();
+  if (!root || !root.contains(document.activeElement)) return null;
+  return editor.getEditorState().read(() => {
+    const selection = $getSelection();
+    return $isRangeSelection(selection) ? $textBeforeSelection(selection).length : null;
+  });
+}
+
+/** Put the caret at `offset` in the text; inside a chip or image, after it. */
+export function $selectPlainOffset(offset: number) {
+  let left = offset;
+  for (const [index, block] of $getRoot().getChildren().entries()) {
+    if (index > 0) left -= 1;
+    if (!$isElementNode(block)) continue;
+    const children = block.getChildren();
+    if (left <= 0) return void block.select(0, 0);
+    for (const [at, child] of children.entries()) {
+      const size = inlineText(child).length;
+      if (left <= size) {
+        if ($isTextNode(child)) return void child.select(left, left);
+        return void block.select(at + 1, at + 1);
+      }
+      left -= size;
+    }
+    if (left === 0) return void block.selectEnd();
+  }
+  $getRoot().selectEnd();
+}
+
+/**
+ * Where a caret at `before` in `old` belongs in `next`, the text after a load.
+ * `at`: where the owner inserted text into `old`, when it knows. At that point
+ * the caret stays with the text it touches: inserted text that begins with a
+ * line break was added after the text before it.
+ */
+export function movedPlainOffset(old: string, next: string, before: number, at?: number): number {
+  const added = next.length - old.length;
+  if (at !== undefined && added >= 0 && next.startsWith(old.slice(0, at)) && next.endsWith(old.slice(at))) {
+    return before < at || (before === at && next[at] === "\n") ? before : before + added;
+  }
+  // Otherwise the unchanged text before the caret, else the unchanged text after it.
+  const min = Math.min(old.length, next.length);
+  let prefix = 0;
+  while (prefix < min && old[prefix] === next[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < min && old[old.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
+  if (before <= prefix) return before;
+  if (old.length - before <= suffix) return next.length - (old.length - before);
+  return Math.max(prefix, next.length - suffix);
+}
+
 export interface PlainTextEditorParams {
   /** Called once the editor exists; the caller loads its current text. */
   onEditor: (editor: LexicalEditor | null) => void;

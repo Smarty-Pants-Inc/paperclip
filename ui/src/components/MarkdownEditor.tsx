@@ -55,7 +55,7 @@ import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { isSafeMarkdownLinkUrl, markdownEditorPlugins } from "../lib/markdown-editor-plugins";
-import { loadPlainText, plainTextEditorPlugin } from "../lib/plain-text-editor";
+import { $selectPlainOffset, loadPlainText, movedPlainOffset, plainTextEditorPlugin, readPlainCaret } from "../lib/plain-text-editor";
 import { $getRoot, $getSelection, $isRangeSelection, type LexicalEditor } from "lexical";
 import { cn } from "../lib/utils";
 import { useOptionalToastActions } from "../context/ToastContext";
@@ -117,6 +117,9 @@ export interface MarkdownEditorRef {
   focus: () => void;
   insertMarkdown: (markdown: string) => void;
   clear: () => void;
+  /** Give the editor a new value now, before the owner's re-render, so a keystroke in between edits it.
+   * `insertedAt`: where in the old value the new text was inserted, when the owner knows. */
+  setValue?: (value: string, insertedAt?: number) => void;
 }
 
 class MarkdownEditorRichErrorBoundary extends Component<
@@ -980,7 +983,29 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     });
   }, [onChange, plainText, readOnly, richEditorError, value]);
 
+  // External transfers (Send/Stop) must reach the editor before the same paint
+  // removes their source row or draws their thread echo.
+  const applyExternalValue = useCallback((next: string, insertedAt?: number) => {
+    if (next === latestValueRef.current || !ref.current) return;
+    // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
+    echoIgnoreMarkdownRef.current = next;
+    // A load puts the caret at the start; while the person is typing, keep it
+    // with their text (a Stop can return a message mid-word).
+    const lexical = plainTextRef.current ? lexicalEditorRef.current : null;
+    const old = latestValueRef.current, caret = lexical ? readPlainCaret(lexical) : null;
+    setEditorContent(next);
+    if (lexical && caret !== null) {
+      lexical.update(() => $selectPlainOffset(movedPlainOffset(old, next, caret, insertedAt)), { discrete: true });
+    }
+    latestValueRef.current = next;
+  }, [setEditorContent]);
+
   useImperativeHandle(forwardedRef, () => ({
+    setValue: (next: string, insertedAt?: number) => {
+      if (!richEditorError) return applyExternalValue(toEditorForm(next), insertedAt);
+      // The raw fallback shows the stored markdown: give it the text now too.
+      if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = next;
+    },
     focus: () => {
       if (richEditorError) {
         fallbackTextareaRef.current?.focus();
@@ -995,7 +1020,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       setEditorContent("");
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = "";
     },
-  }), [insertMarkdown, richEditorError, setEditorContent]);
+  }), [applyExternalValue, insertMarkdown, richEditorError, setEditorContent]);
 
   const autoSizeFallbackTextarea = useCallback((element: HTMLTextAreaElement | null) => {
     if (!element) return;
@@ -1135,18 +1160,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     });
   }, [hasImageUpload, plainText, setEditorContent, toStoredForm]);
 
-  // External transfers (Send/Stop) must reach the editor before the same paint
-  // removes their source row or draws their thread echo.
-  useLayoutEffect(() => {
-    if (editorValue !== latestValueRef.current) {
-      if (ref.current) {
-        // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
-        echoIgnoreMarkdownRef.current = editorValue;
-        setEditorContent(editorValue);
-        latestValueRef.current = editorValue;
-      }
-    }
-  }, [editorValue, setEditorContent]);
+  useLayoutEffect(() => applyExternalValue(editorValue), [applyExternalValue, editorValue]);
 
   const decorateProjectMentions = useCallback(() => {
     const editable = containerRef.current?.querySelector('[contenteditable="true"]');
