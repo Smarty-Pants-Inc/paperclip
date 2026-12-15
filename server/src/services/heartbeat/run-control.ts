@@ -382,6 +382,8 @@ function issueCancelRunActor(saved: { actorType: string | null; agentId: string 
     ? { cancelledByActorType: "agent", cancelledByAgentId: saved.agentId } : {};
 }
 
+const budgetStopRecordedSql = sql`nullif(${heartbeatRuns.resultJson}->'startupCancellation'->'budgetEnforcement', 'null'::jsonb) is not null`;
+
 /** The same durable fence protects both individual Stop and budget fan-out.
  * It records intent only; provider termination still needs its own receipt. */
 function runCancellationFenceSql(input: {
@@ -401,9 +403,11 @@ function runCancellationFenceSql(input: {
       and ${heartbeatRuns.executionStage} = 'preparing'
       and coalesce(${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType' = 'paperclip_runner', false)
   )`;
-  let startupFence = input.preserveCancellation
-    ? sql`coalesce(${heartbeatRuns.resultJson}->'startupCancellation', ${startupCancellation})`
-    : startupCancellation;
+  // A budget Stop already recorded on the run is kept by every later fence, as when
+  // preserving: its scope must stay on the run until its delivery receipt lands.
+  const keep = input.preserveCancellation ? sql`true` : budgetStopRecordedSql;
+  let startupFence = sql`case when ${keep}
+    then coalesce(${heartbeatRuns.resultJson}->'startupCancellation', ${startupCancellation}) else ${startupCancellation} end`;
   if (input.budgetEnforcement) {
     const intent = JSON.stringify({ companyId: input.budgetEnforcement.companyId,
       scopeType: input.budgetEnforcement.scopeType, scopeId: input.budgetEnforcement.scopeId,
@@ -415,9 +419,8 @@ function runCancellationFenceSql(input: {
   return sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
     ${JSON.stringify(input.attribution ?? {})}::jsonb ||
     ${JSON.stringify(input.reassignmentStopRequested ? { reassignmentStopRequested: true } : {})}::jsonb ||
-    jsonb_build_object('cancellation', ${input.preserveCancellation
-      ? sql`coalesce(${heartbeatRuns.resultJson}->'cancellation', ${cancellation}::jsonb)`
-      : sql`${cancellation}::jsonb`}) ||
+    jsonb_build_object('cancellation', case when ${keep}
+      then coalesce(${heartbeatRuns.resultJson}->'cancellation', ${cancellation}::jsonb) else ${cancellation}::jsonb end) ||
     jsonb_build_object('startupCancellation', ${startupFence})`;
 }
 
@@ -1740,7 +1743,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return options.expectedStatus ? null : getRun(runId);
       }
       run = fenced;
-      if (options.nativeStopRecovery || options.finishRecordedStop) {
+      if (options.nativeStopRecovery || options.finishRecordedStop
+        || parseObject(parseObject(run.resultJson?.startupCancellation).budgetEnforcement).scopeType) {
         cancellation = readRunCancellation(run.resultJson) ?? cancellation;
         reason = cancellation.reason;
         errorCode = readNonEmptyString(parseObject(run.resultJson?.startupCancellation).errorCode) ?? errorCode;
