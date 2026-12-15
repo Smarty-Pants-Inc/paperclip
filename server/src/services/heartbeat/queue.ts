@@ -49,7 +49,8 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatResponseAvailability } from "../chat-response-availability.js";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
-import { assertTaskRetryConversationAllowed, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
+  retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { systemNoticePresentation } from "../recovery/notice-format.js";
@@ -136,6 +137,7 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  afterTransactionCommit,
   agents,
   caseHandoffs,
   cases,
@@ -298,6 +300,8 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   /** `claim` is the queued-to-running claim the caller made for this execution. */
   executeRun: (runId: string, runOptions?: { claim?: HeartbeatRun }) => Promise<void>;
   releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] }) => Promise<unknown>;
+  /** Admits a saved task Retry (run-control). */
+  resumeTaskRetry?: (companyId: string, requestId: string) => Promise<unknown>;
   applyWakeQueuePostCommitEffects: (effects: WakeQueuePostCommitEffect[]) => Promise<void>;
   publishRunLifecyclePluginEvent: (run: HeartbeatRun) => void;
   cancelRunInternal: (runId: string, reason?: string,
@@ -4578,7 +4582,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // never consume it. This system wake is coalesced into it.
             const fresh = freshSourceRunId ? await continueFreshInTransaction(tx as unknown as Db, {
               companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record" }) : null;
-            if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") return deferBlockedExecution(continuationHold());
+            if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") {
+              // R53: a save the workspace's Git state refuses clears only by a
+              // Retry, which continues from the last saved state. A person's
+              // comment it holds asks for that Retry, for its author, once this
+              // saved wait commits; the Retry's own admission still decides.
+              const holdRunId = executionBlocker?.runId;
+              const commenterId = opts.requestedByActorType === "user" ? opts.requestedByActorId : null;
+              const resumeRetry = dependencies.resumeTaskRetry;
+              if (wakeCommentId && commenterId && holdRunId && resumeRetry && !taskRetryActorId &&
+                  reason === "issue_commented" && PERSON_COMMENT_RETRY_WAITS.has(busyRecovery.wait?.reason ?? "")) {
+                const scope = { companyId: issue.companyId, issueId: issue.id, userId: commenterId,
+                  commentId: wakeCommentId, holdRunId };
+                afterTransactionCommit(() => void requestPersonCommentRetry({ db, ...scope, resume: resumeRetry })
+                  .then(outcome => logger.info({ ...scope, ...outcome }, "person comment on an export-repair hold"),
+                    error => logger.warn({ ...scope, err: error }, "person comment could not request the Retry")));
+              }
+              return deferBlockedExecution(continuationHold());
+            }
             return { kind: "skipped" as const };
           }
 
