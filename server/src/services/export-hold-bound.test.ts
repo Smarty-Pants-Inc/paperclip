@@ -4,7 +4,7 @@ import { rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { environmentLeases, environments, executionWorkspaces, issueRecoveryActions, issues } from "@paperclipai/db";
+import { environmentLeases, environments, executionWorkspaces, issueRecoveryActions, issues, issueThreadInteractions } from "@paperclipai/db";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "./environment-runtime.js";
@@ -152,6 +152,22 @@ describe("an export-repair hold whose saving gave up", () => {
     expect(await nextWorkspaceRecoveryAt(db), "the recovery worker is due for it").toBeLessThanOrEqual(Date.now());
     await worker(f);
     expect(await action(f.actionId)).toMatchObject({ status: "resolved", resolutionNote: RETAINED_SOURCE_FALLBACK_OUTCOME });
+  }, 60_000);
+
+  it.each([["a question waits for the board", "question"], ["the task is in review", "review"]] as const)(
+    "past its bound, it does not continue while %s", async (_why, decision) => {
+    const f = await exhaustedExportHold(Date.now() - 60_000);
+    if (decision === "question") await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      kind: "ask_user_questions", status: "pending",
+      payload: { version: 1, questions: [{ id: "keep", prompt: "Keep the unsaved files?", selectionMode: "single", required: true,
+        options: [{ id: "yes", label: "Yes" }] }] } });
+    else await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+    await worker(f);
+    const held = await action(f.actionId);
+    expect(held.status, "the board's decision comes first").toBe("active");
+    expect(held.evidence.executionReconciliation, "not continued").toBeUndefined();
+    expect(held.evidence.retainedSourceFallbackCheck, "checked again later").toMatchObject({
+      reason: decision === "question" ? "question_pending" : "in_review", nextCheckAt: expect.any(Number) });
   }, 60_000);
 
   it("keeps waiting before its bound, and the worker is due again exactly at the bound", async () => {
