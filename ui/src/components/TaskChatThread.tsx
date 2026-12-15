@@ -3461,9 +3461,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // A message stopped before its run started leaves no trace once its text went back to a composer.
         // Input still shown (another person's message on a shared task) keeps one "Stopped · not sent" row.
         const stoppedBeforeStart = source.status === "cancelled" && isUserStop(source.id) && !meta?.startedAt && !sourceHasPresentationComment;
-        const notSent = stoppedBeforeStart && [...(openingInputsByRun.get(source.id)?.questionIds ?? [])].some((id) => {
-          const input = commentsById.get(id);
-          return input != null && !input.deletedAt && !returnedCommentIds.has(id);
+        // The whole wake batch counts: one person's Stop returns only that person's messages.
+        const stoppedInputIds = stoppedBeforeStart ? [...(openingInputsByRun.get(source.id)?.questionIds ?? []),
+          ...(meta?.wakeCommentIds ?? []), meta?.wakeCommentId, meta?.contextCommentId] : [];
+        const notSent = stoppedInputIds.some((id) => {
+          const input = id ? commentsById.get(id) : undefined;
+          return input != null && input.authorType === "user" && !input.deletedAt && !returnedCommentIds.has(input.id);
         });
         if (stoppedBeforeStart && !notSent) {
           settledRunIds.add(source.id);
