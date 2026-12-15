@@ -8,17 +8,22 @@ const delivery = sql`case when ${review.deliveryId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-
   then ${review.deliveryId}::uuid end`;
 
 // The durable inbound request has the action's id. A task may have other requests, including later reviews.
-const ownReceipt = sql`from chat_actions inbound join agent_wakeup_requests receipt
+// A coalesced rider's receipt names the wake it merged into (payload coalescedIntoWakeupRequestId, as
+// inbound/wakeup-notices.ts resolves it); that owner wake carries the run and the outcome for both.
+const ownOwnedReceipt = sql`from chat_actions inbound join agent_wakeup_requests receipt
     on receipt.company_id = inbound.company_id and receipt.id = inbound.id
+  left join agent_wakeup_requests owner_wake on owner_wake.company_id = receipt.company_id
+    and owner_wake.id::text = receipt.payload->>'coalescedIntoWakeupRequestId'
   where inbound.company_id = ${review.companyId} and inbound.endpoint_id = ${review.endpointId}
     and inbound.kind = 'inbound_wakeup' and inbound.delivery_id = ${delivery}
     and inbound.payload->>'issueId' = ${review.issueId}::text`;
 
-/** A claim wins (including a manual run: row), then the delivery's receipt. Older and coalesced requests
+/** A claim wins (including a manual run: row), then the delivery's receipt (or the wake it coalesced into). Older and coalesced requests
  * may be identifiable only through the inbound comment; the last comment isn't necessarily ours. */
 function ownRunId(): SQL {
   return sql`coalesce(${review.runId},
-    (select receipt.run_id ${ownReceipt} and receipt.run_id is not null limit 1),
+    (select coalesce(receipt.run_id, owner_wake.run_id) ${ownOwnedReceipt}
+      and coalesce(receipt.run_id, owner_wake.run_id) is not null limit 1),
     (select r.id from chat_message_links link
       join chat_endpoints ep on ep.company_id = link.company_id and ep.id = link.endpoint_id
       join heartbeat_runs r on r.company_id = ep.company_id and r.agent_id = ep.assigned_agent_id
@@ -91,10 +96,11 @@ export async function settleEndedGitHubReview(db: Db, id: string): Promise<numbe
     const [row] = await tx.execute<{ company_id: string; issue_id: string; state: string | null; run_status: string | null;
       exhausted: boolean; held: boolean; ended_at: string | null }>(sql`
       with candidate as materialized (
-        select id, company_id, issue_id, run_id, ${ownRunId()} as owner_id, ${checkEndedAt()} as ended_at,
+        select id, company_id, issue_id, run_id, endpoint_id, repository_id, pull_number, head_sha, created_at,
+          ${ownRunId()} as owner_id, ${checkEndedAt()} as ended_at,
           ${quietTask()} as quiet,
-          exists (select 1 ${ownReceipt} and receipt.run_id is null
-            and receipt.status in ('skipped', 'failed', 'cancelled', 'completed')) as ended_without_run,
+          exists (select 1 ${ownOwnedReceipt} and coalesce(receipt.run_id, owner_wake.run_id) is null
+            and coalesce(owner_wake.status, receipt.status) in ('skipped', 'failed', 'cancelled', 'completed')) as ended_without_run,
           exists (select 1 from chat_actions c where ${ownCheck}
             and c.status = 'failed' and c.result->>'code' = 'check_publication_failed') as exhausted
         from ${review} where id = ${id}::uuid and ${unresolvedReview()}
@@ -105,6 +111,10 @@ export async function settleEndedGitHubReview(db: Db, id: string): Promise<numbe
         where ended_at is not null
       ), settled as (
         update ${review} set state = case
+            -- A newer review of the same head (a later or steered delivery) supersedes this one, whatever ended it.
+            when exists (select 1 from ${review} newer where newer.endpoint_id = d.endpoint_id
+              and newer.repository_id = d.repository_id and newer.pull_number = d.pull_number
+              and newer.head_sha = d.head_sha and (newer.created_at, newer.id) > (d.created_at, d.id)) then 'superseded'
             when d.run_status = 'succeeded' then 'incomplete'
             when d.run_status = 'cancelled' and d.run_error = 'github_review_superseded' then 'superseded'
             else 'error' end, updated_at = now()
