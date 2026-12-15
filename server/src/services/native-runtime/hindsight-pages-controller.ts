@@ -20,11 +20,11 @@ export type PagesGuestRunner = {
 };
 
 /** One derivation of the entitled source, in memory only. pages: "<folder>--kf-<id>/<page>--kp-<id>.md" -> markdown. */
-export type PagesSource = { pages: Record<string, string>; stamps: Record<string, string>; mentalModelIds: string[]; derivedAt: number };
+export type PagesSource = { pages: Record<string, string>; stamps: Record<string, string>; mentalModelIds: string[]; derivedAt: number; stale?: string[] };
 
 type Generation = {
   gen: string; n: number; digests: Record<string, string>; stamps: Record<string, string>;
-  mentalModelIds: string[]; genDigest: string; derivedAt: number; validUntil: number;
+  mentalModelIds: string[]; genDigest: string; derivedAt: number; validUntil: number; stale?: string[];
 };
 
 /** The off-box record for one box (no page bytes). Retention: current (accepted) plus previous. */
@@ -51,7 +51,7 @@ export type PagesReceipt = {
   start_wait_ms: number; publish_ms: number | null; readback_ms: number | null; accept_ms: number;
   published: string | null; unavailable: string | null; counts_as_7b_success: boolean;
   generation_id: string | null; generation_digest: string | null;
-  refresh_stamps?: Record<string, string>; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
+  refresh_stamps?: Record<string, string>; stale_pages?: string[]; epoch?: number; box?: string; cleanup?: string; guard_ms?: number;
 };
 
 export type PagesRunStart = { receipt: PagesReceipt; background: Promise<unknown> };
@@ -145,7 +145,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     if (record) receipt.epoch = record.epoch;
     if (gen && !why) {
       Object.assign(receipt, { published: gen.gen, unavailable: null, counts_as_7b_success: true,
-        generation_id: gen.gen, generation_digest: gen.genDigest, refresh_stamps: gen.stamps });
+        generation_id: gen.gen, generation_digest: gen.genDigest, refresh_stamps: gen.stamps, stale_pages: gen.stale ?? [] });
       return { receipt, background };
     }
     Object.assign(receipt, { published: null, unavailable: why ?? "unknown", counts_as_7b_success: false });
@@ -195,7 +195,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   const derive = async (): Promise<Generation & { pages: Record<string, string> }> => {
     const source = await input.deriveSource();
     const digests = Object.fromEntries(Object.entries(source.pages).map(([path, text]) => [path, sha256(text)]));
-    return { gen: "", n: 0, digests, stamps: source.stamps, mentalModelIds: source.mentalModelIds,
+    return { gen: "", n: 0, digests, stamps: source.stamps, mentalModelIds: source.mentalModelIds, stale: source.stale ?? [],
       genDigest: hindsightPagesGenerationDigest(digests), derivedAt: source.derivedAt,
       validUntil: source.derivedAt + HINDSIGHT_PAGES_VALIDITY_MS, pages: source.pages };
   };
@@ -205,7 +205,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     const n = rec.nextN;
     rec.nextN += 1;
     const gen: Generation = { gen: `gen-${rec.lease8}-${n}`, n, digests: built.digests, stamps: built.stamps,
-      mentalModelIds: built.mentalModelIds, genDigest: built.genDigest, derivedAt: built.derivedAt, validUntil: built.validUntil };
+      mentalModelIds: built.mentalModelIds, genDigest: built.genDigest, derivedAt: built.derivedAt, validUntil: built.validUntil, stale: built.stale };
     if (!GEN.test(gen.gen)) return "bad_generation_name";
     await input.store.save(rec); // N only rises, even when the stage fails
     const started = Date.now();
@@ -251,7 +251,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     }
     if (rec.isolated) return { async: "isolated" }; // a save from a record another writer moved on fails (store)
     if (!force && rec.accepted && rec.accepted.genDigest === fresh.genDigest) {
-      rec.accepted = { ...rec.accepted, stamps: fresh.stamps, derivedAt: fresh.derivedAt, validUntil: fresh.validUntil };
+      rec.accepted = { ...rec.accepted, stamps: fresh.stamps, derivedAt: fresh.derivedAt, validUntil: fresh.validUntil, stale: fresh.stale };
       await input.store.save(rec);
       return { async: "unchanged_valid_extended" };
     }
@@ -424,7 +424,8 @@ type TreeNode = { id?: string; kind?: string; name?: string; mental_model_id?: s
   is_stale?: boolean | null; last_refresh_failed_at?: string | null; children?: TreeNode[] };
 
 /** Derive the entitled pages through the agent's own assigned gateway (it enforces assignment and token on every call):
- * the tree, at most 12 pages, then the tree again. A stale, failed or mid-derivation refreshed page fails it. */
+ * the tree, at most 12 pages, then the tree again. A page whose last refresh failed, or one refreshed mid-derivation, fails it.
+ * A page flagged is_stale (newer memories since its last refresh) is still Hindsight's current page: published, and listed. */
 export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string },
   toolSets: Array<{ tree: string; page: string }>, now: () => number = Date.now): Promise<PagesSource> {
   const call = async (tool: string, parameters: Record<string, unknown>) => {
@@ -435,7 +436,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
   };
   if (toolSets.length === 0) throw new Error("no_knowledge_tools");
   const listPages = async () => {
-    const found: Array<{ toolSet: { tree: string; page: string }; id: string; path: string; stamp: string; mm: string | null; stale: boolean }> = [];
+    const found: Array<{ toolSet: { tree: string; page: string }; id: string; path: string; stamp: string; mm: string | null; stale: boolean; failed: boolean }> = [];
     for (const toolSet of toolSets) {
       const tree = await call(toolSet.tree, {}) as { roots?: TreeNode[] };
       const walk = (nodes: TreeNode[] | undefined, folders: string[]) => {
@@ -444,7 +445,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
           if (node.kind === "folder" && /^kf-[a-z0-9-]+$/.test(id) && folders.length < 8) walk(node.children, [...folders, `${slug(node.name)}--${id}`]);
           else if (node.kind === "page" && /^kp-[a-z0-9-]+$/.test(id)) {
             found.push({ toolSet, id, path: [...folders, `${slug(node.name)}--${id}.md`].join("/"), stamp: String(node.timestamp ?? ""),
-              mm: node.mental_model_id ?? null, stale: node.is_stale !== false || Boolean(node.last_refresh_failed_at) });
+              mm: node.mental_model_id ?? null, stale: node.is_stale === true, failed: Boolean(node.last_refresh_failed_at) });
           }
         }
       };
@@ -454,7 +455,7 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
   };
   const listed = await listPages();
   if (listed.length === 0) throw new Error("no_pages");
-  if (listed.some(page => page.stale)) throw new Error("source_stale");
+  if (listed.some(page => page.failed)) throw new Error("source_refresh_failed");
   const pages: Record<string, string> = {};
   for (const page of listed) {
     const body = await call(page.toolSet.page, { page_id: page.id });
@@ -463,10 +464,11 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
     pages[page.path] = text;
   }
   const again = await listPages();
-  const same = again.length === listed.length && again.every((page, i) => page.path === listed[i]!.path && page.stamp === listed[i]!.stamp && !page.stale);
+  const same = again.length === listed.length && again.every((page, i) => page.path === listed[i]!.path && page.stamp === listed[i]!.stamp && !page.failed);
   if (!same) throw new Error("source_changed_during_derivation");
   return { pages, stamps: Object.fromEntries(listed.map(page => [page.path, page.stamp])),
-    mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now() };
+    mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now(),
+    stale: listed.filter(page => page.stale).map(page => page.path) };
 }
 
 const pagesStartsByBox = new Map<string, Promise<void>>(), pagesGuardsByBox = new Map<string, Promise<unknown>>();
