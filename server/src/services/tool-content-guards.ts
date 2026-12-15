@@ -429,7 +429,7 @@ export function maskProviderSecrets(value: unknown): unknown {
   if (Array.isArray(record.fields) && record.fields.some(field => typeof (field as { fieldType?: unknown })?.fieldType === "string")) {
     // The item's identity stays reviewable (which vault, which item, its title and category); no field value, notes or tags.
     const identity = Object.fromEntries(["vaultId", "itemId", "id", "title", "category"].flatMap(key =>
-      typeof record[key] === "string" ? [[key, (record[key] as string).slice(0, 200)]] : []));
+      typeof record[key] === "string" ? [[key, record[key]]] : []));
     return { onePasswordItem: "content withheld", ...identity, keys: Object.keys(record).sort(), fieldCount: record.fields.length };
   }
   const secret = !Array.isArray(value) && typeof record.value === "string"

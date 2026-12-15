@@ -26,8 +26,11 @@ export type NativeProviderCatalog = {
   execute(input: Parameters<typeof executeDaytonaTool>[0]): Promise<unknown>;
   /** Secret values an action's result hands to the agent. The gateway registers them for the run's redaction. */
   secretValues?(toolName: string, result: unknown): string[];
-  /** The operation and target an approval card names for this action, without values; null when it has none. */
-  approvalTarget?(toolName: string, parameters: unknown): string | null;
+  /**
+   * The operation and target an approval card names for this action, without values: a short `preview` and a full
+   * `detail`. Null when the action needs none (a read); throws for arguments the action would refuse.
+   */
+  approvalTarget?(toolName: string, parameters: unknown): NativeApprovalTarget | null;
 };
 
 export const NATIVE_PROVIDER_CATALOGS: readonly NativeProviderCatalog[] = [
@@ -55,8 +58,10 @@ export const NATIVE_PROVIDER_CATALOGS: readonly NativeProviderCatalog[] = [
 
 export const NATIVE_PROVIDER_SLUGS: readonly string[] = NATIVE_PROVIDER_CATALOGS.map(provider => provider.slug);
 
-/** The operation and target an approval card names for a native provider action, or null. */
-export function nativeProviderApprovalTarget(toolName: string | null | undefined, parameters: unknown): string | null {
+export type NativeApprovalTarget = { preview: string; detail: string };
+
+/** The operation and target an approval card names for a native provider action, or null. Throws for refused arguments. */
+export function nativeProviderApprovalTarget(toolName: string | null | undefined, parameters: unknown): NativeApprovalTarget | null {
   if (!toolName) return null;
   const provider = NATIVE_PROVIDER_CATALOGS.find(entry => entry.isToolName(toolName));
   return provider?.approvalTarget?.(toolName, parameters) ?? null;

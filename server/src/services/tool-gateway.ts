@@ -32,7 +32,7 @@ import type { PromptInjectionDetectorMetadata } from "@paperclipai/shared";
 import { connectionManagementService, type ConnectionManagementContext } from "./connection-management.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { measureToolDiscovery, measureRunPhase, recordConnectionCatalogCounts } from "./execution-preparation-timing.js";
-import { nativeProviderApprovalTarget, nativeProviderCatalogFor } from "./native-provider-catalogs.js";
+import { nativeProviderApprovalTarget, nativeProviderCatalogFor, type NativeApprovalTarget } from "./native-provider-catalogs.js";
 import {
   callGoogleWorkspaceRest, googleWorkspaceCatalogToolTitle, googleWorkspaceMcpErrorDetails, googleWorkspaceMcpPreflightRefusal, googleWorkspaceRestAuditEndpoint,
 } from "./google-workspace-rest-dispatch.js";
@@ -1344,18 +1344,24 @@ function humanizeArgumentValue(value: unknown): string | null {
  * words tool/risk/transport/arguments and of raw JSON — those only belong on the
  * Advanced surfaces (M8a/M8b) and the board-only formal-approval interaction.
  */
+/** Text in a code fence longer than any run of backticks inside it. */
+function fencedText(text: string): string[] {
+  const fence = "`".repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map(run => run[0].length + 1)));
+  return [fence, text, fence];
+}
+
 function buildHumanizedActionPreview(input: {
   tool: ToolGatewayDescriptor;
   argumentsSummary: ReturnType<typeof summarizeToolValue>;
-  /** The provider's own statement of the operation and its target (no values), when the summary is withheld. */
-  target?: string | null;
+  /** The provider's own statement of the operation and its target (no values). It replaces the argument rows. */
+  target?: NativeApprovalTarget | null;
 }): string {
   const actionName = input.tool.displayName?.trim() || input.tool.name;
-  const riskLine =
+  const trustLine =
     input.tool.risk === "destructive"
       ? `${actionName}. This can permanently change or remove data.`
       : actionName;
-  const trustLine = input.target ? `${riskLine} · ${input.target}` : riskLine;
+  if (input.target) return `${trustLine} · ${input.target.preview}`;
 
   let parsed: unknown;
   try {
@@ -3159,6 +3165,34 @@ export function createToolGatewayService(
     );
   }
 
+  /**
+   * The provider's own target for an approval card. Arguments the action would refuse get no card: the pending request
+   * is cancelled and the call is denied with the provider's reason.
+   */
+  async function approvalTargetOrRefuse(
+    tool: ToolGatewayDescriptor,
+    parameters: unknown,
+    actionRequest: typeof toolActionRequests.$inferSelect,
+    invocationId: string,
+  ): Promise<NativeApprovalTarget | null> {
+    if (tool.providerType !== "provider_rest") return null; // A native provider's actions run as REST calls.
+    try {
+      return nativeProviderApprovalTarget(tool.upstreamToolName, parameters);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "The action's arguments are invalid";
+      await writeToolReviewChange(db, actionRequest.companyId, tx => tx
+        .update(toolActionRequests)
+        .set({ status: "cancelled", resolvedAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(toolActionRequests.id, actionRequest.id), eq(toolActionRequests.status, "pending"))));
+      await db
+        .update(toolInvocations)
+        .set({ status: "denied", errorCode: "approval_target_invalid", errorMessage: message, completedAt: new Date(), updatedAt: new Date() })
+        .where(eq(toolInvocations.id, invocationId));
+      void emitConnectionInvoked(db, invocationId);
+      throw new ToolGatewayHttpError(400, message, "approval_target_invalid", { invocationId, tool: tool.name });
+    }
+  }
+
   async function requestApprovalForRecordedToolCall(input: {
     invocation: typeof toolInvocations.$inferSelect;
     actionRequest: typeof toolActionRequests.$inferSelect | null;
@@ -3241,6 +3275,7 @@ export function createToolGatewayService(
       );
     }
     const actionRequest = input.actionRequest;
+    const approvalTarget = await approvalTargetOrRefuse(input.tool, input.parameters, actionRequest, input.invocation.id);
     // Human review has no implicit token/session deadline. Explicit action
     // deadlines, task closure and current authorization still gate execution.
     const expiresAt = actionRequest.expiresAt;
@@ -3299,11 +3334,8 @@ export function createToolGatewayService(
       `Tool: \`${input.tool.name}\``,
       `Risk: \`${input.tool.risk}\``,
       "",
-      "Arguments reviewed for execution:",
-      "",
-      "```json",
-      input.argumentsSummary.summary,
-      "```",
+      ...(approvalTarget ? ["Action reviewed for execution:", "", ...fencedText(approvalTarget.detail)]
+        : ["Arguments reviewed for execution:", "", "```json", input.argumentsSummary.summary, "```"]),
     ].join("\n");
 
     // Prosumer-facing card preview (M5/M7/M9). Respect an already-set custom preview
@@ -3313,7 +3345,7 @@ export function createToolGatewayService(
       buildHumanizedActionPreview({
         tool: input.tool,
         argumentsSummary: input.argumentsSummary,
-        target: nativeProviderApprovalTarget(input.tool.upstreamToolName, input.parameters),
+        target: approvalTarget,
       });
 
     let formalApprovalId: string | null = null;
@@ -12934,6 +12966,7 @@ export function createToolGatewayService(
           );
         }
         const pendingActionRequest = recorded.actionRequest;
+        const approvalTarget = await approvalTargetOrRefuse(tool, requestedParameters, pendingActionRequest, invocationId);
         const canonicalArguments = canonicalToolArguments(requestedParameters);
         const canonicalArgumentsHash = toolRequestIdentityHash(requestedParameters, options.toolActionSigningSecret);
         const approvalSnapshot = await connectedRemoteApprovalSnapshot(
@@ -12994,7 +13027,7 @@ export function createToolGatewayService(
         const previewMarkdown = buildHumanizedActionPreview({
           tool,
           argumentsSummary: argumentValidation.summary,
-          target: nativeProviderApprovalTarget(tool.upstreamToolName, requestedParameters),
+          target: approvalTarget,
         });
         await writeToolReviewChange(db, pendingActionRequest.companyId, tx => tx
           .update(toolActionRequests)

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { badRequest } from "../../../errors.js";
 import { descriptorHash, stableHash } from "../../tool-catalog-hash.js";
@@ -52,38 +53,41 @@ export function isCurrentOnePasswordEntry(entry: { toolName: string; versionHash
 
 const SECRET_FIELD_TYPES = new Set(["Concealed", "Totp", "CreditCardNumber", "SshKey"]);
 
-/** The secret values a call hands over: the secret-typed fields of any item (get, create, update; a result or the
- * arguments), or a resolved reference. */
 /**
- * What an approval card for this action names: its operation and its target (vault id, item id, the title it sets),
- * never a field value, notes or tags. Two cards for different items always read differently. Null for a read or for
- * arguments that do not parse.
+ * What an approval card for a 1Password write names: its operation and its target (vault id, item id, the title it
+ * sets), never a field value, the notes or the tags. `preview` shortens a long title and adds its length and a hash,
+ * so two titles never read the same; `detail` keeps the whole title. Null for a read. Arguments the action would
+ * refuse throw its own error, so no card is made for them.
  */
-export function onePasswordApprovalTarget(tool: string, parameters: unknown): string | null {
-  const operation = operations.find(entry => entry.name === tool);
-  const parsed = operation?.schema.safeParse(parameters);
-  if (!operation || !parsed?.success) return null;
-  const args = parsed.data as { vaultId?: string; itemId?: string; title?: string; category?: string; fields?: unknown[]; notes?: string; tags?: string[] };
-  const item = `1Password item ${args.itemId} in vault ${args.vaultId}`;
-  const title = (value: string) => JSON.stringify(value.length > 120 ? `${value.slice(0, 117)}...` : value);
-  switch (tool) {
-    case "onepassword_create_item":
-      return `Creates a ${args.category} item ${title(args.title ?? "")} in 1Password vault ${args.vaultId}${args.fields ? ` with ${args.fields.length} fields` : ""}`;
-    case "onepassword_update_item": {
-      const changes = [
-        ...(args.fields ? [`replaces all of its fields with ${args.fields.length} fields`] : []),
-        ...(args.title !== undefined ? [`renames it to ${title(args.title)}`] : []),
-        ...(args.notes !== undefined ? ["replaces its notes"] : []),
-        ...(args.tags !== undefined ? [`replaces its tags with ${args.tags.length} tags`] : []),
-      ];
-      return `Updates ${item}: ${changes.join(", ")}`;
+export function onePasswordApprovalTarget(tool: string, parameters: unknown): { preview: string; detail: string } | null {
+  if (onePasswordRisk(tool) === "read") return null;
+  const args = onePasswordArguments(tool, parameters) as {
+    vaultId: string; itemId?: string; title?: string; category?: string; fields?: unknown[]; notes?: string; tags?: string[];
+  };
+  const text = (full: boolean) => {
+    const title = (value: string) => full || value.length <= 80 ? JSON.stringify(value)
+      : `${JSON.stringify(`${value.slice(0, 77)}...`)} (title of ${value.length} characters, sha256 ${createHash("sha256").update(value).digest("hex").slice(0, 12)})`;
+    const item = `1Password item ${args.itemId} in vault ${args.vaultId}`;
+    switch (tool) {
+      case "onepassword_create_item":
+        return `Creates a ${args.category} item ${title(args.title ?? "")} in 1Password vault ${args.vaultId}, with ${args.fields?.length ?? 0} fields${args.notes !== undefined ? " and notes" : ""}${args.tags ? ` and ${args.tags.length} tags` : ""}`;
+      case "onepassword_update_item":
+        return `Updates ${item}: ${[
+          ...(args.fields ? [`replaces all of its fields with ${args.fields.length} fields`] : []),
+          ...(args.title !== undefined ? [`renames it to ${title(args.title)}`] : []),
+          ...(args.notes !== undefined ? ["replaces its notes"] : []),
+          ...(args.tags !== undefined ? [`replaces its tags with ${args.tags.length} tags`] : []),
+        ].join(", ")}`;
+      case "onepassword_archive_item": return `Archives ${item}`;
+      case "onepassword_delete_item": return `Deletes ${item}`;
+      default: throw badRequest("This 1Password action has no reviewable target", { code: "onepassword_arguments_invalid" });
     }
-    case "onepassword_archive_item": return `Archives ${item}`;
-    case "onepassword_delete_item": return `Deletes ${item}`;
-    default: return null;
-  }
+  };
+  return { preview: text(false), detail: text(true) };
 }
 
+/** The secret values a call hands over: the secret-typed fields of any item (get, create, update; a result or the
+ * arguments), or a resolved reference. */
 export function onePasswordSecretValues(tool: string, result: unknown): string[] {
   const record = result && typeof result === "object" ? result as Record<string, unknown> : {};
   if (tool === "onepassword_resolve_secret") return typeof record.value === "string" ? [record.value] : [];
