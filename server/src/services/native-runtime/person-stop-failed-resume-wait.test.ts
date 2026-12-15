@@ -13,6 +13,8 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { sql } from "drizzle-orm";
+import { continuesAutomaticallySql } from "../continuation-cause.js";
 import { heartbeatService } from "../heartbeat.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { resetAbandonedNativeOwnerReleaseForTests } from "./native-failed-run-owner-release.js";
@@ -128,7 +130,12 @@ describe("a person's Stop ends a failed native run's wait for its own resume", (
     expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toHaveLength(0);
     expect(await coordinator(runId)).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0])
-      .toMatchObject({ status: "cancelled", nativePhase: "terminal_failure" });
+      .toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativePhase: "terminal_failure" });
+    // The GitHub response keeps its wait: read by the cause alone the ended run still "continues automatically", and no recovery is re-enabled.
+    const [read] = (await db.execute(sql`select ${continuesAutomaticallySql("r", { personStop: false })} as by_cause, ${continuesAutomaticallySql("r")} as recovers
+      from heartbeat_runs r where r.id = ${runId}`)) as unknown as Array<{ by_cause: boolean; recovers: boolean }>;
+    expect(read!.by_cause).toBe(true);
+    expect(read!.recovers).toBeFalsy();
     expect(await nativePendingResumeHoldsExecution(db, { companyId, runId })).toBe(false);
   });
 
