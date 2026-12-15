@@ -12,6 +12,7 @@ import { RunChatSurface } from "./RunChatSurface";
 import { StatusBadge } from "./StatusBadge";
 import { useLiveRunTranscripts } from "./transcript/useLiveRunTranscripts";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { invalidateAfterInFlightRead } from "@/lib/reread-after-joined-invalidation";
 
 interface LiveRunWidgetProps {
   issueId: string;
@@ -85,6 +86,7 @@ export function LiveRunWidget({ issueId, companyId }: LiveRunWidgetProps) {
       await heartbeatsApi.cancel(runId);
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(issueId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(issueId) });
+      void invalidateAfterInFlightRead(queryClient, queryKeys.issues.interactions(issueId));
     } finally {
       setCancellingRunIds((prev) => {
         const next = new Set(prev);

@@ -2452,6 +2452,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     // Stop asks for restoration; only the box's durable receipt hides a row.
     const returnedIds = new Set<string>();
     const deliveredIds = new Set(resolvedLinkedRuns.flatMap(run => Object.keys(run.resultJson?.queuedSteeringAcknowledgements ?? {})));
+    // A steer's receipt row keeps its message sent and placed even when this snapshot's copy of it
+    // lacks the receipt, as a stale queue entry's copy does when the comments read lags behind.
+    const steerReceipts = new Map<string, { runId: string; anchorAt: string; atMs: number }>();
+    for (const event of resolvedActivity) {
+      if (event.action !== "issue.queued_comment_steered" || event.details?.duplicate === true) continue;
+      const { commentId, targetRunId } = event.details ?? {};
+      const atMs = new Date(event.createdAt).getTime();
+      if (typeof commentId !== "string" || typeof targetRunId !== "string" || !Number.isFinite(atMs)) continue;
+      const known = steerReceipts.get(commentId);
+      if (!known || atMs < known.atMs) steerReceipts.set(commentId, { runId: targetRunId, anchorAt: new Date(atMs).toISOString(), atMs });
+    }
     const queueEntries = [...(effectiveQueuedCommentQueue?.entries ?? []), ...(effectiveQueuedCommentQueue?.pendingQueue?.entries ?? [])];
     const retained = paintedComments.current.rows;
     const canonicalComments = reconcileThreadComments([
@@ -2492,7 +2503,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           clientStatus: undefined, queueState: undefined, queueTargetRunId: null, queueReason: undefined,
         }];
       }
-      const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId);
+      const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId) ||
+        steerReceipts.has(comment.id);
       const inThread = sent || incomingIds.has(comment.id);
       const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment &&
         (comment.chatDeliveryPreview === "interrupt" ||
@@ -2514,15 +2526,19 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (!inThread) return [pendingPlacement ? { ...comment, clientStatus: "pending", queueState: undefined,
         ...(steering ? { deliveryPreview: "steer" as const } : {}) } : comment];
       const placement = sent ? localInterruptPlacements.get(comment.id) : undefined;
+      const receipt = comment.steeredIntoRunId ? undefined : steerReceipts.get(comment.id);
       return [{ ...comment,
-        ...(!comment.consumedByRunId && placement ? {
+        ...(receipt ? {
+          consumedByRunId: comment.consumedByRunId ?? receipt.runId, steeredIntoRunId: receipt.runId,
+          conversationAnchorAt: receipt.anchorAt, conversationAnchorSequence: 0,
+        } : !comment.consumedByRunId && placement ? {
           conversationAnchorAt: placement.anchorAt, conversationAnchorSequence: placement.sequence,
         } : {}),
         clientStatus: undefined, queueState: undefined, queueTargetRunId: null, queueReason: undefined,
       }];
     });
     const keepEntry = (entry: (typeof queueEntries)[number]) => byId.has(entry.comment.id) && !returnedIds.has(entry.comment.id) && !deliveredIds.has(entry.comment.id) &&
-      !discardedQueuedComments.has(entry.comment.id) && !startingCommentIds.has(entry.comment.id) &&
+      !steerReceipts.has(entry.comment.id) && !discardedQueuedComments.has(entry.comment.id) && !startingCommentIds.has(entry.comment.id) &&
       (!classicTaskInterfaceEnabled || !hiddenQueuedCommentIds.has(entry.comment.id));
     const visibleQueuedCommentQueue = effectiveQueuedCommentQueue ? {
       ...effectiveQueuedCommentQueue,
@@ -5381,7 +5397,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (stoppedRun?.resultJson?.personStop) for (const ref of issueCacheRefs) queryClient.setQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(ref), window => {
         if (!window) return window; const at = (value: Date | string | null) => value ? new Date(value).toISOString() : null, prior = window.runs.find(run => run.runId === stoppedRun.id);
         const row = { ...(prior ?? { agentId: stoppedRun.agentId, adapterType: window.runs.find(run => run.agentId === stoppedRun.agentId)?.adapterType ?? "", startedAt: at(stoppedRun.startedAt), createdAt: at(stoppedRun.createdAt)!, invocationSource: stoppedRun.invocationSource, usageJson: stoppedRun.usageJson }),
-          runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt), resultJson: stoppedRun.resultJson };
+          // Only the Stop receipt goes in: this window is persisted to the browser (persisted-query-cache.ts), and the
+          // cancel reply's resultJson also carries cancelledBy*, executionRecovery and startupCancellation, which the
+          // server's own recent projection (services/activity.ts summarizedResultJson) never sends (#23231, #23397 R118).
+          runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt),
+          resultJson: { ...(prior?.resultJson ?? {}), personStop: stoppedRun.resultJson?.personStop } };
         return { ...window, runs: prior ? window.runs.map(run => run.runId === row.runId ? row : run) : [row, ...window.runs] }; });
       // The server has recorded the Stop and what it hands back. A queued run stops at once and nothing else reads the chat's run history again: read it now.
       for (const ref of issueCacheRefs) void rereadRunHistory(queryClient, ref);
@@ -5392,6 +5412,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issueCacheRefs.flatMap((ref) => [
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
         rereadRunHistory(queryClient, ref),
+        invalidateAfterInFlightRead(queryClient, queryKeys.issues.interactions(ref)),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
       ]),
@@ -5699,7 +5720,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const explicitDelivery = chatDelivery && chatDelivery.mode !== "steer"
         ? { mode: chatDelivery.mode, runId: chatDelivery.runId }
         : undefined;
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery);
+      // The composer sends the person's exact text; the server must not decode a
+      // literal `\n` in it (a single-line command or a Windows path).
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true);
     },
     onMutate: async ({ body, reopen, interrupt, clientRequestId, chatDelivery }) => {
       // Start cache cancellation immediately but do not put it in front of the
@@ -6158,6 +6181,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       assertCurrentAccount();
       return issuesApi.update(issueId!, {
         comment: body,
+        // The composer's exact text: the route keeps a literal `\n` in it (the flag is not stored).
+        literalComment: true,
         commentClientRequestId: clientRequestId,
         ...(attachmentIds?.length ? { attachmentIds } : {}),
         ...(reassignment ? {

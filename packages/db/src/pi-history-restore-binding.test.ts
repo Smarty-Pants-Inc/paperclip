@@ -1,6 +1,6 @@
 // The Pi history restore binding against a real Postgres migrated through this
 // tree. A start that fails after a failover restore saves the restored harness under the failed run (its runner state
-// already acknowledged a reconciled event, so the save must happen). Before 0536 that made the next restore of the
+// already acknowledged a reconciled event, so the save must happen). Before 0538 that made the next restore of the
 // conversation answer restore_binding_absent forever. The save now carries the restored backup's
 // manifest when code proved it unchanged (no provider session opened, same identity and settle claim), and the binding
 // names the succeeded run the content came from. Everything else stays strict.

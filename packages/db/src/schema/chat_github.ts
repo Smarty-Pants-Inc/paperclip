@@ -184,6 +184,11 @@ export const chatGitHubReviews = pgTable(
       t.createdAt,
     ),
     index("chat_github_reviews_task_idx").on(t.companyId, t.issueId, t.runId),
+    // One review per sequence number on a pull request; legacy rows stay null.
+    uniqueIndex("chat_github_reviews_publication_sequence_uq")
+      .on(t.endpointId, t.repositoryId, t.pullNumber, t.publicationSequence)
+      .concurrently()
+      .where(sql`${t.publicationSequence} IS NOT NULL`),
     index("chat_github_reviews_company_endpoint_issue_latest_idx")
       .on(
         t.companyId,
