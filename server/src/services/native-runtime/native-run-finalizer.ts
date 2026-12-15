@@ -1347,6 +1347,8 @@ async function recoverCommittedNativeChatResponseInScope(
         const responseInput = {
           resultJson: { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
+          nativeFinalAnswer: true,
+          runComments: comments,
           // The same answered rule as live run completion.
           conversationTurnFinished: currentConversation && await conversationTurnPresentsAnswer({
             db: tx, ...input, finalizationPhase: coordinator.phase, finalizationReasonCode: decision.reasonCode,
@@ -1418,8 +1420,10 @@ async function recoverCommittedNativeChatResponseInScope(
         }
         if (input.steeredRepliesOnly) return false;
         if (resolved.decision.commentAction === "reuse" && typeof resolved.decision.commentId === "string") {
-          if (existingComment?.body) {
-            await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, existingComment.body);
+          // The reused comment may be an earlier one of this run that holds the final answer, not the latest.
+          const reusedBody = comments.find(comment => comment.id === resolved.decision.commentId)?.body ?? existingComment?.body;
+          if (reusedBody) {
+            await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, reusedBody);
           }
           // The reply is already on the task (for example, the live path wrote
           // it but did not record its decision). Record it; never post again.
