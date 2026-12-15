@@ -334,6 +334,21 @@ function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
   return wait.savedAtPauseStop === true || wait.trigger === "pause_lifted";
 }
 
+/** In a chat, the time before which a later message is held from this run rather than steered in: the run's
+ * creation, or, for a run a message woke, its first reply (until then, every message). */
+async function chatSteeringBoundary(executor: IssueQueueDb, issue: AutomaticSteeringIssue, activeRun: AutomaticSteeringRun) {
+  const context = parseObject(activeRun.contextSnapshot);
+  const woken = Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds.length > 0 : Boolean(context.wakeCommentId);
+  if (!woken) return activeRun.createdAt.getTime();
+  const [reply] = await executor.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(
+    eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+    eq(issueComments.authorAgentId, activeRun.agentId), isNull(issueComments.deletedAt),
+    sql`(${issueComments.createdByRunId} = ${activeRun.id} or ${issueComments.derivedCreatedByRunId} = ${activeRun.id})`,
+    sql`btrim(${issueComments.body}) <> ''`,
+  )).orderBy(asc(issueComments.createdAt)).limit(1);
+  return reply ? Math.max(activeRun.createdAt.getTime(), reply.createdAt.getTime()) : Infinity;
+}
+
 export async function findAutomaticSteeringHead(
   executor: IssueQueueDb,
   issue: AutomaticSteeringIssue,
@@ -348,6 +363,7 @@ export async function findAutomaticSteeringHead(
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
+  let chatBoundary: number | undefined;
   const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
@@ -370,14 +386,18 @@ export async function findAutomaticSteeringHead(
     const ordered = ids.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
     if (ordered.some(comment => isConversationReset(comment.body))) return null;
     // A message saved at a Pause, or in a chat any message already saved when this run was created, is not
-    // steered into it: after a Resume that run answers the message the Pause stopped, and one reply would
-    // count for both. The creation times hold where a later write or recovery drops the Pause's marks.
+    // steered into it: that run answers the message that woke it (after a Resume, the one the Pause stopped),
+    // and one reply would count for both. The creation times hold where a later write or recovery drops the
+    // Pause's marks. A chat run that a message woke holds every later message the same way until it has
+    // replied once: the run's one reply is credited to the message that woke it, and the chat then looks only
+    // at the newest message, so a reply that answered only the steered one left the first unanswered.
     // The message runs on its own after this run (the release drain takes it), and while a person's wake
     // will, nothing behind it is steered either. Unmarked parked input left out of this run's opening has
     // no such route (the drain skips it), so it keeps its steer; parked input never holds the queue.
     const parked = wake.payload?.preDispatchInputOnly === true;
+    if (issue.conversationAgentId && chatBoundary === undefined) chatBoundary = await chatSteeringBoundary(executor, issue, activeRun);
     if (pauseSaved(wake) || (!parked && issue.conversationAgentId && ordered.some(comment =>
-      isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? "") && comment.createdAt < activeRun.createdAt))) {
+      isAutomaticSteeringComment(comment, issue.assigneeAgentId ?? "") && comment.createdAt.getTime() < chatBoundary!))) {
       if (wake.requestedByActorType === "user" && !parked) return null;
       continue;
     }
