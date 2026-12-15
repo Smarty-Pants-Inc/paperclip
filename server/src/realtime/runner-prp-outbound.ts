@@ -311,6 +311,8 @@ export interface RunnerPrpOutboundHandle {
   readonly failure: Promise<never>;
   /** Stop liveness and reconnect work, preserving an established receive/ACK path. */
   quiesce(): void;
+  /** A held Runner moved to a later run's path: later redials use that endpoint; the previous one is closed. */
+  retarget(next: RunnerIngressEndpoint): void;
   close(): Promise<void>;
 }
 
@@ -367,6 +369,7 @@ export function connectRunnerPrpIngress(input: {
     // terminal error name it instead of a generic transport loss.
     let leaseFailureCode: RunnerIngressFailureCode | null = null;
     while (!abort.signal.aborted) {
+      const attempted = endpoint; // a retarget during this attempt outranks its refresh
       try {
         input.onStateChange?.(attempt === 0 ? "connecting" : "reconnecting");
         if (abort.signal.aborted) return;
@@ -443,10 +446,9 @@ export function connectRunnerPrpIngress(input: {
             // Preview credentials can rotate without changing the sandbox
             // generation. Refresh every rejected credential, but never let a
             // successful refresh reset or step past the fixed recovery budget.
-            if (Date.now() < recoveryDeadline) {
-              endpoint = refreshedEndpoint;
-              continue;
-            }
+            if (endpoint !== attempted) void refreshedEndpoint.close().catch(() => undefined);
+            else if (Date.now() < recoveryDeadline) endpoint = refreshedEndpoint;
+            if (Date.now() < recoveryDeadline) continue;
           } catch (refreshError) {
             if (abort.signal.aborted) return;
             failure = refreshError;
@@ -497,6 +499,7 @@ export function connectRunnerPrpIngress(input: {
       // Established wires removed their handshake abort listener. Keep their ACK path.
       abort.abort();
     },
+    retarget(next) { const previous = endpoint; endpoint = next; void previous.close().catch(() => undefined); },
     async close() {
       abort.abort();
       await Promise.all([...ownedWires].map(closeOwnedWire));
