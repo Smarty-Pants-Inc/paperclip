@@ -318,8 +318,12 @@ for await (const line of createInterface({input:process.stdin})) {
       expect(posted.status).toBe(201);
       note = posted.body.id;
     }
+    // A merged comment also leaves a coalesced pointer row naming the comment,
+    // so select the saved receipt itself: the comment's own deferred wake, or
+    // the first push's saved wake that the comment joined.
     const saved = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.assignedAgentId)))
-      .find(wake => wake.payload?.commentId === note);
+      .find(wake => wake.payload?.commentId === note && (mode === "independent"
+        ? wake.status === "deferred_issue_execution" : wake.id === f.first.id));
     await expect.poll(saved, { timeout: 15_000 }).toMatchObject({ status: "deferred_issue_execution",
       payload: { _paperclipWakeContext: { source: "issue.comment" } } });
     const receipt = (await saved())!;
@@ -343,7 +347,8 @@ for await (const line of createInterface({input:process.stdin})) {
     expect(await admit(false)).toBeNull();
     expect(await admit(true)).toBeNull();
     expect(refusals).toContain("message_predates_stop");
-    expect(await saved()).toMatchObject({ id: receipt.id, status: "deferred_issue_execution", runId: null });
+    expect((await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, receipt.id)))[0]).toEqual({ status: "deferred_issue_execution", runId: null });
   }, 240_000);
 
   it("starts the newest push's review after the superseded Stop, skipping no saved wake", async () => {
