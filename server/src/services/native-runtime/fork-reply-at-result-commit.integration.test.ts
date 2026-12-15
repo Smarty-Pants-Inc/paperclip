@@ -11,6 +11,7 @@ import { issueService } from "../issues.js";
 import { createHeartbeatRunState } from "../heartbeat/run-state.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../heartbeat/run-lifecycle.js";
 import { createHeartbeatRunCompletion, type HeartbeatRunCompletionDependencies } from "../heartbeat/run-completion.js";
+import { resolveHeartbeatRunResponse } from "../heartbeat-run-summary.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -113,6 +114,38 @@ suite("a run's reply at its durable result", () => {
     expect(posted.map(comment => comment.id)).toEqual([first]);
     const [settled] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.runId));
     expect((settled!.resultJson as Record<string, unknown>).presentationDecision).toMatchObject({ commentAction: "reuse", commentId: first });
+    // The run still completes: its finalization commits.
+    const [finalization] = await db.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, run.runId));
+    expect(finalization!.phase).toBe("committed");
+  }, 60_000);
+
+  // Completion selects the reply exactly as the presenter does (the run's comment found by the final message's reply
+  // key, then the same resolver): with the early reply in place it reuses it, for a task and for a conversation.
+  it.each([false, true])("lets completion's own selection reuse the early reply (conversation: %s)", async conversation => {
+    const run = await runWithFinalAnswer("41 42 43 44 45 46 47 48 49 50");
+    const published = await completion().publishReplyAtResultCommit({ runId: run.runId, agent: { id: run.agentId },
+      issueId: run.issueId, issueContext: conversation ? { conversationAgentId: run.agentId, conversationUserId: "local-board" } as never : null });
+    const state = createHeartbeatRunState(db);
+    const lifecycle = createHeartbeatLifecycle(db, { ...state } as unknown as HeartbeatLifecycleDependencies);
+    const finalAgentMessage = await lifecycle.findLatestCompletedFinalAgentMessage(run.runId, run.companyId);
+    const existingComment = await lifecycle.findRunIssueComment(run.runId, run.companyId, run.issueId, {}, finalAgentMessage?.replyKey);
+    const resolved = resolveHeartbeatRunResponse({ resultJson: {}, existingComment, finalAgentMessage,
+      nativeConversationFinalResponse: conversation, nativeFinalAnswer: true });
+    expect(resolved.decision).toMatchObject({ commentAction: "reuse", commentId: published });
+  }, 60_000);
+
+  // The early reply changes nothing about the person's next message: the run still holds the task until its settle
+  // ends, as before, and the person's message is saved as usual.
+  it("leaves the person's next message to the task as before", async () => {
+    const run = await runWithFinalAnswer("41 42 43");
+    await completion().publishReplyAtResultCommit({ runId: run.runId, agent: { id: run.agentId },
+      issueId: run.issueId, issueContext: null });
+    const next = await issueService(db).addComment(run.issueId, "Thanks, now count to sixty.", { userId: "local-board" });
+    expect(next.authorAgentId).toBeNull();
+    const [issue] = await db.select({ executionRunId: issues.executionRunId }).from(issues).where(eq(issues.id, run.issueId));
+    expect(issue!.executionRunId).toBe(run.runId);
+    expect((await comments(run.issueId)).map(comment => comment.body)).toEqual(["41 42 43", "Thanks, now count to sixty."]);
   }, 60_000);
 
   // Never-OK: no reply without a durable result.
