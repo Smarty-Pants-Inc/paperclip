@@ -88,7 +88,7 @@ import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry } from "../services/person-stop-before-turn.js";
 import { cancelCaseHandoffsForIssue } from "../services/heartbeat/case-handoff-lifecycle.js";
-import { RunsNotStoppedError } from "../services/heartbeat/run-control.js";
+import { RunsNotStoppedError } from "../services/heartbeat/run-stop-errors.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { and, desc, eq, inArray, not, or, sql } from "drizzle-orm";
 import { sha256Digest } from "../services/feedback-redaction.js";
