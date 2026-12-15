@@ -15,6 +15,8 @@ export type IngestOptions = {
   embedder: Embedder;
   /** Record the requests without sending them. */
   dryRun?: boolean;
+  /** Check every line (parse, stored fields, credentials) without counting tokens, embedding or writing. */
+  checkOnly?: boolean;
   /** Flush a batch once its logical size reaches this many bytes (at least the 128 KiB PUT minimum). */
   batchBytes?: number;
   onPut?: (put: PutRecord) => void;
@@ -73,6 +75,8 @@ export type IngestReport = {
   inputSha256?: string;
   /** The same digest as secretPatterns.mirrorsSecretToolsSha256, at the top level for the reader's commit check. */
   mirrorsSecretToolsSha256: string;
+  /** Set when a check of the whole input found a refusal, so nothing of it was embedded or written. */
+  stoppedBeforeWrite?: boolean;
 };
 
 type Pending = { key: string; text: string; metadata: Record<string, string | number> };
@@ -92,7 +96,7 @@ function logicalBytes(item: Pending): number {
 export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable<string>, options: IngestOptions): Promise<IngestReport> {
   const bucket = options.bucket ?? traceSearchBucket();
   const target = Math.max(options.batchBytes ?? 1024 * 1024, MIN_BILLED_PUT_BYTES);
-  if (!options.dryRun && !options.client) throw new Error("trace_search_client_required");
+  if (!options.dryRun && !options.checkOnly && !options.client) throw new Error("trace_search_client_required");
   const report: IngestReport = {
     lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, refusedSecret: 0, refusedMetadata: 0, refusedInvalid: 0,
     secretPatterns: { sha256: SECRET_PATTERNS_SHA256, mirrorsReaderSha256: READER_PATTERNS_SHA256,
@@ -145,6 +149,7 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
       options.onRefused?.({ idHash, reason: built.reason });
       return;
     }
+    if (options.checkOnly) return;
     const { key, metadata } = built.record;
     const text = passage.text;
     const tokens = await options.embedder.countTokens(text);
@@ -203,3 +208,21 @@ export async function ingestPassageLines(lines: AsyncIterable<string> | Iterable
   report.wallVectorsPerSecond = report.wallSeconds > 0 ? Math.round(report.vectors / report.wallSeconds * 10) / 10 : 0;
   return report;
 }
+
+/**
+ * All or nothing for one input: check every line first (parse, stored fields, credentials and
+ * secret tools, with refusal notices), and only when none is refused, index the input. A refused
+ * line therefore stops the whole input before any PutVectors of it. `open` is called once per
+ * pass and must yield the same lines both times (the CLI spools stdin to a file for this).
+ */
+export async function ingestPassagesAllOrNothing(
+  open: () => AsyncIterable<string> | Iterable<string>,
+  options: IngestOptions,
+): Promise<IngestReport> {
+  const check = await ingestPassageLines(open(), { ...options, checkOnly: true, onPut: undefined, onWarning: undefined });
+  if (check.refusedSecret > 0 || check.refusedMetadata > 0 || check.refusedInvalid > 0) {
+    return { ...check, dryRun: options.dryRun === true, stoppedBeforeWrite: true };
+  }
+  return ingestPassageLines(open(), options);
+}
+

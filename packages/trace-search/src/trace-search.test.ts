@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
-import { ingestPassageLines, type Notice, type PutRecord } from "./ingest.js";
+import { ingestPassageLines, ingestPassagesAllOrNothing, type Notice, type PutRecord } from "./ingest.js";
 import { lineHash, passageIdHash, type Passage } from "./passage.js";
 import { credentialMatches } from "./credential-check.js";
 import { PRODUCT_PATTERN_NAMES } from "./product-patterns.js";
@@ -169,6 +169,7 @@ describe("ingest guards", () => {
       line(passage(3, `items: ${vault}`, { role: "tool_result", tool: "mcp__paperclip__app_mcp_app_gallery_1pas_list_vaults_ab12cd34" })),
       line(passage(4, `await tools.mcp__paperclip__app_mcp_app_gallery_onep_get_item_ab12({ item: "${vault}" })`, { role: "tool_call", tool: "codemode" })),
       line(passage(5, `$ op item get ${vault} --fields notes`, { role: "tool_result", tool: "bash" })),
+      line(passage(11, `$ op user list\n${vault}`, { role: "tool_result", tool: "bash" })),
       // The reader's terms on a tool call's text: here a delegated call's arguments.
       line(passage(7, `{"tool": "vault_reveal", "item": "${vault}"}`, { role: "tool_call", tool: "paperclip_call_assigned_tool" })),
       // Prose that only mentions the product, or a term outside a tool call, is not a 1Password tool.
@@ -179,13 +180,25 @@ describe("ingest guards", () => {
       line({ ...passage(10, "clean"), secret_tool: undefined }),
     ], { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => puts.push(put), onRefused: notice => notices.push(notice) });
     expect(puts.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#1`, `${RUN}#6`, `${RUN}#8`]);
-    expect(report).toMatchObject({ refusedSecret: 7, vectors: 3, mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256,
+    expect(report).toMatchObject({ refusedSecret: 8, vectors: 3, mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256,
       secretPatterns: { mirrorsSecretToolsSha256: SECRET_TOOLS_SHA256 } });
     expect(notices.map(notice => notice.reason)).toEqual([
       "secret_tool:secret_tool_name", "secret_tool:secret_tool_name",
-      "secret_tool:secret_tool_call+onepassword_tool_in_text", "secret_tool:onepassword_cli", "secret_tool:secret_tool_call",
+      "secret_tool:secret_tool_call+onepassword_tool_in_text+secret_tool_text", "secret_tool:secret_tool_text", "secret_tool:secret_tool_text",
+      "secret_tool:secret_tool_call",
       "secret_tool:secret_tool_field", "secret_tool:secret_tool_field"]);
     expect(JSON.stringify({ notices, report })).not.toContain(vault);
+    // The CLI's path is all or nothing: one refused line stops the whole input before any PutVectors of it.
+    const lines = [line(passage(1, "a clean passage")), line(passage(2, "another clean passage")),
+      line(passage(3, `items: ${vault}`, { role: "tool_result", tool: "mcp__one" + "password__list_items" }))];
+    const stopped: PutRecord[] = [];
+    const stoppedReport = await ingestPassagesAllOrNothing(() => lines, { embedder, bucket: "example-trace-search", dryRun: true,
+      onPut: put => stopped.push(put) });
+    expect(stopped).toEqual([]);
+    expect(stoppedReport).toMatchObject({ stoppedBeforeWrite: true, refusedSecret: 1, vectors: 0, puts: 0 });
+    const written: PutRecord[] = [];
+    await ingestPassagesAllOrNothing(() => lines.slice(0, 2), { embedder, bucket: "example-trace-search", dryRun: true, onPut: put => written.push(put) });
+    expect(written.flatMap(put => put.vectors.map(vector => vector.key))).toEqual([`${RUN}#1`, `${RUN}#2`]);
   });
 
   it("refuses a stored field outside its shape even without a credential in it", async () => {

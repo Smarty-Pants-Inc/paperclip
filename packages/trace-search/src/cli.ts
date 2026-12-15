@@ -16,12 +16,16 @@
  * the instance role). Nothing secret is printed. Reports go to stdout as JSON.
  */
 import { createHash } from "node:crypto";
-import { statfs } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdtemp, rm, statfs } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
 import { createLocalEmbedder } from "./embedder.js";
-import { ingestPassageLines } from "./ingest.js";
+import { ingestPassagesAllOrNothing, type IngestReport } from "./ingest.js";
 import { isPassageKey, isUuid, metadataLogicalBytes, parsePassageLine, passageKey, storedRecord } from "./passage.js";
 import { provisionTraceSearch } from "./provision.js";
 import { credentialMatches } from "./credential-check.js";
@@ -41,11 +45,12 @@ function flags(argv: string[]) {
 }
 
 const stdinLines = () => createInterface({ input: process.stdin, crlfDelay: Infinity });
-/** stdin's lines, and the sha256 of exactly the bytes read (every byte, line feeds included), once they are all read. */
-const hashedStdinLines = () => {
+/** Copy stdin byte for byte to a file and return the sha256 of exactly those bytes (line feeds included). */
+const spoolStdin = async (path: string) => {
   const hash = createHash("sha256");
-  const counted = process.stdin.pipe(new Transform({ transform(chunk, _encoding, done) { hash.update(chunk); done(null, chunk); } }));
-  return { lines: createInterface({ input: counted, crlfDelay: Infinity }), digest: () => hash.digest("hex") };
+  await pipeline(process.stdin, new Transform({ transform(chunk, _encoding, done) { hash.update(chunk); done(null, chunk); } }),
+    createWriteStream(path, { mode: 0o600 }));
+  return hash.digest("hex");
 };
 const region = () => process.env.PAPERCLIP_TRACE_SEARCH_REGION || TRACE_SEARCH_REGION;
 const bucket = () => traceSearchBucket();
@@ -69,27 +74,42 @@ async function main() {
     return;
   }
   if (command === "ingest") {
-    // Disk guard: ingest streams stdin and keeps no large local state, and refuses to start on a nearly full disk.
+    // Disk guard: ingest spools its input to a local file (below) and refuses to start on a nearly full disk,
+    // both where the model cache is and where the spool goes.
     const minFreeBytes = Number(process.env.PAPERCLIP_TRACE_SEARCH_MIN_FREE_BYTES || 10 * 1024 ** 3);
-    const disk = await statfs(cacheDir ?? process.cwd());
-    if (disk.bavail * disk.bsize < minFreeBytes) {
-      // Exit 3 before reading any input: nothing of the run is written.
-      process.stderr.write(`trace_search_disk_low: ${Math.floor(disk.bavail * disk.bsize / 1024 ** 3)} GiB free, need ${Math.ceil(minFreeBytes / 1024 ** 3)} GiB\n`);
-      process.exitCode = 3;
-      return;
+    const spoolRoot = process.env.PAPERCLIP_TRACE_SEARCH_SPOOL_DIR || tmpdir();
+    for (const where of [cacheDir ?? process.cwd(), spoolRoot]) {
+      const disk = await statfs(where);
+      if (disk.bavail * disk.bsize < minFreeBytes) {
+        // Exit 3 before reading any input: nothing of the run is written.
+        process.stderr.write(`trace_search_disk_low: ${Math.floor(disk.bavail * disk.bsize / 1024 ** 3)} GiB free, need ${Math.ceil(minFreeBytes / 1024 ** 3)} GiB\n`);
+        process.exitCode = 3;
+        return;
+      }
     }
     const execute = f.has("execute");
-    const input = hashedStdinLines();
-    const report = await ingestPassageLines(input.lines, {
+    // All or nothing: stdin is copied to a private file, every line is checked first, and only an input with no
+    // refused line is embedded and written. A refusal therefore stops the whole input before any PutVectors.
+    const spoolDir = await mkdtemp(join(spoolRoot, "trace-search-ingest-"));
+    let report: IngestReport;
+    let inputSha256: string;
+    try {
+      const spool = join(spoolDir, "input.ndjson");
+      inputSha256 = await spoolStdin(spool);
+      const open = () => createInterface({ input: createReadStream(spool), crlfDelay: Infinity });
+      report = await ingestPassagesAllOrNothing(open, {
       embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket(), dryRun: !execute,
       batchBytes: f.one("batch-bytes") ? Number(f.one("batch-bytes")) : undefined,
       client: execute ? new S3VectorsClient({ region: region() }) : undefined,
       onPut: put => process.stderr.write(`put ${put.indexName} vectors=${put.vectors.length} bytes=${put.logicalBytes} sent=${put.sent} putMs=${put.putMs}\n`),
       onRefused: refusal => process.stderr.write(`REFUSED id_sha256=${refusal.idHash} ${refusal.reason} tokens=${refusal.tokens ?? "?"}\n`),
       onWarning: warning => process.stderr.write(`WARN id_sha256=${warning.idHash} ${warning.reason} tokens=${warning.tokens ?? "?"}\n`),
-    });
+      });
+    } finally {
+      await rm(spoolDir, { recursive: true, force: true });
+    }
     // Binds this report to the reader's output: the reader's manifest holds the sha256 of what it wrote.
-    report.inputSha256 = input.digest();
+    report.inputSha256 = inputSha256;
     print(report);
     // Loud: a passage the reader did not fit is an error for the job runner, never a silent truncation.
     if (report.overTokenLimit > 0) process.exitCode = 4;
