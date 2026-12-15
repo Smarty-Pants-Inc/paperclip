@@ -10,7 +10,7 @@ import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, nativeRunFinalizations, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
@@ -24,7 +24,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeupCondition } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
-import { nativePendingResumeHoldsExecution } from "./native-runtime/native-runner-ownership.js";
+import { readNativeSessionResumptionAgent } from "./native-runtime/native-session-resumption-admission.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
@@ -463,14 +463,20 @@ function admitTaskRetry(input: TaskRetryRequest) {
       return { requestId: canonicalId ?? finalizeId, accepted: true, stale: false, observedRunId: latest.id,
         chatActionId: undefined, ...(finalizing ? { finalizeRunId: latest.id } : {}) };
     }
-    // A failed native run that waits for its own same-run resume still owns the task (its heartbeat queue holds the
-    // task for it by this same test). That resume IS the retry of the run's input, so a Retry of it joins the run
-    // like a Retry of a live one: it is saved `coalesced` on the run and nothing is parked to start behind it. Parked,
-    // it would start once the resumed run finished and answer the same message a second time. If the resume itself
-    // ends failed, the run is an ordinary failed run again and its next Retry starts a run as usual.
-    // A Retry that asks for another model is not the resume's input: the resume keeps the model that failed.
-    const resumeHeld = !modelCorrection && latest.status === "failed" && issue.executionRunId === latest.id &&
-      await nativePendingResumeHoldsExecution(db, { companyId: issue.companyId, runId: latest.id });
+    // A failed native run that waits for its own same-run resume still owns the task. If that resume WILL run, it is the
+    // retry of the run's input, so a Retry of it joins the run like a Retry of a live one: saved `coalesced` on the run,
+    // nothing parked. Parked, it would start once the resumed run finished and answer the same message a second time. A
+    // run that only holds the lock while its resume cannot run (a dependency wait, a paused agent, a competing run, a
+    // stopped resume) gets no join: the Retry is saved and explained as before. The test is the reconciler's own
+    // (readNativeSessionResumptionAgent). If the resume itself ends failed, the next Retry starts a run as usual. A Retry
+    // that asks for another model is not the resume's input: the resume keeps the model that failed.
+    const [pendingResume] = !modelCorrection && latest.status === "failed" && issue.executionRunId === latest.id
+      ? await tx.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, issue.companyId),
+        eq(nativeRunFinalizations.runId, latest.id), eq(nativeRunFinalizations.phase, "retryable_failure"),
+        isNull(nativeRunFinalizations.resultId))).limit(1)
+      : [];
+    const resumeHeld = Boolean(pendingResume) &&
+      Boolean(await readNativeSessionResumptionAgent(db, { issue, run: latest, coordinator: pendingResume! }));
     const busy = ["queued", "running", "scheduled_retry"].includes(latest.status) || resumeHeld;
     if (!busy) {
       await preserveTaskRemoteWorkspaceWriter(db, issue.companyId, issue.id);

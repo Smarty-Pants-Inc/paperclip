@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, ne } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issues, nativeRunFinalizations,
+  agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueRelations, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { requestTaskRetry } from "../services/task-retry.js";
@@ -80,7 +80,7 @@ suite("a Retry of a failed run that waits for its own same-run resume", () => {
     const receipt = await press(f);
     // The resume settles: the run succeeds and the drain releases the task.
     await db.update(heartbeatRuns).set({ status: "succeeded", errorCode: null, finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.run.id));
-    await db.update(nativeRunFinalizations).set({ phase: "completed" }).where(eq(nativeRunFinalizations.runId, f.run.id));
+    await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, f.run.id));
     const result = await releaseRun(f);
     expect(result.outcome.kind).not.toBe("promoted");
     expect(await wakeOf(receipt.requestId!)).toMatchObject({ status: "coalesced", runId: f.run.id });
@@ -95,7 +95,7 @@ suite("a Retry of a failed run that waits for its own same-run resume", () => {
     const first = await press(resumed);
     expect(await wakeOf(first.requestId!)).toMatchObject({ status: "coalesced" });
     // The resume ends failed for good: its finalization settles with nothing left to resume.
-    await db.update(nativeRunFinalizations).set({ phase: "failed_terminal" }).where(eq(nativeRunFinalizations.runId, resumed.run.id));
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure" }).where(eq(nativeRunFinalizations.runId, resumed.run.id));
     const again = await press(resumed);
     expect(again).toMatchObject({ accepted: true, stale: false, observedRunId: resumed.run.id });
     expect(again.requestId).not.toBe(first.requestId);
@@ -112,6 +112,28 @@ suite("a Retry of a failed run that waits for its own same-run resume", () => {
     expect(outcomeAfterResume).toBe(plainOutcome);
     expect((await wakeOf(again.requestId!)).status).toBe((await wakeOf(plainReceipt.requestId!)).status);
   }, 60_000);
+
+  // The resume that WILL NOT run: a run that only holds the lock for a candidate resume the reconciler would refuse (here
+  // the task waits on a blocker). Joining it would swallow the person's Retry: dispatch ignores a coalesced receipt and the
+  // page offers the same Retry again. It is saved and parked as before.
+  it("does not join a resume the reconciler would refuse: a task waiting on a blocker keeps its parked Retry", async () => {
+    const f = await waitingForResume();
+    const [blocker] = await db.insert(issues).values({ companyId: f.company.id, title: "Blocker", status: "todo", priority: "medium" }).returning();
+    await db.insert(issueRelations).values({ companyId: f.company.id, issueId: blocker.id, relatedIssueId: f.issue.id, type: "blocks" });
+    const receipt = await press(f);
+    expect(receipt).toMatchObject({ accepted: true, stale: false });
+    const wake = await wakeOf(receipt.requestId!);
+    expect(wake.status).toBe("deferred_issue_execution");
+    expect(wake.runId).toBeNull();
+  });
+
+  it("does not join a resume whose agent can no longer be invoked", async () => {
+    const f = await waitingForResume();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agent.id));
+    const receipt = await press(f);
+    expect(receipt).toMatchObject({ accepted: true, stale: false });
+    expect((await wakeOf(receipt.requestId!)).status).not.toBe("coalesced");
+  });
 
   it("pressing twice while the resume waits is one request", async () => {
     const f = await waitingForResume();
