@@ -15,6 +15,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
+import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
@@ -1000,10 +1001,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         intent.actorId !== wake.requestedByActorId) return;
     const issueId = readNonEmptyString(wake.payload?.issueId);
     if (!issueId) return;
+    const acceptedConfirmation = intent.acceptedConfirmationOrigin
+      ? await readStrandedAcceptedConfirmation(db, {
+        companyId,
+        issueId,
+        interactionId: intent.acceptedConfirmationOrigin.interactionId,
+        requiredResolvedByUserId: intent.acceptedConfirmationOrigin.resolvedByUserId,
+      })
+      : null;
+    const acceptedWake = acceptedConfirmation &&
+      acceptedConfirmation.kind === intent.acceptedConfirmationOrigin?.interactionKind
+      ? buildAcceptedConfirmationWakeFields(acceptedConfirmation)
+      : null;
     await enqueueWakeup(wake.agentId, { source: "on_demand", triggerDetail: "manual", reason: "task_retry",
       requestedByActorType: "user", requestedByActorId: intent.actorId, taskRetryRequestId: wake.id,
-      payload: { issueId }, contextSnapshot: { issueId, triggeredBy: "board", actorId: intent.actorId,
-        responsibleUserId: intent.actorId },
+      payload: { issueId, ...(acceptedWake?.payload ?? {}) },
+      contextSnapshot: { issueId, triggeredBy: "board", actorId: intent.actorId,
+        responsibleUserId: intent.actorId, ...(acceptedWake?.contextSnapshot ?? {}) },
       issueStateGuard: { assigneeAgentId: wake.agentId, statuses: ["todo", "in_progress", "in_review", "blocked"] },
       idempotencyKey: `task-retry-dispatch:${wake.id}` }, wake.id);
     // Admission held this Retry because its source run's files are saved and

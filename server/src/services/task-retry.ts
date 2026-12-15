@@ -35,6 +35,7 @@ import { NativeChatReviewPresentationContentionError } from "./native-runtime/na
 import { isExternalChatWaitAuthorizationContention } from "./native-runtime/chat-attachment-reuse.js";
 import { selectTaskRetryInput } from "./chat-channels/task-retry-input.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks } from "./claude-code-version-failure.js";
+import { ACCEPTED_CONFIRMATION_KINDS, readStrandedAcceptedConfirmationForRun } from "./stopped-accepted-confirmation.js";
 
 export async function taskRetryMutationAllowed(db: Db, input: {
   companyId: string; issueId: string; actorId: string; actorSource: TaskRetryIntent["actorSource"];
@@ -64,6 +65,12 @@ const taskRetryIntentSchema = z.object({
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset"]).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
+  acceptedConfirmationOrigin: z.object({
+    interactionId: z.string().uuid(),
+    interactionKind: z.enum(ACCEPTED_CONFIRMATION_KINDS),
+    interactionStatus: z.literal("accepted"),
+    resolvedByUserId: z.string().min(1),
+  }).optional(),
 });
 export type TaskRetryIntent = z.infer<typeof taskRetryIntentSchema>;
 
@@ -478,6 +485,21 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ? await readTaskRetryBoardMessageOrigin(db, { companyId: issue.companyId,
         issueId: issue.id, agentId: issue.assigneeAgentId, sourceRunId: latest.id, actorId: input.actorId }) : null;
     if (boardMessageOrigin) intent.boardMessageOrigin = boardMessageOrigin;
+    if (!active && !busy && !boardMessageOrigin && latest.status === "cancelled") {
+      const strandedCard = await readStrandedAcceptedConfirmationForRun(db, {
+        companyId: issue.companyId,
+        issueId: issue.id,
+        run: latest,
+      });
+      if (strandedCard && strandedCard.resolvedByUserId) {
+        intent.acceptedConfirmationOrigin = {
+          interactionId: strandedCard.id,
+          interactionKind: strandedCard.kind as (typeof ACCEPTED_CONFIRMATION_KINDS)[number],
+          interactionStatus: "accepted",
+          resolvedByUserId: strandedCard.resolvedByUserId,
+        };
+      }
+    }
     if (chat && !active && latest.status === "succeeded") {
       const [savedInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.assigneeAgentId),

@@ -414,14 +414,19 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // Intentional Stop is not an unsuccessful attempt unless it stranded a
   // person-accepted confirmation card (which has no draft to re-send). This is
   // presentation only; physical containment and pending cleanup keep their
-  // execution-side gates, and no automatic replay runs.
+  // execution-side gates, and no automatic replay runs. Legacy runs only qualify
+  // when preparation settled without starting a process (`legacyUserStop`); a
+  // started legacy process keeps its existing reconciliation presentation.
   const canOfferStoppedAcceptedCard = Boolean(run.strandedAcceptedConfirmation && run.agentId === issue.assigneeAgentId);
   const legacyUserStop = !wait && !action && isAcknowledgedLegacyUserStop(run);
   const nativeUserStop = !wait && run.runtimeMode === "native" && run.companyId === issue.companyId && run.nativeIssueId === issue.id
       && isAcknowledgedNativeStop({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
   if (legacyUserStop || nativeUserStop) {
     if (canOfferStoppedAcceptedCard) {
-      if (input.cleanupSettling) return { ...base, state: "working", canRetry: false };
+      const recoveryActive = Boolean(
+        action && (system?.state === "running" || (system?.nextAttemptAt && system.nextAttemptAt > now)),
+      );
+      if (input.cleanupSettling || recoveryActive) return { ...base, state: "working", canRetry: false };
       return {
         ...base,
         state: "failed",
@@ -583,17 +588,6 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       retryWait: {
         reason: "missing_low_trust_boundary_scope",
         message: "This agent uses low-trust review without a project or task boundary. Set a boundary or switch it to Standard in agent settings, then retry.",
-      },
-    };
-  }
-  if (run.status === "cancelled" && canOfferStoppedAcceptedCard && !projectAccess) {
-    return {
-      ...base,
-      state: "failed",
-      canRetry: true,
-      retryWait: {
-        reason: STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON,
-        message: STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE,
       },
     };
   }
