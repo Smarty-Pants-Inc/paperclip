@@ -14,6 +14,8 @@ export const NATIVE_STATUS_ARBITER_POLICY_VERSION = "phase6-v14";
 /** The automatic continuation after a failed turn is used once per chain. */
 export const NATIVE_RUN_FAILED_RETRY_CAUSE = "native_run_failed";
 export const NATIVE_RESPONSE_WAKE_WAITING_REASON = "response_wake_waiting_for_input";
+/** The continuation key of a server-settled "ended without an accepted finish" result (#23873). */
+export const nativeFinishRefusedContinuationKey = (runId: string) => `native-finish-refused:${runId}`;
 export const EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST = "external_chat_response_wait_authorization_lost";
 export const NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE = "native_blocker_superseded_by_queued_request";
 export const NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION =
@@ -258,6 +260,11 @@ export function arbitrateNativeStatus(input: {
   nativeReviewOutcome?: "resolved" | "pending" | "stale";
   toolCallLoopContinuation?: boolean;
   /**
+   * The turn saved a reply but every completion report it made was refused, and the server settled it as
+   * "ended without an accepted finish" (#23873; native-session-executor.ts nativeFinishRefusedReplyResult).
+   */
+  finishRefusedReply?: boolean;
+  /**
    * This run, as the configured participant, recorded the approval that
    * completed the task's final execution-policy stage. That durable decision is
    * the completion authority for its done report, as the policy intends.
@@ -334,6 +341,15 @@ export function arbitrateNativeStatus(input: {
     policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
     statusAction: "preserve", toStatus: input.priorIssueStatus,
     reasonCode: "case_handoff_waiting_for_release", unblockDescriptor: null,
+    effects: [{ kind: "release_checkout" }],
+  };
+  // #23873: the agent replied but the completion contract refused every report it made, so the turn ended without
+  // an accepted finish. That is not a failure: the task keeps its status and waits for the next input, as after a
+  // person's Stop (native-run-finalizer.ts), and the session is kept. No retry, no continuation, no recovery run.
+  if (input.finishRefusedReply && input.terminalState === "succeeded") return {
+    policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+    statusAction: input.priorIssueStatus === "in_progress" ? "in_progress" : "preserve", toStatus: input.priorIssueStatus,
+    reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null,
     effects: [{ kind: "release_checkout" }],
   };
   if (input.providerModelRejected && input.terminalState === "failed" &&

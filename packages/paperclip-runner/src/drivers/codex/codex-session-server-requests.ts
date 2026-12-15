@@ -7,7 +7,7 @@ import {
 } from "../../contracts/codex.js";
 import { validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
 import { prpSemanticResultConflictMessage } from "../../contracts/completion-result.js";
-import { runnerDeliveryOf, type CodexRpcServerRequest } from "./app-server-transport.js";
+import { redactCodexDiagnostic, runnerDeliveryOf, type CodexRpcServerRequest } from "./app-server-transport.js";
 import {
   boundedCodexValue,
   codexToolAcceptsResult as toolAcceptsResult,
@@ -183,8 +183,15 @@ async function handleServerRequestBody(
         state.diagnoseUnsupported(`dynamic tool ${tool}`);
         return rejectedToolCall("Unsupported tool.");
       }
+      // #23873: a refused completion report leaves a durable, turn-bound record, so the server can tell a turn whose
+      // every report was refused from one that never reported, even when the refusal is made here in the Runner.
+      const refused = (text: string) => {
+        state.emit("harness.diagnostic", { code: "completion_report_refused", tool, message: redactCodexDiagnostic(text) },
+          { turnId, itemId: callId });
+        return rejectedToolCall(text);
+      };
       if (!isRetainableCodexPayload(request.params.arguments)) {
-        return rejectedToolCall(
+        return refused(
           "Semantic result exceeded the retained payload limit.",
         );
       }
@@ -195,23 +202,26 @@ async function handleServerRequestBody(
             tool: "get_task_context", callId: `${callId}:continuation`, threadId, turnId, arguments: {},
           }) : undefined);
       } catch (error) {
-        return rejectedToolCall(boundedText(error instanceof Error ? error.message : error));
+        return refused(boundedText(error instanceof Error ? error.message : error));
       }
       if (state.terminal || state.activeTurnId !== turnId) {
-        return rejectedToolCall("The turn ended while resolving completion. The result was not accepted.");
+        return refused("The turn ended while resolving completion. The result was not accepted.");
       }
       const validation = validatePrpStructuredRunResult(completionInput);
       if (!validation.ok) {
+        const text = "Invalid semantic result.";
+        refused(text);
         return {
           success: false,
           contentItems: [
-            { type: "inputText", text: "Invalid semantic result." },
+            { type: "inputText", text },
           ],
         };
       }
       if (
         !toolAcceptsResult(tool, validation.result, completionInput !== request.params.arguments)
       ) {
+        refused(tool === CODEX_BLOCK_TOOL_NAME ? "paperclip_block requires reportedWorkDisposition=blocked." : "paperclip_finish disposition not accepted.");
         return {
           success: false,
           contentItems: [
@@ -229,15 +239,15 @@ async function handleServerRequestBody(
       try {
         feedback = await state.completionFeedback?.(validation.result) ?? feedback;
       } catch (error) {
-        return rejectedToolCall(boundedText(error instanceof Error ? error.message : error));
+        return refused(boundedText(error instanceof Error ? error.message : error));
       }
       state.assertProtocolIntegrity();
       if (state.terminal || state.activeTurnId !== turnId) {
-        return rejectedToolCall("The turn ended while checking completion. The result was not accepted.");
+        return refused("The turn ended while checking completion. The result was not accepted.");
       }
       const admission = admitResult(state, validation.result, callId, turnId);
       if (admission === "conflict") {
-        return rejectedToolCall(prpSemanticResultConflictMessage(state.result));
+        return refused(prpSemanticResultConflictMessage(state.result));
       }
       return {
         success: true,
