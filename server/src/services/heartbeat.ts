@@ -4220,6 +4220,9 @@ export function heartbeatService(
             .where(eq(nativeRunFinalizations.runId, run.id))
             .limit(1)
             .then((rows) => rows[0] ?? null);
+          // Masked again with the run's CURRENT registered values; a failed read drops the detail.
+          const failureDetail = coordinator?.failureDetail
+            ? await createRunSecretRedactionRegistry(db).redactForRun(run.companyId, run.id, coordinator.failureDetail).catch(() => null) : null;
           await appendRunEvent(run, {
             eventType: "lifecycle",
             stream: "system",
@@ -4240,11 +4243,11 @@ export function heartbeatService(
               // event as well: a same-run retry reopens the log stream, so the
               // first attempt's stderr must not be the only explanation for
               // why a live warm runner was replaced.
-              failureDetail: coordinator?.failureDetail ?? null,
+              failureDetail,
             },
           }).catch(() => undefined);
           const failedAttachment = describeFailedAttachment(
-            (coordinator?.failureDetail as { message?: unknown } | null)?.message,
+            (failureDetail as { message?: unknown } | null)?.message,
           );
           if (failedAttachment) {
             await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message: failedAttachment,

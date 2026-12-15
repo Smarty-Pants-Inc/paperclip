@@ -53,7 +53,7 @@ import {
   profileIdsInBindingOrder,
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
-import { canonicalToolArguments, maskProviderSecrets, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
+import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
 import {
   compilePolicySelector,
   indexPoliciesBySelector,
@@ -1949,6 +1949,22 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       "An earlier operation with this request cannot be attributed to the person who opened this session. Reconcile it before retrying; use a new explicit idempotency key only for an intentional new operation.",
       { reasonCode: "legacy_tool_idempotency_unverifiable" },
     );
+    // Arguments that hold a provider secret (a 1Password secret field) had a plain identity before it was keyed:
+    // look that key up, lookup only and in the same opener scopes, so a write replayed across the upgrade runs once.
+    const priorIdentityHash = input.request.sideEffecting && input.request.idempotencyKey == null
+      ? priorToolRequestIdentityHash(input.request.arguments) : null;
+    if (priorIdentityHash) {
+      const priorKey = sideEffectIdempotencyKey(ctx, priorIdentityHash);
+      const scopedKey = sessionOpener ? `${priorKey}:opened_by:${sha256(sessionOpener)}` : priorKey;
+      const prior = await db.select().from(toolInvocations).where(and(
+        eq(toolInvocations.companyId, input.companyId), inArray(toolInvocations.idempotencyKey, [...new Set([scopedKey, priorKey])])));
+      for (const row of prior.sort((a, b) => Number(b.idempotencyKey === scopedKey) - Number(a.idempotencyKey === scopedKey))) {
+        if (row.idempotencyKey === scopedKey) return { invocation: row, replayed: true, actionRequest: null };
+        const opener = invocationOpener(row);
+        if (opener === sessionOpener) return { invocation: row, replayed: true, actionRequest: null };
+        if (opener === null) throw unattributedEarlierOperation();
+      }
+    }
     if (sessionOpener && unscopedIdempotencyKey) {
       const [unscoped] = await db.select().from(toolInvocations).where(and(
         eq(toolInvocations.companyId, input.companyId),

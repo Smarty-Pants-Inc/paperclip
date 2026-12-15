@@ -188,7 +188,15 @@ function toolArgumentsEncryptionKey(secret: string) {
   return Buffer.from(hkdfSync("sha256", secret, Buffer.alloc(0), TOOL_ARGUMENTS_ENCRYPTION_CONTEXT, 32));
 }
 
-function containsSensitiveToolArguments(canonicalArguments: string) {
+/** The identity the previous release gave arguments that are sensitive only for a provider secret, else null: a
+ * lookup-only key, so a write replayed across the upgrade finds its earlier invocation. */
+export function priorToolRequestIdentityHash(value: unknown) {
+  const canonical = canonicalToolArguments(value);
+  return containsSensitiveToolArguments(canonical) && !containsSensitiveToolArguments(canonical, false)
+    ? createHash("sha256").update(canonical).digest("hex") : null;
+}
+
+function containsSensitiveToolArguments(canonicalArguments: string, providerSecrets = true) {
   try {
     const value: unknown = JSON.parse(canonicalArguments);
     // Wrapping preserves recursive redaction for root arrays and strings too.
@@ -202,7 +210,7 @@ function containsSensitiveToolArguments(canonicalArguments: string) {
     return (
       containsTransferCapabilityUrl(serialized) ||
       redactSensitiveText(stableSerialize(redacted)) !== serialized ||
-      maskProviderSecrets(value) !== value
+      (providerSecrets && providerSecretValues(value).length > 0)
     );
   } catch {
     // Canonical arguments normally come from canonicalToolArguments. Never
@@ -398,6 +406,19 @@ function cutWholeCharacters(text: string, max: number): string {
 // result or in arguments) becomes its shape, and a stray secret-typed field or a resolved secret ({ value }) is masked,
 // also inside a JSON string such as a result's `content`. The hash and size still describe the value.
 const PROVIDER_SECRET_FIELD_TYPES = new Set(["Concealed", "Totp", "CreditCardNumber", "SshKey"]);
+/** The values maskProviderSecrets hides (secret-typed fields and a resolved { value }), for scrubbing free text. */
+export function providerSecretValues(value: unknown): string[] {
+  if (typeof value === "string") {
+    if (!/^\s*[[{]/.test(value)) return [];
+    try { return providerSecretValues(JSON.parse(value)); } catch { return []; }
+  }
+  if (!value || typeof value !== "object") return [];
+  const record = value as Record<string, unknown>, entries = Object.entries(record);
+  const own = !Array.isArray(value) && typeof record.value === "string"
+    && (PROVIDER_SECRET_FIELD_TYPES.has(String(record.fieldType)) || entries.length === 1) ? [record.value] : [];
+  return [...own, ...entries.flatMap(([, item]) => providerSecretValues(item))];
+}
+
 export function maskProviderSecrets(value: unknown): unknown {
   if (typeof value === "string") {
     if (!/^\s*[[{]/.test(value)) return value;

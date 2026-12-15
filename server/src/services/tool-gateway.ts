@@ -98,7 +98,7 @@ import {
 } from "./mcp-tasks.js";
 import { logger } from "../middleware/logger.js";
 import { secretOutputForms } from "./agent-identity-redaction.js";
-import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { registerRunProtectedText } from "./run-protected-text.js";
 import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
 import { connectionSourceSlug, pluginAppSlug } from "@paperclipai/shared";
@@ -312,6 +312,7 @@ import {
   resolveToolActionSigningSecret,
   signToolArguments,
   maskProviderSecrets,
+  providerSecretValues,
   summarizeToolValue,
   toolRequestIdentityHash,
   TOOL_ACTION_REQUEST_SIGNING_GRACE_MS,
@@ -10440,6 +10441,18 @@ export function createToolGatewayService(
    * of a parked ask-first request, so both produce identical persistence,
    * events, and audit entries.
    */
+  /** A failed call's error text, stored, logged and forwarded with the run's CURRENT registered values and the provider
+   * secrets in the call's arguments, also for a call bound to no run (a Test-tab or board call). Scrubs the error too. */
+  async function scrubToolError(session: ToolGatewaySession, parameters: unknown, error: unknown) {
+    const redactRun = session.runId ? await createRunSecretRedactionRegistry(db).redactorForRun(session.companyId, session.runId) : null;
+    const handed = providerSecretValues(parameters);
+    const scrub = (text: string) => redactRegisteredSecretValues(redactRun ? redactRun(text) : text, handed);
+    if (!(error instanceof Error)) return scrub(String(error));
+    error.message = scrub(error.message);
+    if (error.stack) error.stack = scrub(error.stack);
+    return error.message;
+  }
+
   async function runTestToolInvocation(args: {
     session: ToolGatewaySession;
     tool: ToolGatewayDescriptor;
@@ -10559,7 +10572,7 @@ export function createToolGatewayService(
           : err instanceof ToolGatewayHttpError
             ? err.reasonCode
             : "tool_execution_failed";
-      const message = err instanceof Error ? err.message : String(err);
+      const message = await scrubToolError(args.session, args.parameters, err);
       await persistToolTestOutcome(db, args.invocationId, {
         status: status === 504 ? "timed_out" : status === 429 ? "rate_limited" : "failed",
         errorCode: reasonCode, errorMessage: message,
@@ -14670,10 +14683,7 @@ export function createToolGatewayService(
             reasonCode === "runtime_restart_backoff" ||
             reasonCode === "runtime_restart_suppressed");
         const isDeferred = status === 504 || isRuntimeDeferred;
-        const errorText = normalizedError instanceof Error ? normalizedError.message : String(normalizedError);
-        // Stored and forwarded with the run's CURRENT registered values (a tool may have handed one over in this call).
-        const message = session.runId
-          ? (await createRunSecretRedactionRegistry(db).redactorForRun(session.companyId, session.runId))(errorText) : errorText;
+        const message = await scrubToolError(session, effectiveParameters, normalizedError);
         if (reasonCode === "elicitation_required") {
           throw normalizedError;
         }

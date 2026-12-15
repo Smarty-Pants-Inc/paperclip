@@ -148,9 +148,8 @@ import { bindAntigravityTransportRetirement, prepareAntigravityRunnerCredentials
 
 import { inferOpenAiCompatibleBiller, type AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { sandboxSyncMinimumTimeoutMs } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
-import { createAgentIdentityRedactor, protectedCheckpointExemptions, secretOutputForms } from "../agent-identity-redaction.js";
-import { attachRunOutputRedactor, registerRunProtectedText } from "../run-protected-text.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { createAgentIdentityRedactor, protectedCheckpointExemptions } from "../agent-identity-redaction.js";
+import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
@@ -12814,10 +12813,6 @@ async function executePaperclipNativeSessionAttempt(
     replayPortablePreparation
       ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
       : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }));
-  // Values a tool handed this run earlier (before a restart, or in another process) are its protected text too, so error,
-  // failureDetail and recovery-tail writes mask the run's CURRENT registry. A failed read leaves the read-time masks.
-  registerRunProtectedText(input.execution.binding.runId, secretOutputForms(await createRunSecretRedactionRegistry(input.db)
-    .redactionValuesForRun(input.execution.binding.companyId, input.execution.binding.runId).catch(() => [])));
   // Snapshots and warm checkpoints use the identity redactor; it masks protected text too.
   const identityRedactor = attachRunOutputRedactor(input.execution.binding.runId,
     createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY));
