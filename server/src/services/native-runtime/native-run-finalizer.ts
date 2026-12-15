@@ -1409,7 +1409,8 @@ async function recoverCommittedNativeChatResponseInScope(
                     presentationSource: resolved.decision.chosenSource },
                 }, replyActivity);
               }
-              continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds };
+              // The source event lets a reader find this reply's native completion exactly.
+              continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds, sourceEventId: reply.sourceEventId };
             }
             await tx.update(heartbeatRuns).set({
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({

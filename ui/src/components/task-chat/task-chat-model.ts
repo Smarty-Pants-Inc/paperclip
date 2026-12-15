@@ -129,6 +129,8 @@ export interface TaskChatMessageItem {
   completedAtMs?: number;
   /** The native item this answer is (or was saved from); the same for its native and saved copies. */
   nativeItemId?: string;
+  /** A native saved answer whose native completion is not recorded yet: its footer shows no number. */
+  nativeEndPending?: boolean;
   origin?: "comment" | "fast_response";
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
