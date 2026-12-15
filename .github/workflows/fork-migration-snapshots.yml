@@ -12,20 +12,20 @@ on:
 permissions:
   contents: read
 
-# Another label's event creates no job; its run gets its own group so it cannot
-# cancel a run in progress.
 concurrency:
-  group: fork-migration-snapshots-${{ github.event.pull_request.number }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'upstream-merge' && format('-{0}', github.run_id) || '' }}
+  group: fork-migration-snapshots-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   snapshots:
     name: Migration snapshots kept
     # Drafts create no job here; ci-base/ and ci-tip/ baseline drafts keep it.
+    # On a ready PR every label event re-runs it, as before: a skipped run would
+    # replace the passing check that Mergify requires for migration PRs.
     if: >-
       (!github.event.pull_request.draft &&
        (github.event.action == 'ready_for_review' ||
-        ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == 'upstream-merge'))) ||
+        github.event.action == 'labeled' || github.event.action == 'unlabeled')) ||
       startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
       startsWith(github.event.pull_request.head.ref, 'ci-tip/')
     runs-on: ubuntu-latest

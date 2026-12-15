@@ -2,13 +2,9 @@ name: PR
 run-name: >-
   ${{ contains(github.event.pull_request.labels.*.name, 'profile-ci') && github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'profile-ci') && format('CI profile · PR #{0}', github.event.pull_request.number) || '' }}
 
-# A draft pull request is code that has not been reviewed yet. CI runs only
-# after review passes on the exact head: the reviewer marks the PR ready for
-# review (ready_for_review), and any new push to a ready PR converts it back to
-# draft so the new head waits for its own review.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 permissions:
   actions: read
@@ -17,18 +13,19 @@ permissions:
 
 jobs:
   ci:
-    # Never on a draft. Never on opened/synchronize/reopened: only a review
-    # pass (ready_for_review) or an explicit CI label starts CI. The ci-base/
-    # and ci-tip/ pull requests are drafts on purpose (the fix-line baseline and
-    # the full-suite tip runs), so their CI keeps running on every event.
+    # Review before CI: a pull request gets CI only when review marks it ready
+    # (ready_for_review on a non-draft) or on an explicit CI label; opened,
+    # synchronize and reopened start no runner. The ci-base/ and ci-tip/
+    # baseline drafts keep running on every event.
     if: >-
       !startsWith(github.head_ref, 'mergify/merge-queue/') &&
-      (((startsWith(github.event.pull_request.head.ref, 'ci-base/') || startsWith(github.event.pull_request.head.ref, 'ci-tip/')) &&
+      (((startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
+         startsWith(github.event.pull_request.head.ref, 'ci-tip/')) &&
         ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
          (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
          github.event.label.name == 'upstream-merge')) ||
        (!github.event.pull_request.draft &&
-        ((github.event.action == 'ready_for_review') ||
+        (github.event.action == 'ready_for_review' ||
          (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
          ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == 'upstream-merge'))))
     # Master requires CODEOWNERS review for .github/**, including this workflow.
@@ -47,8 +44,12 @@ jobs:
       github.event.sender.login != 'mergify[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Only these two; every other scope is none. convertPullRequestToDraft with
+    # GITHUB_TOKEN is refused ("Resource not accessible by integration") unless
+    # contents is write as well as pull-requests (cli/cli#8910). The job checks
+    # out nothing and runs only the two gh api calls below.
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
     steps:
       - name: Convert pull request to draft
