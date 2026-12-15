@@ -103,7 +103,12 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
         originalFailureCode: "agent_paused", workspaceRestoreFailure: "restore_failed", continuationDelivery: "invalidated",
         workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [f.leaseId] },
         automaticRecovery: { policy: "preserve_without_replay_v1", runId: f.runId, replay: "blocked", actionOutcome: "unknown",
-          recordedAt: now.toISOString() } } }).returning();
+          recordedAt: now.toISOString() },
+        // Saved-work recovery is adopted at once and runs until the files are saved.
+        systemRecovery: { schema: "paperclip.system-recovery.v1", policyVersion: 1, capturePolicyVersion: 3, phase: "verify_execution",
+          state: "running", sourceRunId: f.runId, generationId: randomUUID(), attemptId: randomUUID(), attempts: 1, retriesUsed: 0,
+          revision: 1, intentId: null, firstFailureAt: null, nextAttemptAt: null, deadlineAt: null, providerCooldownAt: null,
+          failure: null, preservationOperationIds: [], freshAttemptRunId: null } } }).returning();
     if (options.saved !== false) await saveFiles(f, action!);
     return action!;
   }
@@ -142,6 +147,9 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     const stop = subscribeDatabaseWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, event => { events.push(event); });
     return { events, stop };
   };
+  /** "Couldn't answer your message ... press Retry" notices in the chat. */
+  const retryNotices = async (f: Chat) => (await db.select().from(issueComments).where(and(
+    eq(issueComments.companyId, f.companyId), sql`${issueComments.body} like '%press Retry%'`))).map(comment => comment.body);
   const resume = async (f: Chat) => {
     await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
     await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
@@ -205,6 +213,8 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     expect(await waits()).toEqual(settled);
     expect(settled.length).toBeLessThanOrEqual(2);
     expect(signals.events.length).toBe(signalled);
+    // The files are saved and the hold still stands: the person is told to press Retry, once.
+    expect(await retryNotices(f)).toHaveLength(1);
   }, 60_000);
 
   // Only a receipt that keeps the Resume's claim is selected again; any other one is not
@@ -321,6 +331,9 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     expect(refused?.payload?.executionWait).toMatchObject({ reason: "message_predates_stop", trigger: "pause_lifted",
       savedAtPauseStop: true, status: "paused", message: PAUSE_SAVED_RECOVERY_WAIT_MESSAGE });
     expect(await runsAfterStop(f)).toEqual([]);
+    // The save takes longer than the 30 s passes.
+    await agedPass(f);
+    await agedPass(f);
     await saveFiles(f, (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id)))[0]!);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
     // Later worker ticks (the 30 s passes see the receipt as idle).
@@ -331,6 +344,36 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     console.info("window: runs after the save", JSON.stringify(runs.map(run => ({ id: run.id, wakeCommentIds: run.contextSnapshot?.wakeCommentIds }))),
       "hand-back", JSON.stringify((await handBack(f))?.payload?.executionWait));
     expect(runs.filter(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(f.firstId))).toHaveLength(1);
+    // Nothing told the person to press Retry for a message that was then sent.
+    expect(await retryNotices(f)).toEqual([]);
+  }, 60_000);
+
+  // The person is told to press Retry when nothing will send the message on its own: the
+  // saved-work recovery gave up, it ran past its own deadline, or the receipt has no Pause claim.
+  it.each(["recovery-exhausted", "recovery-past-deadline", "no-pause-claim"] as const)
+  ("posts the press-Retry notice once while the hold stands (%s)", async shape => {
+    const f = await seedPausedChat();
+    await requeueNativePreDispatchInput(db, { id: f.runId, companyId: f.companyId });
+    const action = await recordSavedNoReplayHold(f, { saved: false });
+    const evidence = action.evidence as Record<string, unknown>;
+    const recovery = evidence.systemRecovery as Record<string, unknown>;
+    if (shape === "recovery-exhausted") await db.update(issueRecoveryActions).set({ evidence: { ...evidence,
+      systemRecovery: { ...recovery, state: "exhausted" } } }).where(eq(issueRecoveryActions.id, action.id));
+    if (shape === "recovery-past-deadline") await db.update(issueRecoveryActions).set({ evidence: { ...evidence,
+      systemRecovery: { ...recovery, firstFailureAt: Date.now() - 600_000, deadlineAt: Date.now() - 1_000 } } })
+      .where(eq(issueRecoveryActions.id, action.id));
+    if (shape === "no-pause-claim") {
+      const saved = await handBack(f);
+      const { savedAtPauseStop: _claim, ...wait } = saved!.payload!.executionWait as Record<string, unknown>;
+      await db.update(agentWakeupRequests).set({ payload: { ...saved!.payload, executionWait: wait } })
+        .where(eq(agentWakeupRequests.id, saved!.id));
+    }
+    await resume(f);
+    for (let count = 0; count < 3; count += 1) await agedPass(f);
+    expect(await runsAfterStop(f)).toEqual([]);
+    expect(await retryNotices(f)).toHaveLength(1);
+    for (let count = 0; count < 2; count += 1) await agedPass(f);
+    expect(await retryNotices(f)).toHaveLength(1);
   }, 60_000);
 
   // The release leg itself, on the recorded run: before the files are saved the hold
