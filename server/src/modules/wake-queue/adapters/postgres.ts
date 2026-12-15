@@ -28,7 +28,6 @@ import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js"
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
-import { sourceRunInputsAnswered } from "./retry-source-inputs.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
@@ -598,34 +597,6 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS)))
         .returning({ id: agentWakeupRequests.id });
       return rows.length > 0;
-    },
-
-    async foldRetryAnsweredBySourceRun({ companyId, issueId, wake, finishingRunId, now }) {
-      const retry = wake.payload.taskRetry as Record<string, unknown> | undefined;
-      // Fold only a bare Retry. One that carries other input (a chat-bound request, a merged message,
-      // approval or wake context, or a coalesced signal) holds work the answering run never read.
-      const bare = Object.keys(wake.payload).every(key => ["issueId", "taskRetry", "executionWait"].includes(key));
-      if (wake.authorizedFailedChatRetry || wake.requestedByActorType !== "user" || !bare ||
-          wake.queuedCommentIds.length > 0 || wake.deferredCommentIds.length > 0 ||
-          retry?.schema !== "paperclip.task-retry.v1" || retry.sourceRunId !== finishingRunId ||
-          retry.chatActionId || retry.queuedChatRequestId) return false;
-      // A succeeded run is not a published answer: it can finish with no reply. Fold only when every
-      // message the source run received already has a saved reply; otherwise the Retry stays.
-      if (!await sourceRunInputsAnswered(tx, { companyId, issueId, runId: finishingRunId })) return false;
-      const rows = await tx.update(agentWakeupRequests)
-        .set({ status: "coalesced", runId: finishingRunId, finishedAt: now, updatedAt: now })
-        .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.agentId, wake.agentId),
-          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
-          isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.coalescedCount, 0),
-          sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-          sql`exists (select 1 from heartbeat_runs r where r.company_id = ${companyId} and r.id = ${finishingRunId}
-            and r.status = 'succeeded' and r.finished_at > ${agentWakeupRequests.requestedAt})`))
-        .returning({ id: agentWakeupRequests.id });
-      if (!rows.length) return false;
-      await notifyStrandedAgentStatus(tx, { companyId, agentId: wake.agentId });
-      await notifyChatInboundWakeNotices(tx, { companyId });
-      await notifyExternalConversationSettlement(tx, { companyId, issueId });
-      return true;
     },
 
     async isCompletedOnboardingHandoffWake(input) {
