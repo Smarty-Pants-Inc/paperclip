@@ -16,10 +16,15 @@ export function hasIssueReadBody(comment: IssueComment) {
   return "bodySource" in comment && comment.bodySource === issueRead;
 }
 
+/** The run facts that decide whether a queued wake's messages are starting. */
+export type QueuedStartRun = Pick<RunForIssue, "runId" | "status" | "startedAt" | "createdAt"> &
+  Partial<Pick<RunForIssue, "contextIssueId" | "wakeupRequestId" | "retryOfRunId" | "wakeCommentIds" |
+    "wakeCommentId" | "contextCommentId">>;
+
 /** Presentation only. Admission has accepted these inputs, but has not consumed them. */
 export function startingQueuedCommentIds(
   queue: IssueQueuedCommentQueue | null | undefined,
-  runs: readonly RunForIssue[],
+  runs: readonly QueuedStartRun[],
 ): ReadonlySet<string> {
   // The user's Interrupt is delivering this queue. Every page load, not only
   // the tab that clicked, shows its messages as sent.
@@ -28,9 +33,12 @@ export function startingQueuedCommentIds(
       !entry.source && !entry.comment.authorAgentId && !entry.comment.deletedAt ? [entry.comment.id] : []));
   }
   if (!queue?.queueId || queue.state !== "queued" || queue.targetRunId) return new Set();
+  // The server says "queued" only while the wake's run is still queued, so a
+  // run of this wake that has started is a newer read than the queue: its
+  // first turn is taking these messages.
   const owners = runs.filter(run => run.contextIssueId === queue.issueId &&
-    run.wakeupRequestId === queue.queueId && run.status === "queued" &&
-    !run.startedAt && !run.retryOfRunId);
+    run.wakeupRequestId === queue.queueId && !run.retryOfRunId &&
+    ((run.status === "queued" && !run.startedAt) || run.status === "running"));
   if (owners.length !== 1 || runs.some(run => run.contextIssueId === queue.issueId &&
     run.runId !== owners[0]!.runId && run.status === "running")) return new Set();
   const run = owners[0]!;
