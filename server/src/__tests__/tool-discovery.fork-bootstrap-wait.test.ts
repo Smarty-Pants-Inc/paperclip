@@ -14,6 +14,14 @@ function deferred() {
   return { promise, resolve };
 }
 
+async function waitUntil(condition: () => boolean, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not met before the deadline");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 describe("tool discovery wait admission (fork)", () => {
   it("admits 200 waiting listings in FIFO order with at most `concurrency` active", async () => {
     const scheduler = createToolDiscoveryScheduler(2, 32);
@@ -134,11 +142,18 @@ const support = await getEmbeddedPostgresTestSupport();
         gateway, gatewayPublicId: fixture.namedGateway.gatewayPublicId, bearerToken: fixture.token.token,
       })).rejects.toMatchObject({ status: 503, reasonCode: "tool_discovery_busy" });
 
+      // Observe (without replacing) the scheduler calls, to know when the bootstraps have queued.
+      const runCalls = vi.spyOn(toolDiscoveryScheduler, "run");
+      const waitingListings = () => runCalls.mock.calls.filter((call) => call[2]?.wait === true).length;
       bootstraps = Array.from({ length: 200 }, () => bootstrap());
       const controller = new AbortController();
       const cancelled = bootstrap(controller.signal);
-      // Let every bootstrap authenticate and join the queue before cancelling.
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      try {
+        // Let every bootstrap authenticate and join the queue before cancelling.
+        await waitUntil(() => waitingListings() >= 201);
+      } finally {
+        runCalls.mockRestore();
+      }
       controller.abort(new Error("native_session_cancelled"));
       await expect(cancelled).rejects.toThrow("native_session_cancelled");
       expect((await list()).status).toBe(503);
