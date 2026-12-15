@@ -3092,6 +3092,32 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const emptyStoppedRunIds = new Set<string>();
     const sourceRunByItemId = new Map<string, string>();
     const commentsById = new Map(projectedComments.map(comment => [comment.id, comment]));
+    // A run's saved reply never sorts after the person message that opened the next run. Without a
+    // transcript (a compact read after a reload) the reply's only time is its save, which can come
+    // after that message even though the reply was written, and drawn live, before it.
+    const nextRunInputMsByRun = new Map<string, number>();
+    {
+      const ordered = [...runs].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
+      const savedMsByRun = new Map<string, number[]>();
+      for (const comment of projectedComments) {
+        const runId = comment.authorType === "agent" && !comment.deletedAt ? replyRunId(comment) : null;
+        if (runId) savedMsByRun.set(runId, [...(savedMsByRun.get(runId) ?? []), toMs(comment.createdAt)]);
+      }
+      for (const [index, run] of ordered.entries()) {
+        const next = ordered[index + 1];
+        // Where that message is drawn: a queued follow-up sits at its consuming run's start, like its own entry.
+        const sent = [...(next ? openingInputsByRun.get(next.id)?.questionIds ?? [] : [])]
+          .map(id => commentsById.get(id)).filter(comment => comment?.authorType === "user")
+          .map(comment => toMs(conversationMode && comment!.followUpRequested && comment!.consumedByRunId &&
+            !comment!.steeredIntoRunId && comment!.conversationAnchorAt ? comment!.conversationAnchorAt : comment!.createdAt))
+          .filter(Number.isFinite);
+        const cap = Math.min(...sent) - 1;
+        // A note this run saved after that message (any save but its last) means its final came later too.
+        const noteSavedAfter = [...savedMsByRun.get(run.id) ?? []].sort((a, b) => a - b).slice(0, -1).some(at => at >= cap);
+        if (sent.length && !noteSavedAfter) nextRunInputMsByRun.set(run.id, cap);
+      }
+    }
+    const beforeNextRunInput = (runId: string, ms: number) => Math.min(ms, nextRunInputMsByRun.get(runId) ?? Infinity);
     for (const { item } of orderedEntries) {
       if (item.kind !== "message" || item.author !== "agent") continue;
       const comment = commentsById.get(item.id);
@@ -3630,7 +3656,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // Ordinary saved comments retain send order; only native reply
               // receipts can assign a different opening/question slot.
               sourceIsPaperclipRunner && sourcePresentationItem && !replyPlacementByCommentId.has(sourcePresentationItem.id)
-                ? toMs(sourcePresentationItem.createdAtIso) : 0,
+                ? beforeNextRunInput(source.id, toMs(sourcePresentationItem.createdAtIso)) : 0,
             ),
           });
           settledRunIds.add(source.id);
@@ -4107,9 +4133,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // A completion reply is saved after its run ends, seconds after
               // its final was drawn: keep it where the final was authored, not
               // below a question sent in that gap.
+              // A loaded transcript's authored time is the truth; only without it is the save capped.
               savedFinal && !replyPlacementByCommentId.has(finalResponse.id)
-                ? Math.min(toMs(finalResponse.createdAtIso), finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown
-                  ? toMs(finalEntry.firstSeenAt ?? finalEntry.ts) || Infinity : Infinity) : 0)
+                ? finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown && toMs(finalEntry.firstSeenAt ?? finalEntry.ts)
+                  ? Math.min(toMs(finalResponse.createdAtIso), toMs(finalEntry.firstSeenAt ?? finalEntry.ts))
+                  : beforeNextRunInput(source.id, toMs(finalResponse.createdAtIso)) : 0)
             : segment.startMs,
         });
       }
