@@ -59,6 +59,14 @@ export function systemRecordedContinuation(evidence: Record<string, unknown> | n
   return !evidence?.explicitUserContinuation && typeof reconciliation?.actorId === "string" && SYSTEM_RECORDERS.has(reconciliation.actorId);
 }
 
+/** The row-level SQL twin of `runStoppedByPerson`, over any result_json expression (a column of an aliased table, or heartbeatRuns.resultJson). */
+export function personStoppedResultSql(result: SQL): SQL {
+  return sql`((${result} ? 'personStop' and (${result}#>'{personStop,pending}' is null or jsonb_array_length(coalesce(${result}#>'{personStop,pending}', '[]'::jsonb)) > 0))
+    or ${result} ? 'personStopHeld' or ${result}#>>'{startupCancellation,requestedBy,type}' in ('board', 'user') or ${result} ? 'retirementRetryStop'
+    or ${result}->>'operatorInterrupted' = 'true' or ${result}->>'cancelledByActorType' = 'user'
+    or ${result}#>>'{cancellation,initiator,type}' in ('user', 'agent'))`;
+}
+
 /** The same reading in SQL, for a task's runs: any run of this issue that a person stopped at or after `since`, by the Stop's OWN time
  * (a later write to an old stopped run, a log or a delivery id, is not a new Stop). */
 export async function personStoppedIssueSince(db: Db, input: { companyId: string; issueId: string; since: Date }): Promise<{ id: string } | null> {
@@ -70,10 +78,7 @@ export async function personStoppedIssueSince(db: Db, input: { companyId: string
     eq(heartbeatRuns.companyId, input.companyId),
     sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}, nullif(${heartbeatRuns.contextSnapshot}->>'issueId', '')::uuid) = ${input.issueId}`,
     sql`${stoppedAt} >= ${since}::timestamptz`,
-    sql`((${result} ? 'personStop' and (${result}#>'{personStop,pending}' is null or jsonb_array_length(coalesce(${result}#>'{personStop,pending}', '[]'::jsonb)) > 0))
-      or ${result} ? 'personStopHeld' or ${result}#>>'{startupCancellation,requestedBy,type}' in ('board', 'user') or ${result} ? 'retirementRetryStop'
-      or ${result}->>'operatorInterrupted' = 'true' or ${result}->>'cancelledByActorType' = 'user'
-      or ${result}#>>'{cancellation,initiator,type}' in ('user', 'agent'))`,
+    personStoppedResultSql(sql`${result}`),
   )).limit(1);
   return stopped ?? null;
 }

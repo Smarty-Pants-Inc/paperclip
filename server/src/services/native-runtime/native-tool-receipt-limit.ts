@@ -1,3 +1,4 @@
+import { runStoppedByPerson } from "../person-stop-result.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, type heartbeatRuns, type Db } from "@paperclipai/db";
 import { validatePrpEvent } from "../../vendor/paperclip-runner/index.js";
@@ -14,7 +15,8 @@ export const NATIVE_TOOL_RECEIPT_LIMIT_HINT = "The previous turn stopped because
 export function nativeRunHasStopRequest(resultJson: Record<string, unknown> | null | undefined): boolean {
   if (!resultJson) return false;
   const cancellation = readRunCancellation(resultJson);
-  return Boolean(resultJson.nativeCancellation || resultJson.executionCancellation || resultJson.cancelledByActorType
+  // A person's turn-only or held Stop, or a Stop of a run that never started, is a stop request too.
+  return runStoppedByPerson({ resultJson }) || Boolean(resultJson.nativeCancellation || resultJson.executionCancellation || resultJson.cancelledByActorType
     || resultJson.cancelledByUserId || resultJson.interruptedByActorType || resultJson.queuedCommentInterruptQueueId
     || resultJson.issueMutationStopId || resultJson.operatorInterrupted === true
     || (cancellation && cancellation.initiator.type !== "system" && cancellation.initiator.type !== "provider"));

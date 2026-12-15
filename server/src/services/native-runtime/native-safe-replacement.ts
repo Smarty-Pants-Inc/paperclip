@@ -1,3 +1,4 @@
+import { personStoppedResultSql } from "../person-stop-result.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
@@ -70,6 +71,7 @@ function historicalListenerGuardPending() {
     isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId),
     isNull(heartbeatRuns.sessionIdBefore), isNull(heartbeatRuns.sessionIdAfter), isNull(heartbeatRuns.retryOfRunId),
     sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ?| array['cancellation', 'nativeCancellation'])`,
+    sql`not ${personStoppedResultSql(sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)`)}`,
     sql`coalesce(${profile}->'sessionCheckpoint', 'null'::jsonb) = 'null'::jsonb`,
     sql`coalesce(${profile}->'nativeProviderPackAdmission', 'null'::jsonb) = 'null'::jsonb`,
     sql`coalesce(${profile}#>>'{nativeProviderPackAdmissionState,state}', 'pending') = 'pending'`,
@@ -134,6 +136,7 @@ function preClaimFailurePending() {
     sql`${heartbeatRuns.nativeIssueId} = ${nativeRunFinalizations.issueId}`,
     sql`coalesce(${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}', 'false'::jsonb) = 'false'::jsonb`,
     sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ?| array['cancellation', 'nativeCancellation', 'executionCancellation'])`,
+    sql`not ${personStoppedResultSql(sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)`)}`,
     sql`coalesce(${heartbeatRuns.contextSnapshot}->>'nativePreClaimContinuationOf', '') = ''`,
     sql`not exists (select 1 from ${heartbeatRunEvents} event where event.company_id = ${heartbeatRuns.companyId}
       and event.run_id = ${heartbeatRuns.id} and (event.source_event_id is not null
