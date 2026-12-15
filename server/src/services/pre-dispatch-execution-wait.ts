@@ -17,7 +17,12 @@ function preDispatchExecutionWaitPredicate() {
       = ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)}
     AND (${heartbeatRuns.issueId} IS NULL OR ${heartbeatRuns.issueId}
       = ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)})
-    AND ${canonicalExecutionUuid(sql`${heartbeatRuns.resultJson}->'executionWait'->>'recoveryActionId'`)} IS NOT NULL
+    AND (${canonicalExecutionUuid(sql`${heartbeatRuns.resultJson}->'executionWait'->>'recoveryActionId'`)} IS NOT NULL
+      -- Refused only because the previous run's cleanup still owned the task: no recovery action exists, and the
+      -- gate names that owner instead.
+      OR (${heartbeatRuns.resultJson}->'executionWait'->>'cause' = 'execution_owner_active'
+        AND ${canonicalExecutionUuid(sql`${heartbeatRuns.resultJson}->'executionWait'->>'ownerRunId'`)} IS NOT NULL
+        AND ${canonicalExecutionUuid(sql`${heartbeatRuns.resultJson}->'executionWait'->>'ownerRunId'`)} <> ${heartbeatRuns.id}))
     AND ${noRetainedExecutionPredicate()}, false)`;
 }
 
