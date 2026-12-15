@@ -16,7 +16,7 @@ import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-sto
  * running neither sets nor lifts it. A /new or a reset session has another id.
  */
 /** The refused run's identity: selection and admission compare the checkpoint they hold with it, and a lift needs the same one. */
-export type NativeSessionResumeRefusal = { runId: string; finishedAt: Date | null; providerSessionId: string | null;
+export type NativeSessionResumeRefusal = { runId: string; normalizedSessionId: string; finishedAt: Date | null; providerSessionId: string | null;
   driverKind: string | null; ownerAgentId: string };
 
 const runHasEvent = (runId: typeof heartbeatRuns.id, companyId: typeof heartbeatRuns.companyId, eventType: string) =>
@@ -41,7 +41,7 @@ export async function readNativeSessionResumeRefusal(db: Db | Parameters<Paramet
     // The same provider session as the refused run's; with none recorded, a resume alone is all there is to bind to.
     ...(refused.providerSessionId ? [sql`${checkpointProviderSessionId} = ${refused.providerSessionId}`] : []),
   )).limit(1);
-  return lift ? null : { runId: refused.id, finishedAt: refused.finishedAt, providerSessionId: refused.providerSessionId,
+  return lift ? null : { runId: refused.id, normalizedSessionId, finishedAt: refused.finishedAt, providerSessionId: refused.providerSessionId,
     driverKind: refused.driverKind, ownerAgentId: refused.agentId };
 }
 
