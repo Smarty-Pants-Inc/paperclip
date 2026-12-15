@@ -23,14 +23,20 @@ describe.skipIf(!support.supported)("GitHub stale review repair PostgreSQL behav
       await setup.execute(sql`set search_path=github_review_repair_fixture`);
       // Each row gets its own head, so no row here has a newer review of the same head.
       await setup.execute(sql`create table chat_github_reviews (id uuid primary key, company_id uuid not null,
-        endpoint_id uuid not null, run_id uuid, repository_id text not null default 'repository',
+        endpoint_id uuid not null, run_id uuid, issue_id uuid, event jsonb, repository_id text not null default 'repository',
         pull_number integer not null default 1, head_sha text not null default gen_random_uuid()::text,
         delivery_id text not null, state text not null, assessment jsonb,
         created_at timestamptz not null default now(), updated_at timestamptz not null default now())`);
-      await setup.execute(sql`create table heartbeat_runs (id uuid primary key, status text not null)`);
+      await setup.execute(sql`create table heartbeat_runs (id uuid primary key, status text not null, company_id uuid,
+        agent_id uuid, issue_id uuid, native_issue_id uuid, context_snapshot jsonb, created_at timestamptz)`);
+      await setup.execute(sql`create table chat_endpoints (id uuid primary key, company_id uuid, assigned_agent_id uuid)`);
+      await setup.execute(sql`create table chat_message_links (company_id uuid, endpoint_id uuid, delivery_id uuid,
+        direction text, comment_id uuid)`);
+      await setup.execute(sql`create table agent_wakeup_requests (id uuid primary key, company_id uuid, run_id uuid,
+        status text, payload jsonb)`);
       await setup.execute(sql`create table chat_deliveries (id uuid primary key, endpoint_id uuid not null, normalized_event jsonb)`);
       await setup.execute(sql`create table chat_actions (id uuid primary key, company_id uuid not null,
-        endpoint_id uuid not null, provider_action_id text, kind text not null, status text not null,
+        endpoint_id uuid not null, delivery_id uuid, provider_action_id text, kind text not null, status text not null,
         payload jsonb not null, result jsonb, updated_at timestamptz not null default now())`);
       await setup.execute(sql`create unique index chat_actions_provider_action_uq
         on chat_actions(company_id, endpoint_id, provider_action_id)`);

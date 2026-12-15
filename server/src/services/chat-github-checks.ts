@@ -1,4 +1,5 @@
-import { notifyGitHubReviewProjection, notifyGitHubReviewSettlement, repairSupersededGitHubReviews } from "./chat-channels/github/review-projection-work.js";
+import { notifyGitHubReviewProjection, notifyGitHubReviewSettlement } from "./chat-channels/github/review-projection-notifications.js";
+import { repairSupersededGitHubReviews } from "./chat-channels/github/review-projection-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { notifyGitHubReviewChecks, registerGitHubReviewCheckWork } from "./chat-channels/github/review-check-work.js";
 import { githubReviewCheckState } from "./chat-channels/github/review-check-state.js";
@@ -96,6 +97,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       .limit(1);
     if (!action || ["processed", "cancelled"].includes(action.status)) return;
     const event = action.payload.event as GitHubReviewEventContext;
+    const notifyEnded = (tx: object) => notifyGitHubReviewSettlement(tx, { companyId: action.companyId,
+      endpointId: action.endpointId, deliveryId: event.deliveryId });
     const guardedFetch: typeof fetch = (input, init) => {
       if (!canContinue()) throw new GitHubPublicationLeaseLost();
       return fetchImpl(input, init);
@@ -124,6 +127,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha });
         if (!guard.allowed) {
           await lease.commit(async tx => {
+            await notifyEnded(tx);
             await tx.update(chatActions).set({ status: "processed",
               result: { code: "head_owned_by_other_pr", owner: guard.owner }, updatedAt: new Date() })
               .where(eq(chatActions.id, id));
@@ -137,6 +141,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
             await lease.commit(async tx => {
+              await notifyEnded(tx);
               await tx.update(chatActions).set({
                 status: currentState.disposition === "connection_changed" ? "cancelled" : "processed",
                 result: { code: currentState.disposition,
@@ -194,6 +199,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   );
               });
             await lease.commit(async (tx) => {
+              await notifyEnded(tx);
               await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
               await tx
                 .update(chatActions)
@@ -284,6 +290,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             ? Math.min(UNCHANGED_HEAD_POLL_LIMIT, (Number.isSafeInteger(savedPolls) && savedPolls > 0 ? savedPolls : 0) + 1)
             : 0;
           await lease.commit(async (tx) => {
+            if (status === "completed") await notifyEnded(tx);
             await tx
               .update(chatActions)
               .set({
@@ -305,6 +312,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           if (error instanceof GitHubPublicationLeaseLost || !canContinue()) return;
           if (error instanceof GitHubReleaseHeadOwned) {
             await lease.commit(async tx => {
+              await notifyEnded(tx);
               await tx.update(chatActions).set({ status: "processed",
                 result: { code: "head_owned_by_other_pr", owner: error.owner }, updatedAt: new Date() })
                 .where(eq(chatActions.id, id));
@@ -314,7 +322,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           attempts++;
           await lease.commit(async (tx) => {
             // The last attempt ends the only writer of this delivery's review row: the projection settles it locally.
-            if (attempts >= 8) await notifyGitHubReviewSettlement(tx, { companyId: action.companyId, endpointId: action.endpointId });
+            if (attempts >= 8) await notifyEnded(tx);
             await tx
               .update(chatActions)
               .set({

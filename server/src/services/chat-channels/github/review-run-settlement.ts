@@ -1,141 +1,123 @@
-import { and, eq, sql, type SQL } from "drizzle-orm";
-import { chatGitHubReviews, type Db } from "@paperclipai/db";
+import { sql, type SQL } from "drizzle-orm";
+import { chatGitHubReviews as review, type Db } from "@paperclipai/db";
 import { insertIssueComment } from "../../issue-comment-writes.js";
 import { systemNoticePresentation } from "../../recovery/notice-format.js";
 
-const TERMINAL_RUN = sql.raw(`('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')`);
+const terminalRun = sql`('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')`;
+const delivery = sql`case when ${review.deliveryId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  then ${review.deliveryId}::uuid end`;
 
-/** The review's own run: the run that claimed the row, else the run woken by the row's own delivery (the same
- * lookup the check uses for an unclaimed review, review-check-state.ts). */
-export function ownRunId(): SQL {
-  return sql`coalesce(${chatGitHubReviews.runId}, (
-    select own_run.id from heartbeat_runs own_run
-    join chat_endpoints own_endpoint on own_endpoint.id = ${chatGitHubReviews.endpointId}
-    where own_run.company_id = ${chatGitHubReviews.companyId}
-      and own_run.agent_id = own_endpoint.assigned_agent_id
-      and own_run.context_snapshot->>'wakeCommentId' in (
-        select own_link.comment_id::text from chat_deliveries own_delivery
-        join chat_message_links own_link on own_link.delivery_id = own_delivery.id
-        where own_delivery.endpoint_id = ${chatGitHubReviews.endpointId}
-          and own_delivery.normalized_event->'githubAutomatic'->'context'->>'deliveryId' = ${chatGitHubReviews.event}->>'deliveryId'
-          and own_link.comment_id is not null)
-    order by own_run.created_at desc limit 1))`;
+// The durable inbound request has the action's id. A task may have other requests, including later reviews.
+const ownReceipt = sql`from chat_actions inbound join agent_wakeup_requests receipt
+    on receipt.company_id = inbound.company_id and receipt.id = inbound.id
+  where inbound.company_id = ${review.companyId} and inbound.endpoint_id = ${review.endpointId}
+    and inbound.kind = 'inbound_wakeup' and inbound.delivery_id = ${delivery}
+    and inbound.payload->>'issueId' = ${review.issueId}::text`;
+
+/** A claim wins (including a manual run: row), then the delivery's receipt. Older and coalesced requests
+ * may be identifiable only through the inbound comment; the last comment isn't necessarily ours. */
+function ownRunId(): SQL {
+  return sql`coalesce(${review.runId},
+    (select receipt.run_id ${ownReceipt} and receipt.run_id is not null limit 1),
+    (select r.id from chat_message_links link
+      join chat_endpoints ep on ep.company_id = link.company_id and ep.id = link.endpoint_id
+      join heartbeat_runs r on r.company_id = ep.company_id and r.agent_id = ep.assigned_agent_id
+      where link.company_id = ${review.companyId} and link.endpoint_id = ${review.endpointId}
+        and link.delivery_id = ${delivery} and link.direction = 'inbound' and link.comment_id is not null
+        and (r.context_snapshot->>'wakeCommentId' = link.comment_id::text
+          or r.context_snapshot->'wakeCommentIds' ? link.comment_id::text)
+      order by r.created_at desc, r.id desc limit 1))`;
 }
 
-/** The review's own check action (its delivery's), whatever its state. */
-function ownCheck(live: boolean): SQL {
-  return sql`exists (select 1 from chat_actions own_check
-    where own_check.company_id = ${chatGitHubReviews.companyId}
-      and own_check.endpoint_id = ${chatGitHubReviews.endpointId}
-      and own_check.kind = 'github_review_check'
-      and own_check.payload->'event'->>'deliveryId' = ${chatGitHubReviews.event}->>'deliveryId'
-      ${live ? sql`and (own_check.status = 'received' or (own_check.status = 'failed' and own_check.result->>'retryable' = 'true'))` : sql``})`;
+export function ownRunLive() {
+  return sql`exists (select 1 from heartbeat_runs owner where owner.company_id = ${review.companyId}
+    and owner.id = ${ownRunId()} and owner.status not in ${terminalRun})`;
 }
 
-/**
- * An automatic review row that nothing will write again: unassessed and queued or running, its own check action has
- * ended (exhausted, cancelled or processed) so no GitHub publication will settle it, its own run is found and has
- * ended, and no run or pending wake of its task is live (a retry or a held wake may still claim it). A row whose run
- * is not found, or still live, never matches. Manual and retry rows have no check action and are settled by their run's own end.
- */
-export function endedGitHubReviewCondition(): SQL {
-  return sql`(${endedGitHubReviewAwaitingTask()} and ${quietTask()})`;
+// A run: key with a copied event but no corresponding claim is not a manual check obligation.
+const ownCheck = sql`c.company_id = ${review.companyId} and c.endpoint_id = ${review.endpointId}
+  and c.kind = 'github_review_check' and c.payload->'event'->>'deliveryId' = ${review.event}->>'deliveryId'
+  and (${delivery} is not null or ${review.deliveryId} = 'run:' || ${review.runId}::text || ':' || ${review.headSha})`;
+
+/** NULL for a missing, retrying or unknown check. Use the terminal write as a durable clock, not the time
+ * of the latest inspection. A manual review's event identifies its check just like a webhook review's. */
+export function checkEndedAt(): SQL<number | null> {
+  return sql<number | null>`(select floor(extract(epoch from max(c.updated_at)) * 1000)::bigint
+    from chat_actions c where ${ownCheck}
+    having bool_and(c.status in ('processed', 'cancelled') or
+      (c.status = 'failed' and c.result->>'retryable' is not distinct from 'false')))`.mapWith(Number);
 }
 
-/** The same row while live work on its task may still hold it: its check and own run have ended. The projection's
- * periodic sweep looks at such rows again, since a run's end and its wake's settlement are separate commits. */
-export function endedGitHubReviewAwaitingTask(): SQL {
-  // Only a webhook row (its chat delivery's UUID): a retry row (run:<run>:<head>) copies the event, GitHub delivery id
-  // included, but is another row with its own run.
-  return sql`(${chatGitHubReviews.state} in ('queued', 'running') and ${chatGitHubReviews.assessment} is null
-    and ${chatGitHubReviews.deliveryId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    and ${ownCheck(false)} and not ${ownCheck(true)}
-    and exists (select 1 from heartbeat_runs ended_run where ended_run.id = ${ownRunId()}
-      and ended_run.status in ${TERMINAL_RUN}))`;
+export function unresolvedReview() {
+  return sql`(${review.state} in ('queued', 'running') and ${review.assessment} is null)`;
 }
 
-/** No run, wake or inbound wake of the review's task is live: a retry or a held wake may still claim the row. */
-function quietTask(): SQL {
+/** No run, wake or inbound wake of the review's task is live: a retry or a held wake may still claim it. */
+export function quietTask(): SQL {
   return sql`(not exists (select 1 from chat_actions own_wake
-      where own_wake.company_id = ${chatGitHubReviews.companyId} and own_wake.kind = 'inbound_wakeup'
-        and own_wake.payload->>'issueId' = ${chatGitHubReviews.issueId}::text
+      where own_wake.company_id = ${review.companyId} and own_wake.kind = 'inbound_wakeup'
+        and own_wake.payload->>'issueId' = ${review.issueId}::text
         and (own_wake.status in ('preparing', 'issued', 'processing') or exists (select 1 from agent_wakeup_requests own_receipt
           where own_receipt.id = own_wake.id and own_receipt.status in ('queued', 'claimed', 'deferred_issue_execution'))))
     and not exists (select 1 from heartbeat_runs live_run
-      where live_run.company_id = ${chatGitHubReviews.companyId}
+      where live_run.company_id = ${review.companyId}
         and live_run.status in ('queued', 'running', 'scheduled_retry')
-        and (live_run.native_issue_id = ${chatGitHubReviews.issueId} or live_run.issue_id = ${chatGitHubReviews.issueId}
-          or live_run.context_snapshot->>'issueId' = ${chatGitHubReviews.issueId}::text
-          or live_run.context_snapshot->>'taskId' = ${chatGitHubReviews.issueId}::text))
+        and (live_run.native_issue_id = ${review.issueId} or live_run.issue_id = ${review.issueId}
+          or live_run.context_snapshot->>'issueId' = ${review.issueId}::text
+          or live_run.context_snapshot->>'taskId' = ${review.issueId}::text))
     and not exists (select 1 from agent_wakeup_requests pending_wake
-      where pending_wake.company_id = ${chatGitHubReviews.companyId}
+      where pending_wake.company_id = ${review.companyId}
         and pending_wake.status in ('queued', 'claimed', 'deferred_issue_execution')
-        and ${chatGitHubReviews.issueId}::text in (pending_wake.payload->>'issueId', pending_wake.payload->>'taskId',
+        and ${review.issueId}::text in (pending_wake.payload->>'issueId', pending_wake.payload->>'taskId',
           pending_wake.payload->'_paperclipWakeContext'->>'issueId', pending_wake.payload->'_paperclipWakeContext'->>'taskId')))`;
 }
 
-type Settled = { id: string; companyId: string; issueId: string; state: string; runStatus: string; exhausted: boolean };
-
-function notice(row: Settled) {
+function notice(row: { state: string; run_status: string | null; exhausted: boolean }) {
   const restart = "Ask for a new review, or push to the pull request, to start one.";
   if (row.exhausted) return { title: "Review check not updated", body: "Paperclip could not update this pull request's review "
     + `check on GitHub after 8 attempts, and the review did not complete. ${restart}` };
-  if (row.state === "incomplete") return { title: "Review incomplete", body: "The review run ended without a complete "
-    + `assessment, and the review check could not be updated on GitHub. ${restart}` };
-  return { title: "Review did not complete", body: `The review run ${row.runStatus === "failed" ? "failed" : "stopped"}, and `
-    + `the review check could not be updated on GitHub. ${restart}` };
+  if (row.state === "superseded") return { title: "Review superseded", body: "This review was superseded before it completed." };
+  if (row.state === "incomplete") return { title: "Review incomplete", body: `The review run ended without a complete assessment. ${restart}` };
+  const reason = !row.run_status ? "did not start" : row.run_status === "failed" ? "failed" : "stopped";
+  return { title: "Review did not complete", body: `The review run ${reason}. ${restart}` };
 }
 
-/**
- * Settles, locally, review rows that match endedGitHubReviewCondition: `incomplete` when the run succeeded without an
- * assessment, `superseded` when the run was cancelled as superseded, `error` otherwise. Each row is updated by its
- * own id with the whole condition re-checked in the same statement, so a late claim, assessment or retry wins. The
- * person is told on the review task. Nothing is written to GitHub and no check is re-armed.
- */
-export async function settleEndedGitHubReviews(db: Db, scope: { id?: string; companyId?: string; endpointId?: string;
-  deliveryId?: string } = {}): Promise<number> {
-  const candidates = await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews).where(and(
-    scope.id ? eq(chatGitHubReviews.id, scope.id) : undefined,
-    scope.companyId ? eq(chatGitHubReviews.companyId, scope.companyId) : undefined,
-    scope.endpointId ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
-    scope.deliveryId ? sql`${chatGitHubReviews.event}->>'deliveryId' = ${scope.deliveryId}` : undefined,
-    endedGitHubReviewCondition(),
-  )).limit(200);
-  let settled = 0;
-  for (const { id } of candidates) {
-    await db.transaction(async tx => {
-      // Serialize with wake admission and run promotion on the task, then re-check everything in one statement.
-      await tx.execute(sql`select i.id from issues i join ${chatGitHubReviews} r on r.issue_id = i.id
-        where r.id = ${id}::uuid for update of i`);
-      const rows = await tx.execute<{ id: string; company_id: string; issue_id: string; state: string; run_status: string;
-        exhausted: boolean }>(sql`
-        with own as (
-          select r.id, run.status as run_status, run.error_code as run_error,
-            exists (select 1 from chat_actions c where c.company_id = r.company_id and c.endpoint_id = r.endpoint_id
-              and c.kind = 'github_review_check' and c.payload->'event'->>'deliveryId' = r.event->>'deliveryId'
-              and c.status = 'failed' and c.result->>'code' = 'check_publication_failed') as exhausted
-          from ${chatGitHubReviews} r
-          join heartbeat_runs run on run.id = (select ${ownRunId()} from ${chatGitHubReviews} where ${chatGitHubReviews.id} = r.id)
-          where r.id = ${id}::uuid
-        )
-        update ${chatGitHubReviews} set state = case
-            when own.run_status = 'succeeded' then 'incomplete'
-            when own.run_status = 'cancelled' and own.run_error = 'github_review_superseded' then 'superseded'
-            else 'error' end,
-          updated_at = now()
-        from own
-        where ${chatGitHubReviews.id} = own.id and ${endedGitHubReviewCondition()}
-        returning ${chatGitHubReviews.id} as id, ${chatGitHubReviews.companyId} as company_id,
-          ${chatGitHubReviews.issueId} as issue_id, ${chatGitHubReviews.state} as state, own.run_status, own.exhausted`);
-      const row = rows[0];
-      if (!row) return;
-      settled += 1;
-      if (row.state === "superseded") return;
-      const { title, body } = notice({ id: row.id, companyId: row.company_id, issueId: row.issue_id, state: row.state,
-        runStatus: row.run_status, exhausted: row.exhausted });
-      await insertIssueComment(tx, { companyId: row.company_id, issueId: row.issue_id, authorType: "system", body,
-        presentation: systemNoticePresentation({ tone: "warning", title }) });
-    });
-  }
-  return settled;
+/** Recheck after acquiring the task lock. Report a hold from the SAME snapshot as the guarded update:
+ * a wake may finish in a separate commit immediately afterwards. Unknown ownership is not a refusal. */
+export async function settleEndedGitHubReview(db: Db, id: string): Promise<number | null> {
+  return db.transaction(async tx => {
+    await tx.execute(sql`select i.id from issues i join ${review} r on r.issue_id = i.id and r.company_id = i.company_id
+      where r.id = ${id}::uuid for update of i`);
+    const [row] = await tx.execute<{ company_id: string; issue_id: string; state: string | null; run_status: string | null;
+      exhausted: boolean; held: boolean; ended_at: string | null }>(sql`
+      with candidate as materialized (
+        select id, company_id, issue_id, run_id, ${ownRunId()} as owner_id, ${checkEndedAt()} as ended_at,
+          ${quietTask()} as quiet,
+          exists (select 1 ${ownReceipt} and receipt.run_id is null
+            and receipt.status in ('skipped', 'failed', 'cancelled', 'completed')) as ended_without_run,
+          exists (select 1 from chat_actions c where ${ownCheck}
+            and c.status = 'failed' and c.result->>'code' = 'check_publication_failed') as exhausted
+        from ${review} where id = ${id}::uuid and ${unresolvedReview()}
+      ), decision as (
+        select candidate.*, run.status as run_status, run.error_code as run_error,
+          not quiet or (run.id is not null and run.status not in ${terminalRun}) as held
+        from candidate left join heartbeat_runs run on run.company_id = candidate.company_id and run.id = candidate.owner_id
+        where ended_at is not null
+      ), settled as (
+        update ${review} set state = case
+            when d.run_status = 'succeeded' then 'incomplete'
+            when d.run_status = 'cancelled' and d.run_error = 'github_review_superseded' then 'superseded'
+            else 'error' end, updated_at = now()
+          from decision d where ${review.id} = d.id and ${unresolvedReview()}
+            and ${review.runId} is not distinct from d.run_id and not d.held
+            and (d.run_status in ${terminalRun} or (d.owner_id is null and d.ended_without_run))
+          returning ${review.id}, ${review.state}
+      ) select d.company_id, d.issue_id, d.ended_at, d.held, d.exhausted, d.run_status, settled.state
+        from decision d left join settled on settled.id = d.id`);
+    if (!row?.state) return row?.held ? Number(row.ended_at) : null;
+    const { title, body } = notice({ ...row, state: row.state });
+    await insertIssueComment(tx, { companyId: row.company_id, issueId: row.issue_id, authorType: "system", body,
+      presentation: systemNoticePresentation({ tone: "warning", title }) });
+    return null;
+  });
 }

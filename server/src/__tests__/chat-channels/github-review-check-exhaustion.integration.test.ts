@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { beforeAll, expect, it, vi } from "vitest";
+import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { agentWakeupRequests, chatActions, chatEndpointLeases, chatGitHubReviews, chatMessageLinks, heartbeatRuns,
   issueComments, issues } from "@paperclipai/db";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
@@ -28,6 +28,11 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
 
   async function admittedReview() {
     const f = await rev.reviewBotFixture();
+    // The harness retains companies and cancels their pending actions between cases. Don't let that
+    // cancellation turn a deliberately live fixture into a deadline for the next startup test.
+    onTestFinished(async () => {
+      await db.delete(chatGitHubReviews).where(eq(chatGitHubReviews.companyId, f.companyId));
+    });
     const pull = { number: 418, title: "Review", body: "", state: "open", merged: false, draft: false,
       base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "b".repeat(40) },
       user: { id: 42, login: "octocat", type: "User" }, labels: [] };
@@ -323,6 +328,24 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     } finally { await p.stop(); }
   });
 
+  it("the receipt identifies a run without a wake comment even after the connection changes", async () => {
+    const f = await admittedReview();
+    const d = await f.admit();
+    const r = await d.startRun();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { taskId: d.review.issueId } }).where(eq(heartbeatRuns.id, r.run.id));
+    await d.cancel();
+    const p = projection();
+    try {
+      await p.work.ready;
+      await heldWork(p.coordinator);
+      expect((await d.read()).state).toBe("queued");
+      await r.end("succeeded");
+      await settledWork(p.coordinator);
+      expect((await d.read()).state).toBe("incomplete");
+      expect(await d.notices()).toHaveLength(1);
+    } finally { await p.stop(); }
+  });
+
   it("settles the manual begin_review check after the bound run fails", async () => {
     const f = await rev.publicationRetryFixture();
     const [review] = await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
@@ -332,7 +355,8 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     f.setSupplementalProviderFetch(async () => Response.json({ message: "refused" }, { status: 401 }));
     const worker = githubReviewCheckService(db, f.providerFetch);
     for (let i = 0; i < 8; i++) {
-      await db.update(chatActions).set({ result: sql`result - 'retryAt'` }).where(eq(chatActions.id, check.id));
+      await db.update(chatActions).set({ result: sql`coalesce(result, '{}'::jsonb) || '{"retryAt":"1970-01-01T00:00:00Z"}'::jsonb` })
+        .where(eq(chatActions.id, check.id));
       if ("dispatch" in worker) await worker.dispatch(check.id);
       else await (worker as { processPending(): Promise<void> }).processPending();
     }
@@ -351,12 +375,13 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
       eq(issueComments.authorType, "system")))).toHaveLength(1);
   });
 
-  it("a deferred wake with no run is protected until its terminal decline commits", async () => {
+  it.each([false, true])("protects a deferred wake until its terminal decline commits (silent: %s)", async silent => {
     const f = await admittedReview();
     const d = await f.admit();
     const [inbound] = await db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
       eq(chatActions.deliveryId, d.review.deliveryId), eq(chatActions.kind, "inbound_wakeup")));
-    const [wake] = await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution" })
+    const [wake] = await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution",
+      ...(silent ? { createdAt: new Date(Date.now() - 25 * 60 * 60_000) } : {}) })
       .where(eq(agentWakeupRequests.id, inbound.id)).returning();
     expect(wake.runId).toBeNull();
     await exhaust(f, d);
@@ -372,7 +397,7 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
       })).rejects.toThrow("rollback");
       await heldWork(p.coordinator);
       expect((await d.read()).state).toBe("queued");
-      expect(await recordDeferredChatWakeDecline(db, scope, { settle: "task_closed" })).toMatchObject({ outcome: "settled" });
+      expect(await recordDeferredChatWakeDecline(db, scope, { settle: "task_closed" })).toMatchObject({ outcome: "settled", silent });
       await settledWork(p.coordinator);
       expect((await d.read()).state).toBe("error");
       expect(await d.notices()).toHaveLength(1);
@@ -399,6 +424,8 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
       id: `00000000-0000-0000-0000-${String(b.i).padStart(12, "0")}`, issueId: b.issueId, runId: b.runId,
       deliveryId: randomUUID(), pullNumber: 100 + b.i, event: { ...d.review.event, pullNumber: 100 + b.i, deliveryId: b.eventId },
       updatedAt: new Date(Date.now() - 60_000 - b.i) })));
+    // An unrelated live run with a populated issue column must not hold the ready row.
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", runtimeMode: "legacy", issueId: blockers[0].issueId });
     const p = projection();
     try {
       await p.work.ready;
