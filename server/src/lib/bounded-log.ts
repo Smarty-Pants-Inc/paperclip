@@ -42,6 +42,9 @@ export function boundedErrorSerializer(standard: (error: any) => unknown) {
     const raw = error && typeof error === "object" ? (error as { raw?: unknown }).raw : undefined;
     if (isBounded(raw)) return raw[BOUNDED_LOG_FIELDS]();
     if (isBounded(error)) return error[BOUNDED_LOG_FIELDS]();
-    return raw !== undefined ? error : standard(error);
+    // pino-http hands over a plain object whose `raw` is the original Error and
+    // which is already serialized; anything else, including an error that merely
+    // has its own `raw` field, gets the standard serialization.
+    return raw instanceof Error && !(error instanceof Error) ? error : standard(error);
   };
 }
