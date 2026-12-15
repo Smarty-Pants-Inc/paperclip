@@ -24,7 +24,7 @@ import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
-import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
+import { hasAcknowledgedNativeRunStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { redactCurrentUserText } from "../log-redaction.js";
@@ -117,8 +117,12 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   piChatTerminalAttempt?: PiChatTerminalAttempt | null;
   /** A cleanup-gate refusal after this run's own provider turn completed; its work is saved. */
   completedTurnCleanup?: boolean;
-  /** A person-accepted confirmation card has no succeeded run applying it after this cancelled run. */
+  /** A person-accepted confirmation card has no succeeded run applying it after this stopped run. */
   strandedAcceptedConfirmation?: boolean;
+  /** A succeeded native run ended by a confirmed live in-turn person Stop. */
+  confirmedPersonStop?: boolean;
+  /** An acknowledged native cancellation settled before the provider turn started. */
+  nativeStopBeforeProviderTurn?: boolean;
 };
 type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | null; executionWaitReason?: string | null;
   preparationStatus?: string | null; preparationRetryAt?: number | string | null; preparationUpdatedAt?: Date | null;
@@ -362,8 +366,15 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // Retry took effect: the saved result is being applied again.
   if (run.status === "succeeded" && run.nativeFinalizationRetryPending)
     return { ...base, state: "working", recoveryStep: "finishing_recovery" };
-  if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry) return issue.status === "blocked" && input.agentBlockerNeedsPerson
-    ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;
+  const livePiStoppedAcceptedCard = Boolean(
+    run.status === "succeeded" &&
+    run.confirmedPersonStop === true &&
+    run.strandedAcceptedConfirmation &&
+    run.agentId === issue.assigneeAgentId,
+  );
+  if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry && !livePiStoppedAcceptedCard)
+    return issue.status === "blocked" && input.agentBlockerNeedsPerson
+      ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;
   const providerFailure = run.status === "failed" || run.status === "scheduled_retry"
     ? readProviderFailure(run.resultJson?.providerFailure) : null;
   if (providerFailure) base.providerFailure = providerFailure;
@@ -421,7 +432,15 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   const legacyUserStop = !wait && !action && isAcknowledgedLegacyUserStop(run);
   const nativeUserStop = !wait && run.runtimeMode === "native" && run.companyId === issue.companyId && run.nativeIssueId === issue.id
       && isAcknowledgedNativeStop({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
-  if (legacyUserStop || nativeUserStop) {
+  const nativeBeforeTurnUserStop = !wait && run.runtimeMode === "native" && run.status === "cancelled"
+      && run.companyId === issue.companyId && run.nativeIssueId === issue.id
+      && run.resultJson?.cancelledByActorType === "user"
+      && typeof run.resultJson?.cancelledByUserId === "string" && Boolean(run.resultJson.cancelledByUserId)
+      && (run.nativeStopBeforeProviderTurn === true
+        || (run.resultJson?.nativeCancellation as Record<string, unknown> | undefined)?.beforeProviderTurn === true)
+      && hasAcknowledgedNativeRunStopRequest({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
+  const livePiUserStop = !wait && livePiStoppedAcceptedCard;
+  if (legacyUserStop || nativeUserStop || (canOfferStoppedAcceptedCard && (nativeBeforeTurnUserStop || livePiUserStop))) {
     if (canOfferStoppedAcceptedCard) {
       const recoveryActive = Boolean(
         action && (system?.state === "running" || (system?.nextAttemptAt && system.nextAttemptAt > now)),

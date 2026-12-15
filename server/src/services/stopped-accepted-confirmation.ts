@@ -8,6 +8,7 @@ import {
   toolActionDeliveries,
   type Db,
 } from "@paperclipai/db";
+import { personStopOutcome } from "./person-stop-result.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UUID_SQL_REGEX = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
@@ -42,9 +43,38 @@ function readNonEmptyString(value: unknown): string | null {
 }
 
 /**
+ * SQL predicate for a confirmed in-turn person Stop on a succeeded native run
+ * (`personStopOutcome(resultJson) === "confirmed"` — object present with no
+ * `pending` key). An empty `pending` array is kept only for returned input and
+ * does NOT count as a Stop.
+ */
+export function confirmedNativePersonStopSql(
+  status: SQLWrapper,
+  runtimeMode: SQLWrapper,
+  resultJson: SQLWrapper,
+): SQL<boolean> {
+  return sql<boolean>`coalesce(${status} = 'succeeded'
+    and ${runtimeMode} = 'native'
+    and jsonb_typeof(${resultJson}->'personStop') = 'object'
+    and not (${resultJson}->'personStop' ? 'pending'), false)`;
+}
+
+export function isStoppedAcceptedConfirmationRun(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "status" | "runtimeMode" | "resultJson">,
+): boolean {
+  return (
+    run.status === "cancelled" ||
+    (run.status === "succeeded" &&
+      run.runtimeMode === "native" &&
+      personStopOutcome(run.resultJson) === "confirmed")
+  );
+}
+
+/**
  * Exact-provenance SQL check: true iff an accepted confirmation card already
  * has a durable delivery, consumption, or effect receipt (never inferred from
- * timestamps).
+ * timestamps, passive executionContinuation history on unrelated resumed
+ * comment runs, or a succeeded native run ended by a confirmed person Stop).
  */
 export function acceptedConfirmationConsumedSql(input: {
   companyId: SQLWrapper;
@@ -59,6 +89,11 @@ export function acceptedConfirmationConsumedSql(input: {
       where applied_run.company_id = ${input.companyId}
         and applied_run.status = 'succeeded'
         and applied_run.id is distinct from ${input.sourceRunId}
+        and not ${confirmedNativePersonStopSql(
+          sql`applied_run.status`,
+          sql`applied_run.runtime_mode`,
+          sql`applied_run.result_json`,
+        )}
         and (
           applied_run.native_issue_id = ${input.issueIdUuid}
           or (applied_run.native_issue_id is null and applied_run.issue_id = ${input.issueIdUuid})
@@ -75,11 +110,6 @@ export function acceptedConfirmationConsumedSql(input: {
             jsonb_typeof(applied_run.runner_profile_json#>'{nativeExecutionInput,interactionResponses}') = 'array'
             and applied_run.runner_profile_json#>'{nativeExecutionInput,interactionResponses}'
               @> jsonb_build_array(jsonb_build_object('interactionId', ${input.interactionId}::text))
-          )
-          or (
-            jsonb_typeof(applied_run.context_snapshot#>'{executionContinuation,humanResponses}') = 'array'
-            and applied_run.context_snapshot#>'{executionContinuation,humanResponses}'
-              @> jsonb_build_array(jsonb_build_object('id', ${input.interactionId}::text))
           )
           or exists (
             select 1 from ${agentWakeupRequests} delivered_wake
@@ -114,17 +144,19 @@ export function acceptedConfirmationConsumedSql(input: {
 }
 
 /**
- * Projection SQL for `loadLatestInterruptionRuns`: only evaluated when the
- * latest observed run is `cancelled` and carries an exact accepted
- * confirmation `interactionId` in its contextSnapshot (zero timestamps, zero
- * extra queries on non-cancelled runs).
+ * Projection SQL for `loadLatestInterruptionRuns`: evaluated on cancelled runs
+ * and on succeeded native runs ended by a confirmed live person Stop, carrying
+ * an exact accepted confirmation `interactionId` in contextSnapshot.
  */
 export function strandedAcceptedConfirmationSql(input: {
   requestedUuid: SQLWrapper;
   requestedIssueId: SQLWrapper;
   issueStatus: SQLWrapper;
 }): SQL<boolean> {
-  return sql<boolean>`case when ${heartbeatRuns.status} = 'cancelled'
+  return sql<boolean>`case when (
+      ${heartbeatRuns.status} = 'cancelled'
+      or ${confirmedNativePersonStopSql(heartbeatRuns.status, heartbeatRuns.runtimeMode, heartbeatRuns.resultJson)}
+    )
     and ${input.requestedUuid} is not null
     and ${input.issueStatus} not in ('done', 'cancelled')
     and ${heartbeatRuns.contextSnapshot}->>'interactionId' ~ ${UUID_SQL_REGEX}
@@ -204,11 +236,11 @@ export async function readStrandedAcceptedConfirmationForRun(
   input: {
     companyId: string;
     issueId: string;
-    run: Pick<typeof heartbeatRuns.$inferSelect, "status" | "contextSnapshot">;
+    run: Pick<typeof heartbeatRuns.$inferSelect, "status" | "runtimeMode" | "resultJson" | "contextSnapshot">;
     requiredResolvedByUserId?: string;
   },
 ) {
-  if (input.run.status !== "cancelled") return null;
+  if (!isStoppedAcceptedConfirmationRun(input.run)) return null;
   const interactionId = readBoundAcceptedInteractionId(input.run.contextSnapshot);
   if (!interactionId) return null;
   return readStrandedAcceptedConfirmation(db, {

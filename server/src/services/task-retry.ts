@@ -35,7 +35,11 @@ import { NativeChatReviewPresentationContentionError } from "./native-runtime/na
 import { isExternalChatWaitAuthorizationContention } from "./native-runtime/chat-attachment-reuse.js";
 import { selectTaskRetryInput } from "./chat-channels/task-retry-input.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks } from "./claude-code-version-failure.js";
-import { ACCEPTED_CONFIRMATION_KINDS, readStrandedAcceptedConfirmationForRun } from "./stopped-accepted-confirmation.js";
+import {
+  ACCEPTED_CONFIRMATION_KINDS,
+  isStoppedAcceptedConfirmationRun,
+  readStrandedAcceptedConfirmationForRun,
+} from "./stopped-accepted-confirmation.js";
 
 export async function taskRetryMutationAllowed(db: Db, input: {
   companyId: string; issueId: string; actorId: string; actorSource: TaskRetryIntent["actorSource"];
@@ -485,7 +489,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ? await readTaskRetryBoardMessageOrigin(db, { companyId: issue.companyId,
         issueId: issue.id, agentId: issue.assigneeAgentId, sourceRunId: latest.id, actorId: input.actorId }) : null;
     if (boardMessageOrigin) intent.boardMessageOrigin = boardMessageOrigin;
-    if (!active && !busy && !boardMessageOrigin && latest.status === "cancelled") {
+    if (!active && !busy && !boardMessageOrigin && isStoppedAcceptedConfirmationRun(latest)) {
       const strandedCard = await readStrandedAcceptedConfirmationForRun(db, {
         companyId: issue.companyId,
         issueId: issue.id,
