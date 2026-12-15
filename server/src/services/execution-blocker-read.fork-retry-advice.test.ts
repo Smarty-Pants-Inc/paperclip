@@ -126,6 +126,7 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
     const blocker = await blockerOf(f);
     expect(blocker.workspaceRecovery).toMatchObject({ status: "queued", message: "Recovering saved work…" });
     expect(blocker.workspaceRecovery).not.toHaveProperty("waitUntil");
+    expect(blocker.workspaceRecovery).not.toHaveProperty("overdue");
     expect(blocker.nextAction).not.toMatch(/taking longer/i);
   });
 
@@ -136,7 +137,7 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
       systemRecovery: system(runId, { deadlineAt: now - 30 * 60_000, firstFailureAt: now - 60 * 60_000, nextAttemptAt: now + 60_000 }) }));
     const blocker = await blockerOf(f);
     expect(blocker.workspaceRecovery).toMatchObject({ status: "recovering",
-      message: "Still recovering saved work; this is taking longer than expected." });
+      message: "Still recovering saved work; this is taking longer than expected.", overdue: true });
     expect(blocker.workspaceRecovery).not.toHaveProperty("waitUntil");
   });
 });

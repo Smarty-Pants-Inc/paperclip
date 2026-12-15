@@ -13,12 +13,17 @@ const blocker: ExecutionBlocker = {
 
 describe("where a held task's recovery window shows", () => {
   it("in the retained-file panel when the panel owns the recovery", () => {
-    expect(retainedRecoveryDisplay(blocker, true)).toEqual({ noticeBlocker: null, panelRecoveryWaitUntil: "2026-12-15T17:05:00.000Z" });
+    expect(retainedRecoveryDisplay(blocker, true)).toEqual({ noticeBlocker: null, panelRecoveryWindow: { waitUntil: "2026-12-15T17:05:00.000Z" } });
+    const overdue = { ...blocker, workspaceRecovery: { ...blocker.workspaceRecovery!, waitUntil: undefined, overdue: true as const,
+      message: "Still recovering saved work; this is taking longer than expected." } };
+    expect(retainedRecoveryDisplay(overdue, true), "an expired window reaches the panel too").toEqual({ noticeBlocker: null, panelRecoveryWindow: { overdue: true } });
+    const unknown = { ...blocker, workspaceRecovery: { ...blocker.workspaceRecovery!, waitUntil: undefined } };
+    expect(retainedRecoveryDisplay(unknown, true), "no window known yet").toEqual({ noticeBlocker: null, panelRecoveryWindow: undefined });
   });
   it("in the task notice otherwise", () => {
-    expect(retainedRecoveryDisplay(blocker, false)).toEqual({ noticeBlocker: blocker, panelRecoveryWaitUntil: undefined });
+    expect(retainedRecoveryDisplay(blocker, false)).toEqual({ noticeBlocker: blocker, panelRecoveryWindow: undefined });
   });
   it("nowhere when there is no blocker", () => {
-    expect(retainedRecoveryDisplay(undefined, true)).toEqual({ noticeBlocker: null, panelRecoveryWaitUntil: undefined });
+    expect(retainedRecoveryDisplay(undefined, true)).toEqual({ noticeBlocker: null, panelRecoveryWindow: undefined });
   });
 });

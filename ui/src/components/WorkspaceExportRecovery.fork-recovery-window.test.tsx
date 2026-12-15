@@ -9,6 +9,7 @@ import type { IssueRecoveryAction } from "@paperclipai/shared";
 import { queryKeys } from "../lib/queryKeys";
 import { formatTaskChatTimestamp } from "./task-chat/task-chat-adapter";
 import { WorkspaceExportRecovery } from "./WorkspaceExportRecovery";
+import type { RecoveryWindow } from "./RecoveryWindow";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -42,20 +43,37 @@ describe("retained-file panel retry window", () => {
   });
   afterEach(async () => { await act(async () => root.unmount()); container.remove(); client.clear(); localStorage.clear(); });
   const status = () => container.querySelector('[data-testid="retained-file-recovery"] [role="status"]')?.textContent ?? "";
-  const mount = (recoveryWaitUntil: string) => act(async () => root.render(<QueryClientProvider client={client}>
-    <WorkspaceExportRecovery action={recovering} issueId="issue-1" companyId="company-1" recoveryWaitUntil={recoveryWaitUntil} />
+  const mount = (recoveryWindow?: RecoveryWindow) => act(async () => root.render(<QueryClientProvider client={client}>
+    <WorkspaceExportRecovery action={recovering} issueId="issue-1" companyId="company-1" recoveryWindow={recoveryWindow} />
   </QueryClientProvider>));
+  const progress = "Recovering saved files. Work remains paused until recovery is verified.";
 
   it("names when the retry window ends while the panel recovers the files", async () => {
     const waitUntil = new Date(Date.now() + 20 * 60_000).toISOString();
-    await mount(waitUntil);
-    expect(status()).toBe("Recovering saved files. Work remains paused until recovery is verified. "
-      + `Its retry window ends at ${formatTaskChatTimestamp(new Date(waitUntil))}.`);
+    await mount({ waitUntil });
+    expect(status()).toBe(`${progress} Its retry window ends at ${formatTaskChatTimestamp(new Date(waitUntil))}.`);
   });
 
   it("never shows a time already past: it says the recovery is taking longer", async () => {
-    const waitUntil = new Date(Date.now() - 5 * 60_000).toISOString();
-    await mount(waitUntil);
-    expect(status()).toBe("Recovering saved files. Work remains paused until recovery is verified. This is taking longer than expected.");
+    await mount({ waitUntil: new Date(Date.now() - 5 * 60_000).toISOString() });
+    expect(status()).toBe(`${progress} This is taking longer than expected.`);
+  });
+
+  it("says the recovery is taking longer when a fresh read finds the window already over (no time given)", async () => {
+    await mount({ overdue: true });
+    expect(status()).toBe(`${progress} This is taking longer than expected.`);
+  });
+
+  it("moves from the time to taking longer when a refetch finds the window over", async () => {
+    const waitUntil = new Date(Date.now() + 20 * 60_000).toISOString();
+    await mount({ waitUntil });
+    expect(status()).toContain("Its retry window ends at");
+    await mount({ overdue: true });
+    expect(status()).toBe(`${progress} This is taking longer than expected.`);
+  });
+
+  it("names no time and no delay while no window is known (a recovery a person's Retry re-armed)", async () => {
+    await mount(undefined);
+    expect(status()).toBe(progress);
   });
 });
