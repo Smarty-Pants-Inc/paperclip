@@ -593,7 +593,7 @@ import {
 } from "./environment-runtime.js";
 import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
-import { runAttemptOwner, runInRunAttemptScope } from "./run-attempt-owner.js";
+import { hasLocalRunAttempt, runAttemptOwner, runInRunAttemptScope } from "./run-attempt-owner.js";
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
 
 import {
@@ -644,9 +644,6 @@ export { isNonAssigneeWorkspaceBusyRetry };
 // Routes and the scheduler construct separate heartbeatService instances, but
 // they must agree on in-process adapter executions when reaping stale runs.
 const activeRunExecutions = new Set<string>();
-// Covers executor entry/exit gaps too, after active execution teardown and
-// before a same-wake queue handoff. Recovery may clean only when all scopes end.
-const activeRunEntryScopes = new Map<string, number>();
 // A legacy process adapter's signal exit can race the operator cancellation CAS while
 // its owned process group is still being joined. Keep that exit from becoming
 // a successful result (or a competing failure) before Stop settles. This is an
@@ -2020,17 +2017,9 @@ export function heartbeatService(
       claim?: typeof heartbeatRuns.$inferSelect;
     } = {},
   ) {
-    const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
-      activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
-      try {
-        await runInRunAttemptScope(() => withRunCompletionHandoff(db, completionDeps,
-          completion => executeRunAttempt(runId, runOptions, completion)));
-      } finally {
-        const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;
-        if (remaining) activeRunEntryScopes.set(runId, remaining);
-        else activeRunEntryScopes.delete(runId);
-      }
-    }));
+    const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(() =>
+      runInRunAttemptScope(runId, () => withRunCompletionHandoff(db, completionDeps,
+        completion => executeRunAttempt(runId, runOptions, completion)))));
     return localDispatch ? execution.finally(localDispatch.settled) : execution;
   }
 
@@ -4909,7 +4898,7 @@ export function heartbeatService(
   async function recoverUnlaunchedConfiguration(runIds?: string[]) {
     await recoverConfigurationSupersessions(db, {
       runIds,
-      isExecuting: id => activeRunEntryScopes.has(id) || activeRunExecutions.has(id) || runningProcesses.has(id) || adapterExecutionControls.has(id),
+      isExecuting: id => hasLocalRunAttempt(id) || activeRunExecutions.has(id) || runningProcesses.has(id) || adapterExecutionControls.has(id),
       cleanup: async pending => {
         await releaseEnvironmentLeasesForRun({ runId: pending.id, companyId: pending.companyId,
           agentId: pending.agentId, status: pending.status });

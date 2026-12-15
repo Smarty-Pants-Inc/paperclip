@@ -1726,6 +1726,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       error: message,
       errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
       finishedAt: new Date(),
+      // A pre-turn terminal coordinator has no result for native projection to apply later.
+      // Publish its phase with this failure so recovery can close a claim lost before handoff.
+      ...(!stoppedDuringFailure && nativeTerminalFailureCode
+        ? { nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() } : {}),
       resultJson: mergeRunStopMetadataForAgent(agent, failureOutcome, {
         errorCode: failureErrorCode,
         errorMessage: thrownMessage,
