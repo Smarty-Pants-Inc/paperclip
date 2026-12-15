@@ -22,6 +22,7 @@ import { adoptSystemRecovery } from "../services/system-recovery.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
+import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 
 // A Board hand-over during the sender's live native run, in the order a real
 // deployment recorded:
@@ -675,6 +676,94 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     const [still] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked!.id));
     expect(queuedCommentIdsFromWakePayload(still!.payload), "the parked request keeps only the person's note")
       .toEqual([f.commentId]);
+  }, 60_000);
+
+  /** Another agent's comment to the new owner, saved behind the hold: a live task's leftover wake, field for field. */
+  async function savedAgentComment(f: Handover) {
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+      authorAgentId: f.senderId, body: "Status from the sender.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId, mutation: "comment", interruptedRunId: f.senderRunId },
+      requestedByActorType: "agent", requestedByActorId: f.senderId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] } });
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    const saved = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution");
+    expect(saved, "the comment's wake is saved behind the hold").toHaveLength(1);
+    expect(saved[0]).toMatchObject({ requestedByActorType: "agent", runId: null });
+    expect(saved[0]!.payload?.executionWait).toMatchObject({ reason: "execution_recovery" });
+    return { commentId, wakeId: saved[0]!.id };
+  }
+  /** The recovery worker settles the hold, then the deferred-receipt and stranded-work passes run a few times. */
+  const settleAndPass = async (f: Handover) => {
+    for (let i = 0; i < 3; i++) {
+      await settleUnrecoverableExecutions(db); await pass();
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    }
+  };
+
+  it("another agent's comment saved behind the hold reaches the new owner once, after the files are saved", async () => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const { commentId, wakeId } = await savedAgentComment(f);
+    await saveFiles(f, hold);
+    // The save's cleanup then releases the sender's box.
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, f.leaseId));
+    await settleAndPass(f);
+    const [settled] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id));
+    expect(settled!.status, "the hold settled").not.toMatch(/^(active|escalated)$/);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(wake!.status, "the saved comment is not left deferred once its hold settled").not.toBe("deferred_issue_execution");
+    const runs = (await receiverRuns(f)).filter(run => run.status === "queued");
+    expect(runs, "the new owner gets one run").toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.wakeCommentIds ?? [runs[0]!.contextSnapshot?.wakeCommentId]).toContain(commentId);
+    await settleAndPass(f);
+    expect((await receiverRuns(f)).filter(run => run.status === "queued"), "and only one").toHaveLength(1);
+  }, 60_000);
+
+  it.each([["cancelled"], ["done"]])("another agent's comment saved behind the hold, on a task %s meanwhile, is closed out when the hold settles, not run", async closed => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const { wakeId } = await savedAgentComment(f);
+    const before = (await receiverRuns(f)).length;
+    await saveFiles(f, hold);
+    await db.update(issues).set({ status: closed }).where(eq(issues.id, f.issueId));
+    await settleAndPass(f);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(wake, "recorded as closed out").toMatchObject({ status: "cancelled", runId: null,
+      error: "Deferred execution wake no longer applies to a terminal task" });
+    expect(wake!.finishedAt).not.toBeNull();
+    expect((await receiverRuns(f)).length, "no run").toBe(before);
+  }, 60_000);
+
+  it("a person's message parked behind a hold that is then cancelled runs once", async () => {
+    const f = await seedHandover();
+    const hold = await openFileHold(f);
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "Also add a heading to count.md.", createdAt: new Date() });
+    await heartbeat.wakeup(f.receiverId, {
+      source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: messageId }, requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] },
+    });
+    for (const run of (await receiverRuns(f)).filter(run => run.status === "queued")) await refuseAtGate(f, run.id);
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")).toHaveLength(1);
+    // Its files are saved, and the hold is then cancelled instead of resolved (as a superseding failure or an
+    // operator records it); no other hold remains.
+    await saveFiles(f, hold);
+    const now = new Date();
+    await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: now, updatedAt: now,
+      resolutionNote: "Cancelled." }).where(eq(issueRecoveryActions.id, hold.id));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId), "nothing else holds the task").toBeNull();
+    for (let i = 0; i < 3; i++) { await pass(); await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }); }
+    const runs = (await receiverRuns(f)).filter(run => run.status === "queued");
+    expect(runs, "the message runs once").toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.wakeCommentIds).toContain(messageId);
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
   }, 60_000);
 
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
