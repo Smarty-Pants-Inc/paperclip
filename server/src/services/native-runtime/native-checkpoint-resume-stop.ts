@@ -104,3 +104,26 @@ export function nativeCheckpointRefusalInRecovery(result: {
     Object.defineProperty(refusal, "providerFailedStage", { value: result.providerFailedStage, enumerable: false, configurable: true });
   return refusal;
 }
+
+/** What the run keeps of a refused resume (`resultJson.checkpointResumeRefusal`), so later errors cannot
+ * displace it: the reason, the Pi providerCode that named it and the driver's safe cause token, if any. */
+export type NativeCheckpointResumeRefusalEvidence = { reason: NativeCheckpointResumeRefusalReason; providerCode?: string; cause?: string };
+
+function piRefusalFailure(error: unknown, depth = 0): { providerCode?: string; message: string; data?: unknown } | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  const detail = (value.runnerCommandResult as Record<string, unknown> | undefined)?.result as Record<string, unknown> | undefined;
+  for (const candidate of [value.providerFailure, value.recoveryProviderFailure, detail?.providerFailure]) {
+    if (piCheckpointRefusalInProviderFailure(candidate)) return readProviderFailure(candidate) as { providerCode?: string; message: string };
+  }
+  return piRefusalFailure(value.cause, depth + 1);
+}
+
+export function nativeCheckpointResumeRefusalEvidence(error: unknown): NativeCheckpointResumeRefusalEvidence | null {
+  const refusal = findNativeCheckpointResumeRefusal(error);
+  if (!refusal) return null;
+  const failure = piRefusalFailure(error);
+  const words = `${failure?.message ?? ""} ${refusal.message}`;
+  const cause = /\(cause: ([a-z0-9_]{1,80})\)/.exec(words)?.[1];
+  return { reason: refusal.reason, ...(failure?.providerCode ? { providerCode: failure.providerCode } : {}), ...(cause ? { cause } : {}) };
+}

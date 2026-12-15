@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION, findNativeCheckpointResumeRefusal,
-  nativeCheckpointRefusalInRecovery, nativeCheckpointRefusalInText } from "./native-checkpoint-resume-stop.js";
+  nativeCheckpointRefusalInRecovery, nativeCheckpointRefusalInText, nativeCheckpointResumeRefusalEvidence } from "./native-checkpoint-resume-stop.js";
 import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
 
 // The Pi driver refuses to resume a
@@ -42,6 +42,17 @@ describe("a Pi history restore refusal stops the run", () => {
       providerFailure: piStartup("pi_history_restore_refused", RESTORE_MESSAGE) });
     expect(refusal?.reason).toBe("pi_history_restore_refused");
     expect(NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION).toMatch(/history store/);
+  });
+
+  // What the run row keeps (resultJson.checkpointResumeRefusal), from the hook's refusal and from runnerd's failure.
+  it("keeps the refusal's reason, providerCode and cause as run evidence", () => {
+    const failure = piStartup("pi_history_restore_refused", RESTORE_MESSAGE);
+    const fromHook = nativeCheckpointRefusalInRecovery({ recovered: false, reason: "Provider request failed", providerFailure: failure });
+    const expected = { reason: "pi_history_restore_refused", providerCode: "pi_history_restore_refused",
+      cause: "pi_history_restore_response_403" };
+    expect(nativeCheckpointResumeRefusalEvidence(fromHook)).toEqual(expected);
+    expect(nativeCheckpointResumeRefusalEvidence(runnerdStartupFailure(failure))).toEqual(expected);
+    expect(nativeCheckpointResumeRefusalEvidence(new Error("runnerd exited while waiting for session.start"))).toBeNull();
   });
 
   it("is a checkpoint refusal by its own words when a wrapper lost the providerFailure", () => {

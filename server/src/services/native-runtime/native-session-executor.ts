@@ -93,6 +93,7 @@ import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
+  nativeCheckpointResumeRefusalEvidence,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
@@ -15617,6 +15618,8 @@ async function executePaperclipNativeSessionAttempt(
         && error instanceof Error && runAttachRefusedSavedSession(error.message)
         && await controlPlane.provesNoRunProviderWork({ signal: AbortSignal.timeout(30_000) }).catch(() => false);
       const providerFailure = providerFailureFromError(error);
+      const checkpointResumeRefusal = sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
+        ? nativeCheckpointResumeRefusalEvidence(error) : null;
       // A failed resume carries its typed refusal as evidence only (native-session-runtime.ts); nothing below decides on it.
       const recoveryProviderFailure = providerFailure ? null : nativeRecoveryProviderFailure(error);
       const providerFailedStage = providerFailure || recoveryProviderFailure ? providerStartupFailedStage(error) : null;
@@ -15801,6 +15804,10 @@ async function executePaperclipNativeSessionAttempt(
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
+              || ${checkpointResumeRefusal
+                // Ours (T11c): the refused resume stays on the run; a later attempt's error never displaces it.
+                ? sql`jsonb_build_object('checkpointResumeRefusal', coalesce(${heartbeatRuns.resultJson}->'checkpointResumeRefusal', ${JSON.stringify(checkpointResumeRefusal)}::jsonb))`
+                : sql`'{}'::jsonb`}
               || ${startupProviderLimit && phase === "terminal_failure"
                 // providerFailure keeps an earlier attempt's failure; this names the limit that ended the run.
                 ? sql`jsonb_build_object('providerLimitStartup', ${JSON.stringify({
