@@ -3,7 +3,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
+  environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations,
   workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -348,7 +348,7 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
 
   it("a hand-over whose queue also carries another agent's comment is not parked on a comment it cannot deliver", async () => {
     const f = await seedHandover();
-    const queued = await queueReceiverWake(f);
+    await queueReceiverWake(f);
     // The sender comments on the task after the hand-over was queued; its wake coalesces into the receiver's queued run.
     const agentCommentId = randomUUID();
     await db.insert(issueComments).values({ id: agentCommentId, companyId: f.companyId, issueId: f.issueId, authorType: "agent",
@@ -367,6 +367,28 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     expect(after, "the receiver gets one run after the save").toHaveLength(1);
     expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId],
       "that run delivers the board note").toContain(f.commentId);
+  }, 60_000);
+
+  it("a parked hand-over waiting on an unfinished blocking task keeps one saved request, then runs once", async () => {
+    const f = await seedHandover();
+    const queued = await queueReceiverWake(f);
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, queued.id);
+    // After it was parked, the task gets an unfinished blocking task.
+    const [blocking] = await db.insert(issues).values({ companyId: f.companyId, title: "Prerequisite", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: blocking!.id, relatedIssueId: f.issueId, type: "blocks" });
+    await saveFiles(f, hold);
+    const before = (await receiverWakes(f)).length;
+    for (let i = 0; i < 3; i++) await pass();
+    const wakes = await receiverWakes(f);
+    expect(wakes.length, "rechecks update the saved request; they add no rows").toBe(before);
+    expect(wakes.filter(wake => wake.status === "deferred_issue_execution"), "the hand-over is still saved").toHaveLength(1);
+    expect((await receiverRuns(f)).filter(run => run.id !== queued.id), "no run while the blocking task is open").toEqual([]);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blocking!.id));
+    for (let i = 0; i < 3; i++) await pass();
+    const after = (await receiverRuns(f)).filter(run => run.id !== queued.id && ["queued", "scheduled_retry"].includes(run.status));
+    expect(after, "the hand-over runs once the blocking task is done").toHaveLength(1);
+    expect(after[0]!.contextSnapshot?.wakeCommentIds ?? [after[0]!.contextSnapshot?.wakeCommentId]).toContain(f.commentId);
   }, 60_000);
 
   it("a parked hand-over whose wait a declined confirmation removed still runs once, after a restart", async () => {
