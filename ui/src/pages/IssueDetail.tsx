@@ -2452,6 +2452,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     // Stop asks for restoration; only the box's durable receipt hides a row.
     const returnedIds = new Set<string>();
     const deliveredIds = new Set(resolvedLinkedRuns.flatMap(run => Object.keys(run.resultJson?.queuedSteeringAcknowledgements ?? {})));
+    // A steer's receipt row keeps its message sent and placed even when this snapshot's copy of it
+    // lacks the receipt, as a stale queue entry's copy does when the comments read lags behind.
+    const steerReceipts = new Map<string, { runId: string; anchorAt: string; atMs: number }>();
+    for (const event of resolvedActivity) {
+      if (event.action !== "issue.queued_comment_steered" || event.details?.duplicate === true) continue;
+      const { commentId, targetRunId } = event.details ?? {};
+      const atMs = new Date(event.createdAt).getTime();
+      if (typeof commentId !== "string" || typeof targetRunId !== "string" || !Number.isFinite(atMs)) continue;
+      const known = steerReceipts.get(commentId);
+      if (!known || atMs < known.atMs) steerReceipts.set(commentId, { runId: targetRunId, anchorAt: new Date(atMs).toISOString(), atMs });
+    }
     const queueEntries = [...(effectiveQueuedCommentQueue?.entries ?? []), ...(effectiveQueuedCommentQueue?.pendingQueue?.entries ?? [])];
     const retained = paintedComments.current.rows;
     const canonicalComments = reconcileThreadComments([
@@ -2492,7 +2503,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           clientStatus: undefined, queueState: undefined, queueTargetRunId: null, queueReason: undefined,
         }];
       }
-      const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId);
+      const sent = deliveredIds.has(comment.id) || consumedQueuedCommentIds.has(comment.id) || startingCommentIds.has(comment.id) || Boolean(comment.steeredIntoRunId) ||
+        steerReceipts.has(comment.id);
       const inThread = sent || incomingIds.has(comment.id);
       const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment &&
         (comment.chatDeliveryPreview === "interrupt" ||
@@ -2514,15 +2526,19 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (!inThread) return [pendingPlacement ? { ...comment, clientStatus: "pending", queueState: undefined,
         ...(steering ? { deliveryPreview: "steer" as const } : {}) } : comment];
       const placement = sent ? localInterruptPlacements.get(comment.id) : undefined;
+      const receipt = comment.steeredIntoRunId ? undefined : steerReceipts.get(comment.id);
       return [{ ...comment,
-        ...(!comment.consumedByRunId && placement ? {
+        ...(receipt ? {
+          consumedByRunId: comment.consumedByRunId ?? receipt.runId, steeredIntoRunId: receipt.runId,
+          conversationAnchorAt: receipt.anchorAt, conversationAnchorSequence: 0,
+        } : !comment.consumedByRunId && placement ? {
           conversationAnchorAt: placement.anchorAt, conversationAnchorSequence: placement.sequence,
         } : {}),
         clientStatus: undefined, queueState: undefined, queueTargetRunId: null, queueReason: undefined,
       }];
     });
     const keepEntry = (entry: (typeof queueEntries)[number]) => byId.has(entry.comment.id) && !returnedIds.has(entry.comment.id) && !deliveredIds.has(entry.comment.id) &&
-      !discardedQueuedComments.has(entry.comment.id) && !startingCommentIds.has(entry.comment.id) &&
+      !steerReceipts.has(entry.comment.id) && !discardedQueuedComments.has(entry.comment.id) && !startingCommentIds.has(entry.comment.id) &&
       (!classicTaskInterfaceEnabled || !hiddenQueuedCommentIds.has(entry.comment.id));
     const visibleQueuedCommentQueue = effectiveQueuedCommentQueue ? {
       ...effectiveQueuedCommentQueue,

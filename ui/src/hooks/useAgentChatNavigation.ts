@@ -10,6 +10,7 @@ import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { useOpenChatReadDue, withOpenChatRead } from "@/lib/open-chat-reading";
 import { useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { useAgentChatEnabled } from "./useAgentChatEnabled";
@@ -23,9 +24,13 @@ export function useAgentChatNavigation() {
     queryKey: queryKeys.agents.list(companyId!), queryFn: () => agentsApi.list(companyId!),
     enabled: enabled && !!companyId,
   });
+  // The open chat whose read receipt is due counts as read in every list and badge.
+  const readDue = useOpenChatReadDue();
+  const seenAsRead = useCallback((list: Issue[]) => withOpenChatRead(list, readDue), [readDue]);
   const chats = useQuery({
     queryKey: queryKeys.agentChats.list(companyId, userId), queryFn: () => agentChatsApi.list(companyId!),
     enabled: enabled && !!companyId && session.isSuccess,
+    select: seenAsRead,
   });
   return { companyId, userId, enabled, loaded, agents, chats, session };
 }

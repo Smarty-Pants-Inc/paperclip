@@ -269,7 +269,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           }
           let outbound: ReturnType<typeof connectRunnerPrpIngress> | null =
             null;
-          let activation: Promise<void> | null = null;
+          let activation: Promise<void> | null = null, released = false;
           return {
             connection,
             activate: () => {
@@ -280,6 +280,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                     "runner.ingress.wait_for_process",
                     () => input.processStarted!,
                   );
+                  if (released) throw new Error("runner_ingress_unavailable"); // released while waiting: never dial
                   const held: HeldIngress = { outbound: null!, live: false, holders: 1 };
                   heldIngress.set(authority, held);
                   outbound = held.outbound = connectRunnerPrpIngress({
@@ -327,7 +328,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             startupFailureCode: "runner_ingress_unavailable" as const,
             checkpoint: input.checkpoint,
             quiesce: () => { outbound?.quiesce(); },
-            release: async () => {
+            release: async () => { released = true;
               const held = heldIngress.get(authority);
               if (outbound && held?.outbound === outbound && --held.holders > 0) return; // a later run holds this route
               if (outbound) await outbound.close();
