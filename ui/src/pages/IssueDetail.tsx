@@ -9762,7 +9762,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   initialMetadataPending={
                     interactionsLoading ||
                     attachmentsLoading ||
-                    workProductsLoading
+                    workProductsLoading ||
+                    // Whether the task is paused decides between the composer and "Task is paused."; the
+                    // first frame waits for that answer (or its error) instead of drawing the composer first.
+                    (!!issueId && treeControlState === undefined && !treeControlStateError)
                   }
                   initialHistoryError={
                     (historyExpanded ? commentsError : recentComments.isError || linkedComment.isError) ||
