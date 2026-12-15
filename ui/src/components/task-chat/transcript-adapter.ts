@@ -1724,18 +1724,22 @@ export function paperclipRunnerActivityItems(
  * the shared projector can use each request as a phase boundary and place its
  * terminal receipt at the request's first-seen position.
  */
-export function paperclipRunnerTimelineItems(
-  allParsed: readonly TaskChatItem[],
-): TaskChatItem[] {
-  // Decide retry recovery on the full transcript: the final answer that
-  // proves recovery is filtered out of the display rows below.
-  const parsed = allParsed.map((item, index) =>
+export function markRecoveredProviderRetries(allParsed: readonly TaskChatItem[]): TaskChatItem[] {
+  return allParsed.map((item, index) =>
     item.kind === "protocol" && item.surface === "provider_activity" &&
       statusNoticeCategory(item) === "provider_retry" && !item.resolved &&
       allParsed.slice(index + 1).some(statusNoticeResolvesRetry)
       ? { ...item, resolved: true }
       : item,
   );
+}
+
+export function paperclipRunnerTimelineItems(
+  allParsed: readonly TaskChatItem[],
+): TaskChatItem[] {
+  // Decide retry recovery on the full transcript: the final answer that
+  // proves recovery is filtered out of the display rows below.
+  const parsed = markRecoveredProviderRetries(allParsed);
   const activityIds = new Set(
     paperclipRunnerActivityItems(parsed).map((item) => item.id),
   );

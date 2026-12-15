@@ -2533,13 +2533,21 @@ export async function commitNativeStatusDecision(input: {
     if (boardResponseWait && reasonCode === "board_response_waiting") {
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
-      await issueService(tx as unknown as Db).addComment(
+      const reply = await issueService(tx as unknown as Db).addComment(
         input.issueId,
         boardResponseWait.replyText,
         { agentId: boardResponseWait.source.agentId, runId: input.runId },
         undefined,
         tx,
       );
+      // Record which native message this reply carries, with the reply, so
+      // the page never has to infer it from the text.
+      // A reply made only from the summary records no native message.
+      await tx.update(heartbeatRuns).set({
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+          boardResponseReply: { commentId: reply.id, sourceEventId: boardResponseWait.replySourceEventId ?? null },
+        })}::jsonb`,
+      }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     }
 
     if (input.decision.statusAction === "done" && issue.status !== "done" &&

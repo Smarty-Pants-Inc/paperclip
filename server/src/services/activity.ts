@@ -169,7 +169,7 @@ export function activityService(db: Db) {
   // A denied user needs the selected connection's name to repair their task.
   // Other readers need the connection's existing human sharing permission.
   // A malformed present Stop receipt must stay unconfirmed, not disappear.
-  const summarizedResultJson = (viewerUserId: string | null) => sql<Record<string, unknown> | null>`
+  const summarizedResultJson = (viewerUserId: string | null, issueId: string) => sql<Record<string, unknown> | null>`
     case
       when ${heartbeatRuns.resultJson} is null then null
       else jsonb_strip_nulls(jsonb_build_object(
@@ -247,6 +247,109 @@ export function activityService(db: Db) {
             'commentId', ${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}',
             'sourceEventId', ${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}'
           ) end,
+        -- Which native message the run's saved reply came from, so the board
+        -- never has to guess it from text.
+        'presentationSource', case
+          when (${heartbeatRuns.resultJson} -> 'presentationDecision') @> '{"schema":"paperclip.run_presentation_decision.v1"}'::jsonb
+            -- A reused comment keeps the source the finalizer recorded for it.
+            and ${heartbeatRuns.resultJson} #>> '{presentationDecision,chosenSource}' in ('final_agent_message', 'existing_issue_comment')
+            and jsonb_typeof(${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}') = 'string'
+            and ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}' ~ '[^[:space:]]'
+            and jsonb_typeof(${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}') = 'string'
+            and ${heartbeatRuns.resultJson} #>> '{presentationDecision,sourceEventId}' ~ '[^[:space:]]'
+            -- The saved reply is a comment this run wrote on the requested issue.
+            and exists (
+              select 1 from ${issueComments} reply
+              where reply.id = case when ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                  then (${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}')::uuid end
+                and reply.company_id = ${heartbeatRuns.companyId}
+                and reply.created_by_run_id = ${heartbeatRuns.id}
+                and reply.issue_id = ${issueId}
+            )
+          then jsonb_build_object(
+            'commentId', ${heartbeatRuns.resultJson} #> '{presentationDecision,commentId}',
+            'sourceEventId', ${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}'
+          ) end,
+        -- A Board reply saved with its passive wait records the native message it carries.
+        'boardResponseReply', case
+          when jsonb_typeof(${heartbeatRuns.resultJson} #> '{boardResponseReply,commentId}') = 'string'
+            and ${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}' ~ '[^[:space:]]'
+            -- A reply made only from the summary records no native message.
+            and (jsonb_typeof(${heartbeatRuns.resultJson} #> '{boardResponseReply,sourceEventId}') = 'null'
+              or ${heartbeatRuns.resultJson} #>> '{boardResponseReply,sourceEventId}' ~ '[^[:space:]]')
+            -- The saved reply is a comment this run wrote on the requested issue.
+            and exists (
+              select 1 from ${issueComments} reply
+              where reply.id = case when ${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                  then (${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}')::uuid end
+                and reply.company_id = ${heartbeatRuns.companyId}
+                and reply.created_by_run_id = ${heartbeatRuns.id}
+                and reply.issue_id = ${issueId}
+            )
+          then jsonb_build_object(
+            'commentId', ${heartbeatRuns.resultJson} #> '{boardResponseReply,commentId}',
+            'sourceEventId', ${heartbeatRuns.resultJson} #> '{boardResponseReply,sourceEventId}'
+          ) end,
+        -- Progress comments this run posted with report_progress: the ids in the
+        -- run's own receipts, looked up by primary key and kept only when that
+        -- run wrote them on the requested issue. A comment reused as the run's
+        -- answer is not listed.
+        'progressCommentIds', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'semanticToolReceipts') = 'object' then (
+          select coalesce(jsonb_agg(progress.id::text order by progress.id), '[]'::jsonb)
+          from ${issueComments} progress
+          where progress.id = any(array(
+              select (receipt.value #>> '{result,commentId}')::uuid
+              from jsonb_each(${heartbeatRuns.resultJson} -> 'semanticToolReceipts') receipt
+              where receipt.value ->> 'operationId' = 'report_progress'
+                and receipt.value #>> '{result,commentId}' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            ))
+            and progress.created_by_run_id = ${heartbeatRuns.id}
+            and progress.company_id = ${heartbeatRuns.companyId}
+            and progress.issue_id = ${issueId}
+            -- A comment recorded as an answer (the presentation or the Board reply) is never progress.
+            and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}'
+            and progress.id::text is distinct from ${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}'
+            -- A note whose text is exactly one of the run's final agent messages is
+            -- that final: it is the answer, never progress.
+            and not exists (
+              select 1 from ${heartbeatRunEvents} final
+              where final.company_id = ${heartbeatRuns.companyId}
+                and final.run_id = ${heartbeatRuns.id}
+                and final.event_type = 'item.completed'
+                and final.payload #>> '{prpEvent,payload,kind}' in ('agentMessage', 'assistant_message')
+                and final.payload #>> '{prpEvent,payload,channel}' in ('final', 'unknown')
+                and btrim(final.payload #>> '{prpEvent,payload,text}') = btrim(progress.body)
+            )
+            -- A note is progress only when the run has a recorded answer, written
+            -- later on this issue: the presentation reply chosen from a final,
+            -- the Board reply, or a steered chat reply. Without one, the note
+            -- stays the run's reply, as before.
+            and exists (
+              select 1 from ${issueComments} answer
+              where answer.id = any(array(
+                  select (recorded.id)::uuid from (
+                    select ${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}' as id
+                    where (${heartbeatRuns.resultJson} -> 'presentationDecision') @> '{"schema":"paperclip.run_presentation_decision.v1"}'::jsonb
+                      and ${heartbeatRuns.resultJson} #>> '{presentationDecision,chosenSource}' in ('final_agent_message', 'existing_issue_comment')
+                      and jsonb_typeof(${heartbeatRuns.resultJson} #> '{presentationDecision,sourceEventId}') = 'string'
+                    union all
+                    select ${heartbeatRuns.resultJson} #>> '{boardResponseReply,commentId}'
+                    union all
+                    select reply.value ->> 'commentId'
+                    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'continuousReplies') = 'object'
+                      then ${heartbeatRuns.resultJson} -> 'continuousReplies' else '{}'::jsonb end) reply
+                  ) recorded
+                  where recorded.id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                ))
+                and answer.company_id = ${heartbeatRuns.companyId}
+                and answer.created_by_run_id = ${heartbeatRuns.id}
+                and answer.issue_id = ${issueId}
+                and answer.deleted_at is null
+                and answer.id <> progress.id
+                -- Database time and then id: one total order for this issue's comments.
+                and (answer.created_at, answer.id) > (progress.created_at, progress.id)
+            )
+        ) end,
         'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,source}' = 'operator'
           and ${heartbeatRuns.resultJson} #>> '{cancellation,initiator,type}' = 'user'
@@ -668,7 +771,7 @@ export function activityService(db: Db) {
               and ${heartbeatRuns.error} = 'This credential is not shared with the responsible user'
             then 'This credential is not shared with the responsible user' else null end`,
           usageJson: summarizedUsageJson,
-          resultJson: summarizedResultJson(viewerUserId),
+          resultJson: summarizedResultJson(viewerUserId, issueId),
           // Bounded cause of a generic failure code; validated below, legacy rows have none.
           failureCause: sql<string | null>`case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'failureCause') = 'string'
             then left(${heartbeatRuns.resultJson} ->> 'failureCause', ${RUN_FAILURE_CAUSE_MAX_LENGTH + 1}) end`,

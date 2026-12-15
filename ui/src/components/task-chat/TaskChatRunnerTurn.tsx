@@ -42,6 +42,7 @@ import {
   omitProgressRepeatedByResponse,
   paperclipRunnerAcceptedResponseWake,
   paperclipRunnerFinalResponse,
+  markRecoveredProviderRetries,
   paperclipRunnerTimelineItems,
 } from "./transcript-adapter";
 
@@ -275,6 +276,7 @@ function RunnerTurnContent({
   finalResponse,
   savedFinalIsStopMarker = false,
   nativeStopMarkerId,
+  unsavedNativeFinalIds,
   savedStopMarkerId,
   finalCommentAnchorId,
   savedResponseAnchorIds,
@@ -316,6 +318,11 @@ function RunnerTurnContent({
   savedFinalIsStopMarker?: boolean;
   /** The exact native and saved copies may also be present outside the final slot. */
   nativeStopMarkerId?: string;
+  /**
+   * Native finals the server's records prove are not the source of any
+   * visible saved reply of this run. Only these can be drawn as prose.
+   */
+  unsavedNativeFinalIds?: readonly string[];
   savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
@@ -429,10 +436,24 @@ function RunnerTurnContent({
   // replay an older final beside the saved bubble the thread kept visible.
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
   const savedIds = new Set(savedResponses?.map(reply => reply.id));
-  const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
+  // Retry recovery is decided on every item: the answer that proves it may
+  // be drawn elsewhere.
+  const timelineCandidates = markRecoveredProviderRetries(turnItems).filter(item =>
     item.kind !== "message" || (item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
-  ).map((item) =>
-    item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
+  );
+  // A turn can write several answers; each was visible live. An earlier
+  // answer that no saved reply came from is kept as prose instead of being
+  // skipped as the reply and drawn nowhere. Unknown ownership, the answer and
+  // anything after it stay final, as before.
+  const unsavedFinals = new Set(unsavedNativeFinalIds);
+  const answerPosition = turnItems.findLastIndex(item => item.kind === "message" && item.channel === "final" && Boolean(item.text.trim()));
+  const timelineItems = paperclipRunnerTimelineItems(timelineCandidates.map((item) =>
+    item.kind === "message" && item.id !== final?.id ? {
+      ...item,
+      interstitial: true,
+      ...(final && item.channel === "final" && unsavedFinals.has(item.id) && turnItems.indexOf(item) < answerPosition &&
+        item.text.trim() !== final.text.trim() ? { channel: "progress" as const } : {}),
+    } : item,
   ));
   // The latest streaming prose may acquire its final channel only at seal.
   // Give it the answer's shell now instead of replacing a timeline paragraph.

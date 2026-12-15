@@ -1,4 +1,5 @@
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
+import { selectRunFinalAgentMessage } from "../heartbeat/run-final-answer.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
@@ -1323,12 +1324,16 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.runId, run.id),
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
-        const finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
-          candidates: rows.flatMap((row) => {
-            const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
-            return candidate ? [candidate] : [];
-          }),
-        });
+        // A task run's answer is chosen exactly as live completion chooses it,
+        // so whichever saves it first saves the same answer.
+        const finalAgentMessage = conversation
+          ? selectHeartbeatRunFinalAgentMessage({
+            candidates: rows.flatMap((row) => {
+              const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
+              return candidate ? [candidate] : [];
+            }),
+          })
+          : await selectRunFinalAgentMessage(tx, { companyId: input.companyId, runId: run.id });
         if (!finalAgentMessage && !blockedTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
           clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
@@ -1417,10 +1422,16 @@ async function recoverCommittedNativeChatResponseInScope(
           }
           // The reply is already on the task (for example, the live path wrote
           // it but did not record its decision). Record it; never post again.
+          // A source already recorded for that same comment is kept.
+          const prior = record(record(run.resultJson).presentationDecision);
+          const keptSource = !resolved.decision.sourceEventId && prior.chosenSource === "final_agent_message" &&
+            prior.commentId === resolved.decision.commentId && typeof prior.sourceEventId === "string" && prior.sourceEventId.trim()
+            ? prior.sourceEventId : null;
           await tx.update(heartbeatRuns).set({
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-              presentationDecision: { ...resolved.decision,
-                reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_reused"] },
+              presentationDecision: { ...resolved.decision, ...(keptSource ? { sourceEventId: keptSource } : {}),
+                reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_reused",
+                  ...(keptSource ? ["recorded_presentation_source_kept"] : [])] },
             })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
           }).where(eq(heartbeatRuns.id, run.id));
           return false;
