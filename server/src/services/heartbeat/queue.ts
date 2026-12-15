@@ -7,6 +7,7 @@ import { QUEUED_MESSAGES_DELIVERED_REASON, WAKE_DISPATCH_SLOT, isAutomaticSteeri
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
+import { claimPauseStop } from "../governance-pause-stop.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import {
   isProcessRunAdmissionClosed,
@@ -1334,9 +1335,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       : await getAgentInvokability(agent);
     if (!invokability.invokable) {
       if (caseHandoffReceipt) return null;
+      // A pause that landed after this pass found the agent invokable. Record what it paused for, from this same
+      // agent row, as the pause's own lifecycle stop does, so a person's Pause hands the run's input back.
+      const cause = invokability.reason === "paused" ? agent.lifecycleOperation?.pauseCause ?? { holds: agent.lifecycleHolds,
+        companyPauseReason: (await db.select({ reason: companies.pauseReason }).from(companies)
+          .where(eq(companies.id, agent.companyId)))[0]?.reason ?? null } : null;
+      const pauseStop = cause && claimPauseStop(cause);
       await cancelRunInternal(
         run.id,
         `Cancelled because the agent is not invokable: ${invokability.reason}`,
+        pauseStop ? { resultJson: { pauseStop } } : undefined,
       );
       return null;
     }

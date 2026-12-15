@@ -3,6 +3,7 @@ import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_COD
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
+import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
@@ -609,6 +610,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         errorCode: "issue_reassigned" as const,
         issueId: readNonEmptyString(run.contextSnapshot?.issueId),
       };
+    }
+    // A person's Pause stopped this run and handed its unsent input back as the receipt the Resume sends
+    // (native-predispatch-input.ts). That receipt is the run's one successor: a retry would send the input twice.
+    if (isManualOnlyPauseStop(run) && (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${run.id}`))).limit(1)).length) {
+      return { outcome: "not_scheduled" as const, reason: "The Pause saved this run's message; the Resume sends it.",
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
     const now = opts?.now ?? new Date();
     const preparationRecovery = parseObject(run.resultJson?.executionRecovery);

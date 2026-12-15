@@ -10,12 +10,15 @@ export const AGENT_LIFECYCLE_STOP_REASON = "Agent lifecycle stop requested";
 export const BUDGET_PAUSE_STOP_REASON = "Cancelled due to budget pause";
 /** The direct pause route stops the agent's runs with this reason before the lifecycle worker runs. */
 export const AGENT_PAUSE_STOP_REASON = "Cancelled due to agent pause";
+/** A dispatch pass found the agent invokable, then a pause landed before claimQueuedRun read the agent again:
+ * the claim cancels the queued run itself, before the pause's own stops reach it (heartbeat/queue.ts). */
+export const AGENT_PAUSED_AT_CLAIM_STOP_REASON = "Cancelled because the agent is not invokable: paused";
 export const AGENT_TERMINATED_STOP_REASON =
   "Cancelled because the agent was terminated or became invalid-org-chain under a terminated manager";
 export const COMPANY_ARCHIVED_STOP_REASON = "Cancelled because the company was archived";
 
 const GOVERNANCE_PAUSE_STOP_REASONS: ReadonlySet<string> = new Set([
-  AGENT_LIFECYCLE_STOP_REASON, BUDGET_PAUSE_STOP_REASON, AGENT_PAUSE_STOP_REASON]);
+  AGENT_LIFECYCLE_STOP_REASON, BUDGET_PAUSE_STOP_REASON, AGENT_PAUSE_STOP_REASON, AGENT_PAUSED_AT_CLAIM_STOP_REASON]);
 
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -26,9 +29,19 @@ export function isGovernancePauseStop(run: { status: string; resultJson?: Record
   if (record(cancellation.initiator).type !== "system" || cancellation.expected !== true
     || typeof cancellation.reason !== "string" || !GOVERNANCE_PAUSE_STOP_REASONS.has(cancellation.reason)) return false;
   // Termination and cleanup issue the same lifecycle stop reason. Only the
-  // pausing path records pauseStop, so require it for that reason.
-  return cancellation.reason !== AGENT_LIFECYCLE_STOP_REASON
+  // pausing path records pauseStop, so require it for that reason. The claim
+  // records pauseStop only for a person's manual-only pause (claimPauseStop):
+  // its cancel under another pause keeps its former handling.
+  return cancellation.reason !== AGENT_LIFECYCLE_STOP_REASON && cancellation.reason !== AGENT_PAUSED_AT_CLAIM_STOP_REASON
     || Object.keys(record(run.resultJson?.pauseStop)).length > 0;
+}
+
+/** The pauseStop claimQueuedRun records when it cancels a run for a person's manual-only pause, in the shape the
+ * lifecycle stop records (agent-lifecycle-driver.ts); null for any other pause. `cause` is the pause's cause
+ * read from the same agent row the claim refused, so a Resume that lands before the release hook cannot erase it. */
+export function claimPauseStop(cause: { holds: string[]; companyPauseReason: string | null }) {
+  return cause.holds.length === 1 && cause.holds[0] === "manual" && cause.companyPauseReason == null
+    ? { holds: ["manual"], companyPauseReason: null } : null;
 }
 
 /** A person's manual pause, and no other hold: the pause route's own stop, or the lifecycle stop
@@ -41,7 +54,7 @@ export function isManualOnlyPauseStop(run: { status: string; resultJson?: Record
   const manualOnly = Array.isArray(stop.holds) && stop.holds.length === 1 && stop.holds[0] === "manual"
     && stop.companyPauseReason == null;
   if (reason === AGENT_PAUSE_STOP_REASON) return !("holds" in stop) || manualOnly;
-  return reason === AGENT_LIFECYCLE_STOP_REASON && manualOnly;
+  return (reason === AGENT_LIFECYCLE_STOP_REASON || reason === AGENT_PAUSED_AT_CLAIM_STOP_REASON) && manualOnly;
 }
 
 export function isOrdinaryCompanyPauseStop(run: { status: string; errorCode?: string | null; resultJson?: Record<string, unknown> | null }): boolean {
