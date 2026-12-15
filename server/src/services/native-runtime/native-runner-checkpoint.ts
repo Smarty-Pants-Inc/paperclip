@@ -88,6 +88,39 @@ export async function lockNativeRunnerCheckpointOwner(
   return owned;
 }
 
+/** The owner lock of a save that changes the header or names a predecessor, with
+ * those two reads in the same statement. Only for a writer whose stored run is
+ * its authority run: then retirement raises this locked row's generation in the
+ * transaction that rewrites the header, so a save that waited on the lock sees
+ * no owner, and a retirement committed earlier is inside the statement's
+ * snapshot. A source-recovery writer locks other coordinators first and keeps
+ * its separate reads. The header is read and share-locked here only while the
+ * locked owner is active, when validation reads nothing more; otherwise the
+ * caller reads it after validation, keeping that path's lock order. */
+async function lockNativeRunnerCheckpointOwnerForHeaderWrite(
+  tx: CheckpointTransaction, owner: NativeRunnerCheckpointOwner, predecessor: DurablePrpCheckpoint["predecessor"],
+) {
+  const locked = nativeRunnerCheckpointOwnerLock(tx, owner);
+  const [row] = await tx.with(locked).select({ leaseOwner: locked.leaseOwner,
+    leaseExpiresAt: locked.leaseExpiresAt, resultId: locked.resultId, phase: locked.phase, now: sql<Date>`clock_timestamp()`,
+    xid: sql<string>`pg_current_xact_id()::text`,
+    activeHeader: sql<{ material: unknown } | null>`case when ${locked.leaseOwner} = ${owner.leaseOwner}
+      and ${locked.leaseExpiresAt} > clock_timestamp() then jsonb_build_object('material', (select ${nativeRunnerCheckpoints.material}
+        from ${nativeRunnerCheckpoints} where ${nativeRunnerCheckpoints.companyId} = ${owner.companyId}
+          and ${nativeRunnerCheckpoints.runId} = ${owner.runId} and ${nativeRunnerCheckpoints.part} = 'header' limit 1 for share)) end`
+      .mapWith(nativeRunnerCheckpoints.material),
+    predecessorBound: predecessor
+      ? sql<boolean>`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${predecessor.runId}
+        and ${heartbeatRuns.companyId} = ${owner.companyId} and ${heartbeatRuns.nativeIssueId} = ${owner.issueId}
+        and ${heartbeatRuns.nativeSessionId} = ${predecessor.normalizedSessionId})`
+      : sql<boolean>`true`,
+  }).from(locked);
+  if (!row) throw new Error("native_runner_checkpoint_owner_lost");
+  const { xid, activeHeader, predecessorBound, ...owned } = row;
+  primeDatabaseWorkTransactionId(tx, xid);
+  return { owned, activeHeader: activeHeader as { material: unknown } | null, predecessorBound };
+}
+
 export async function validateNativeRunnerCheckpointOwner(
   tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner,
   owned: Omit<Awaited<ReturnType<typeof lockNativeRunnerCheckpointOwner>>, "phase">, newWork: boolean,
@@ -232,14 +265,28 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         await lockSourceRecoveryCoordinators(tx, owner.companyId, [owner.runId, owner.authorityRunId]);
         await assertNativeSourceCheckpointConsumer(tx, owner, checkpoint);
       }
-      await assertNativeRunnerCheckpointOwner(tx, owner, checkpoint.workCommandIds.some(id => !previousWork.has(id)));
-      if (checkpoint.reset || checkpoint.changedRecords.has("header") || checkpoint.removedRecords.includes("header")) {
+      const newWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
+      const headerWrite = checkpoint.reset || checkpoint.changedRecords.has("header") || checkpoint.removedRecords.includes("header");
+      let headerChecked = false;
+      if ((headerWrite || checkpoint.predecessor) && owner.runId === owner.authorityRunId) {
+        // A warm attachment's first write: one statement instead of three.
+        const merged = await lockNativeRunnerCheckpointOwnerForHeaderWrite(tx, owner, checkpoint.predecessor);
+        await validateNativeRunnerCheckpointOwner(tx, owner, merged.owned, newWork);
+        if (headerWrite && merged.activeHeader) {
+          if (merged.activeHeader.material && readNativeCheckpointRetirement(merged.activeHeader.material, owner)) {
+            throw new Error("native_runner_checkpoint_retired");
+          }
+          headerChecked = true;
+        }
+        if (!merged.predecessorBound) throw new Error("native_runner_checkpoint_binding_mismatch");
+      } else await assertNativeRunnerCheckpointOwner(tx, owner, newWork);
+      if (headerWrite && !headerChecked) {
         const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
           eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
           eq(nativeRunnerCheckpoints.part, "header"))).for("share").limit(1);
         if (header && readNativeCheckpointRetirement(header.material, owner)) throw new Error("native_runner_checkpoint_retired");
       }
-      if (checkpoint.predecessor) {
+      if (checkpoint.predecessor && owner.runId !== owner.authorityRunId) {
         const [prior] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, checkpoint.predecessor.runId), eq(heartbeatRuns.companyId, owner.companyId),
           eq(heartbeatRuns.nativeIssueId, owner.issueId),
