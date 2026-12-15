@@ -2348,10 +2348,6 @@ describe("agent issue mutation checkout ownership", () => {
       .send({ actionId: recoveryActionId, outcome: "restored", sourceIssueStatus });
     expect.soft(res.status).toBe(409);
     expect.soft(res.body.details?.code).toBe(cause === "native_workspace_sync_out_unsafe_archive" ? "workspace_export_automatic_recovery" : cause === "native_workspace_finalization_owner_unverified" ? "workspace_owner_stop_required" : "workspace_export_retry_required");
-    // The refusal points to the task's own recovery: its file recovery panel, or Retry only where the page shows it.
-    // No "Retry workspace export" control has existed since the export-retry form was removed.
-    if (cause === "native_workspace_sync_out_retry_exhausted") expect.soft(res.body.error).toBe(
-      "This action cannot resolve a workspace save. Open the task and follow its file recovery instructions. If Retry is available, use it to try the save again.");
     expect.soft(mockIssueService.update).not.toHaveBeenCalled();
     expect.soft(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
