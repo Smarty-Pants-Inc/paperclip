@@ -3490,28 +3490,48 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   return backupLifecycle === "absent" ? "indeterminate" : backupLifecycle;
 }
 
+/** True when the journal never asked the Runner to close after its last completed turn: no runner.drain,
+ * runner.suspend or runner.shutdown, in any state, after it. A Runner left warm and never closed cannot have
+ * suspended, so a backup of it that reads `suspended` is the warm custody copy (stageWarmCustodyBackup). */
+function runnerNeverClosedAfterLastTurn(control: Record<string, unknown>): boolean {
+  if (!Array.isArray(control.commands)) return false;
+  const commands = control.commands.map(record);
+  const lastCompletedTurnStart = Math.max(-1, ...commands
+    .filter(command => command.type === "turn.start" && command.status === "completed")
+    .map(command => Number(command.controllerSeq)));
+  if (!Number.isSafeInteger(lastCompletedTurnStart) || lastCompletedTurnStart < 0) return false;
+  return !commands.some(command => ["runner.drain", "runner.suspend", "runner.shutdown"].includes(String(command.type))
+    && !(Number(command.controllerSeq) < lastCompletedTurnStart));
+}
+
 /** An idle warm capture is also published as the custody backup, marked `suspended` while the Runner on the box
  * stays live and `ready` (stageWarmCustodyBackup). On a resumed sandbox that copy does not speak for the Runner when
  * this root holds no Runner state of its own (warm restore read the box, and it was not suspended) and the journal
- * still owes the Runner its close (withoutOwedRunnerClose). Warm recovery then decides by its proofs: adoption of the
- * live Runner or the exited-idle relaunch, each completing the close before the saved conversation resumes.
+ * either still owes the Runner its close (withoutOwedRunnerClose) or never asked it to close at all: a controller
+ * restart only detaches a released warm owner (detachReleasedWarmNativeSession), so its box Runner stays `ready`,
+ * live or, once Boat stopped the box, gone. Warm recovery then decides by its proofs: adoption of the live Runner or
+ * the exited-idle relaunch (suspend and save first), each on the same conversation; before, the copy won and the
+ * resumed branch refused the `ready` box (resumed_not_suspended).
  * Only a command-reached sandbox Runner (runner, no plugin task) has a custody copy. Never throws: false keeps the gate. */
 async function custodyCopyOverOwedClose(root: string, identity: RunnerdDurableIdentity,
   target: AdapterExecutionTarget, portableSourceTaskId: string | undefined,
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>): Promise<boolean> {
   if (portableSourceTaskId || target.kind !== "remote" || target.transport !== "sandbox" || !target.runner || target.runnerTask
     || target.sandboxLeaseAcquisition?.outcome !== "resumed" || runnerdAuthorityLifecycle(root, identity) !== "absent") return false;
+  let owed: boolean;
   try {
     const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
       NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
     // One parsed object: the helper returns that same object unless it stripped exactly the owed close.
-    if (withoutOwedRunnerClose(control) === control) return false;
+    owed = withoutOwedRunnerClose(control) !== control;
+    if (!owed && !runnerNeverClosedAfterLastTurn(control)) return false;
   } catch {
     return false;
   }
   try {
     await onLog?.("stdout", "[paperclip-runner] The saved copy of this conversation's idle turn reads as suspended, but its "
-      + "warm Runner never received its close. Verifying that Runner before the conversation resumes.\n");
+      + (owed ? "warm Runner never received its close" : "warm Runner was never asked to close")
+      + ". Verifying that Runner before the conversation resumes.\n");
   } catch { /* The line is diagnostic; the gate's answer does not depend on it. */ }
   return true;
 }
