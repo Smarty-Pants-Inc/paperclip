@@ -1,7 +1,8 @@
 import { sql } from "drizzle-orm";
 import { issueRecoveryActions } from "@paperclipai/db";
 import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION } from "./remote-workspace-snapshot-archive.js";
-import { CAPTURE_POLICY_REARM_CODES, FINISHED_COORDINATOR_PHASES, PERMANENT_SOURCE_RETRY_CLASSES, UNVERIFIABLE_SOURCE_CODES, isExhaustedStopProofWait, STOP_PROOF_MAX_REARMS, STOP_PROOF_RECOVERY_KEY, STOP_PROOF_RECOVERY_SCHEMA, STOP_PROOF_WAIT_CODE,
+import { CAPTURE_POLICY_REARM_CODES, FINISHED_COORDINATOR_PHASES, PERMANENT_SOURCE_RETRY_CLASSES, UNVERIFIABLE_SOURCE_CODES, isCapturePolicyRearmable,
+  isExhaustedStopProofWait, STOP_PROOF_MAX_REARMS, STOP_PROOF_RECOVERY_KEY, STOP_PROOF_RECOVERY_SCHEMA, STOP_PROOF_WAIT_CODE,
   stopProofRearmsSpent, type SystemRecoveryState } from "./system-recovery-state.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 
@@ -52,12 +53,37 @@ export function isSupersededWorkspaceExportHold(evidence: Record<string, unknown
     && field(marker, "runId") === evidence.runId;
 }
 
+/** Retry classes of a save that kept failing until saved-work recovery gave up. A save its workspace refused
+ * (a full disk, or a Git operation or setting the save does not carry) needs no person either: a person cannot
+ * repair that state inside the sandbox, and a Retry only saves once more before continuing from the last save. */
+export const BOUNDED_EXPORT_RETRY_CLASSES = ["retry_transient", "recheck_evidence"] as const;
+const BOUNDED_EXPORT_REFUSAL = { code: "export_interrupted", retryClass: "user_action_required" } as const;
+
+/**
+ * An export-repair hold whose saving kept failing until saved-work recovery gave up, past that
+ * recovery's deadline (its 30-minute window from the first failure). Nothing else settles it: it is
+ * neither a refused source nor a superseded result. It continues from the last save, its unsaved files
+ * attached. An unproven stop with re-arms left and a save to retry under a newer capture policy keep
+ * their own bounded paths; a refusal that needs a person or a service is not settled here.
+ */
+export function exportHoldPastRecoveryBound(cause: string | null | undefined, evidence: Record<string, unknown> | null | undefined,
+  state: SystemRecoveryState | null, now = Date.now()) {
+  return Boolean(cause && (EXPORT_HOLD_CAUSES as readonly string[]).includes(cause) && state?.state === "exhausted"
+    && state.failure && ((BOUNDED_EXPORT_RETRY_CLASSES as readonly string[]).includes(state.failure.retryClass)
+      || (state.failure.code === BOUNDED_EXPORT_REFUSAL.code && state.failure.retryClass === BOUNDED_EXPORT_REFUSAL.retryClass))
+    && typeof state.deadlineAt === "number" && now >= state.deadlineAt
+    && !isExhaustedStopProofWait(state) && !isCapturePolicyRearmable(state));
+}
+
 /** Whether an exhausted hold may continue from the last save: its source is
- * refused permanently, its stop stayed unproven through every re-arm, or it
- * holds the files of a superseded result whose bounded re-export is spent. */
-export function retainedHoldFallbackEligible(evidence: Record<string, unknown> | null | undefined, state: SystemRecoveryState | null) {
+ * refused permanently, its stop stayed unproven through every re-arm, it
+ * holds the files of a superseded result whose bounded re-export is spent,
+ * or it is an export-repair hold past its recovery bound. */
+export function retainedHoldFallbackEligible(evidence: Record<string, unknown> | null | undefined, state: SystemRecoveryState | null,
+  hold?: { cause: string }) {
   if (!state || state.state !== "exhausted") return false;
   if (isSupersededWorkspaceExportHold(evidence)) return true;
+  if (exportHoldPastRecoveryBound(hold?.cause, evidence, state)) return true;
   const failure = state.failure;
   if (failure && (UNVERIFIABLE_SOURCE_CODES as readonly string[]).includes(failure.code)
     && (PERMANENT_SOURCE_RETRY_CLASSES as readonly string[]).includes(failure.retryClass)) return true;
@@ -155,9 +181,23 @@ const leaseChangedSinceCheck = sql`(jsonb_typeof(${check}->'checkedAt') = 'numbe
     and lease.heartbeat_run_id = ${sourceRunId}
     and lease.updated_at > to_timestamp((${check}->>'checkedAt')::bigint / 1000.0)))`;
 
+/** An active export-repair hold whose saving gave up (a retryable failure or a refusal by the workspace), not resting on an unproven
+ * stop or an older capture policy: it continues from the last save once its recovery deadline passes. */
+const boundedExportHold = sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+  and ${issueRecoveryActions.cause} in (${list(EXPORT_HOLD_CAUSES)})
+  and (${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' in (${list(BOUNDED_EXPORT_RETRY_CLASSES)})
+    or (${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,code}' = ${BOUNDED_EXPORT_REFUSAL.code}
+      and ${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' = ${BOUNDED_EXPORT_REFUSAL.retryClass}))
+  and jsonb_typeof(${issueRecoveryActions.evidence}#>'{systemRecovery,deadlineAt}') = 'number'
+  and not ${exhaustedStopProofWait}
+  and not (${issueRecoveryActions.evidence}#>>'{systemRecovery,phase}' = 'preserve_files'
+    and ${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,code}' in (${list(CAPTURE_POLICY_REARM_CODES)})
+    and ${capturePolicyVersion} < ${REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION}))`;
+
 /**
- * An exhausted hold that the fallback may still settle: its source is refused
- * permanently, or a sibling recovery action of the same run saved its files.
+ * An exhausted hold that the fallback may still settle: its source is
+ * refused permanently, a sibling recovery action of the same run saved its files,
+ * or it is an export-repair hold whose recovery bound passes (due at that time).
  * The recovery worker discovers it like other unfinished work. A deferred
  * check of the same generation waits for its recorded time; a bounded number of
  * deferrals ends with no time, so the worker stops scheduling it (new input,
@@ -183,6 +223,10 @@ export function retainedSourceFallbackPendingCondition() {
         and exists (select 1 from heartbeat_runs source where source.company_id = ${issueRecoveryActions.companyId}
           and source.id = ${sourceRunId}
           and source.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared'))
+      or (${boundedExportHold}
+        and exists (select 1 from heartbeat_runs source where source.company_id = ${issueRecoveryActions.companyId}
+          and source.id = ${sourceRunId}
+          and source.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared'))
       or ((${issueRecoveryActions.status} in ('active', 'escalated') or ${retainedFileHoldCondition()})
         and exists (select 1 from issue_recovery_actions sibling
         where sibling.company_id = ${issueRecoveryActions.companyId} and sibling.source_issue_id = ${issueRecoveryActions.sourceIssueId}
@@ -195,10 +239,13 @@ export function retainedSourceFallbackPendingCondition() {
       or jsonb_typeof(${check}->'nextCheckAt') = 'number'))`;
 }
 
-/** When the pending fallback is next due, in epoch milliseconds (0 = now). */
+/** When the pending fallback is next due, in epoch milliseconds (0 = now). A bounded export-repair hold
+ * is due no earlier than its recovery deadline. */
 export function retainedSourceFallbackDueAt() {
-  return sql`case when ${check}->>'generationId' = ${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}'
-    and jsonb_typeof(${check}->'nextCheckAt') = 'number' then (${check}->>'nextCheckAt')::bigint else 0 end`;
+  return sql`greatest(case when ${check}->>'generationId' = ${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}'
+    and jsonb_typeof(${check}->'nextCheckAt') = 'number' then (${check}->>'nextCheckAt')::bigint else 0 end,
+    case when ${boundedExportHold} and ${issueRecoveryActions.evidence}->${SUPERSEDED_WORKSPACE_EXPORT_KEY} is null
+      then (${issueRecoveryActions.evidence}#>>'{systemRecovery,deadlineAt}')::bigint else 0 end)`;
 }
 
 export function retainedSourceFallbackDueCondition(now: number) {
