@@ -1592,6 +1592,8 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
       PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
     );
     expect(coordAfterOrdinary!.nextAttemptAt!.getTime()).toBeGreaterThan(t0.getTime());
+    // Must stay on the 5s warm-owner recheck schedule (NOT pushed out +30s by deferIneligible!).
+    expect(coordAfterOrdinary!.nextAttemptAt!.getTime() - t0.getTime()).toBeLessThanOrEqual(10_000);
 
     // 2. At the deferred deadline while A is STILL alive: compete BOTH dispatchers concurrently!
     const tDeadline = new Date(coordAfterOrdinary!.nextAttemptAt!.getTime() + 1_000);

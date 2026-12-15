@@ -168,6 +168,7 @@ export async function claimNativeSessionResumptions(input: {
     let claimFailed = false;
     let claimedAttempt = 0;
     let leaseLiveByDatabaseClock = false;
+    let restartOnlyRouted = false;
     const claimed = await input.db.transaction(async (tx) => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
       // FOR UPDATE, not NO KEY UPDATE: the task update below locks this issue FOR UPDATE again, and a
@@ -223,6 +224,7 @@ export async function claimNativeSessionResumptions(input: {
       // Enforce persisted restart-only routing under the row lock: runs deferred for a live
       // predecessor warm owner belong exclusively to claimNativeRestartRecoveries.
       if (failureDetail.restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING) {
+        restartOnlyRouted = true;
         return false;
       }
       const originalFailureCode =
@@ -280,6 +282,7 @@ export async function claimNativeSessionResumptions(input: {
               updatedAt: now,
             })
             .where(eq(nativeRunFinalizations.runId, row.run.id));
+          restartOnlyRouted = true;
           return false;
         }
       }
@@ -422,7 +425,7 @@ export async function claimNativeSessionResumptions(input: {
       void reportRunFailure(input.db, terminalRunToEmit);
     }
     if (claimed) claims.push({ runId: candidate.runId, leaseOwner, attempt: claimedAttempt });
-    else if (!leaseLiveByDatabaseClock && (claimFailed || input.deferIneligible !== false)) await input.db.transaction(async tx => {
+    else if (!leaseLiveByDatabaseClock && !restartOnlyRouted && (claimFailed || input.deferIneligible !== false)) await input.db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
       await notifyLiveRunRecovery(tx, { companyId: candidate.companyId, runId: candidate.runId });
       await tx.update(nativeRunFinalizations).set({
@@ -433,6 +436,7 @@ export async function claimNativeSessionResumptions(input: {
         eq(nativeRunFinalizations.issueId, candidate.issueId),
         eq(nativeRunFinalizations.runId, candidate.runId),
         eq(nativeRunFinalizations.phase, "retryable_failure"),
+        sql`coalesce(${nativeRunFinalizations.failureDetail}->>'restartOnlyRouting', '') <> ${PREDECESSOR_WARM_OWNER_DEFER_ROUTING}`,
         isNull(nativeRunFinalizations.resultId),
         or(isNull(nativeRunFinalizations.nextAttemptAt), lte(nativeRunFinalizations.nextAttemptAt, now)),
         or(isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.leaseExpiresAt), lte(nativeRunFinalizations.leaseExpiresAt, now)),
