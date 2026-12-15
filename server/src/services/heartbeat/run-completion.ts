@@ -1095,19 +1095,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           presentationDecision.sourceEventId === candidate.sourceEventId &&
           hasConfirmedPiPersonStop(livenessRun, candidate.turnId) ? candidate : null;
         let presentationDecisionRecorded = false;
-        // On a task the finalizer can save this Stop's marker as the run's reply first, under its exact
-        // receipt. This path then finds that comment and picks it as an existing comment. Keep the exact
-        // decision: overwriting it drops the marker's receipt, and the page draws "Stopped." as a reply.
-        if (!stopMarker && candidate && presentationDecision.chosenSource === "existing_issue_comment" &&
-            presentationDecision.commentAction === "reuse" && hasConfirmedPiPersonStop(livenessRun, candidate.turnId)) {
-          const prior = runPresentationDecisionSchema.safeParse(livenessRun.resultJson?.presentationDecision);
-          if (prior.success && prior.data.commentAction === "create" && prior.data.chosenSource === "final_agent_message" &&
-              prior.data.sourceEventId === candidate.sourceEventId && prior.data.commentId === presentationDecision.commentId &&
-              existingRunComment?.id === prior.data.commentId) {
-            presentationDecision = prior.data;
-            presentationDecisionRecorded = true;
-          }
-        }
         if (issueId && !skipRunIssueComment && !stopMarker && livenessRun.runtimeMode === "native" &&
             livenessRun.status === "succeeded" && isConversation(issueContext) && !externalChatPresentationContext &&
             acknowledgedSteering(livenessRun.resultJson).length) {
@@ -1141,6 +1128,23 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             presentationDecisionRecorded = true;
           } else {
             presentationDecision = reuseExistingReplyInsteadOfStopMarker(presentationDecision, presentationDecision.commentId);
+          }
+        }
+        // On a task the committed-response presenter can save this Stop's marker as the run's reply under its
+        // exact receipt (create, final_agent_message, the marker's event). It commits the comment and that decision
+        // together, possibly after this run row was read. This path then finds the comment (as the existing comment
+        // or as the same-run answer) and would record a plain reuse over the receipt, so the page draws "Stopped."
+        // as a reply. Read the recorded decision now, and keep it when it is that exact receipt for this comment.
+        if (!presentationDecisionRecorded && candidate && presentationDecision.chosenSource === "existing_issue_comment" &&
+            presentationDecision.commentAction === "reuse" && typeof presentationDecision.commentId === "string" &&
+            hasConfirmedPiPersonStop(livenessRun, candidate.turnId)) {
+          const [recorded] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, livenessRun.companyId), eq(heartbeatRuns.id, livenessRun.id)));
+          const prior = runPresentationDecisionSchema.safeParse(recorded?.resultJson?.presentationDecision);
+          if (prior.success && prior.data.commentAction === "create" && prior.data.chosenSource === "final_agent_message" &&
+              prior.data.sourceEventId === candidate.sourceEventId && prior.data.commentId === presentationDecision.commentId) {
+            presentationDecision = prior.data;
+            presentationDecisionRecorded = true;
           }
         }
 
