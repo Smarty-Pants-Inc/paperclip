@@ -68,6 +68,44 @@ const support = await getEmbeddedPostgresTestSupport();
 
   const run = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
 
+  // The binding names the run that checked the task out. When a parent's run checked out its child, cancelling the
+  // child must not stop the parent's run, which is working the parent task.
+  it.each(["person", "parent_agent"] as const)("a %s's Cancel leaves a run that is working another task running", async canceller => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Cancel own run", issuePrefix: `D${companyId.slice(0, 6)}` });
+    const [parentAgent] = await db.insert(agents).values({ companyId, name: "Parent", role: "engineer", adapterType: "process",
+      status: "active" }).returning();
+    const [childAgent] = await db.insert(agents).values({ companyId, name: "Child worker", role: "engineer", adapterType: "process",
+      status: "active", reportsTo: parentAgent!.id }).returning();
+    const [parentIssue] = await db.insert(issues).values({ companyId, title: "Parent task", status: "in_progress",
+      assigneeAgentId: parentAgent!.id }).returning();
+    const startedAt = new Date(Date.now() - 60_000);
+    const [parentRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: parentAgent!.id, issueId: parentIssue!.id,
+      status: "running", invocationSource: "assignment", triggerDetail: "system", startedAt,
+      contextSnapshot: { issueId: parentIssue!.id } }).returning();
+    await db.update(issues).set({ executionRunId: parentRun!.id, executionLockedAt: startedAt }).where(eq(issues.id, parentIssue!.id));
+    // The parent's run checked out the child, so the child's binding names the parent's run.
+    const [child] = await db.insert(issues).values({ companyId, title: "Duplicate child", status: "in_progress",
+      parentId: parentIssue!.id, createdByAgentId: parentAgent!.id, assigneeAgentId: childAgent!.id,
+      executionRunId: parentRun!.id, checkoutRunId: parentRun!.id, executionLockedAt: startedAt }).returning();
+    // The parent has other open children, so this Cancel does not complete its children.
+    await db.insert(issues).values({ companyId, title: "Sibling child", status: "in_progress", parentId: parentIssue!.id,
+      createdByAgentId: parentAgent!.id, assigneeAgentId: childAgent!.id });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = canceller === "person"
+        ? { type: "board", userId: "board-user", companyIds: [companyId], isInstanceAdmin: true, source: "local_implicit" }
+        : { type: "agent", agentId: parentAgent!.id, companyId, runId: parentRun!.id, source: "agent_jwt" };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as any));
+    app.use(errorHandler);
+    const response = await request(app).patch(`/api/issues/${child!.id}`).send({ status: "cancelled" });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(await run(parentRun!.id)).toMatchObject({ status: "running", errorCode: null });
+  }, 60_000);
+
   it.each(["person", "parent_agent"] as const)("a %s's Cancel stops the cancelled task's live run, not the agent's newest run", async canceller => {
     const f = await fixture(canceller);
     const response = await request(f.app).patch(`/api/issues/${f.duplicate.id}`).send({ status: "cancelled" });
