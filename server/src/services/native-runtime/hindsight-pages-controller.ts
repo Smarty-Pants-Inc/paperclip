@@ -314,9 +314,9 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
     return publishFresh(`${why};`);
   }
 
-  const token = first.readback?.selector_token ?? "-"; // First run on this box for this owner.
-  if (first.readback?.base) {
-    const cleared = await guest.call("recover", [E, token, "-"]);
+  const token = first.readback?.selector_token ?? "-"; // First run on this box for this owner, or after the guard deselected.
+  if (first.readback?.base) { // retention: a previous generation the record still names stays (private)
+    const cleared = await guest.call("recover", [E, token, "-", ...(rec.previous && GEN.test(rec.previous) ? [rec.previous] : [])]);
     if (!cleared.ok) return finish(null, `recover:${cleared.error}`, rec);
   }
   return publishFresh("");
