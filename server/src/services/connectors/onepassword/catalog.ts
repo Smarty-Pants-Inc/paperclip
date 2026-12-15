@@ -86,14 +86,16 @@ export function onePasswordApprovalTarget(tool: string, parameters: unknown): { 
   return { preview: text(false), detail: text(true) };
 }
 
-/** The secret values a call hands over: the secret-typed fields of any item (get, create, update; a result or the
- * arguments), or a resolved reference. */
+/** The secret values a call hands over: the secret-typed fields and the notes of any item (get, create, update; a
+ * result or the arguments), or a resolved reference. */
 export function onePasswordSecretValues(tool: string, result: unknown): string[] {
   const record = result && typeof result === "object" ? result as Record<string, unknown> : {};
   if (tool === "onepassword_resolve_secret") return typeof record.value === "string" ? [record.value] : [];
-  if (!Array.isArray(record.fields)) return [];
-  return record.fields.flatMap((field: { fieldType?: unknown; value?: unknown }) =>
-    SECRET_FIELD_TYPES.has(String(field?.fieldType)) && typeof field.value === "string" ? [field.value] : []);
+  // An item's notes are secret too: a Secure Note keeps its secret there.
+  const notes = typeof record.notes === "string" && record.notes.trim() ? [record.notes] : [];
+  if (!Array.isArray(record.fields)) return notes;
+  return [...notes, ...record.fields.flatMap((field: { fieldType?: unknown; value?: unknown }) =>
+    SECRET_FIELD_TYPES.has(String(field?.fieldType)) && typeof field.value === "string" ? [field.value] : [])];
 }
 
 export function onePasswordArguments(tool: string, parameters: unknown): Record<string, unknown> {

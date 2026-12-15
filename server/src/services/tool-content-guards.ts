@@ -426,11 +426,16 @@ export function maskProviderSecrets(value: unknown): unknown {
   }
   if (!value || typeof value !== "object" || value instanceof Date) return value;
   const record = value as Record<string, unknown>, entries = Object.entries(record);
-  if (Array.isArray(record.fields) && record.fields.some(field => typeof (field as { fieldType?: unknown })?.fieldType === "string")) {
+  // A 1Password item, or an item change, with a typed field, notes or tags (a Secure Note's secret is its notes).
+  if ((Array.isArray(record.fields) && record.fields.some(field => typeof (field as { fieldType?: unknown })?.fieldType === "string"))
+    || (typeof record.vaultId === "string" && ((typeof record.notes === "string" && record.notes !== "")
+      || (Array.isArray(record.tags) && record.tags.length > 0)))) {
     // The item's identity stays reviewable (which vault, which item, its title and category); no field value, notes or tags.
     const identity = Object.fromEntries(["vaultId", "itemId", "id", "title", "category"].flatMap(key =>
       typeof record[key] === "string" ? [[key, record[key]]] : []));
-    return { onePasswordItem: "content withheld", ...identity, keys: Object.keys(record).sort(), fieldCount: record.fields.length };
+    return { onePasswordItem: "content withheld", ...identity, keys: Object.keys(record).sort(),
+      ...(Array.isArray(record.fields) ? { fieldCount: record.fields.length } : {}),
+      ...(Array.isArray(record.tags) ? { tagCount: record.tags.length } : {}) };
   }
   const secret = !Array.isArray(value) && typeof record.value === "string"
     && (PROVIDER_SECRET_FIELD_TYPES.has(String(record.fieldType)) || entries.length === 1);
