@@ -223,6 +223,25 @@ export interface FailHeartbeatRunSetupInput {
   readFailureReportSecrets: () => string[];
 }
 
+/**
+ * The run's response is chosen from its accepted result as written, as recovery chooses it: the run's stored copy is
+ * masked, with its summary bounded to the protocol's limit. The reply resolver masks only the text it posts.
+ */
+async function withAcceptedNativeResult(
+  db: Db,
+  run: { id: string; companyId: string },
+  resultJson: Record<string, unknown> | null | undefined,
+): Promise<Record<string, unknown> | null | undefined> {
+  if (!resultJson || !parseObject(resultJson.nativeResult).schema) return resultJson;
+  const [accepted] = await db.select({ resultJson: nativeRunResults.resultJson }).from(nativeRunFinalizations)
+    .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+      eq(nativeRunResults.companyId, nativeRunFinalizations.companyId), eq(nativeRunResults.runId, nativeRunFinalizations.runId),
+      eq(nativeRunResults.schemaStatus, "accepted")))
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  const result = parseObject(accepted?.resultJson).result;
+  return result && typeof result === "object" ? { ...resultJson, nativeResult: result } : resultJson;
+}
+
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
   if (error instanceof NativeProviderStateIncompatibleError) return error.code;
   if (error instanceof ProjectAccessDeniedError) return PROJECT_ACCESS_DENIED;
@@ -1064,8 +1083,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           livenessRun.contextSnapshot,
           externalChatPresentationAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         );
+        const responseResultJson = livenessRun.runtimeMode === "native"
+          ? await measureRunPhase("response.resolve", () => withAcceptedNativeResult(db, livenessRun, persistedResultJson))
+          : persistedResultJson;
         const resolved = resolveHeartbeatRunResponse({
-          resultJson: persistedResultJson,
+          resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
             await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })),
           conversationTurnFinished: Boolean(issueId) && isConversation(issueContext) && livenessRun.status === "succeeded"
