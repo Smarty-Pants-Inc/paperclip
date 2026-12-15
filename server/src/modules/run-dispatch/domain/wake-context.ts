@@ -177,8 +177,9 @@ export const STAGE_JOINED_COMMENT_KEY = "stageJoinedComment";
 /**
  * A stage run that a person's comment joined, read as that comment's own wake
  * (its source and reason), for a gate that admits the comment but not the
- * stage: a reply while the task waits on blockers. Null when no comment joined
- * the run's latest merge.
+ * stage: a reply while the task waits on blockers or is paused. The reply
+ * carries no stage or recovery request, so it can only answer the comment.
+ * Null when no comment joined the run's latest merge.
  */
 export function joinedCommentReplyContext(contextSnapshot: unknown): Record<string, unknown> | null {
   const context = parseObject(contextSnapshot);
@@ -187,7 +188,7 @@ export function joinedCommentReplyContext(contextSnapshot: unknown): Record<stri
   const wakeReason = readNonEmptyString(joined.wakeReason);
   if (!source || !wakeReason || !deriveCommentId(context)) return null;
   const reply: Record<string, unknown> = { ...context, source, wakeReason };
-  delete reply[STAGE_JOINED_COMMENT_KEY];
+  for (const key of [STAGE_JOINED_COMMENT_KEY, "executionStage", "recoveryActionId"]) delete reply[key];
   return reply;
 }
 

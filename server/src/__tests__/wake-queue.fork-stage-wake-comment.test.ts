@@ -17,6 +17,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a comment that joins a waiting review stage wake", () => {
@@ -143,6 +144,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(delivered.map(run => run.status)).toEqual(["succeeded"]);
     expect(delivered[0]!.contextSnapshot).toMatchObject({ wakeReason: "issue_commented", source: "issue.comment",
       dependencyBlockedInteraction: true });
+    // The reply carries no review request, so it cannot settle the stage while the blocker is open.
+    expect(delivered[0]!.contextSnapshot).not.toHaveProperty("executionStage");
     const [after] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, t.issueId));
     expect(after!.executionState).toMatchObject({ status: "pending", currentStageId: t.stageId });
 
@@ -151,5 +154,33 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(resolved.status, JSON.stringify(resolved.body)).toBe(200);
     await vi.waitFor(async () => expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.reviewer.id)))
       .filter(wake => wake.reason === "issue_blockers_resolved")).toHaveLength(1), { timeout: 10_000 });
+  }, 60_000);
+
+  it("delivers a person's comment that joined the queued review run while the task is paused", async () => {
+    const t = await task();
+    startTaskDrain();
+    await toReview(t);
+    await vi.waitFor(async () => expect((await stageWakes(t)).map(wake => wake.status)).toEqual(["queued"]), { timeout: 10_000 });
+    const [stage] = await stageWakes(t);
+    const commentId = await comment(t, "Before you pick this up: are the totals right?");
+    await vi.waitFor(async () => expect(queuedCommentIdsFromRunContext((await db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, stage!.runId!)))[0]?.contextSnapshot)).toEqual([commentId]), { timeout: 10_000 });
+    // The person pauses the task before the review run starts.
+    await issueTreeControlService(db).createHold(t.companyId, t.issueId, { mode: "pause",
+      actor: { actorType: "user", actorId: boardUser, userId: boardUser } });
+
+    stopTaskDrain();
+    await heartbeat.resumeQueuedRunsForAgent(t.companyId, t.reviewer.id);
+    await vi.waitFor(async () => expect(["queued", "running"]).not.toContain((await db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, stage!.runId!)))[0]?.status), { timeout: 20_000 });
+    await heartbeat.drainActiveRunExecutions();
+    // A person's comment is answered while the task is paused, as a reply.
+    const delivered = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, t.reviewer.id)))
+      .filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(commentId));
+    expect(delivered.map(run => run.status)).toEqual(["succeeded"]);
+    expect(delivered[0]!.contextSnapshot).toMatchObject({ wakeReason: "issue_commented", source: "issue.comment" });
+    expect(delivered[0]!.contextSnapshot).not.toHaveProperty("executionStage");
+    const [after] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, t.issueId));
+    expect(after!.executionState).toMatchObject({ status: "pending", currentStageId: t.stageId });
   }, 60_000);
 });
