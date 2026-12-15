@@ -4,7 +4,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -236,6 +236,52 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     } finally {
       adapterExecutionControls.delete(unconfirmedRunId!);
     }
+  }, 90_000);
+
+  it("a Pause names a run inside a live Pi turn whose stop it hands to the run's controller, beside another pending run, and answers 202", async () => {
+    // This is an api process: the controller that owns the run ends its live turn.
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_SERVER_ROLE", "api");
+    const companyId = await newCompany();
+    const { agentId, runIds: [turnRunId, pendingRunId, liveRunId] } = await agentWithRuns(companyId, ["pending", "pending", "live"]);
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } })
+      .where(eq(heartbeatRuns.id, turnRunId!));
+    await db.insert(heartbeatRunEvents).values({ companyId, runId: turnRunId!, agentId, seq: 1, eventType: "turn.started",
+      payload: { prpEvent: { turnId: "turn-1" } } });
+
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+
+    expect(await runStatus(liveRunId!)).toBe("cancelled");
+    // Its controller ends the turn; the run is still live when the Pause answers.
+    expect(await runStatus(turnRunId!)).toBe("running");
+    const named = sorted([`${turnRunId}:handed_off`, `${pendingRunId}:pending`]);
+    const paused = await pausedRecords(companyId, agentId);
+    expect(paused).toHaveLength(1);
+    const stop = stopOf(paused[0]!.details)!;
+    expect(stop.state).toBe("stop_pending");
+    expect(sorted(stop.runIds!)).toEqual(sorted([turnRunId!, pendingRunId!]));
+    expect(sorted(stop.runs!.map(run => `${run.runId}:${run.reason}`))).toEqual(named);
+    expect(pause.status).toBe(202);
+    expect(sorted((pause.body.stop.runs as { runId: string; reason: string }[]).map(run => `${run.runId}:${run.reason}`))).toEqual(named);
+  }, 90_000);
+
+  it("a Pause names a live run another controller executes as pending, not stopped, and answers 202", async () => {
+    const companyId = await newCompany();
+    const { agentId, runIds: [foreignRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
+    // A legacy execution another controller runs: this process has no handle on it and gets no receipt.
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", controllerBootId: randomUUID(),
+      controllerLeaseExpiresAt: new Date(Date.now() + 60_000), processPid: 4242, processStartedAt: new Date() })
+      .where(eq(heartbeatRuns.id, foreignRunId!));
+
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+
+    expect(await runStatus(liveRunId!)).toBe("cancelled");
+    const paused = await pausedRecords(companyId, agentId);
+    expect(paused).toHaveLength(1);
+    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [foreignRunId],
+      runs: [{ runId: foreignRunId, reason: "pending", code: "legacy_stop_pending" }] });
+    expect(pause.status).toBe(202);
+    expect(pause.body).toMatchObject({ stop: { state: "pending", runIds: [foreignRunId] } });
   }, 90_000);
 
   it("an unexpected failure is answered and recorded without its raw message", async () => {

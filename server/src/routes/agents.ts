@@ -6409,8 +6409,13 @@ export function agentRoutes(
     // The pause is committed. A run that cannot take its Stop does not undo it:
     // the pause is still recorded, naming the runs that did not stop.
     let stopError: unknown = null;
-    try { await heartbeat.cancelActiveForAgent(id); } catch (error) { stopError = error; }
-    const stop = stopError ? agentStopOutcome(stopError) : null;
+    let report: { unsettled?: unknown } | undefined;
+    try { report = await heartbeat.cancelActiveForAgent(id); } catch (error) { stopError = error; }
+    // Runs whose Stop is recorded but not yet proven (a live turn handed to its
+    // controller, another controller's execution): the pause names them as pending.
+    const unsettled = Array.isArray(report?.unsettled) ? report.unsettled as RunsNotStoppedError["runs"] : [];
+    const stop = stopError ? agentStopOutcome(stopError)
+      : unsettled.length ? { state: "stop_pending", runIds: unsettled.map(run => run.runId), runs: unsettled } : null;
     const stopPending = stop?.state === "stop_pending";
 
     await logActivity(db, {
@@ -6424,16 +6429,14 @@ export function agentRoutes(
       ...(stop ? { details: { stop } } : {}),
     });
 
-    if (stopError) {
-      // The Stop is recorded and its owner finishes it: the Pause request succeeded.
-      if (stopPending) {
-        res.status(202).json({ ...redactAgentRowForResponse(agent),
-          stop: { state: "pending", runIds: stop!.runIds, runs: stop!.runs, reason: (stopError as HttpError).message } });
-        return;
-      }
-      // Its message names only run ids and reasons; an unexpected error answers the fixed 500.
-      throw stopError;
+    // The Stop is recorded and the runs' controllers finish it: the Pause request succeeded.
+    if (stopPending) {
+      res.status(202).json({ ...redactAgentRowForResponse(agent), stop: { state: "pending", runIds: stop!.runIds, runs: stop!.runs,
+        reason: stopError instanceof HttpError ? stopError.message : "Stop is recorded; the controllers that run these runs end them." } });
+      return;
     }
+    // Its message names only run ids and reasons; an unexpected error answers the fixed 500.
+    if (stopError) throw stopError;
 
     res.json(redactAgentRowForResponse(agent));
   });
@@ -6635,6 +6638,9 @@ export function agentRoutes(
         agentIds: cancellation.agentIds,
         runsCancelled: cancellation.runsCancelled,
         wakeupsCancelled: cancellation.wakeupsCancelled,
+        // Runs whose Stop is recorded but not yet proven; their controllers end them.
+        ...(cancellation.unsettled?.length ? { state: "stop_pending",
+          runIds: cancellation.unsettled.map(run => run.runId), runs: cancellation.unsettled } : {}),
       },
     };
     // A manager's record committed with the retirement; it now gets the stop's

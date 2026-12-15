@@ -207,7 +207,7 @@ export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?:
 
 /** Why a run did not take its Stop. Only these words, never an error's own text,
  * reach a caller or an activity record. */
-export type RunStopFailureReason = "pending" | "ownership_unverified" | "unconfirmed" | "failed";
+export type RunStopFailureReason = "pending" | "handed_off" | "ownership_unverified" | "unconfirmed" | "failed";
 export type RunStopFailure = { runId: string; agentId: string; reason: RunStopFailureReason; code?: string; error: unknown };
 /** Work after a Stop that is not any run's Stop: cleanup after a run already
  * ended, starting the agent's next run, reading its runs, cancelling its wakes. */
@@ -230,13 +230,16 @@ export function classifyRunStopFailure(error: unknown): { reason: RunStopFailure
 
 const REASON_WORDS: Record<RunStopFailureReason, string> = {
   pending: "Stop recorded; its owning controller has not acknowledged it yet",
+  handed_off: "its live turn is being ended by the controller that runs it",
   ownership_unverified: "its runner ownership could not be verified",
   unconfirmed: "it ended, but its provider's termination is not confirmed",
   failed: "Stop failed",
 };
 
 /** An agent stop reached every selected run, but some runs did not take their
- * Stop, or work after the Stop failed. Its message and details carry only run
+ * Stop, or work after the Stop failed. `unsettled` are runs whose Stop is
+ * recorded but not yet proven (handed to the run's controller): they are named
+ * with the rest, but do not set the status. Its message and details carry only run
  * ids, typed reasons and stages; the errors themselves stay on `cause` for the
  * server log. When every run failure shares one 4xx status and code (each run's
  * 409 native_stop_pending, say), the error keeps them, so callers classify it as
@@ -246,22 +249,24 @@ export class RunsNotStoppedError extends HttpError {
   readonly runs: { runId: string; reason: RunStopFailureReason; code?: string }[];
   readonly cleanup: { stage: StopCleanupFailure["stage"]; agentId?: string; runId?: string }[];
 
-  constructor(readonly failures: RunStopFailure[], readonly cleanupFailures: StopCleanupFailure[] = []) {
+  constructor(readonly failures: RunStopFailure[], readonly cleanupFailures: StopCleanupFailure[] = [],
+    readonly unsettled: RunStopFailure[] = []) {
     const first = failures[0]?.error;
     const shared = !cleanupFailures.length && first instanceof HttpError && first.status < 500 && httpErrorCode(first) !== undefined
       && failures.every(({ error }) => error instanceof HttpError && error.status === first.status && httpErrorCode(error) === httpErrorCode(first));
-    const runIds = failures.map(failure => failure.runId);
+    const named = [...failures, ...unsettled];
+    const runIds = named.map(failure => failure.runId);
     const code = shared ? httpErrorCode(first)!
       : failures.length || cleanupFailures.some(failure => failure.stage === "select_runs") ? "runs_not_stopped" : "stop_cleanup_failed";
-    const runText = failures.map(failure => `${failure.runId} (${REASON_WORDS[failure.reason]})`).join(", ");
+    const runText = named.map(failure => `${failure.runId} (${REASON_WORDS[failure.reason]})`).join(", ");
     const unread = cleanupFailures.filter(failure => failure.stage === "select_runs").map(failure => failure.agentId);
     const afterStop = cleanupFailures.some(failure => failure.stage !== "select_runs");
     const message = [
-      failures.length ? `Stop did not complete for ${failures.length === 1 ? "run" : "runs"} ${runText}.` : "",
+      named.length ? `Stop did not complete for ${named.length === 1 ? "run" : "runs"} ${runText}.` : "",
       unread.length ? `The runs of agent ${unread.join(", ")} could not be read, so they may still be running.` : "",
-      afterStop ? (failures.length || unread.length ? "Cleanup after the Stop also failed." : "The runs stopped, but cleanup after the Stop failed.") : "",
+      afterStop ? (named.length || unread.length ? "Cleanup after the Stop also failed." : "The runs stopped, but cleanup after the Stop failed.") : "",
     ].filter(Boolean).join(" ");
-    const runs = failures.map(({ runId, reason, code: runCode }) => ({ runId, reason, ...(runCode ? { code: runCode } : {}) }));
+    const runs = named.map(({ runId, reason, code: runCode }) => ({ runId, reason, ...(runCode ? { code: runCode } : {}) }));
     const cleanup = cleanupFailures.map(({ stage, agentId, runId }) => ({ stage, ...(agentId ? { agentId } : {}), ...(runId ? { runId } : {}) }));
     super(shared ? first.status : 500, message,
       { code, runIds, runs, ...(cleanup.length ? { cleanup } : {}), ...(runIds.length === 1 ? { runId: runIds[0] } : {}) });
@@ -2128,16 +2133,32 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const failures: RunStopFailure[] = [];
       const cleanup: StopCleanupFailure[] = [];
       const promote = new Set<string>();
+      // Runs whose Stop is recorded but not proven when this answers: their own controller ends them.
+      const unsettled: RunStopFailure[] = [];
       let runsSelected = 0;
-      /** Null when the run stopped, or was kept by a pause; otherwise why its Stop did not complete. */
-      const attempt = async (runId: string, agentId: string, checkKeeps: boolean): Promise<{ error: unknown } | null> => {
+      /** Null when the run stopped, was kept by a pause, or is unsettled; otherwise why its Stop did not complete. */
+      const attempt = async (runId: string, agentId: string, firstPass: boolean): Promise<{ error: unknown } | null> => {
         try {
-          if (checkKeeps && (await deferManualPauseForAcceptedResult(db, runId, reason) || await keepQueuedRunForCompanyPause(db, runId, reason, stop))) return null;
+          if (firstPass && await deferManualPauseForAcceptedResult(db, runId, reason)) {
+            // A live Pi turn: the pause ends the turn (or hands it to the controller that runs it), and the
+            // run finishes through its result. It is still live now.
+            unsettled.push({ runId, agentId, reason: "handed_off", error: undefined });
+            return null;
+          }
+          if (firstPass && await keepQueuedRunForCompanyPause(db, runId, reason, stop)) return null;
+          const [before] = firstPass ? await db.select({ runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
+            controllerBootId: heartbeatRuns.controllerBootId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)) : [];
           // A run's status alone is no proof of its Stop: only an error after
           // cancelRun's terminal commit (made with that proof) is cleanup.
           await cancelRunInternal(runId, reason, { errorCode, nativeAckWaitMs: 0, deferNextRunStart: true,
             onSettlementError: error => cleanup.push({ stage: "settlement", agentId, runId, error }) });
           promote.add(agentId);
+          // A legacy execution another controller runs has no handle here and no receipt to wait for:
+          // the cancelled row only tells that controller to stop it (its lease renewal is refused).
+          if (before && before.runtimeMode !== "native" && before.status === "running" && before.controllerBootId
+            && before.controllerBootId !== legacyControllerBootId) {
+            unsettled.push({ runId, agentId, reason: "pending", code: "legacy_stop_pending", error: undefined });
+          }
           return null;
         } catch (error) {
           return { error };
@@ -2193,8 +2214,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       for (const { stage, agentId, runId, error } of cleanup) {
         logger.error({ err: error, stage, agentId, runId }, "agent stop: work after the Stop failed");
       }
-      if (failures.length || cleanup.length) throw new RunsNotStoppedError(failures, cleanup);
-      return { runsSelected, wakeupsCancelled };
+      if (failures.length || cleanup.length) throw new RunsNotStoppedError(failures, cleanup, unsettled);
+      return { runsSelected, wakeupsCancelled, unsettled: unsettled.map(({ runId, reason: runReason, code }) =>
+        ({ runId, reason: runReason, ...(code ? { code } : {}) })) };
     };
     return agentStopScope.run(scope, () => sweep().finally(() => { scope.active = false; }));
   }
@@ -2206,6 +2228,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     stop: StopInvocationOptions = {},
   ) {
     return (await stopAgentRuns([agentId], reason, errorCode, stop, false)).runsSelected;
+  }
+
+  /** The Pause route's stop: as cancelActiveForAgentInternal, but it also names the
+   * runs whose Stop is recorded and not yet proven, so the pause can report them. */
+  async function stopActiveRunsForAgentPause(agentId: string, reason = "Cancelled due to agent pause", errorCode = "cancelled") {
+    const { runsSelected, unsettled } = await stopAgentRuns([agentId], reason, errorCode, {}, false);
+    return { runsSelected, unsettled };
   }
 
   async function cancelPendingWakeupsForAgentsInternal(
@@ -2258,11 +2287,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       (agentId) => agentId.length > 0,
     );
     // Every agent and its queued wakes get their Stop before a failure is reported.
-    const { runsSelected, wakeupsCancelled } = await stopAgentRuns(uniqueAgentIds, reason, "cancelled", options, true);
+    const { runsSelected, wakeupsCancelled, unsettled } = await stopAgentRuns(uniqueAgentIds, reason, "cancelled", options, true);
     return {
       agentIds: uniqueAgentIds,
       runsCancelled: runsSelected,
       wakeupsCancelled,
+      unsettled,
     };
   }
 
@@ -2362,6 +2392,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     resumeSavedLegacyComments: resumeSavedComments,
     resumeTaskRetry,
     cancelActiveForAgentInternal,
+    stopActiveRunsForAgentPause,
     cancelInvocationsForAgentsInternal,
   };
 }
