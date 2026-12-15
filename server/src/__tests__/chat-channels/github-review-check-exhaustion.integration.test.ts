@@ -625,6 +625,44 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     expect((await d.read()).state).toBe("error");
   });
 
+  it("a delivery coalesced behind a direct-adapter run settles once a person's Stop cancels the wake it merged into", async () => {
+    const f = await admittedReview();
+    const { heartbeatService } = await import("../../services/heartbeat.js");
+    const { settleStartupStop } = await import("../../services/person-stop-before-turn.js");
+    const { agents } = await import("@paperclipai/db");
+    // A Codex bot (a supported bot runtime) runs on the direct adapter, so its runs are legacy mode, and a later
+    // delivery may join the task's saved wake (inbound-steering.ts allows run coalescing only behind a legacy run).
+    await db.update(agents).set({ adapterType: "codex_local" }).where(eq(agents.id, f.assignedAgentId));
+    const a = await f.admit();
+    const { run } = await a.startRun();
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy" }).where(eq(heartbeatRuns.id, run.id));
+    await db.update(issues).set({ executionRunId: run.id, assigneeAgentId: f.assignedAgentId }).where(eq(issues.id, a.review.issueId));
+    // Later deliveries go through the real wake queue.
+    (f as unknown as { wakeup: { mockImplementation(fn: unknown): void } }).wakeup.mockImplementation(heartbeatService(db).wakeup);
+    const b = await f.admit();
+    const c = await f.admit();
+    const receipt = async (d: typeof b) => (await db.select().from(agentWakeupRequests).innerJoin(chatActions, and(
+      eq(chatActions.id, agentWakeupRequests.id), eq(chatActions.kind, "inbound_wakeup")))
+      .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(chatActions.deliveryId, d.review.deliveryId))))[0]?.agent_wakeup_requests;
+    const owner = await receipt(b);
+    expect(owner).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    // C's wake merged into B's saved wake: its own receipt is coalesced, with no run, and names B's wake.
+    expect(await receipt(c)).toMatchObject({ status: "coalesced", runId: null, payload: { coalescedIntoWakeupRequestId: owner!.id } });
+    await exhaust(f, b);
+    await exhaust(f, c);
+    // The person stops A before its first turn: Stop returns the queued messages, which cancels B's saved wake
+    // (it never runs), and the route then cancels the stopped run.
+    const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(await settleStartupStop(db, current!, { pressedAt: new Date().toISOString(), userId: "owner-user" })).not.toBeNull();
+    await heartbeatService(db).cancelRun(run.id);
+    expect(await receipt(b)).toMatchObject({ status: "cancelled", runId: null });
+    expect(await receipt(c)).toMatchObject({ status: "coalesced", runId: null });
+    await settleGitHubReviewProjection(db);
+    // Nothing is owed any more for C: it settles through the wake it merged into instead of staying queued.
+    expect((await c.read()).state).toBe("error");
+    expect((await c.notices()).map(n => n.body).join("\n")).toContain("after 8 attempts");
+  });
+
   it("never settles a review whose check is still retrying", async () => {
     const f = await admittedReview();
     const d = await f.admit();
