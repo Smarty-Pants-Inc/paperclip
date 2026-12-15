@@ -158,7 +158,8 @@ export function ComposerRunSettingsPicker({
       environmentId: agent!.defaultEnvironmentId ?? null, provider, poolId, acpxAgent, ...nativeCatalog,
     }),
     ...(nativeCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
-    enabled: Boolean(agent && modelSupported && !modelOptionsOverride && !connectionModels && (!nativeCatalog || requestNativeModels)),
+    // Pi still reads the server list for each model's pack levels when its connection names the models.
+    enabled: Boolean(agent && modelSupported && !modelOptionsOverride && (!connectionModels || provider === "pi_rpc") && (!nativeCatalog || requestNativeModels)),
   });
   useEffect(() => {
     if (requestNativeModels) void refreshModels();
@@ -168,6 +169,10 @@ export function ComposerRunSettingsPicker({
   const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
     ?? connectionModels?.models ?? fetchedModels;
   const catalogPending = (connectionModels ? connectionModels.isLoading : modelsPending) && !modelOptionsOverride;
+  const piLevels = useMemo(() => {
+    const listed = (modelOptionsOverride ?? fetchedModels).filter(item => item.levels?.length);
+    return provider === "pi_rpc" && listed.length ? new Map(listed.map(item => [item.id, item.levels!])) : null;
+  }, [provider, modelOptionsOverride, fetchedModels]);
   const base = assigneeValue === currentAssigneeValue
     ? readComposerRunSettings(overrides, agent?.adapterType, agent?.adapterConfig)
     : DEFAULT_COMPOSER_RUN_SETTINGS;
@@ -181,7 +186,7 @@ export function ComposerRunSettingsPicker({
   const knownEffortModels = effortValidatedForModel
     ? [...catalogIds, model]
     : catalogIds;
-  const choices = composerEfforts(agent, model, knownEffortModels);
+  const choices = composerEfforts(agent, model, knownEffortModels, piLevels);
   const effort = selected.effort && choices.includes(selected.effort) ? selected.effort : null;
   const effortIndex = effort ? choices.indexOf(effort) + 1 : 0;
   const piLevel = agent?.adapterType === "pi_local" || provider === "pi_rpc";
@@ -277,7 +282,7 @@ export function ComposerRunSettingsPicker({
   };
   const chooseModel = (value: string | null) => {
     const effortModel = value ?? configuredModel;
-    const nextChoices = composerEfforts(agent, effortModel, knownEffortModels);
+    const nextChoices = composerEfforts(agent, effortModel, knownEffortModels, piLevels);
     const preferred = selected.effort ?? (piLevel ? null : preferredEffort);
     const next = { model: value, effort: preferred && nextChoices.includes(preferred) ? preferred : null, fast: false };
     if (preferenceScope && catalogPending && preferred && !nextChoices.length) {

@@ -423,15 +423,14 @@ Daytona detects gzip/zstd headers and skips redundant transport compression.
 
 ### Managed Pi chat selection
 
-A managed Pi pack can seal its chat models and reasoning levels for each gateway
-protocol. The controller uses this list for a new chat only when it can bind the
-chat to one explicitly selected pack and the gateway list is available.
-Editing the selection checks it on PATCH; the first message checks it in the
-comment POST before saving or enqueuing it. A retry of an accepted message keeps
-its original receipt; while the chat is paused, the retry returns that receipt
-and leaves the message owed instead of delivering it. If the chat has prior run
-history or the pack, route, or gateway list is unknown, Pi owns any refusal
-after Send.
+A managed Pi pack can seal each gateway protocol's chat models and their
+reasoning levels. The `pi_rpc` model list returns them, and the chat picker
+offers only the model's own levels. When the chat binds one pack and the gateway
+list is available, PATCH and every message's comment POST refuse a level the
+model does not offer before saving or enqueuing; a model the pack does not list
+is refused only in a chat without runs. A retry of an accepted message keeps its
+receipt; while the chat is paused, it leaves the message owed. Otherwise Pi owns
+any refusal after Send.
 
 ### Daytona duplex close receipts
 

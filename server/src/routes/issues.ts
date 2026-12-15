@@ -18,7 +18,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -4088,9 +4088,7 @@ export function issueRoutes(
       (readDb === db ? environmentsSvc : environmentService(readDb)).getById(agent.defaultEnvironmentId),
       (readDb === db ? instanceSettings : instanceSettingsService(readDb)).getReadOnly(),
     ]);
-    return settings && settings.general.executionMode !== "kubernetes"
-      && environment?.driver === "sandbox" && environment.status === "active"
-      ? environment.id : undefined;
+    return piChatCatalogEnvironmentId(environment, settings);
   }
 
   async function queueTaskWatchdogEvaluation(
@@ -21278,7 +21276,7 @@ export function issueRoutes(
             await validatePiGatewayModelSelection(txDb, agent, userId, lockedSelection.assigneeAdapterOverrides, {
               id: issue.id,
               environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
-              initialSend: { credentialDb: db },
+              send: { credentialDb: db },
             });
           }
           const chatDeliveryIntent = !existing && req.body.chatDelivery ? {

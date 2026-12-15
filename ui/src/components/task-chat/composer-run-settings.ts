@@ -62,13 +62,15 @@ export function composerCatalogProvider(agent: Agent | undefined): string | unde
     ? "openrouter" : undefined;
 }
 
-export function composerEfforts(agent: Agent | undefined, model: string, catalogIds: readonly string[]): readonly string[] {
+/** `piLevels`: the pinned pack's levels per Pi chat model, when the server lists them. */
+export function composerEfforts(agent: Agent | undefined, model: string, catalogIds: readonly string[],
+  piLevels?: ReadonlyMap<string, readonly string[]> | null): readonly string[] {
   if (!agent) return [];
   const effectiveModel = model.trim() || (agent.adapterType === "grok_local" ? DEFAULT_GROK_LOCAL_MODEL
     : agent.adapterType === "kimi_local" ? DEFAULT_KIMI_LOCAL_MODEL : "");
   if (!effectiveModel) return [];
-  // Pi RPC's connection owns its models; startup admits the exact requested level.
-  if (composerCatalogProvider(agent) === "pi_rpc") return ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  // Pi RPC offers a listed model's pack levels; without them, startup admits the exact requested level.
+  if (composerCatalogProvider(agent) === "pi_rpc") return piLevels?.get(effectiveModel) ?? ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
   const pool = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).data?.mode === "router";
   if (pool && agent.adapterType === "paperclip_runner") return isCodexLocalKnownModel(effectiveModel) ? codexLocalReasoningEffortsForModel(effectiveModel) : /^claude-/.test(effectiveModel) ? claudeLocalReasoningEffortsForModel(effectiveModel) : [];
   if (agent.adapterType === "codex_local" || (agent.adapterType === "paperclip_runner" && composerCatalogProvider(agent) === "codex")) {
