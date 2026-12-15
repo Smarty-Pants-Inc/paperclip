@@ -18,22 +18,30 @@ const ownOwnedReceipt = sql`from chat_actions inbound join agent_wakeup_requests
     and inbound.kind = 'inbound_wakeup' and inbound.delivery_id = ${delivery}
     and inbound.payload->>'issueId' = ${review.issueId}::text`;
 
-/** The latest run in the scheduled-retry chain from a run: a retry is a new run (with its own wake) whose
- * retry_of_run_id names the run it replaces, and it carries the same input (retries.ts). */
+/** The latest run in the retry chain from a run that still carries this delivery's input. A retry is a new run
+ * (with its own wake) whose retry_of_run_id names the run it replaces. A bounded retry copies the input
+ * (retries.ts), but a Task Retry may carry only a newer pending message (task-retry-input.ts), so each edge must
+ * still carry the delivery's inbound comment. A review with no inbound comment (a manual run: review) never
+ * follows the chain. */
 function retryChainTip(start: SQL): SQL {
   return sql`(with recursive chain(id, depth) as (
       select (${start})::uuid, 0
       union all
       select next.id, chain.depth + 1 from heartbeat_runs next join chain on next.retry_of_run_id = chain.id
         where next.company_id = ${review.companyId} and chain.depth < 32
+          and exists (select 1 from chat_message_links input where input.company_id = ${review.companyId}
+            and input.endpoint_id = ${review.endpointId} and input.delivery_id = ${delivery}
+            and input.direction = 'inbound' and input.comment_id is not null
+            and (next.context_snapshot->>'wakeCommentId' = input.comment_id::text
+              or next.context_snapshot->'wakeCommentIds' ? input.comment_id::text))
     ) select id from chain where id is not null order by depth desc limit 1)`;
 }
 
-/** A claim wins (including a manual run: row), then the delivery's receipt (or the wake it coalesced into),
- * followed through its scheduled retries. Older and coalesced requests may be identifiable only through the
- * inbound comment; the last comment isn't necessarily ours. */
+/** A claim or an observed binding wins (including a manual run: row), then the delivery's receipt (or the wake
+ * it coalesced into); either is followed through the retries that carry the same input. Older and coalesced
+ * requests may be identifiable only through the inbound comment; the last comment isn't necessarily ours. */
 function ownRunId(): SQL {
-  return sql`coalesce(${review.runId},
+  return sql`coalesce(${retryChainTip(sql`select ${review.runId}`)},
     ${retryChainTip(sql`select coalesce(receipt.run_id, owner_wake.run_id) ${ownOwnedReceipt}
       and coalesce(receipt.run_id, owner_wake.run_id) is not null limit 1`)},
     (select r.id from chat_message_links link
@@ -91,9 +99,10 @@ export function quietTask(): SQL {
 
 function notice(row: { state: string; run_status: string | null; exhausted: boolean }) {
   const restart = "Ask for a new review, or push to the pull request, to start one.";
+  // A superseded review was replaced (a push or a newer request): it never asks for another review.
+  if (row.state === "superseded") return { title: "Review superseded", body: "This review was superseded before it completed." };
   if (row.exhausted) return { title: "Review check not updated", body: "Paperclip could not update this pull request's review "
     + `check on GitHub after 8 attempts, and the review did not complete. ${restart}` };
-  if (row.state === "superseded") return { title: "Review superseded", body: "This review was superseded before it completed." };
   if (row.state === "incomplete") return { title: "Review incomplete", body: `The review run ended without a complete assessment. ${restart}` };
   const reason = !row.run_status ? "did not start" : row.run_status === "failed" ? "failed" : "stopped";
   return { title: "Review did not complete", body: `The review run ${reason}. ${restart}` };
