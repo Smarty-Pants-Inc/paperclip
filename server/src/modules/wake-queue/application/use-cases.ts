@@ -124,6 +124,8 @@ export type ReleaseIssueExecutionInput = {
   now: Date;
   suppressImmediateRecovery?: boolean;
   resumeStrandedQueue?: boolean;
+  /** A stranded-queue release on behalf of this settled recovery hold of the run (see the adapter's lock). */
+  settledRecoveryHoldId?: string;
 };
 
 type PauseHoldFacts = Awaited<ReturnType<WakeQueueTransaction["getPauseHoldFacts"]>>;
@@ -1138,7 +1140,8 @@ export function createReleaseIssueExecution(deps: {
   ): Promise<{ outcome: ReleaseOutcome; postCommitEffects: PostCommitEffect[] }> {
     const result = await deps.issueLock.withIssueExecutionLock(
       { companyId: input.companyId, runId: input.runId, now: input.now,
-        ...(input.resumeStrandedQueue ? { resumeStrandedQueue: true } : {}) },
+        ...(input.resumeStrandedQueue ? { resumeStrandedQueue: true } : {}),
+        ...(input.resumeStrandedQueue && input.settledRecoveryHoldId ? { settledRecoveryHoldId: input.settledRecoveryHoldId } : {}) },
       (locked, ports) => runReleaseDrain(locked, ports, input),
     );
 
