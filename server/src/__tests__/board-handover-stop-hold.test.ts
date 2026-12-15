@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
+  agents, agentWakeupRequests, assets, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  environmentLeases, environments, heartbeatRuns, issueAttachments, issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
   workspaceOperations, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatIdentityLinks,
   chatMessageLinks, toolApplications, toolConnections,
 } from "@paperclipai/db";
@@ -22,6 +22,11 @@ import { adoptSystemRecovery } from "../services/system-recovery.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
+import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
+import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
+import { createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
+import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
+import { readQueuedInteractionResponse, recordInteractionResponseRead } from "../services/queued-interaction-response.js";
 
 // A Board hand-over during the sender's live native run, in the order a real
 // deployment recorded:
@@ -675,6 +680,109 @@ describe.skipIf(!support.supported)("a Board hand-over during the sender's live 
     const [still] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked!.id));
     expect(queuedCommentIdsFromWakePayload(still!.payload), "the parked request keeps only the person's note")
       .toEqual([f.commentId]);
+  }, 60_000);
+
+  /** The production release of a finished run, with the host callbacks the heartbeat wires. */
+  function releaseRun() {
+    const preparation = createHeartbeatRunPreparation(db), state = createHeartbeatRunState(db);
+    const issueLock = createPostgresWakeQueueAdapter(db, {
+      resolveResponsibleUserId: async input => preparation.resolveResponsibleUserIdForRunSeed({ ...input, issueContext: input.issue }),
+      getRoutineEnv: async input => preparation.getRoutineEnvForExecutionIssue(input.companyId, input.issue),
+      resolveSessionBeforeForWakeup: async input => {
+        const [agent] = await db.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
+        return agent ? state.resolveSessionBeforeForWakeup(agent, input.taskKey) : null;
+      },
+    });
+    return createReleaseIssueExecution({ issueLock });
+  }
+
+  it.each([["completes the task without reading it", "done"], ["reads it and replies while a later message waits", "consumed"]])(
+    "a parked answer about a delivered note, after the hand-over run %s, is neither lost nor in the way", async (_how, scenario) => {
+    const consumed = scenario === "consumed";
+    const f = await seedHandover();
+    const { companyId, issueId, receiverId: agentId, userId } = f;
+    // The receiver's earlier turn already received the note the sender's question is about.
+    const earlier = randomUUID(), fileId = randomUUID(), before = new Date(Date.now() - 350_000), past = new Date(Date.now() - 265_000);
+    await db.insert(issueComments).values({ id: earlier, companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "Earlier note: what colour?", createdAt: before, updatedAt: before });
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+    const first = await queueReceiverWake(f);
+    await db.insert(heartbeatRuns).values({ companyId, issueId, nativeIssueId: issueId, agentId, status: "succeeded", runtimeMode: "native",
+      createdAt: past, startedAt: past, finishedAt: new Date(past.getTime() + 1000),
+      contextSnapshot: { issueId, wakeCommentIds: [earlier], wakeCommentId: earlier } });
+    const hold = await openFileHold(f);
+    await refuseAtGate(f, first.id);
+    // The person answers the sender's question while the files are saved, exactly as question-response delivery wakes.
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions", status: "answered",
+      sourceCommentId: earlier, sourceRunId: f.senderRunId, resolvedByUserId: userId, resolvedAt: new Date(), createdByAgentId: f.senderId,
+      payload: { version: 1, questions: [{ id: "tone", prompt: "Which tone?", selectionMode: "single", required: true,
+        options: [{ id: "green", label: "Green" }] }] } as never,
+      result: { version: 1, answers: [{ questionId: "tone", optionIds: ["green"] }] } as never }).returning();
+    const interaction = { issueId, interactionId: question!.id, interactionKind: "ask_user_questions", interactionStatus: "answered",
+      sourceCommentId: earlier, sourceRunId: f.senderRunId, externalChatContinuation: false, wakeCommentId: earlier,
+      wakeCommentIds: [earlier], mutation: "interaction" };
+    const key = `question-response:${question!.id}`;
+    await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", payload: interaction,
+      idempotencyKey: key, allowRunCoalescing: true, requestedByActorType: "user", requestedByActorId: userId,
+      contextSnapshot: { ...interaction, taskId: issueId, wakeReason: "issue_commented", source: "issue.interaction.respond" } });
+    if (consumed) {
+      // A later message with a file, which the first turn does not take.
+      await db.insert(issueComments).values({ id: fileId, companyId, issueId, authorType: "user", authorUserId: userId, body: "Read the attachment." });
+      const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: `${companyId}/sample`,
+        originalFilename: "sample.png", contentType: "image/png", byteSize: 1, sha256: "0".repeat(64) }).returning();
+      await db.insert(issueAttachments).values({ companyId, issueId, assetId: asset!.id, issueCommentId: fileId });
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId, commentId: fileId, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
+        contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented", commentId: fileId, wakeCommentId: fileId } });
+    }
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")).toHaveLength(consumed ? 3 : 2);
+
+    // The files are saved: the hand-over's note runs first, alone.
+    await saveFiles(f, hold);
+    await pass();
+    const [handover] = (await receiverRuns(f)).filter(run => run.status === "queued");
+    expect(handover!.contextSnapshot?.wakeCommentIds).toContain(f.commentId);
+    expect(handover!.contextSnapshot?.interactionId).not.toBe(question!.id);
+    // It starts and takes its first turn.
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", runtimeModeResolvedAt: new Date(), nativeIssueId: issueId,
+      startedAt: new Date() }).where(eq(heartbeatRuns.id, handover!.id));
+    await db.update(issues).set({ executionRunId: handover!.id, status: "in_progress" }).where(eq(issues.id, issueId));
+    await db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: new Date() }).where(eq(agentWakeupRequests.id, handover!.wakeupRequestId!));
+    expect(await claimFirstTurnQueuedInput(db, { companyId, issueId, agentId, runId: handover!.id })).toBeNull();
+    await appendHeartbeatRunEvent(db, { companyId, agentId, runId: handover!.id, eventType: "turn.accepted", stream: "system", level: "info",
+      message: "turn accepted" });
+    if (consumed) {
+      // A pass while the run is live, then the receiver reads the answer (as GET /issues/:id/interactions records) and replies.
+      await pass();
+      const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+      await recordInteractionResponseRead(db, { companyId, agentId, runId: handover!.id, issue: task!, interactions: [question!] });
+      await db.insert(issueComments).values({ companyId, issueId, createdByRunId: handover!.id, authorAgentId: agentId, authorType: "agent",
+        body: "I read the answer and will use green." });
+    }
+    // The run ends: the task is done (without reading the answer), or stays in progress.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, handover!.id));
+    await db.update(agentWakeupRequests).set({ status: "succeeded", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, handover!.wakeupRequestId!));
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: handover!.id, phase: "committed" });
+    if (!consumed) await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issueId));
+    const answer = () => receiverWakes(f).then(wakes => wakes.find(wake => wake.idempotencyKey === key)!);
+    expect(Boolean(await readQueuedInteractionResponse(db, companyId, issueId, (await answer()).payload)), "the answer is owed").toBe(!consumed);
+    await releaseRun()({ companyId, runId: handover!.id, now: new Date(), suppressImmediateRecovery: true });
+    for (let i = 0; i < 3; i++) await pass();
+
+    // Exactly one next run, and it passes the dispatch gate.
+    const next = (await receiverRuns(f)).filter(run => run.status === "queued");
+    expect(next, "one next run").toHaveLength(1);
+    const gate = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: next[0]!.id, now: new Date(),
+      expectedStatus: "queued" });
+    expect(gate.outcome, "and it can start").toBe("not_stale");
+    if (consumed) {
+      expect(next[0]!.contextSnapshot?.wakeCommentIds, "the later message runs").toContain(fileId);
+      expect((await answer()).status, "the consumed answer is settled").toBe("cancelled");
+    } else {
+      expect(next[0]!.contextSnapshot?.interactionId, "the unread answer runs").toBe(question!.id);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status, "the task is reopened to continue").toBe("in_progress");
+    }
+    expect((await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution"), "nothing is left saved").toEqual([]);
   }, 60_000);
 
   it("a hold whose saving gives up does not leave the hand-over waiting silently", async () => {
