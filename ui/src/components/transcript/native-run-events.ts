@@ -664,10 +664,27 @@ function fileChangeDiffEntries(
   return entries;
 }
 
+/**
+ * The person's words for the runner connection's state (`native.runner_connection`,
+ * payload.state). Restored, or a state this build does not know, draws nothing.
+ */
+function runnerConnectionLabel(payload: Record<string, unknown> | null): string | undefined {
+  switch (payload?.state) {
+    case "reconnecting": return "Lost connection to this conversation's computer; reconnecting…";
+    case "lost": return "The computer running this conversation was lost. Resuming from your last saved turn.";
+    // The run then ends; its failure and Retry line replace the status line.
+    case "failed": return "Could not reconnect to this conversation's computer.";
+    default: return undefined;
+  }
+}
+
 /** Current receipt-backed activity, not elapsed-time guesses or retrospective span starts. */
 export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): string | undefined {
   let stage = 0;
   let label: string | undefined;
+  // While the computer is unreachable the person reads that, not a ticking 'Working'.
+  // A later runner receipt proves the connection again, as does 'restored'.
+  let connection: string | undefined;
   const advance = (next: number, value: string) => {
     if (next > stage) { stage = next; label = value; }
   };
@@ -677,6 +694,10 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
   const seen = new Set<string>();
   for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
     const outer = record(event.payload);
+    if (event.eventType === "native.runner_connection") {
+      connection = runnerConnectionLabel(outer);
+      continue;
+    }
     if (event.eventType === "lifecycle" && ["snapshot.git", "snapshot.baseline", "pack", "stage.workspace"].includes(String(outer?.phase))) {
       advance(1, "Preparing run…");
     }
@@ -692,6 +713,7 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
     if (sourceId) seen.add(sourceId);
     const payload = record(envelope.payload);
     if (!payload) continue;
+    connection = undefined;
     if (["session.started", "session.resumed", "run.attached"].includes(event.eventType)) advance(3, "Conversation ready");
     // Submitted precedes the provider request; only accepted acknowledges it.
     if (event.eventType === "turn.submitted") {
@@ -733,7 +755,7 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
       }
     }
   }
-  return requests.size ? "Waiting for you" : label;
+  return connection ?? (requests.size ? "Waiting for you" : label);
 }
 
 export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]): TranscriptEntry[] {

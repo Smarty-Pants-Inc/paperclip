@@ -146,7 +146,12 @@ const nativeRunnerSuites = [
 // unknown workflow degrades to today's slower-but-covered behavior rather
 // than dropping the suite.
 const prWorkflowName = PR_WORKFLOW_NAME;
-const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === prWorkflowName;
+// A push-triggered copy of the PR jobs carries another workflow name. It
+// declares the same Rust-cached native lane with
+// PAPERCLIP_CI_NATIVE_RUNNER_LANE=1, so its server shards leave these suites
+// to that lane instead of running them without Runner binaries.
+const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === prWorkflowName
+  || process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1";
 const nightlyOnlySuitesPath = resolveNightlyOnlySuitesPath({ repoRoot });
 const strictlySerialServerTests = new Set([]);
 
