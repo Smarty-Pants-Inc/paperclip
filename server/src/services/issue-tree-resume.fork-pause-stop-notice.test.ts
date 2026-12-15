@@ -640,7 +640,7 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
 
     /** #1's turn stopped by a task Pause with the agent paused too, the task resumed first, then #2 sent by `author`
      * while the agent is still paused. The agent's resume releases #2 first; the restart sweep comes after. */
-    async function drainSecondFirst(f: Turn, author: string, newerTookFirst = false) {
+    async function drainSecondFirst(f: Turn, author: string, newerTookFirst = false, newerRunning = false) {
       const holdId = await pauseTask(f);
       await endStoppedTurn(f, { stop: "task_pause", holdId });
       await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
@@ -657,6 +657,12 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
           wakeCommentId: second, source: "issue.comment", wakeReason: "issue_commented" } }).catch(() => null);
       await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
       await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      // #2's run has already started when the sweep comes.
+      if (newerRunning) {
+        const [newer] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(and(
+          eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued"))).returning();
+        await db.update(issues).set({ executionRunId: newer!.id, executionLockedAt: new Date() }).where(eq(issues.id, f.issueId));
+      }
       // The newer run took #1 in as well, so it is that run's to answer.
       if (newerTookFirst) await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot}
         || ${JSON.stringify({ wakeCommentIds: [f.first, second], wakeCommentId: second })}::jsonb` })
@@ -679,6 +685,27 @@ describe.skipIf(!support.supported)("a task Pause's turn-stop note is not the an
       await deliverPendingPauseResumes(db, wakeup, new Date(Date.now() + 240_000));
       expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
         eq(heartbeatRuns.status, "queued")))).toHaveLength(1);
+    }, 60_000);
+
+    it("still answers #1 after #2 when #2's run was already running at the sweep", async () => {
+      const f = await seedRunningTurn({ chat: false });
+      await drainSecondFirst(f, f.userId, false, true);
+      // #2's run ends; the restart waiting behind it is admitted.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(
+        eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "running")));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.issueId));
+      await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        eq(heartbeatRuns.status, "queued")));
+      expect(run, "the restart's own run").toBeTruthy();
+      const context = run!.contextSnapshot as Record<string, unknown>;
+      expect(queuedCommentIdsFromRunContext(context), "#1 is still the restart's input").toEqual([f.first]);
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      const payload = await buildPaperclipWakePayload({ db, companyId: f.companyId, agentId: f.agentId,
+        contextSnapshot: context, issueSummary: issue! });
+      const told = renderPaperclipWakePrompt(payload, { resumedSession: true }).split("\n")
+        .find(line => line.includes("are still unanswered"));
+      expect(told, "the restarted run is told #1 is still unanswered").toContain(f.first);
     }, 60_000);
 
     it("sends no restart for #1 when the newer run that drained first already took it in", async () => {

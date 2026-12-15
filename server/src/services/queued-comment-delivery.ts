@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL, type SQLW
 import { activityLog, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { pauseOwnsStopSql } from "./conversation-owed-input.js";
 import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
@@ -96,6 +97,7 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
         and delivered_run.started_at > ${issueComments.createdAt}
         and delivered_run.started_at >= ${issueComments.updatedAt}
         and ${swarmRunDeliversOnlyItsRequest(sql`delivered_run`)}
+        and ${turnNotTakenByPause(sql`delivered_run`)}
         and (coalesce(delivered_run.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? ${issueComments.id}::text
           or (delivered_run.retry_of_run_id is not null and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text))
@@ -120,6 +122,12 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
     or ${replacedSwarmRequestSql(companyId)})`,
   ));
   return new Set(rows.map(row => row.id));
+}
+
+/** A run whose live turn a task Pause took (pauseOwnsStopSql) ended with only the turn-stop note: what it received is
+ * not delivered. The Resume's restart carries it (issue-tree-resume.ts), and a saved restart keeps it when admitted. */
+function turnNotTakenByPause(run: SQL) {
+  return sql`not (coalesce(${run}.result_json ? 'treeHoldTurnStop', false) and ${pauseOwnsStopSql(run, sql`null::timestamptz`)})`;
 }
 
 /**
@@ -195,7 +203,7 @@ function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: s
     join ${heartbeatRunEvents} entered on entered.company_id = steered_run.company_id and entered.run_id = steered_run.id
     where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
       and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId})
-      and steered_run.status = 'succeeded'
+      and steered_run.status = 'succeeded' and ${turnNotTakenByPause(sql`steered_run`)}
       and steered_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
       and entered.event_type = 'item.started' and entered.source_event_id is not null
       and entered.payload->'prpEvent'->'payload'->>'kind' = 'userMessage'
@@ -398,6 +406,7 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'schema' = 'paperclip.first-turn-queued-input.v1'
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'runId' = first_turn_run.id::text
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->'commentIds' ? ${issueComments.id}::text
+        and ${turnNotTakenByPause(sql`first_turn_run`)}
         and (first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'claimedAt')::timestamptz >= date_trunc('milliseconds', ${issueComments.updatedAt})
         and exists (select 1 from ${heartbeatRunEvents} accepted
           where accepted.company_id = ${companyId} and accepted.run_id = first_turn_run.id
