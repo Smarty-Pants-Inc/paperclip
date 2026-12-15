@@ -257,6 +257,37 @@ describe.skipIf(!support.supported)("a linked chat message after a parked hand-o
     } finally { await service.shutdown(); }
   }, 60_000);
 
+  it("a correction sent while the re-admitted hand-over waits for the busy receiver is saved behind the earlier linked message", async () => {
+    const { f, refused } = await parkedAndCleared();
+    const chat = await linkChat(f);
+    const service = chatChannelService(db, { heartbeat, publicBaseUrl: "http://localhost:3100" });
+    try {
+      const first = await chatMessage(f, chat, service, "Also add a heading to count.md.");
+      // The hand-over is admitted again; its run waits, not yet started. The first message waits behind it.
+      const waiting = (await receiverRuns(f)).filter(run => run.id !== refused.id && run.status === "queued");
+      expect(waiting.map(run => carried(run).map(id => id === f.commentId ? "hand-over" : "later")),
+        "one run waits, carrying the hand-over alone").toEqual([["hand-over"]]);
+      const [firstSaved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, first.receipt.id));
+      expect(firstSaved, "the first message is saved, not yet delivered").toMatchObject({ status: "deferred_issue_execution", runId: null });
+      // The same person sends a correction before that run starts.
+      const correction = await chatMessage(f, chat, service, "Correction: call the heading Totals.");
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waiting[0]!.id));
+      expect(carried(run!), "the correction does not join the waiting run ahead of the first message").not.toContain(correction.commentId);
+      const runs = (await receiverRuns(f)).filter(row => row.id !== refused.id);
+      const saved = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")
+        .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload));
+      // Neither message is in a run yet; each is saved once, the first one ahead of the correction.
+      for (const [label, id] of [["first", first.commentId], ["correction", correction.commentId]] as const) {
+        expect(runs.filter(row => carried(row).includes(id)), `the ${label} message is in no run yet`).toEqual([]);
+        expect(saved.filter(savedId => savedId === id), `the ${label} message is saved once`).toHaveLength(1);
+      }
+      const order = (await receiverWakes(f)).filter(wake => wake.status === "deferred_issue_execution")
+        .sort((left, right) => left.requestedAt.getTime() - right.requestedAt.getTime() || left.id.localeCompare(right.id))
+        .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload));
+      expect(order.indexOf(first.commentId), "the first message is ahead of the correction").toBeLessThan(order.indexOf(correction.commentId));
+    } finally { await service.shutdown(); }
+  }, 60_000);
+
   it("control: the person's ordinary comment (no receipt id) waits behind the parked hand-over", async () => {
     const { f, refused } = await parkedAndCleared();
     const commentId = randomUUID();
