@@ -563,7 +563,7 @@ export function AgentDetail() {
     onSuccess: (updated, { target }) => {
       if (resolvedCompanyId) queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(target.id) });
-      if (!syncAgentRouteAfterRename(queryClient, navigate, target, updated, urlTab ?? "overview")) {
+      if (target.status === "terminated" || !syncAgentRouteAfterRename(queryClient, navigate, target, updated, urlTab ?? "overview")) {
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(target.id) });
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentRouteRef(target)) });
       }
@@ -1202,7 +1202,7 @@ export function AgentDetail() {
         <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">Loading configuration…</p>}>
           <AgentAdvancedTab key={agent.id} agent={agent} onDirtyChange={setConfigDirty} onSavingChange={setConfigSaving}
             onSaved={updated => {
-              const nextRef = agentRouteRef(updated);
+              const nextRef = agentPageRef(updated);
               const currentKey = [...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null];
               void queryClient.cancelQueries({ queryKey: currentKey, exact: true });
               queryClient.setQueryData(currentKey, { ...agent, ...updated });
