@@ -1570,19 +1570,27 @@ export async function createManagedMcpRunConfig(input: {
   };
 }
 
+const ISSUE_IDENTIFIER_TASK_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
+const ISSUE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function deriveTaskKey(
   contextSnapshot: Record<string, unknown> | null | undefined,
   payload: Record<string, unknown> | null | undefined,
 ) {
-  return (
+  const key =
     readNonEmptyString(contextSnapshot?.taskKey) ??
     readNonEmptyString(contextSnapshot?.taskId) ??
     readNonEmptyString(contextSnapshot?.issueId) ??
     readNonEmptyString(payload?.taskKey) ??
     readNonEmptyString(payload?.taskId) ??
     readNonEmptyString(payload?.issueId) ??
-    null
-  );
+    null;
+  // #26520: chat wakes name an issue's task by its identifier (SMA-123), board wakes by its id. One task then had
+  // two task-session rows, and a board turn after a chat turn (or the reverse) started a new session. An issue-scoped
+  // run keys its task session by the issue id; the raw context.taskKey is left as the wake wrote it.
+  const issueId = readNonEmptyString(contextSnapshot?.issueId) ?? readNonEmptyString(payload?.issueId);
+  if (key && issueId && key !== issueId && ISSUE_IDENTIFIER_TASK_KEY.test(key) && ISSUE_UUID.test(issueId)) return issueId;
+  return key;
 }
 
 function mergeWakeCommentIds(...values: Array<unknown>): string[] {
