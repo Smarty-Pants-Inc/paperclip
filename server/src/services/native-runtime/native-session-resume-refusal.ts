@@ -1,5 +1,5 @@
-import { and, desc, eq, exists, gt, isNotNull, not, sql } from "drizzle-orm";
-import { agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq, gte, isNotNull, sql } from "drizzle-orm";
+import { agentWakeupRequests, chatConversations, heartbeatRuns, type Db } from "@paperclipai/db";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 
 /**
@@ -11,38 +11,69 @@ import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-sto
  * store could not serve) fails its run with NATIVE_CHECKPOINT_RESUME_REFUSED (native-checkpoint-resume-stop.ts), and only
  * that typed code sets it. The conversation is refused from the newest such run until a later run RESUMES THAT SAME PROVIDER
  * SESSION and succeeds (a session.resumed event, no session.started, and the same providerSessionId in its run checkpoint as the
- * refused run's): a success that opened a fresh or replacement provider session, or resumed another one under the same
+ * owner a refusal established, carried across later refusals that recorded none): a success that opened a fresh or replacement provider session, or resumed another one under the same
  * normalized id, restored nothing and lifts nothing. A run that failed for another reason, was cancelled, or is still queued or
  * running neither sets nor lifts it. A /new or a reset session has another id.
  */
-/** The refused run's identity: selection and admission compare the checkpoint they hold with it, and a lift needs the same one. */
+/** The refused conversation's identity: selection and admission compare the checkpoint they hold with it. providerSessionId is the
+ * exact owner positively established by ANY refusal of the conversation (the first one that recorded it), carried across later
+ * refusals that recorded none (a rejected selection, an unconfirmed restore); null when none was ever established or when two
+ * refusals disagreed (identityConflict), and then nothing can lift the refusal: an unknown id holds, it is never a wildcard. */
 export type NativeSessionResumeRefusal = { runId: string; normalizedSessionId: string; finishedAt: Date | null; providerSessionId: string | null;
-  driverKind: string | null; ownerAgentId: string };
+  driverKind: string | null; ownerAgentId: string; identityConflict: boolean };
 
-const runHasEvent = (runId: typeof heartbeatRuns.id, companyId: typeof heartbeatRuns.companyId, eventType: string) =>
-  exists(sql`(select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${runId}
-    and ${heartbeatRunEvents.companyId} = ${companyId} and ${heartbeatRunEvents.eventType} = ${eventType})`);
 const checkpointProviderSessionId = sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}'`;
+const REFUSAL_RUNS = 50;
+const LIFT_RUNS = 200;
 
 export async function readNativeSessionResumeRefusal(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0], companyId: string,
   normalizedSessionId: string | null | undefined): Promise<NativeSessionResumeRefusal | null> {
   if (!normalizedSessionId) return null;
-  const [refused] = await db.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, agentId: heartbeatRuns.agentId,
-    driverKind: heartbeatRuns.driverKind, providerSessionId: checkpointProviderSessionId }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), isNotNull(heartbeatRuns.finishedAt),
-    eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED),
-  )).orderBy(sql`${heartbeatRuns.finishedAt} desc`, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (!refused?.finishedAt) return null;
-  const [lift] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), eq(heartbeatRuns.status, "succeeded"),
-    gt(heartbeatRuns.finishedAt, refused.finishedAt),
-    runHasEvent(heartbeatRuns.id, heartbeatRuns.companyId, "session.resumed"),
-    not(runHasEvent(heartbeatRuns.id, heartbeatRuns.companyId, "session.started")),
-    // The same provider session as the refused run's; with none recorded, a resume alone is all there is to bind to.
-    ...(refused.providerSessionId ? [sql`${checkpointProviderSessionId} = ${refused.providerSessionId}`] : []),
-  )).limit(1);
-  return lift ? null : { runId: refused.id, normalizedSessionId, finishedAt: refused.finishedAt, providerSessionId: refused.providerSessionId,
-    driverKind: refused.driverKind, ownerAgentId: refused.agentId };
+  const columns = { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, agentId: heartbeatRuns.agentId,
+    driverKind: heartbeatRuns.driverKind, providerSessionId: checkpointProviderSessionId };
+  const scope = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), isNotNull(heartbeatRuns.finishedAt));
+  const newest = [sql`${heartbeatRuns.finishedAt} desc`, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)] as const;
+  const refusals = await db.select(columns).from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "failed"),
+    eq(heartbeatRuns.errorCode, NATIVE_CHECKPOINT_RESUME_REFUSED))).orderBy(...newest).limit(REFUSAL_RUNS);
+  const oldest = refusals.at(-1)?.finishedAt;
+  if (!oldest) return null;
+  // A success after the oldest refusal in view, newest first like the refusals. Its own checkpoint's provider session is its
+  // receipt: the session.resumed event can be absent (compacted or delayed), and a replacement can never carry the owner's id.
+  const successes = await db.select(columns).from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "succeeded"),
+    gte(heartbeatRuns.finishedAt, oldest), isNotNull(checkpointProviderSessionId))).orderBy(...newest).limit(LIFT_RUNS);
+  const history = [...refusals.map(row => ({ ...row, refused: true })), ...successes.map(row => ({ ...row, refused: false }))]
+    .sort((a, b) => a.finishedAt!.getTime() - b.finishedAt!.getTime());
+  // One pass, oldest to newest: a refusal opens (or keeps) the conversation refused and fixes its owner on first sight; a success
+  // of exactly that owner, by the same agent and driver, closes it. An unknown or conflicting owner is never closed.
+  let open: NativeSessionResumeRefusal | null = null;
+  let owner: string | null = null;
+  let conflict = false;
+  for (const row of history) {
+    if (row.refused) {
+      if (row.providerSessionId) {
+        if (owner === null && !conflict) owner = row.providerSessionId;
+        else if (owner !== row.providerSessionId) { owner = null; conflict = true; }
+      }
+      open = { runId: row.id, normalizedSessionId, finishedAt: row.finishedAt, providerSessionId: owner,
+        driverKind: row.driverKind, ownerAgentId: row.agentId, identityConflict: conflict };
+    } else if (open && !conflict && owner !== null && row.providerSessionId === owner
+        && row.agentId === open.ownerAgentId && row.driverKind === open.driverKind) {
+      open = null; owner = null; conflict = false;
+    }
+  }
+  return open ? { ...open, providerSessionId: owner, identityConflict: conflict } : null;
+}
+
+/** A refused conversation whose saved session cannot be resumed as it is (the workspace, configuration or credential no longer
+ * match) stops here, by name, with the refusal code: it is never started again as a new conversation. The compatibility checks
+ * are not relaxed; a person's own start-fresh is the way out. */
+export class NativeSessionResumeBlockedError extends Error {
+  readonly code = NATIVE_CHECKPOINT_RESUME_REFUSED;
+  constructor(readonly refusal: NativeSessionResumeRefusal, why: string) {
+    super(`native_checkpoint_resume_refused: this conversation's saved session was refused on resume and cannot be resumed now (${why}); `
+      + `no new conversation was started (refused run ${refusal.runId})`);
+    this.name = "NativeSessionResumeBlockedError";
+  }
 }
 
 /**

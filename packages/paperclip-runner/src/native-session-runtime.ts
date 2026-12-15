@@ -2857,9 +2857,23 @@ export async function executeNativeSession(
     persistedSession = { ...persistedSession, terminal: null };
   }
   await options.onSessionAdmission?.();
+  // The requirement names one conversation; a run for any other normalized id is not what it constrains.
+  if (options.resumeRequirement && options.resumeRequirement.normalizedSessionId !== input.session.normalizedSessionId) {
+    throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "the run is not for the refused conversation");
+  }
   if (options.existingSession) {
     if (options.existingSession.attachRun === undefined) {
       throw new Error("native_session_multi_run_unavailable");
+    }
+    // Before any attach: a retained session of another provider identity (or one whose identity cannot be read) is not the refused
+    // conversation's; it is quarantined, never attached.
+    if (options.resumeRequirement?.providerSessionId) {
+      const held = await options.existingSession.snapshot().then(snapshot => snapshot.providerSessionId ?? null, () => undefined);
+      if (held !== options.resumeRequirement.providerSessionId) {
+        await quarantineRetainedSession(options.existingSession, options.onSession,
+          "native resume requirement: another or unreadable provider session", cleanupDomain);
+        throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "the retained session is not the refused provider session");
+      }
     }
     // Attaching can fail even after the retained session's identity passes the
     // static binding check (for example, when the provider lost multi-run
@@ -2907,6 +2921,11 @@ export async function executeNativeSession(
     session = options.existingSession;
     recovered = true;
   } else if (persistedSession) {
+    // Before any replay or recovery: the checkpoint must be the refused provider session's (an unknown identity holds too).
+    if (options.resumeRequirement?.providerSessionId
+        && (persistedSession.providerSessionId ?? null) !== options.resumeRequirement.providerSessionId) {
+      throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "the saved checkpoint is not the refused provider session");
+    }
     // A persisted checkpoint proves that this is recovery of an existing
     // durable run. Reconcile its cursor and prove provider continuity before
     // re-opening that run in the control plane: ControlPlanePort has no
@@ -3120,17 +3139,15 @@ export async function executeNativeSession(
         ),
     });
   }
-  // Admission: whatever route produced this session (recovered, retained, warm), it must be the refused provider session.
-  if (options.resumeRequirement?.providerSessionId) {
-    const held = (await session.snapshot()).providerSessionId ?? null;
-    if (held !== options.resumeRequirement.providerSessionId) {
-      if (session !== options.existingSession) {
-        await disposeUnadmittedSession(session, "native resume requirement: another provider session", cleanupDomain);
-      }
-      throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "the session held is not the refused provider session");
-    }
-  }
   try {
+    // Admission: whatever route produced this session (recovered, retained, warm), it must be the refused provider session. Inside
+    // this guard, so a snapshot that throws or an identity that differs quarantines the unadmitted session like a failed admission.
+    if (options.resumeRequirement?.providerSessionId) {
+      const held = (await session.snapshot()).providerSessionId ?? null;
+      if (held !== options.resumeRequirement.providerSessionId) {
+        throw new NativeResumeRequirementUnmetError(options.resumeRequirement, "the session held is not the refused provider session");
+      }
+    }
     await options.controlPlane.openRun({
       identity,
       backendKind: descriptor.kind,

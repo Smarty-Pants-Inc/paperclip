@@ -6,7 +6,7 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
-import { isConnectedTaskRetry, isPersonExplicitStartFresh, readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
+import { isConnectedTaskRetry, isPersonExplicitStartFresh, NativeSessionResumeBlockedError, readNativeSessionResumeRefusal } from "../native-runtime/native-session-resume-refusal.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -315,6 +315,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     managedAiRuntime.sessionIdentity,
     managedAiRuntime.identity,
   );
+  // A refused conversation that cannot be resumed as it is (a real workspace, configuration, credential or content change) stops by
+  // name; it never becomes a new conversation. The checks themselves are kept, not relaxed.
+  if (refusal && refusedResume && (resetTaskSession || !taskSessionCredentialCompatible)) {
+    throw new NativeSessionResumeBlockedError(refusal, sessionResetReasons.join("; ") || "credential identity changed");
+  }
   // A real stored identity change must let stock choose a new native session.
   const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
     !taskSessionCredentialCompatible ? run.id : null;
