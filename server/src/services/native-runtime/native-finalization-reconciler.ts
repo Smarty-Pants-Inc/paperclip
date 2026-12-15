@@ -1,4 +1,4 @@
-import { runStoppedByPerson } from "../person-stop-result.js";
+import { personStopOutcome, runStoppedByPerson } from "../person-stop-result.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
@@ -212,7 +212,8 @@ export async function claimNativeSessionResumptions(input: {
       // that waits for its resume still owns the task (it defers every new message and Retry behind it), so the Stop ends that wait:
       // the coordinator settles as terminal, and the task waits for the person's next message.
       if (runStoppedByPerson(row.run)) {
-        if (row.run.status === "failed") {
+        // A press still settling is decided again by the Stop route if it finds no turn (the run-end seam marks it deferred): only a confirmed Stop ends the wait.
+        if (row.run.status === "failed" && personStopOutcome(row.run.resultJson) !== "pending") {
           await notifyExecutionRunWork(tx as unknown as Db, { companyId: row.run.companyId, runId: row.run.id });
           await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
             nextAttemptAt: null, controlDeadlineAt: null, recoveryState: "blocked",

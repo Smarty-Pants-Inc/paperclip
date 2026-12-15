@@ -106,4 +106,10 @@ describe("a person's Stop ends a failed native run's wait for its own resume", (
     expect(await nativePendingResumeHoldsExecution(db, { companyId, runId })).toBe(false);
     expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toHaveLength(0);
   });
+
+  it("a press still settling does not end the wait: the Stop route decides again if it finds no turn", async () => {
+    const { runId } = await failed({ personStop: { requestedAt: new Date().toISOString(), pending: [{ id: "press" }] } });
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toHaveLength(0);
+    expect(await coordinator(runId)).toMatchObject({ phase: "retryable_failure" });
+  });
 });
