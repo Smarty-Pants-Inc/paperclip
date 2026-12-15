@@ -1,4 +1,4 @@
-import { notifyGitHubReviewProjection, repairSupersededGitHubReviews } from "./chat-channels/github/review-projection-work.js";
+import { notifyGitHubReviewProjection, notifyGitHubReviewSettlement, repairSupersededGitHubReviews } from "./chat-channels/github/review-projection-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { notifyGitHubReviewChecks, registerGitHubReviewCheckWork } from "./chat-channels/github/review-check-work.js";
 import { githubReviewCheckState } from "./chat-channels/github/review-check-state.js";
@@ -314,7 +314,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           attempts++;
           await lease.commit(async (tx) => {
             // The last attempt ends the only writer of this delivery's review row: the projection settles it locally.
-            if (attempts >= 8) await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
+            if (attempts >= 8) await notifyGitHubReviewSettlement(tx, { companyId: action.companyId, endpointId: action.endpointId });
             await tx
               .update(chatActions)
               .set({
@@ -361,7 +361,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       .limit(limit);
     for (const row of rows) await dispatch(row.id);
   }
-  return { enqueue, processPending, repairSupersededReviews,
+  return { enqueue, dispatch, processPending, repairSupersededReviews,
     registerCheckWork: (coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) =>
       registerGitHubReviewCheckWork(db, coordinator, dispatch, canRun),
   };

@@ -39,23 +39,35 @@ function ownCheck(live: boolean): SQL {
  * is not found, or still live, never matches. Manual and retry rows have no check action and are settled by their run's own end.
  */
 export function endedGitHubReviewCondition(): SQL {
+  return sql`(${endedGitHubReviewAwaitingTask()} and ${quietTask()})`;
+}
+
+/** The same row while live work on its task may still hold it: its check and own run have ended. The projection
+ * re-checks such a row every minute for a bounded time, since a run's end and its wake's settlement are separate
+ * commits. */
+export function endedGitHubReviewAwaitingTask(): SQL {
   // Only a webhook row (its chat delivery's UUID): a retry row (run:<run>:<head>) copies the event, GitHub delivery id
   // included, but is another row with its own run.
   return sql`(${chatGitHubReviews.state} in ('queued', 'running') and ${chatGitHubReviews.assessment} is null
     and ${chatGitHubReviews.deliveryId} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    and not exists (select 1 from chat_actions own_wake
+    and ${ownCheck(false)} and not ${ownCheck(true)}
+    and exists (select 1 from heartbeat_runs ended_run where ended_run.id = ${ownRunId()}
+      and ended_run.status in ${TERMINAL_RUN}))`;
+}
+
+/** No run, wake or inbound wake of the review's task is live: a retry or a held wake may still claim the row. */
+function quietTask(): SQL {
+  return sql`(not exists (select 1 from chat_actions own_wake
       where own_wake.company_id = ${chatGitHubReviews.companyId} and own_wake.kind = 'inbound_wakeup'
         and own_wake.payload->>'issueId' = ${chatGitHubReviews.issueId}::text
         and (own_wake.status in ('preparing', 'issued', 'processing') or exists (select 1 from agent_wakeup_requests own_receipt
           where own_receipt.id = own_wake.id and own_receipt.status in ('queued', 'claimed', 'deferred_issue_execution'))))
-    and ${ownCheck(false)} and not ${ownCheck(true)}
-    and exists (select 1 from heartbeat_runs ended_run where ended_run.id = ${ownRunId()}
-      and ended_run.status in ${TERMINAL_RUN})
     and not exists (select 1 from heartbeat_runs live_run
       where live_run.company_id = ${chatGitHubReviews.companyId}
         and live_run.status in ('queued', 'running', 'scheduled_retry')
         and (live_run.native_issue_id = ${chatGitHubReviews.issueId} or live_run.issue_id = ${chatGitHubReviews.issueId}
-          or live_run.context_snapshot->>'issueId' = ${chatGitHubReviews.issueId}::text))
+          or live_run.context_snapshot->>'issueId' = ${chatGitHubReviews.issueId}::text
+          or live_run.context_snapshot->>'taskId' = ${chatGitHubReviews.issueId}::text))
     and not exists (select 1 from agent_wakeup_requests pending_wake
       where pending_wake.company_id = ${chatGitHubReviews.companyId}
         and pending_wake.status in ('queued', 'claimed', 'deferred_issue_execution')
