@@ -1860,6 +1860,8 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
     },
 
     hasPendingFeedbackTraces: async () => {
+      // Nothing is sent unless the instance allows sharing: idle instead of polling a held backlog.
+      if (await effectiveFeedbackSharingPreference(db) !== "allowed") return false;
       const pending = options.shareClient
         ? or(eq(feedbackExports.status, "pending"), eq(feedbackExports.status, "failed"))
         : eq(feedbackExports.status, "pending");
