@@ -1032,6 +1032,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         nativeExecution = selectedNativeExecution.execution;
         nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
       }
+      // Ours: selection may rotate a refused conversation to a new id when it rejects the saved checkpoint. Keep the refused id with
+      // no checkpoint instead: the runtime then has nothing to resume and its admission stops by name (a refused conversation never
+      // opens a fresh session); a rotated id would start a new conversation unseen.
+      if (taskResumeSessionId !== null && nativeSessionId === taskResumeSessionId
+          && selectedNativeExecution.normalizedSessionId !== nativeSessionId
+          && await readNativeSessionResumeRefusal(db, agent.companyId, nativeSessionId)) {
+        selectedNativeExecution = { execution: buildExecution({ normalizedSessionId: nativeSessionId, resumedSession: false }),
+          checkpoint: null, normalizedSessionId: nativeSessionId };
+        nativeExecution = selectedNativeExecution.execution;
+        nativeResumeCheckpoint = null;
+      }
       if (
         nativeSessionId !==
         selectedNativeExecution.normalizedSessionId
