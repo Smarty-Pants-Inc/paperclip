@@ -3018,6 +3018,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const emptyStoppedRunIds = new Set<string>();
     const sourceRunByItemId = new Map<string, string>();
     const commentsById = new Map(projectedComments.map(comment => [comment.id, comment]));
+    // A run's saved reply never sorts after the person message that opened the next run. Without a
+    // transcript (a compact read after a reload) the reply's only time is its save, which can come
+    // after that message even though the reply was written, and drawn live, before it.
+    const nextRunInputMsByRun = new Map<string, number>();
+    {
+      const ordered = [...runs].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
+      for (const [index, run] of ordered.entries()) {
+        const next = ordered[index + 1];
+        const sent = [...(next ? openingInputsByRun.get(next.id)?.questionIds ?? [] : [])]
+          .map(id => commentsById.get(id)).filter(comment => comment?.authorType === "user")
+          .map(comment => toMs(comment!.createdAt)).filter(Number.isFinite);
+        if (sent.length) nextRunInputMsByRun.set(run.id, Math.min(...sent) - 1);
+      }
+    }
+    const beforeNextRunInput = (runId: string, ms: number) => Math.min(ms, nextRunInputMsByRun.get(runId) ?? Infinity);
     for (const { item } of orderedEntries) {
       if (item.kind !== "message" || item.author !== "agent") continue;
       const comment = commentsById.get(item.id);
@@ -3535,7 +3550,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // Ordinary saved comments retain send order; only native reply
               // receipts can assign a different opening/question slot.
               sourceIsPaperclipRunner && sourcePresentationItem && !replyPlacementByCommentId.has(sourcePresentationItem.id)
-                ? toMs(sourcePresentationItem.createdAtIso) : 0,
+                ? beforeNextRunInput(source.id, toMs(sourcePresentationItem.createdAtIso)) : 0,
             ),
           });
           settledRunIds.add(source.id);
@@ -4011,7 +4026,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // its final was drawn: keep it where the final was authored, not
               // below a question sent in that gap.
               savedFinal && !replyPlacementByCommentId.has(finalResponse.id)
-                ? Math.min(toMs(finalResponse.createdAtIso), finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown
+                ? Math.min(beforeNextRunInput(source.id, toMs(finalResponse.createdAtIso)), finalEntry?.kind === "assistant" && !finalEntry.authoredAtUnknown
                   ? toMs(finalEntry.firstSeenAt ?? finalEntry.ts) || Infinity : Infinity) : 0)
             : segment.startMs,
         });
