@@ -11,6 +11,8 @@ import {
 } from "@paperclipai/db";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { createQueuedCommentQueue } from "../../modules/wake-queue/index.js";
+import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
 import { externalObjectService } from "../external-objects.js";
 import { issueReferenceService } from "../issue-references.js";
 import { deliverConversationComments, prepareConversationTurn } from "../agent-conversations.js";
@@ -50,7 +52,8 @@ async function recoveryFromJournal(pendingTurn: boolean) {
 }
 
 const shouldCarry = ["superseded", "no retry", "late retry", "retry wins", "deleted primary", "task deleted primary",
-  "task reordered deleted primary", "chat reordered deleted primary"];
+  "task reordered deleted primary", "chat reordered deleted primary", "task resume saved correction", "task new correction",
+  "message during carried opening"];
 const shouldHold = ["pending turn.start", "missing journal", "task missing journal", "turn started", "tool started", "tool progressed"];
 it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attempt", "different generation",
   "stopped", "unrelated failure", "deleted", "different person"])(
@@ -63,6 +66,7 @@ it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attemp
     await db.insert(agents).values({ companyId, id: agentId, name: "Worker", adapterType: "paperclip_runner", status: "running",
       adapterConfig: { provider: "pi_rpc" }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
     const task = scenario.startsWith("task ");
+    const correction = scenario.endsWith("correction") ? randomUUID() : null;
     const reorder = scenario.includes("reordered");
     const chat = { id: issueId, companyId, conversationAgentId: task ? null : agentId };
     await db.insert(issues).values({ ...chat, title: "Example", assigneeAgentId: agentId, responsibleUserId: actor,
@@ -144,9 +148,25 @@ it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attemp
         idempotencyKey: `conversation-comment:${followup}`, payload: { issueId, commentId: followup, executionWait: { reason: "execution_recovery" },
           _paperclipWakeContext: { issueId, wakeReason: "issue_commented", commentId: followup, wakeCommentId: followup, wakeCommentIds: [followup] } } });
     } else if (task) {
-      await service.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: actor, payload: { issueId, commentId: followup, mutation: "comment" },
-        contextSnapshot: { issueId, wakeCommentId: followup, source: "issue.comment" } });
+      const send = (commentId: string) => service.wakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: actor, payload: { issueId, commentId, mutation: "comment" },
+        contextSnapshot: { issueId, wakeCommentId: commentId, source: "issue.comment" },
+      });
+      if (correction) {
+        await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+        await expect(send(followup)).rejects.toBeInstanceOf(PersistedExecutionWaitRefusal);
+        const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution")));
+        expect(saved.payload?.commentId).toBe(followup);
+        await db.insert(issueComments).values({ ...person, id: correction, body: "Correction to the second question" });
+        const resume = scenario === "task resume saved correction";
+        if (resume) await expect(send(correction)).rejects.toBeInstanceOf(PersistedExecutionWaitRefusal);
+        await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
+        // The first saved receipt triggers admission, not necessarily the last instruction.
+        if (resume) await service.resumeDeferredExecutionReceipts({ companyId, requestId: saved.id });
+        else await send(correction);
+      } else await send(followup);
     } else {
       await deliverConversationComments(db, chat, service.wakeup);
     }
@@ -163,13 +183,41 @@ it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attemp
     expect(queued).toHaveLength(1);
     const [winner] = queued;
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, winner.wakeupRequestId!));
-    const expected = reorder ? [second, first, followup] : shouldCarry.includes(scenario) ? [first, followup] : [followup];
-    expect(winner.contextSnapshot?.wakeCommentIds).toEqual(expected);
-    expect(winner.contextSnapshot?.wakeCommentId).toBe(followup);
-    expect(queuedCommentIdsFromWakePayload(wake.payload)).toEqual(expected);
+    const expected = correction ? [first, followup, correction] : reorder ? [second, first, followup]
+      : shouldCarry.includes(scenario) ? [first, followup] : [followup];
+    const current = correction ?? followup;
+    expect.soft(winner.contextSnapshot?.wakeCommentIds).toEqual(expected);
+    expect.soft(winner.contextSnapshot?.wakeCommentId).toBe(current);
+    expect.soft(queuedCommentIdsFromWakePayload(wake.payload)).toEqual(expected);
+    expect.soft(wake.payload?.commentId).toBe(current);
     const { context } = await prepareConversationTurn(db, winner);
     const payload = await buildPaperclipWakePayload({ db, ...scope, runId: winner.id, contextSnapshot: context });
     expect(payload?.comments.map(comment => comment.id)).toEqual(expected);
+    if (scenario === "message during carried opening") {
+      const [run] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId,
+        startedAt: new Date(), contextSnapshot: { ...context, paperclipWake: payload } })
+        .where(eq(heartbeatRuns.id, winner.id)).returning();
+      const [issue] = await db.update(issues).set({ executionRunId: winner.id }).where(eq(issues.id, issueId)).returning();
+      // A progress comment clears the ordinary first-reply fence, but it is not the opening final.
+      await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
+        createdByRunId: run.id, body: "Work in progress" });
+      const [later] = await db.insert(issueComments).values({ ...person, body: "Another question", clientRequestId: randomUUID() }).returning();
+      await deliverConversationComments(db, issue, service.wakeup);
+      const user = { actorType: "user", actorId: actor, agentId: null, agentApiKeyId: null, runId: null } as const;
+      const board = await readBoardQueuedComments({ executor: db, issue, activeRun: await service.getRunIssueControl(run.id), actor: user });
+      expect.soft(board.entries[0]).toMatchObject({ automaticHold: "next_run", comment: { id: later.id } });
+      expect.soft(board.steeringDisposition).toBe("unsupported");
+      expect.soft(await findAutomaticSteeringHead(db, issue, run, false)).toBeNull();
+      const steer = createBoardQueuedCommentSteering(db, { requireQueueHead: true });
+      await expect(steer({ issue, actor: user, targetRunId: run.id, queueId: board.queueId!,
+        revision: board.revision, commentId: later.id })).rejects.toMatchObject({ code: "queued_response_requires_fresh_session" });
+      const reload = createDb(postgres.connectionString);
+      try {
+        const [saved] = await reload.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, board.queueId!));
+        expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null });
+        expect(queuedCommentIdsFromWakePayload(saved.payload)).toEqual([later.id]);
+      } finally { await reload.$client.end(); }
+    }
     const warnings = (await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)))
       .filter(row => row.presentation?.tone === "warning");
     expect(warnings).toHaveLength(shouldHold.includes(scenario) ? 1 : 0);
