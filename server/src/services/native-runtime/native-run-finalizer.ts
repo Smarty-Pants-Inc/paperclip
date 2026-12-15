@@ -43,6 +43,7 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_C
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
+import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -77,6 +78,7 @@ import {
   arbitrateNativeStatus,
   NATIVE_RESPONSE_WAKE_WAITING_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
+  nativeFinishRefusedContinuationKey,
   supersedeHandedOffDecision,
   supersedeStaleOwnerCompletion,
   type NativeAuthoritativeIssueStatus,
@@ -342,7 +344,7 @@ export function readWorkspaceFailureCause(value: unknown): string | null {
 }
 
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,
-  failureCause?: string | null) {
+  failureCause?: string | null, sandboxDiskFull = false) {
   const saveRestCause = failureCode === "native_workspace_sync_out_retry_exhausted"
     ? workspaceSaveRestCause(failureCause)
     : null;
@@ -360,6 +362,13 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
     return "Saving the workspace stopped because a Git repository in the workspace has a setting or file that the save does not carry. "
       + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; correct or remove that setting, "
       + `or remove the repository if it is not needed, then follow the run's recovery action. Refused: ${failureCause}`;
+  }
+  // Ours: the run's own Runner reported the full disk (native-session-executor.ts marks the run), though the save's
+  // last error does not name it.
+  if (failureCode === "native_workspace_sync_out_retry_exhausted" && sandboxDiskFull) {
+    return "Saving the workspace failed because the sandbox disk is full: the agent filled the disk of its computer. "
+      + "The agent's result is kept. Ask the agent to free space, for example by deleting files it no longer needs, then "
+      + "follow the run's recovery action." + (failureCause ? ` Last cause: ${failureCause}` : "");
   }
   if (failureCode === "native_workspace_sync_out_retry_exhausted") {
     // This code also covers local-directory and plugin workspaces, so the
@@ -713,7 +722,8 @@ async function recordRetryableFailure(input: {
         executionStatusDeliveryId: randomUUID(),
         ...(projectsTerminalStatus
           ? terminalFinalizationRunPatch({ status: terminalRunStatus, failureCode, now,
-              error: terminalFinalizationFailureMessage(failureCode, input.failureScope, failureCause) })
+              error: terminalFinalizationFailureMessage(failureCode, input.failureScope, failureCause,
+                record(input.run.resultJson).sandboxDiskFull !== undefined) })
           : {}),
         nativePhase: phase,
         nativePhaseUpdatedAt: now,
@@ -1970,6 +1980,8 @@ export async function finalizeNativeRun(input: {
       toolCallLoopContinuation: assessment.reportedDisposition === "yielded"
         && assessment.continuation?.idempotencyKey === toolCallLoopContinuationKey(run.id)
         && !stopRequested,
+      finishRefusedReply: assessment.reportedDisposition === "yielded" && !isConversation(authoritativeIssue) && !reviewContext
+        && assessment.continuation?.idempotencyKey === nativeFinishRefusedContinuationKey(run.id),
       ...(reviewContext ? { nativeReviewOutcome: nativeReview
         ? nativeReview.interaction.status === "pending" ? "pending" as const : "resolved" as const
         : "stale" as const } : {}),
@@ -2287,8 +2299,14 @@ export async function finalizeNativeRun(input: {
       // reported a failed terminal without a classified failure. A recorded
       // runner turn failure names that cause.
       const projectsFailedStatus = input.projectRunStatus && projectedStatus === "failed";
+      // Ours: the run's Runner hit a full sandbox disk (its executor saw the Runner's ENOSPC and marked the run), and the
+      // turn then failed with no provider cause. The message names the full disk; the code stays the ordinary one, so
+      // the task's usual automatic continuation still applies.
+      const turnExplanation = explainNativeTurnFailure(turnFailure) ?? NATIVE_RUN_FAILED_UNEXPLAINED;
+      const sandboxDiskFull = !providerFailure && record(run.resultJson).sandboxDiskFull !== undefined
+        ? { errorCode: turnExplanation.errorCode, error: NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } : null;
       const explained = projectsFailedStatus
-        ? explainFailedRun(explainNativeTurnFailure(turnFailure) ?? NATIVE_RUN_FAILED_UNEXPLAINED, { error: nextError, errorCode: nextErrorCode })
+        ? explainFailedRun(sandboxDiskFull ?? turnExplanation, { error: nextError, errorCode: nextErrorCode })
         : null;
       const projectedError = explained?.error ?? sql`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.error}
         else ${nextError} end`;

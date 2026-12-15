@@ -5397,7 +5397,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (stoppedRun?.resultJson?.personStop) for (const ref of issueCacheRefs) queryClient.setQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(ref), window => {
         if (!window) return window; const at = (value: Date | string | null) => value ? new Date(value).toISOString() : null, prior = window.runs.find(run => run.runId === stoppedRun.id);
         const row = { ...(prior ?? { agentId: stoppedRun.agentId, adapterType: window.runs.find(run => run.agentId === stoppedRun.agentId)?.adapterType ?? "", startedAt: at(stoppedRun.startedAt), createdAt: at(stoppedRun.createdAt)!, invocationSource: stoppedRun.invocationSource, usageJson: stoppedRun.usageJson }),
-          runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt), resultJson: stoppedRun.resultJson };
+          // Only the Stop receipt goes in: this window is persisted to the browser (persisted-query-cache.ts), and the
+          // cancel reply's resultJson also carries cancelledBy*, executionRecovery and startupCancellation, which the
+          // server's own recent projection (services/activity.ts summarizedResultJson) never sends (#23231, #23397 R118).
+          runId: stoppedRun.id, status: stoppedRun.status, finishedAt: at(stoppedRun.finishedAt),
+          resultJson: { ...(prior?.resultJson ?? {}), personStop: stoppedRun.resultJson?.personStop } };
         return { ...window, runs: prior ? window.runs.map(run => run.runId === row.runId ? row : run) : [row, ...window.runs] }; });
       // The server has recorded the Stop and what it hands back. A queued run stops at once and nothing else reads the chat's run history again: read it now.
       for (const ref of issueCacheRefs) void rereadRunHistory(queryClient, ref);
@@ -5408,6 +5412,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issueCacheRefs.flatMap((ref) => [
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
         rereadRunHistory(queryClient, ref),
+        invalidateAfterInFlightRead(queryClient, queryKeys.issues.interactions(ref)),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
       ]),
@@ -5715,7 +5720,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const explicitDelivery = chatDelivery && chatDelivery.mode !== "steer"
         ? { mode: chatDelivery.mode, runId: chatDelivery.runId }
         : undefined;
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery);
+      // The composer sends the person's exact text; the server must not decode a
+      // literal `\n` in it (a single-line command or a Windows path).
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true);
     },
     onMutate: async ({ body, reopen, interrupt, clientRequestId, chatDelivery }) => {
       // Start cache cancellation immediately but do not put it in front of the
@@ -6174,6 +6181,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       assertCurrentAccount();
       return issuesApi.update(issueId!, {
         comment: body,
+        // The composer's exact text: the route keeps a literal `\n` in it (the flag is not stored).
+        literalComment: true,
         commentClientRequestId: clientRequestId,
         ...(attachmentIds?.length ? { attachmentIds } : {}),
         ...(reassignment ? {
@@ -9078,7 +9087,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ) : undefined;
 
   return (
-    <TaskChatStatusProvider taskId={issue.id} draftTaskId={draftIssue?.id} canRetry={issue.interruption?.canRetry === true || issue.executionBlocker?.canRetry === true}>
+    <TaskChatStatusProvider taskId={issue.id} draftTaskId={draftIssue?.id} canRetry={!issue.interruption?.retryRefusal && (issue.interruption?.canRetry === true || issue.executionBlocker?.canRetry === true)}>
     <FileViewerProvider issueId={conversation && !conversation.issue ? "" : issue.id} enabled={fileViewerEnabled}>
       <AgentChatReadProvider issueId={issue.conversationAgentId && issue.conversationUserId === (currentUserId ?? "local-board") && (!conversation || conversation.issue) ? issue.id : undefined} companyId={issue.companyId} userId={currentUserId}>
       <TextAttachmentContext.Provider value={taskChatShellEnabled ? handleOpenTextAttachment : null}><IssueGalleryContext.Provider value={openIssueGallery}>
@@ -9114,6 +9123,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               issueId={issue.id} companyId={issue.companyId}
               showStatus={!issue.interruption && !issue.executionBlocker?.workspaceRecovery}
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
+              retryHeld={Boolean(issue.interruption?.retryRefusal)}
               action={issue.activeRecoveryAction ?? null} />
           )}
           {resolvedDetailTab === "chat" && !(retryPlacementRunId && retryPlacementRunId === taskRetryControl?.runId ||

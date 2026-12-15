@@ -92,7 +92,7 @@ import { CHAT_CONTROL_RECOVERY_ADMISSION_KEY } from "../chat-control-recovery-st
 import { NATIVE_PREPARATION_FENCING_VERSION } from "../native-runtime/native-active-runs.js";
 import type { issueService } from "../issues.js";
 import { buildPlanReviewContext } from "../plan-review-context.js";
-import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown } from "@paperclipai/adapter-utils/server-utils";
+import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown, trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
@@ -452,14 +452,15 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           .map((comment) => comment.id)
           .filter((id): id is string => typeof id === "string" && id.length > 0),
       );
+      const latestRequestText = latestRequest ? trimMessageBody(latestRequest) : "";
       if (
         latestRequest &&
         !wakeCommentIds.has(latestComment!.id) &&
         !requests.some(
-          (request) => request === latestRequest.trim(),
+          (request) => request === latestRequestText,
         )
       ) {
-        requests.push(latestRequest.trim());
+        requests.push(latestRequestText);
         sources.push(nativeCompletionSource("comment", latestComment!.id, latestRequest));
       }
       return { requests: requests.length > 0 ? requests : undefined, sources };
@@ -989,6 +990,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
         : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
+      // A Pi blocker continuation keeps its task session (native-provider-capacity-retry.ts keepTaskSession): it may
+      // resume only that exact session. A refused resume is reported and continued fresh by the resume-refused lane,
+      // never answered by archiving the session and opening a replacement.
+      const keptSessionBlockerContinuation = context.forceFreshSession !== true
+        && (context.livenessContinuationReason === "native_environment_blocker"
+          || context.livenessContinuationReason === "native_agent_blocker_continuation");
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         allowPiSkillVersionChange,
         allowPiInstructionChange,
@@ -998,6 +1005,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
+        requireSameSession: keptSessionBlockerContinuation,
         buildExecution,
       });
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
@@ -1025,6 +1033,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
           toolRefreshOnResume,
           refreshTools: context.refreshTools === true,
+          requireSameSession: keptSessionBlockerContinuation,
           buildExecution,
         });
         nativeExecution = selectedNativeExecution.execution;

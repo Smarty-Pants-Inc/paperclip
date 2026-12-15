@@ -322,6 +322,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Keep page-authorized legacy recovery actions. Added recovery actions
   // below still require their explicit server capability.
   canRetry = baseCanRetry;
+  // A held task refuses Retry by code: name the hold in the server's words, offer no Retry.
+  const heldRefusal = presentation?.retryRefusal?.message;
+  if (heldRefusal) return statusCopy(heldRefusal, <p role="status" data-testid="task-retry-held"
+    className={cn("text-sm text-muted-foreground whitespace-pre-line break-words", className)}>{heldRefusal}</p>);
   if (savedMessageBlocked && !presentation?.runtimeSecretFailure && (!retryRefused || presentation?.state !== "failed")) presentation = { state: "failed", responsibility: "system", canRetry,
     intentId: null, nextRetryAt: null, userAction: null, sourceRunIds: [], observedRunId: null };
   // Only C31 owns this new explanation/remedy path, including during optimism.

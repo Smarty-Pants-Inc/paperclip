@@ -6,6 +6,8 @@ import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavai
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
 import { and, desc, eq, gte, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, visibleTaskRetryHold, type TaskRetryHold } from "./task-retry-hold.js";
+import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { agents, agentWakeupRequests, approvals, chatActions, companies, environmentLeases, heartbeatRuns, issueApprovals, issueRecoveryActions,
@@ -156,6 +158,8 @@ type ProjectionState = {
   project?: Pick<typeof projects.$inferSelect, "pausedAt" | "pauseReason">;
   company?: Pick<typeof companies.$inferSelect, "status" | "pauseReason">;
   paused: boolean;
+  /** The paused subtree's hold on this task, named for a Retry refusal. */
+  treeHold?: TaskRetryHold;
   approval: boolean;
   question?: boolean;
   /** A board-owned workspace-owner fence on this run that no automatic proof has released. */
@@ -331,10 +335,16 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
         state: presentation?.state === "retry_scheduled" ? "retry_scheduled" : "working", canRetry: false };
     }
   }
+  // R53: the restored wait (a message continues; Retry is refused) comes before any other wait.
+  if (input.action?.evidence?.[GIT_STATE_RESTORED_KEY] && !["done", "cancelled"].includes(issue.status))
+    return { ...(presentation ?? { intentId: null, nextRetryAt: null, userAction: null,
+      sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null }),
+      responsibility: "user", state: "waiting_for_user", canRetry: false,
+      retryRefusal: { code: "task_retry_saved_files_restored", message: GIT_STATE_RESTORED_TEXT } };
   if (input.question && !["done", "cancelled"].includes(issue.status) && !["running", "queued"].includes(input.run?.status ?? "")
       && presentation?.responsibility !== "user")
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
-      canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait,
+      canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait && !input.paused,
       nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null };
   if (presentation?.canRetry && input.run?.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED && input.cleanupSettling)
     presentation = { ...presentation, canRetry: false };
@@ -350,6 +360,10 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     if (failed) presentation = { ...presentation, failure: classifiedRunFailure(failed),
       ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
   }
+  // A board hold refuses Retry by code (task-retry): never offer it, and say why in the 409's words.
+  const hold: TaskRetryHold | null = input.treeHold ?? null;
+  if (hold && presentation && presentation.state !== "resolved")
+    presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
   return presentation;
 }
 
@@ -1054,6 +1068,20 @@ export async function taskInterruptionPresentations(
   const agentMap = new Map(agentRows.map(agent => [agent.id, agent]));
   const projectMap = new Map(projectRows.map(project => [project.id, project]));
   const pauses = new Set(pauseRows.map(row => row.issueId));
+  // The hold that refuses Retry on each task: the nearest pause hold on it or any ancestor, the same
+  // one the API's 409 names (a task created under a held parent is held too, though not a member).
+  const { issueTreeControlService } = await import("./issue-tree-control.js");
+  const holdGates = [...(await issueTreeControlService(db).listActivePauseHoldGates(companyId, ids)).entries()]
+    .map(([issueId, gate]) => ({ issueId, ...gate }));
+  const holdPlacers = await treeHoldPlacers(db, companyId, [...new Set(holdGates.map(row => row.holdId))]);
+  const holdRootIds = [...new Set(holdGates.map(row => row.rootIssueId))];
+  const holdRoots = holdRootIds.length ? new Map((await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, holdRootIds)))).map(row => [row.id, row.identifier])) : new Map();
+  // A parent's hold keeps only its ids: its reason, placer and identifier belong to
+  // that task, which this task's reader may not see (visibleTaskRetryHold).
+  const treeHoldByIssue = new Map(holdGates.map(row => [row.issueId, visibleTaskRetryHold({ kind: "tree_hold" as const,
+    holdId: row.holdId, rootIssueId: row.rootIssueId, rootIdentifier: holdRoots.get(row.rootIssueId) ?? null,
+    ownTask: row.rootIssueId === row.issueId, reason: row.reason ?? null, placedBy: holdPlacers.get(row.holdId) ?? null })]));
   const admissionWaitMap = byIssue(admissionWaits);
   const confirmableLaunches = new Set(launchWaits.filter(entry => launchRefusals.get(entry.run.id) === null).map(entry => entry.issueId));
   // A null agent rules out a conversation. Sparse projections still need the lookup.
@@ -1099,6 +1127,7 @@ export async function taskInterruptionPresentations(
       projectAccessProjectId: denied?.includes(issue.projectId ?? "") ? issue.projectId : null,
       workspaceSelectionAvailable: required?.available ?? false,
       ...pauseInputs(agentMap.get(issue.assigneeAgentId ?? ""), companyRows[0], pauses.has(issue.id), options?.liftPause === true),
+      treeHold: treeHoldByIssue.get(issue.id),
       project: projectMap.get(issue.projectId ?? ""), approval: approvalsSet.has(issue.id), question: questions.has(issue.id),
       ownerStopRequired: ownerStopRequired.has(`${issue.id}:${facts.run?.id}`),
       unidentifiedLaunchConfirmable: confirmableLaunches.has(issue.id),
