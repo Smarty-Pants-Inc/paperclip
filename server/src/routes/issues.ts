@@ -21276,7 +21276,7 @@ export function issueRoutes(
             await validatePiGatewayModelSelection(txDb, agent, userId, lockedSelection.assigneeAdapterOverrides, {
               id: issue.id,
               environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
-              send: { credentialDb: db },
+              send: true,
             });
           }
           const chatDeliveryIntent = !existing && req.body.chatDelivery ? {

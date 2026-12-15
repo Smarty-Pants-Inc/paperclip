@@ -425,12 +425,12 @@ Daytona detects gzip/zstd headers and skips redundant transport compression.
 
 A managed Pi pack can seal each gateway protocol's chat models and their
 reasoning levels. The `pi_rpc` model list returns them, and the chat picker
-offers only the model's own levels. When the chat binds one pack and the gateway
-list is available, PATCH and every message's comment POST refuse a level the
-model does not offer before saving or enqueuing; a model the pack does not list
-is refused only in a chat without runs. A retry of an accepted message keeps its
-receipt; while the chat is paused, it leaves the message owed. Otherwise Pi owns
-any refusal after Send.
+offers only the model's own levels. When the chat binds one pack, PATCH and every
+message's comment POST refuse, before saving or enqueuing, a level the model does
+not offer and, in a chat without runs, a model the pack does not list. Send makes
+no gateway call; it checks the gateway list only from a fresh cache. A retry of an
+accepted message keeps its receipt; while the chat is paused, it leaves the
+message owed. Otherwise Pi owns any refusal after Send.
 
 ### Daytona duplex close receipts
 

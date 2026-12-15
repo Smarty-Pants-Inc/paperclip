@@ -70,7 +70,12 @@ export function composerEfforts(agent: Agent | undefined, model: string, catalog
     : agent.adapterType === "kimi_local" ? DEFAULT_KIMI_LOCAL_MODEL : "");
   if (!effectiveModel) return [];
   // Pi RPC offers a listed model's pack levels; without them, startup admits the exact requested level.
-  if (composerCatalogProvider(agent) === "pi_rpc") return piLevels?.get(effectiveModel) ?? ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  if (composerCatalogProvider(agent) === "pi_rpc") {
+    // A bare chat model takes the saved model's provider, as the server qualifies it.
+    const saved = typeof agent.adapterConfig.model === "string" ? agent.adapterConfig.model : "";
+    const qualified = /[\s/]/.test(effectiveModel) || !/^[^/\s]+\/\S+$/.test(saved) ? effectiveModel : `${saved.slice(0, saved.indexOf("/"))}/${effectiveModel}`;
+    return piLevels?.get(qualified) ?? ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  }
   const pool = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).data?.mode === "router";
   if (pool && agent.adapterType === "paperclip_runner") return isCodexLocalKnownModel(effectiveModel) ? codexLocalReasoningEffortsForModel(effectiveModel) : /^claude-/.test(effectiveModel) ? claudeLocalReasoningEffortsForModel(effectiveModel) : [];
   if (agent.adapterType === "codex_local" || (agent.adapterType === "paperclip_runner" && composerCatalogProvider(agent) === "codex")) {

@@ -170,7 +170,8 @@ export function ComposerRunSettingsPicker({
     ?? connectionModels?.models ?? fetchedModels;
   const catalogPending = (connectionModels ? connectionModels.isLoading : modelsPending) && !modelOptionsOverride;
   const piLevels = useMemo(() => {
-    const listed = (modelOptionsOverride ?? fetchedModels).filter(item => item.levels?.length);
+    // An empty list is known (the model offers no level both protocols accept), not unknown.
+    const listed = (modelOptionsOverride ?? fetchedModels).filter(item => Array.isArray(item.levels));
     return provider === "pi_rpc" && listed.length ? new Map(listed.map(item => [item.id, item.levels!])) : null;
   }, [provider, modelOptionsOverride, fetchedModels]);
   const base = assigneeValue === currentAssigneeValue
@@ -192,10 +193,14 @@ export function ComposerRunSettingsPicker({
   const piLevel = agent?.adapterType === "pi_local" || provider === "pi_rpc";
   const defaultEffort = readComposerRunSettings({ adapterConfig: agent?.adapterConfig }, agent?.adapterType, agent?.adapterConfig, true).effort ?? (provider === "pi_rpc" ? "medium" : null);
   const effectiveEffort = piLevel ? selected.effort ?? defaultEffort : effort;
-  const effectiveEffortLabel = effectiveEffort ? EFFORT_LABELS[effectiveEffort] ?? effectiveEffort : "Default";
-  const effortLabel = effort ? EFFORT_LABELS[effort] ?? effort : piLevel ? `Default (${effectiveEffortLabel})` : "Default";
+  const levelName = (value: string) => EFFORT_LABELS[value] ?? value;
+  // A saved or inherited Pi level the model does not offer stays visible as such until the person replaces it.
+  const unsupportedEffort = provider === "pi_rpc" && choices.length && effectiveEffort && !choices.includes(effectiveEffort) ? effectiveEffort : null;
+  const unsupportedLabel = unsupportedEffort ? `${levelName(unsupportedEffort)}, not offered` : null;
+  const effectiveEffortLabel = unsupportedLabel ?? (effectiveEffort ? levelName(effectiveEffort) : "Default");
+  const effortLabel = unsupportedLabel ?? (effort ? levelName(effort) : piLevel ? `Default (${effectiveEffortLabel})` : "Default");
   const nextEffort = effort ?? defaultEffort;
-  const nextEffortLabel = nextEffort ? EFFORT_LABELS[nextEffort] ?? nextEffort : "Default";
+  const nextEffortLabel = unsupportedLabel ?? (nextEffort ? levelName(nextEffort) : "Default");
   // Catalog labels are preferred. Until discovery returns, omit provider prefixes
   // without guessing a friendlier name for a custom model ID.
   const shortModelName = (modelName || "Default").split("/").pop() || "Default";
@@ -371,7 +376,8 @@ export function ComposerRunSettingsPicker({
         </div>
         <div data-testid="composer-run-effort-ends" className="flex justify-between text-xs text-muted-foreground"><span>Default</span><span>{EFFORT_LABELS[choices[choices.length - 1]!] ?? choices[choices.length - 1]}</span></div>
         <div id="composer-run-effort-notes" role="status" className="mt-3 text-xs text-muted-foreground">
-          <p><strong className="font-semibold text-foreground">{nextEffortLabel}</strong> applies to your next message.</p>
+          {unsupportedEffort ? <p data-testid="composer-run-effort-unsupported" className="text-destructive">This model does not offer {levelName(unsupportedEffort)}. Choose a level{changed ? " or reset to the agent default" : ""} before you send.</p>
+            : <p><strong className="font-semibold text-foreground">{nextEffortLabel}</strong> applies to your next message.</p>}
           <p>Earlier messages are unchanged.</p>
           {replyRunning ? <p>The current reply is unchanged.</p> : null}
         </div>
