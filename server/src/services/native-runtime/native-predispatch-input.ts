@@ -156,6 +156,14 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
       marksAdded: [...new Set([...ownAdded("marksAdded"), ...taken.filter(id => !carried.includes(id))])] } };
 }
 
+/** Whether the chat's current session began (its boundary comment) after `at`. */
+async function chatSessionBeganAfter(tx: Pick<Db, "select">, issue: typeof issues.$inferSelect, at: Date) {
+  if (!issue.conversationBoundaryCommentId) return false;
+  const [boundary] = await tx.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(
+    eq(issueComments.companyId, issue.companyId), eq(issueComments.id, issue.conversationBoundaryCommentId)));
+  return !boundary || boundary.createdAt > at;
+}
+
 /** Issue-release hook: settle proved Pi input, park input from a failed start, or save the
  * input of a start that a manual Pause stopped, for the Resume to send. */
 export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
@@ -202,9 +210,14 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       !(await hasNativeExecutionStartEvidence(tx, row.run)) &&
       !(await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
         eq(nativeRunResults.companyId, scope.companyId), eq(nativeRunResults.runId, scope.id))).limit(1)).length;
+    // A run the Pause stopped while still queued never reached preparation, which records its chat session
+    // generation. It belongs to the chat's current session unless a new one began after the run was created.
+    const generation = contextSnapshot.conversationSessionGeneration
+      ?? (pauseStopped && !row.run.startedAt && !await chatSessionBeganAfter(tx, issue, row.run.createdAt)
+        ? issue.conversationSessionGeneration : undefined);
     if (!preDispatch || issue.assigneeAgentId !== row.run.agentId || ["done", "cancelled"].includes(issue.status) ||
         issue.conversationAgentId && (issue.conversationAgentId !== row.run.agentId ||
-        contextSnapshot.conversationSessionGeneration !== issue.conversationSessionGeneration)) return;
+        generation !== issue.conversationSessionGeneration)) return;
     // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
     if (parseObject(result.personStop).requestedAt !== undefined) return;
     // One handback per stopped run: its receipt's key is the record (this run's row lock serializes the check).
