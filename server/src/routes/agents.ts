@@ -568,6 +568,9 @@ async function withHireRunLock<T>(key: string, fn: () => Promise<T>): Promise<T>
 }
 
 const personStopHolds = new Set<string>();
+/** The 202's words for runs not confirmed stopped: no claim that any run ended or will end. */
+const STOP_NOT_CONFIRMED = "The pause is recorded. These runs were not confirmed stopped when this answered; stop.runs gives each reason.";
+
 /** What a failed agent stop records and answers: run ids, typed reasons and
  * stages, never an error's own text (that stays in the server log). */
 function agentStopOutcome(error: unknown) {
@@ -6432,8 +6435,7 @@ export function agentRoutes(
     // The pause is committed; the runs it names were not confirmed stopped. The Pause request succeeded.
     if (stopPending) {
       res.status(202).json({ ...redactAgentRowForResponse(agent), stop: { state: "pending", runIds: stop!.runIds, runs: stop!.runs,
-        reason: stopError instanceof HttpError ? stopError.message
-          : "The pause is recorded. These runs were not confirmed stopped when this answered; stop.runs gives each reason." } });
+        reason: STOP_NOT_CONFIRMED } });
       return;
     }
     // Its message names only run ids and reasons; an unexpected error answers the fixed 500.
@@ -6626,7 +6628,8 @@ export function agentRoutes(
         // The retirement committed and the Stop is recorded to happen: the manager's request succeeded.
         if (stopPending) {
           res.status(202).json({ ...redactAgentRowForResponse(agent),
-            stop: { state: "pending", runIds: outcome.runIds, runs: outcome.runs, reason: (error as HttpError).message } });
+            stop: { state: "pending", runIds: outcome.runIds, runs: outcome.runs,
+              reason: "The retirement is recorded. These runs were not confirmed stopped when this answered; stop.runs gives each reason." } });
           return;
         }
       }

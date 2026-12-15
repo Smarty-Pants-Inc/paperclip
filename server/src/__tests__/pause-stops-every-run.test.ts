@@ -84,6 +84,9 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.paused")));
   const stopOf = (details: unknown) => (details as { stop?: { state?: string; runIds?: string[]; runs?: { runId: string; reason: string }[]; cleanup?: unknown[] } } | null)?.stop;
   const sorted = (ids: readonly string[]) => [...ids].sort();
+  // The 202 names runs not confirmed stopped; it never says a run ended or will be stopped.
+  const NOT_CONFIRMED = "The pause is recorded. These runs were not confirmed stopped when this answered; stop.runs gives each reason.";
+  const CLAIMS_AN_END = /\bended\b|will (?:be )?stop|stops it|ends? them/i;
 
   /** PostgreSQL itself refuses one row's update: a fault no code path can tell from a real one. */
   async function failUpdatesOf(table: "heartbeat_runs" | "agent_wakeup_requests", id: string, message: string, when = "true") {
@@ -233,6 +236,8 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
       expect(pause.status).toBe(409);
       expect(pause.body).toMatchObject({ code: "provider_stop_unconfirmed" });
       expect(pause.body.error).toContain(unconfirmedRunId);
+      expect(pause.body.error).toContain("its termination was not confirmed");
+      expect(pause.body.error).not.toMatch(CLAIMS_AN_END);
     } finally {
       adapterExecutionControls.delete(unconfirmedRunId!);
     }
@@ -263,11 +268,14 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(sorted(stop.runs!.map(run => `${run.runId}:${run.reason}`))).toEqual(named);
     expect(pause.status).toBe(202);
     expect(sorted((pause.body.stop.runs as { runId: string; reason: string }[]).map(run => `${run.runId}:${run.reason}`))).toEqual(named);
+    expect(pause.body.stop.reason).toBe(NOT_CONFIRMED);
+    expect(JSON.stringify(pause.body.stop)).not.toMatch(CLAIMS_AN_END);
   }, 90_000);
 
-  it("a Pause names a live run another controller executes as unconfirmed, not stopped, and answers 202", async () => {
+  it("a Pause names a live run another controller executes as unconfirmed, beside an unacknowledged native run, and answers 202 without claiming either ended", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     const companyId = await newCompany();
-    const { agentId, runIds: [foreignRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
+    const { agentId, runIds: [foreignRunId, liveRunId, pendingRunId] } = await agentWithRuns(companyId, ["live", "live", "pending"]);
     // A legacy execution another controller runs: this process has no handle on it and gets no receipt.
     await db.update(heartbeatRuns).set({ runtimeMode: "legacy", controllerBootId: randomUUID(),
       controllerLeaseExpiresAt: new Date(Date.now() + 60_000), processPid: 4242, processStartedAt: new Date() })
@@ -278,10 +286,15 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(await runStatus(liveRunId!)).toBe("cancelled");
     const paused = await pausedRecords(companyId, agentId);
     expect(paused).toHaveLength(1);
-    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [foreignRunId],
-      runs: [{ runId: foreignRunId, reason: "unconfirmed", code: "legacy_stop_unconfirmed" }] });
+    const stop = stopOf(paused[0]!.details)!;
+    expect(stop.state).toBe("stop_pending");
+    expect(sorted(stop.runs!.map(run => `${run.runId}:${run.reason}`)))
+      .toEqual(sorted([`${foreignRunId}:unconfirmed`, `${pendingRunId}:pending`]));
+    expect(stop.runs!.find(run => run.runId === foreignRunId)).toMatchObject({ code: "legacy_stop_unconfirmed" });
     expect(pause.status).toBe(202);
-    expect(pause.body).toMatchObject({ stop: { state: "pending", runIds: [foreignRunId] } });
+    expect(sorted(pause.body.stop.runIds)).toEqual(sorted([foreignRunId!, pendingRunId!]));
+    expect(pause.body.stop.reason).toBe(NOT_CONFIRMED);
+    expect(JSON.stringify(pause.body.stop)).not.toMatch(CLAIMS_AN_END);
   }, 90_000);
 
   it("an unexpected failure is answered and recorded without its raw message", async () => {

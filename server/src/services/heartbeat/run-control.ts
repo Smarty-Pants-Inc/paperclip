@@ -230,9 +230,9 @@ export function classifyRunStopFailure(error: unknown): { reason: RunStopFailure
 
 const REASON_WORDS: Record<RunStopFailureReason, string> = {
   pending: "Stop recorded; its owning controller has not acknowledged it yet",
-  handed_off: "its live turn was handed to the controller that runs it, and has not ended yet",
+  handed_off: "its turn handling was deferred; the Stop is not confirmed",
   ownership_unverified: "its runner ownership could not be verified",
-  unconfirmed: "it ended, but its provider's termination is not confirmed",
+  unconfirmed: "its termination was not confirmed",
   failed: "Stop failed",
 };
 
