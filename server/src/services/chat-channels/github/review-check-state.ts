@@ -30,52 +30,42 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
         eq(chatEndpointResources.providerResourceId, event.repository),
       ),
     );
-  if (
+  const connectionChanged =
     !source ||
     !source.configuration.toolsEnabled ||
     !["active", "verifying"].includes(source.endpoint.status) ||
     !source.resource.enabled ||
     source.resource.availability !== "available" ||
     String(source.resource.metadata?.providerRepositoryId) !==
-      event.repositoryId
-  ) {
-    return { disposition: "connection_changed" as const };
-  }
-  // A reconnect (for example to replace the App's private key) starts a new
-  // connection generation. The endpoint still serves this repository, so the
-  // check continues in the current generation and does not end with the old one.
-  const generation = (source.endpoint.setup as { runtimeGeneration?: number }).runtimeGeneration ?? 0;
-  const [review] = await db
+      event.repositoryId;
+  const headReviews = and(
+    eq(chatGitHubReviews.endpointId, action.endpointId),
+    eq(chatGitHubReviews.repositoryId, event.repositoryId),
+    eq(chatGitHubReviews.pullNumber, event.pullNumber),
+    eq(chatGitHubReviews.headSha, event.headSha),
+  );
+  const [newest] = await db
     .select()
     .from(chatGitHubReviews)
-    .where(
-      and(
-        eq(chatGitHubReviews.endpointId, action.endpointId),
-        eq(chatGitHubReviews.repositoryId, event.repositoryId),
-        eq(chatGitHubReviews.pullNumber, event.pullNumber),
-        eq(chatGitHubReviews.headSha, event.headSha),
-      ),
-    )
+    .where(headReviews)
     .orderBy(desc(chatGitHubReviews.createdAt))
     .limit(1);
-  if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
-  if (review && review.event.deliveryId !== event.deliveryId) {
-    // This check's own review exists, and a newer review of the same head has
-    // its own check. This check must not write the newer review's state.
-    const [own] = await db
-      .select({ id: chatGitHubReviews.id })
+  // A check follows and writes only its own review: the review of its own
+  // delivery. The newest review of the head can belong to another delivery.
+  const [review] = newest && newest.event.deliveryId !== event.deliveryId
+    ? await db
+      .select()
       .from(chatGitHubReviews)
-      .where(
-        and(
-          eq(chatGitHubReviews.endpointId, action.endpointId),
-          eq(chatGitHubReviews.repositoryId, event.repositoryId),
-          eq(chatGitHubReviews.pullNumber, event.pullNumber),
-          eq(chatGitHubReviews.headSha, event.headSha),
-          sql`${chatGitHubReviews.event}->>'deliveryId' = ${event.deliveryId}`,
-        ),
-      )
-      .limit(1);
-    if (own) return { disposition: "superseded" as const, reviewId: review.id };
+      .where(and(headReviews, sql`${chatGitHubReviews.event}->>'deliveryId' = ${event.deliveryId}`))
+      .orderBy(desc(chatGitHubReviews.createdAt))
+      .limit(1)
+    : [newest];
+  if (!connectionChanged) {
+    if (newest?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: newest.id };
+    // A review of another delivery added after this check owns the head's
+    // check now. An older one does not: this check waits for its own review.
+    if (newest && newest.id !== review?.id && newest.createdAt > action.createdAt)
+      return { disposition: "superseded" as const, reviewId: newest.id };
   }
   let run = review?.runId
     ? (
@@ -110,7 +100,9 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
         .where(
           and(
             eq(heartbeatRuns.companyId, action.companyId),
-            eq(heartbeatRuns.agentId, source.endpoint.assignedAgentId),
+            eq(heartbeatRuns.agentId, source?.endpoint.assignedAgentId ?? (await db
+              .select({ id: chatEndpoints.assignedAgentId }).from(chatEndpoints)
+              .where(and(eq(chatEndpoints.id, action.endpointId), eq(chatEndpoints.companyId, action.companyId))))[0]?.id ?? ""),
             inArray(sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`, commentIds),
           ),
         )
@@ -156,5 +148,12 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       : state === "queued"
         ? "queued"
         : "completed";
+  // The check cannot publish. The caller can still settle its own review
+  // locally once that review's run has ended.
+  if (connectionChanged || !source) return { disposition: "connection_changed" as const, review, run, terminal, state };
+  // A reconnect (for example to replace the App's private key) starts a new
+  // connection generation. The endpoint still serves this repository, so the
+  // check continues in the current generation and does not end with the old one.
+  const generation = (source.endpoint.setup as { runtimeGeneration?: number }).runtimeGeneration ?? 0;
   return { disposition: "publish" as const, source, review, run, terminal, state, status, generation };
 }

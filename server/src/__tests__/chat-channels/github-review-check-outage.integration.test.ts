@@ -4,8 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { and, eq, inArray } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
-import { chatActions, chatEndpointLeases, chatGitHubReviews, chatMessageLinks, heartbeatRuns } from "@paperclipai/db";
+import { chatActions, chatEndpointLeases, chatEndpoints, chatGitHubReviews, chatMessageLinks, heartbeatRuns } from "@paperclipai/db";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
+import { completedGithubAction } from "../../services/chat-channels/github/idle-history-proof.js";
+import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
+import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -45,8 +48,7 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     });
     const worker = githubReviewCheckService(db, f.providerFetch);
     // Admits one pull request event and waits until its review, wake comment and acknowledgement are settled.
-    const admit = async (event: string) => {
-      const delivery = randomUUID();
+    const admit = async (event: string, delivery: string = randomUUID()) => {
       const admitted = await f.service.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
         event: "pull_request", delivery, webhookSecret: f.webhookSecret, payload: { action: event,
           installation: { id: 2468 }, sender: { id: 42, login: "octocat" }, pull_request: pull,
@@ -87,6 +89,10 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     return { ...f, pull, review, worker, action, due, pass, startRun, read, checks, calls, admit,
       setOutage: (status: number | null) => { outage = status; } };
   }
+
+  // Whether the idle history proof counts the check as finished work.
+  const finishedInIdleHistory = async (id: string) => (await db.$client.unsafe(
+    `select (${completedGithubAction("a")}) as done from chat_actions a where a.id = $1`, [id]))[0]?.done;
 
   async function reconnectWithNewKey(f: Awaited<ReturnType<typeof admittedReview>>) {
     const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 })
@@ -149,6 +155,7 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     await f.pass();
     expect(await f.action()).toMatchObject({ status: "cancelled", result: { code: "superseded" } });
     expect(await f.read()).toMatchObject({ state: "superseded", assessment: null });
+    expect(await finishedInIdleHistory((await f.action()).id)).toBe(true);
     expect(await newer.read()).toMatchObject({ state: "queued", runId: null, assessment: null });
     expect(f.checks.at(-1)).toMatchObject({ status: "queued" });
     // The newer review's own check follows its own run.
@@ -156,6 +163,103 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     await newer.pass();
     expect(await newer.read()).toMatchObject({ state: "running", runId: run.id });
     expect(f.checks.at(-1)).toMatchObject({ status: "in_progress" });
+  });
+
+  it("keeps a check that runs before its own review queued, then follows its own run", async () => {
+    // The newer event's check is added at admission and can run before task
+    // preparation adds its own review. It must not report the older review.
+    const f = await admittedReview();
+    const older = await f.startRun("succeeded");
+    await db.update(chatGitHubReviews).set({ runId: older.id }).where(eq(chatGitHubReviews.id, f.review.id));
+    f.setOutage(401);
+    for (let attempt = 0; attempt < 7; attempt++) await f.pass();
+    f.setOutage(null);
+    const delivery = randomUUID();
+    const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+    await f.worker.enqueue(endpoint, { ...f.review.event, deliveryId: delivery }, true, "authorized");
+    const newerAction = async () => (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+      eq(chatActions.providerActionId, `github-check:${delivery}`))))[0];
+    await f.worker.processPending();
+    expect(await newerAction()).toMatchObject({ status: "received", result: { state: "queued" } });
+    expect(f.checks.at(-1)).toMatchObject({ status: "queued" });
+    expect(await f.read()).toMatchObject({ state: "queued", runId: older.id });
+    // Its own review arrives, and its run starts.
+    const newer = await f.admit("reopened", delivery);
+    const run = await newer.startRun("running");
+    await newer.pass();
+    expect(await newer.read()).toMatchObject({ state: "running", runId: run.id });
+    expect(f.checks.at(-1)).toMatchObject({ status: "in_progress" });
+    // The older check's retry ends it without writing the newer review.
+    await f.pass();
+    expect(await f.action()).toMatchObject({ status: "cancelled", result: { code: "superseded" } });
+    expect(await newer.read()).toMatchObject({ state: "running", runId: run.id });
+    // The newer check follows its own run to the end.
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
+    await newer.pass();
+    expect(await newer.read()).toMatchObject({ state: "incomplete", runId: run.id, assessment: null });
+    expect(await newer.action()).toMatchObject({ status: "processed" });
+    expect(f.checks.at(-1)).toMatchObject({ status: "completed", title: "Agent finished without a complete assessment" });
+  });
+
+  it("never settles a manual review that started after a refused automatic check", async () => {
+    // A refused automatic event gets a check but no review. An authorized
+    // mention then starts a manual review of the same head.
+    const f = await rev.toolReplyFixture("github:paperclipai/paperclip:418");
+    const head = "b".repeat(40);
+    let refuse = true;
+    f.setSupplementalProviderFetch(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/pulls/418")) return Response.json({ number: 418, title: "Review", body: "", state: "open", draft: false,
+        head: { sha: head }, base: { sha: "a".repeat(40), ref: "master" }, user: { id: 42, login: "octocat", type: "User" }, labels: [] });
+      if (url.includes("/check-runs?")) return Response.json({ check_runs: [] });
+      if (url.includes("/check-runs") && init?.method && init.method !== "GET")
+        return refuse ? Response.json({ message: "Validation Failed" }, { status: 422 })
+          : Response.json({ id: 419, html_url: "https://github.com/checks/419" });
+      return undefined;
+    });
+    const worker = githubReviewCheckService(db, f.providerFetch);
+    const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+    const event = githubAutomaticReviewEvent({ action: "opened", repository: { id: 97531, full_name: "paperclipai/paperclip" },
+      sender: { id: 99, login: "outsider" }, pull_request: { number: 418, title: "Review", body: "", draft: false,
+        base: { sha: "a".repeat(40), ref: "master" }, head: { sha: head }, user: { id: 99, login: "outsider" }, labels: [] } },
+    randomUUID())!;
+    await worker.enqueue(endpoint, event, false, "not_authorized");
+    const refused = async () => (await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+      eq(chatActions.providerActionId, `github-check:${event.deliveryId}`))))[0];
+    const passRefused = async () => {
+      const current = await refused();
+      await db.update(chatActions).set({ result: { ...current.result, retryAt: new Date(0).toISOString() } })
+        .where(eq(chatActions.id, current.id));
+      await worker.processPending();
+    };
+    for (let attempt = 0; attempt < 7; attempt++) await passRefused();
+    expect(await refused()).toMatchObject({ status: "failed", result: { attempts: 7, retryable: true } });
+    await githubChatReviewService(db, f.providerFetch).execute(f.session, "begin_review", { reviewedCommit: head });
+    const [manual] = await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id));
+    expect(manual).toMatchObject({ state: "running", runId: f.run.id });
+    await passRefused();
+    expect((await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.id, manual.id)))[0])
+      .toMatchObject({ state: "running", runId: f.run.id, conclusion: null });
+  });
+
+  it("settles its own ended review locally when the connection is paused during the outage", async () => {
+    const f = await admittedReview();
+    f.setOutage(401);
+    await f.startRun("succeeded");
+    for (let attempt = 0; attempt < 8; attempt++) await f.pass();
+    f.setOutage(null);
+    // The connection was live before the person paused it.
+    await db.update(chatEndpoints).set({ status: "active" }).where(eq(chatEndpoints.id, f.endpoint.id));
+    await f.service.configure(f.endpoint.id, { action: "pause" }, "owner-user");
+    const calls = f.calls.length;
+    await f.pass();
+    expect(await f.action()).toMatchObject({ status: "cancelled", result: { code: "connection_changed" } });
+    expect(await f.read()).toMatchObject({ state: "incomplete", conclusion: "action_required", assessment: null });
+    expect(f.calls).toHaveLength(calls);
+    // Reconnecting later does not reopen it.
+    await reconnectWithNewKey(f);
+    await f.pass();
+    expect(await f.read()).toMatchObject({ state: "incomplete" });
   });
 
   it("still ends the check when the connection stops serving the repository", async () => {
@@ -208,9 +312,11 @@ describeEmbeddedPostgres("chat channels: github review check through a GitHub ou
     for (let attempt = 0; attempt < attempts - 1; attempt++) await f.pass();
     expect(await f.action()).toMatchObject({ status: "failed", result: { attempts: attempts - 1, retryable: true } });
     expect((await f.read()).state).toBe("queued");
+    expect(await finishedInIdleHistory((await f.action()).id)).toBe(false);
     await f.pass();
     expect(await f.action()).toMatchObject({ status: "failed",
       result: { attempts, retryable: false, code: "check_publication_exhausted" } });
+    expect(await finishedInIdleHistory((await f.action()).id)).toBe(true);
     expect(await f.read()).toMatchObject({ state: "incomplete", conclusion: "action_required", assessment: null });
     const calls = f.calls.length;
     f.setOutage(null);

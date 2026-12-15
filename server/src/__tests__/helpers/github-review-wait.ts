@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, fillPlaceholders } from "drizzle-orm";
+import { and, eq, fillPlaceholders, sql } from "drizzle-orm";
 import { agents, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies, heartbeatRuns, issueComments, issues,
   runIdentityContexts, toolApplications, toolConnections, type Db } from "@paperclipai/db";
@@ -103,7 +103,9 @@ export async function seedGitHubReviewCheck(db: Db) {
     .where(and(eq(chatMessageLinks.companyId, f.companyId), eq(chatMessageLinks.commentId, f.commentId)));
   await db.insert(heartbeatRuns).values({ id: wakeRunId, companyId: f.companyId, agentId: f.agentId,
     nativeIssueId: f.issueId, status: "running", contextSnapshot: { wakeCommentId: f.commentId } });
-  await db.update(chatGitHubReviews).set({ runId: null, assessment: null, state: "queued" })
+  // The review is the check's own: the review of the check's delivery.
+  await db.update(chatGitHubReviews).set({ runId: null, assessment: null, state: "queued",
+    event: sql`${chatGitHubReviews.event} || ${JSON.stringify({ deliveryId: githubDeliveryId })}::jsonb` })
     .where(eq(chatGitHubReviews.id, f.reviewId));
   const [action] = await db.insert(chatActions).values({ companyId: f.companyId, endpointId: f.endpointId,
     kind: "github_review_check", providerActionId: `github_review_check:${githubDeliveryId}`,

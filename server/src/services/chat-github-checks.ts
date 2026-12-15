@@ -40,6 +40,32 @@ const UNCHANGED_HEAD_POLL_LIMIT = Math.ceil(Math.log2(GITHUB_REVIEW_CHECK_MAX_HE
 /** Hourly attempts after the fast retries, for a failure that time or a new credential can fix. */
 export const GITHUB_REVIEW_CHECK_HOURLY_RETRIES = 24;
 
+/** Settles a check's own unassessed review locally, without publishing. */
+async function settleOwnReview(
+  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  action: Pick<typeof chatActions.$inferSelect, "companyId" | "endpointId">,
+  review: typeof chatGitHubReviews.$inferSelect,
+  state: (typeof chatGitHubReviews.$inferSelect)["state"],
+  runId: string | undefined,
+) {
+  await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
+  await tx
+    .update(chatGitHubReviews)
+    .set({
+      state,
+      runId: runId ?? review.runId,
+      conclusion: review.policySnapshot.ratingThreshold === null ? "neutral" : "action_required",
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(chatGitHubReviews.id, review.id),
+        isNull(chatGitHubReviews.assessment),
+        inArray(chatGitHubReviews.state, ["queued", "running"]),
+      ),
+    );
+}
+
 /** Check status follows the ordinary chat delivery/task/run. This outbox never
  * schedules an agent. Assessments are published by the governed review tool. */
 export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
@@ -142,6 +168,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               // The projection worker then supersedes this check's own older review.
               if (currentState.disposition === "superseded")
                 await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
+              // A check that can no longer publish still settles its own review
+              // once that review's run has ended, so the review does not stay queued.
+              if (currentState.disposition === "connection_changed" && currentState.review && currentState.terminal)
+                await settleOwnReview(tx, action, currentState.review, currentState.state, currentState.run?.id);
               await tx.update(chatActions).set({
                 status: currentState.disposition === "connection_changed" || currentState.disposition === "superseded"
                   ? "cancelled" : "processed",
@@ -338,26 +368,9 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           // using the review tools. When it stops retrying, it settles the
           // unassessed review so the review does not stay queued or running.
           const settled = retryable ? null : await githubReviewCheckState(db, fresh);
-          const review = settled?.disposition === "publish" ? settled.review : undefined;
           await lease.commit(async (tx) => {
-            if (settled?.disposition === "publish" && review) {
-              await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
-              await tx
-                .update(chatGitHubReviews)
-                .set({
-                  state: settled.terminal ? settled.state : "error",
-                  runId: settled.run?.id ?? review.runId,
-                  conclusion: review.policySnapshot.ratingThreshold === null ? "neutral" : "action_required",
-                  updatedAt: new Date(),
-                })
-                .where(
-                  and(
-                    eq(chatGitHubReviews.id, review.id),
-                    isNull(chatGitHubReviews.assessment),
-                    inArray(chatGitHubReviews.state, ["queued", "running"]),
-                  ),
-                );
-            }
+            if ((settled?.disposition === "publish" || settled?.disposition === "connection_changed") && settled.review)
+              await settleOwnReview(tx, action, settled.review, settled.terminal ? settled.state : "error", settled.run?.id);
             await tx
               .update(chatActions)
               .set({
