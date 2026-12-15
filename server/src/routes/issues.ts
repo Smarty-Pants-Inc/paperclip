@@ -21113,7 +21113,7 @@ export function issueRoutes(
     // A /swarm request without a request text gets the route's documented refusal, not a validation error.
     (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : addIssueCommentRouteSchema)(req, res, next),
     async (req, res) => {
-      // Report-only chat ingress timing (#22134): splits Send -> saved into server phases.
+      // Report-only chat ingress timing: splits Send -> saved into server phases.
       const routeEnteredAtMs = Date.now();
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
