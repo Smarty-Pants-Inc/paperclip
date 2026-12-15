@@ -34,7 +34,7 @@ import { TaskChatReasoningSummary } from "./TaskChatReasoningSummary";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { useInlineReasoning } from "./reasoning-display";
 import { latestReasoningHeadline } from "./reasoning-summary";
-import { retriedLabel, sentenceRowLabel, shownCommand, SUBJECT_FAMILIES, subjectRowLabel, toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
+import { retriedLabel, sentenceRowLabel, SUBJECT_FAMILIES, subjectRowLabel, toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
@@ -142,7 +142,7 @@ function presentation(item: Activity, active: boolean, taskLabel?: string): Acti
       return {
         icon: ShieldX,
         label: "Blocked",
-        target: subject ? (terminal ? `$ ${shownCommand(subject)}` : subject) : undefined,
+        target: subject ? (terminal ? `$ ${subject}` : subject) : undefined,
         mono: true,
         running: false,
         blocked: item.blockedReason,
@@ -151,7 +151,7 @@ function presentation(item: Activity, active: boolean, taskLabel?: string): Acti
     return {
       icon: tool.icon,
       label: verb,
-      target: subject ? (terminal ? `$ ${shownCommand(subject)}` : subject) : undefined,
+      target: subject ? (terminal ? `$ ${subject}` : subject) : undefined,
       mono: true,
       running,
       exitCode: running ? null : shownExit,
