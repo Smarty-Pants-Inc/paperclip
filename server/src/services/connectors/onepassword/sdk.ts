@@ -3,6 +3,7 @@ import { ONEPASSWORD_LIST_ITEMS_DEFAULT_LIMIT, onePasswordArguments } from "./ca
 
 /** Filter a vault's item summaries by title before they leave the worker, so finding one item stays small. */
 export function selectItemSummaries<T extends { title: string }>(items: T[], title: string | undefined, limit: number | undefined) {
+  if (title === undefined && limit === undefined) return items; // A vault-only call keeps upstream's plain array.
   const wanted = title?.trim().toLowerCase();
   const matches = wanted
     ? items.filter(item => item.title.toLowerCase().includes(wanted))
