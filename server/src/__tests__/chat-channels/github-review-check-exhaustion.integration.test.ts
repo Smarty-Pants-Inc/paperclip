@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
-import { agentWakeupRequests, chatActions, chatEndpointLeases, chatGitHubReviews, chatMessageLinks, heartbeatRuns,
+import { agents, agentWakeupRequests, chatActions, chatEndpointLeases, chatGitHubReviews, chatMessageLinks, heartbeatRuns,
   issueComments, issues } from "@paperclipai/db";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { notifyGitHubReviewProjection, registerGitHubReviewProjectionWork, settleGitHubReviewProjection } from "../../services/chat-channels/github/review-projection-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
+import { heartbeatService } from "../../services/heartbeat.js";
 import { notifyChatRunMilestones } from "../../services/chat-run-milestone-notifications.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
 import { recordDeferredChatWakeDecline } from "../../services/durable-chat-wakeup.js";
@@ -26,8 +27,16 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
   const gh = createGitHubHarness(h);
   const rev = createGitHubReviewHarness(h, gh);
 
-  async function admittedReview() {
+  /** Admission goes through the real heartbeat wakeup: it writes the delivery's wake receipt and queues its run.
+   * By default the agent's only run slot is taken by other work, so the queued run waits and a case can start and
+   * end it as the scheduler would (hand-seeded run transitions). With execute, the run really executes. */
+  async function admittedReview({ execute = false }: { execute?: boolean } = {}) {
     const f = await rev.reviewBotFixture();
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, f.assignedAgentId));
+    if (!execute) await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "running",
+      runtimeMode: "native", startedAt: new Date(), contextSnapshot: { issueId: randomUUID() } });
+    (f as unknown as { wakeup: { mockImplementation(fn: unknown): void } }).wakeup.mockImplementation(heartbeatService(db).wakeup);
     // The harness retains companies and cancels their pending actions between cases. Don't let that
     // cancellation turn a deliberately live fixture into a deadline for the next startup test.
     onTestFinished(async () => {
@@ -73,30 +82,33 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
         // Base has no exported dispatch: its pending read stands in there, so the base RED reads the same rows.
         if ("dispatch" in worker) await worker.dispatch(current.id); else await (worker as { processPending(): Promise<void> }).processPending();
       };
-      // The run the scheduler starts for this delivery's wake: the wake's receipt is claimed by it, as heartbeat does.
+      // This delivery's own wake receipt (the durable inbound request has the action's id).
+      const receipt = async () => (await db.select({ wake: agentWakeupRequests }).from(agentWakeupRequests)
+        .innerJoin(chatActions, and(eq(chatActions.id, agentWakeupRequests.id), eq(chatActions.kind, "inbound_wakeup")))
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(chatActions.deliveryId, review.deliveryId))))[0]?.wake;
+      // The scheduler starts the real run the wakeup queued for this delivery and claims its receipt, as heartbeat does.
       const startRun = async () => {
-        const [receipt] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-          sql`${agentWakeupRequests.payload}->>'issueId' = ${review.issueId}`));
-        const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
-          status: "running", runtimeMode: "native", startedAt: new Date(), wakeupRequestId: receipt?.id ?? null,
-          contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: review.issueId, provider: "github",
-            providerMessageId: `pr-event:${delivery}` }) }).returning();
-        if (receipt) await db.update(agentWakeupRequests).set({ status: "claimed", runId: run!.id, claimedAt: new Date() })
-          .where(eq(agentWakeupRequests.id, receipt.id));
+        const own = await receipt();
+        const runId = own?.runId;
+        if (!own || !runId) throw new Error(`delivery ${delivery} has no queued run (receipt ${own?.status ?? "missing"})`);
+        const [run] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), runtimeMode: "native" })
+          .where(eq(heartbeatRuns.id, runId)).returning();
+        await db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: new Date() }).where(eq(agentWakeupRequests.id, own.id));
+        const receiptRow = own;
         // The run's end, with the milestone notice heartbeat's run completion sends (run-completion.ts).
         const end = async (status: "succeeded" | "failed" | "cancelled", errorCode: string | null = null,
           { settleWake = true }: { settleWake?: boolean } = {}) => {
           await db.transaction(async tx => {
             await tx.update(heartbeatRuns).set({ status, errorCode, finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
-            if (receipt && settleWake) await tx.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() })
-              .where(eq(agentWakeupRequests.id, receipt.id));
+            if (settleWake) await tx.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() })
+              .where(eq(agentWakeupRequests.id, receiptRow.id));
             await notifyChatRunMilestones(tx, { companyId: f.companyId, runId: run!.id, issueId: review.issueId });
           });
         };
         // The legacy completion path settles the wake in its own later commit, with no milestone.
         const settleWake = async () => {
-          if (receipt) await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() })
-            .where(eq(agentWakeupRequests.id, receipt.id));
+          await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() })
+            .where(eq(agentWakeupRequests.id, receiptRow.id));
         };
         return { run: run!, end, settleWake };
       };
@@ -109,7 +121,14 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
         await pass();
         expect(await action()).toMatchObject({ status: "cancelled", result: { code: "connection_changed" } });
       };
-      return { review, action, pass, startRun, read, notices, cancel };
+      // SQL-predicate seed: this delivery's receipt never got a run (the queued run the wakeup made is removed).
+      const withoutRun = async () => {
+        const own = await receipt();
+        await db.update(agentWakeupRequests).set({ runId: null }).where(eq(agentWakeupRequests.id, own!.id));
+        if (own!.runId) await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, own!.runId));
+        return own!;
+      };
+      return { review, action, pass, startRun, read, notices, cancel, receipt, withoutRun };
     };
     return { ...f, worker, calls, admit, setOutage: (status: number | null) => { outage = status; } };
   }
@@ -146,16 +165,10 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
   // runs its real completion. The run fails for real here (the test server has no runtime API URL for the managed
   // MCP servers), which is the failed-run ending these cases need. Only GitHub is faked, at fetch.
   async function realFailedRun(f: Awaited<ReturnType<typeof admittedReview>>) {
-    const { heartbeatService } = await import("../../services/heartbeat.js");
-    const { agents } = await import("@paperclipai/db");
-    await db.update(agents).set({ adapterType: "paperclip_runner",
-      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.assignedAgentId));
-    (f as unknown as { wakeup: { mockImplementation(fn: unknown): void } }).wakeup.mockImplementation(heartbeatService(db).wakeup);
     const d = await f.admit();
     const ownRun = async () => {
-      const [receipt] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-        sql`${agentWakeupRequests.payload}->>'issueId' = ${d.review.issueId}`));
-      return receipt?.runId ? (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, receipt.runId)))[0] : undefined;
+      const runId = (await d.receipt())?.runId;
+      return runId ? (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0] : undefined;
     };
     await expect.poll(async () => (await ownRun())?.status, { timeout: 30_000 }).toBe("failed");
     return d;
@@ -287,7 +300,7 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
   });
 
   it("dispatch cancels on connection_changed after the real run failed and wakes settlement", async () => {
-    const f = await admittedReview();
+    const f = await admittedReview({ execute: true });
     const d = await realFailedRun(f);
     const p = projection();
     try {
@@ -394,8 +407,7 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
   it.each([false, true])("protects a deferred wake until its terminal decline commits (silent: %s)", async silent => {
     const f = await admittedReview();
     const d = await f.admit();
-    const [inbound] = await db.select().from(chatActions).where(and(eq(chatActions.companyId, f.companyId),
-      eq(chatActions.deliveryId, d.review.deliveryId), eq(chatActions.kind, "inbound_wakeup")));
+    const inbound = await d.withoutRun();
     const [wake] = await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution",
       ...(silent ? { createdAt: new Date(Date.now() - 25 * 60 * 60_000) } : {}) })
       .where(eq(agentWakeupRequests.id, inbound.id)).returning();
@@ -541,6 +553,7 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
   it("leaves the review untouched when neither its run nor its receipt can be found", async () => {
     const f = await admittedReview();
     const d = await f.admit();
+    await d.withoutRun();
     await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
     await exhaust(f, d);
     await settleGitHubReviewProjection(db);
@@ -564,15 +577,18 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
     try {
       await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
+      const before = (await a.notices()).length;
       await end("succeeded");
       await expect.poll(async () => (await a.read()).state, { timeout: 10_000 }).toBe("superseded");
-      expect((await a.notices()).map(n => n.body).join("\n")).not.toContain("request another review");
+      // B's assessment speaks for the pull request: settling A posts nothing (no "Ask for a new review").
+      await settledWork(coordinator);
+      expect(await a.notices()).toHaveLength(before);
       expect(errors).toEqual([]);
     } finally { await coordinator.stop(); }
   });
 
   it("the real heartbeat lifecycle: the delivery's real run fails, the check exhausts, the review settles as error", async () => {
-    const f = await admittedReview();
+    const f = await admittedReview({ execute: true });
     const errors: unknown[] = [];
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
     try {
@@ -601,8 +617,7 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
   it.each(["cancelled", "ran"] as const)("a coalesced rider's receipt with no run resolves through the wake it merged into (%s)", async outcome => {
     const f = await admittedReview();
     const d = await f.admit();
-    const [rider] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${d.review.issueId}`));
+    const rider = await d.withoutRun();
     // The delivery's wake merged into a deferred wake of the same task: the rider stays coalesced with no run.
     const [owner] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.assignedAgentId,
       source: "automation", status: "deferred_issue_execution", payload: { issueId: d.review.issueId },
@@ -661,6 +676,34 @@ describeEmbeddedPostgres("chat channels: github review check exhaustion settles 
     // Nothing is owed any more for C: it settles through the wake it merged into instead of staying queued.
     expect((await c.read()).state).toBe("error");
     expect((await c.notices()).map(n => n.body).join("\n")).toContain("after 8 attempts");
+  });
+
+  it("a run that fails before claiming its review is judged by its scheduled retry, which carries the same input", async () => {
+    const f = await admittedReview();
+    const d = await f.admit();
+    const { run, end } = await d.startRun();
+    await end("failed", "adapter_failed");
+    // Heartbeat's real bounded retry: a new run with its own wake, retry_of_run_id naming the failed run.
+    const scheduled = await heartbeatService(db).scheduleBoundedRetry(run.id) as { outcome: string; run?: { id: string } };
+    expect(scheduled).toMatchObject({ outcome: "scheduled" });
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(retry).toMatchObject({ id: scheduled.run!.id, status: "scheduled_retry" });
+    await exhaust(f, d);
+    await settleGitHubReviewProjection(db);
+    // The retry is still owed: nothing settles while it waits.
+    expect((await d.read()).state).toBe("queued");
+    // The scheduler starts the retry and it ends without beginning or submitting the review.
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, retry!.id));
+    await db.transaction(async tx => {
+      await tx.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, retry!.id));
+      await tx.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() })
+        .where(eq(agentWakeupRequests.id, retry!.wakeupRequestId!));
+      await notifyChatRunMilestones(tx, { companyId: f.companyId, runId: retry!.id, issueId: d.review.issueId });
+    });
+    await settleGitHubReviewProjection(db);
+    // Judged by the retry that carried the input, not by the failed first attempt's receipt.
+    expect((await d.read()).state).toBe("incomplete");
+    expect(await d.notices()).toHaveLength(1);
   });
 
   it("never settles a review whose check is still retrying", async () => {
