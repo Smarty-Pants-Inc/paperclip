@@ -1,7 +1,7 @@
 import { eq, sql } from "drizzle-orm";
 import { afterTransactionCommit, heartbeatRuns, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/adapters/workspace-busy-wait.js";
+import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/run-terminal-statuses.js";
 
 /**
