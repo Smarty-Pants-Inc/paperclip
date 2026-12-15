@@ -456,7 +456,9 @@ function RunnerTurnContent({
   // only when no final exists. First draw and wall time never end the clock.
   const duration = formatCompactDuration(startedAtMs == null || finishedAtMs == null
     ? null : finishedAtMs - startedAtMs);
-  const ownsEnding = !(endingOwnedElsewhere && failed && !personStopped);
+  // A saved failure receipt is that run's own ending: it keeps the footer even when the recovery or a
+  // retry owns the run's status (the page defers to the receipt). Only the generic ending is dropped.
+  const ownsEnding = !(endingOwnedElsewhere && failed && !personStopped && !footerNotice);
   const showFooter = ownsEnding && Boolean((terminal || pendingWait) &&
     (personStopped || failed || pendingWait || (waitingForContinuation && continuationLabel) || footerNotice));
   // Only this segment's timed Stop footer replaces a saved marker. A wait
@@ -573,7 +575,10 @@ function RunnerTurnContent({
       // A tool-only fragment must not inherit the phase's earlier prose.
       const fragment = pieces.length === 1 ? row : { ...row, ...piece, interstitial: piece.interstitial, id: `${row.id}:receipt:${index}` };
       const answerId = piece.interstitial && answerFor(piece.interstitial.id) ? piece.interstitial.id : undefined;
-      const fragmentHistory = !compactRows && !inlineOwnsReasoning && row.id === historyDisclosurePhaseId && index === pieces.length - 1 ? workHistory : undefined;
+      // In a failed run read in compact form, every fold that can open reads the full history; only
+      // the last one carries the work label.
+      const fragmentHistory = !compactRows && !inlineOwnsReasoning && row.id === historyDisclosurePhaseId && index === pieces.length - 1
+        ? workHistory : failedWorkDisclosure && compactWorkDisclosure && workHistory ? { ...workHistory, label: undefined } : undefined;
       parts.push({ key: fragment.id, authoredAtMs: taskChatAuthoredAt(fragment), answerId, retained: piece.items.length > 0, placement: piece.placement, timeline: true, content: renderRow(fragment, fragmentHistory) });
     }
   }
