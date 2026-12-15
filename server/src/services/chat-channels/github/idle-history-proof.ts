@@ -36,12 +36,14 @@ export function completedGithubAction(a: string): string {
     OR (${a}.kind = 'github_webhook_ingress' AND (${completedIngress(a)}))
     OR (${a}.kind = 'github_review_check' AND (
       (${a}.status = 'processed' AND (${a}.result->>'state' IN ('manual_required', 'incomplete', 'error')
-        OR ${a}.result->>'code' = 'head_owned_by_other_pr'
+        OR ${a}.result->>'code' IN ('head_owned_by_other_pr', 'pull_request_closed')
         OR (${a}.result->>'code' = 'assessment_owns_check' AND EXISTS (
           SELECT 1 FROM chat_github_reviews review WHERE review.id::text = ${a}.result->>'reviewId'
             AND review.company_id = ${a}.company_id AND review.endpoint_id = ${a}.endpoint_id AND review.assessment IS NOT NULL))))
-      OR (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('connection_changed', 'stale_head')
-        AND (${a}.result->>'code' <> 'stale_head' OR NOT EXISTS (
+      OR (${a}.status = 'failed' AND ${a}.result->>'code' = 'check_publication_exhausted'
+        AND (${a}.result->>'retryable' = 'true') IS NOT TRUE)
+      OR (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('connection_changed', 'stale_head', 'superseded')
+        AND (${a}.result->>'code' = 'connection_changed' OR NOT EXISTS (
           SELECT 1 FROM chat_github_reviews review JOIN chat_deliveries delivery
             ON delivery.id::text = review.delivery_id AND delivery.endpoint_id = review.endpoint_id
           WHERE review.company_id = ${a}.company_id AND review.endpoint_id = ${a}.endpoint_id

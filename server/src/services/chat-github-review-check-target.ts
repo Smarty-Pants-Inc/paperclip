@@ -5,6 +5,7 @@ const GITHUB_REVIEW_SETUP_GUIDE_URL = "https://docs.paperclip.ing/connectors/git
 
 export type GitHubReviewPullHead = {
   head: { sha: string };
+  state?: string;
   base?: { repo?: { id?: number; private?: boolean; visibility?: string } | null } | null;
 };
 

@@ -6,7 +6,7 @@ import {
   GitHubPublicationLeaseLost,
   withGitHubPublicationLease,
 } from "./chat-github-publication-lease.js";
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   chatActions,
   chatEndpoints,
@@ -16,6 +16,8 @@ import {
 } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
+import { HttpError } from "../errors.js";
+import { GITHUB_PUBLICATION_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import {
   githubBotRepositoryClient,
   githubBotRequest,
@@ -35,6 +37,34 @@ import {
 export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
 const UNCHANGED_HEAD_POLL_LIMIT = Math.ceil(Math.log2(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS / GITHUB_REVIEW_CHECK_HEAD_POLL_MS));
+/** Hourly attempts after the fast retries, for a failure that time or a new credential can fix. */
+export const GITHUB_REVIEW_CHECK_HOURLY_RETRIES = 24;
+
+/** Settles a check's own unassessed review locally, without publishing. */
+async function settleOwnReview(
+  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  action: Pick<typeof chatActions.$inferSelect, "companyId" | "endpointId">,
+  review: typeof chatGitHubReviews.$inferSelect,
+  state: (typeof chatGitHubReviews.$inferSelect)["state"],
+  runId: string | undefined,
+) {
+  await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
+  await tx
+    .update(chatGitHubReviews)
+    .set({
+      state,
+      runId: runId ?? review.runId,
+      conclusion: review.policySnapshot.ratingThreshold === null ? "neutral" : "action_required",
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(chatGitHubReviews.id, review.id),
+        isNull(chatGitHubReviews.assessment),
+        inArray(chatGitHubReviews.state, ["queued", "running"]),
+      ),
+    );
+}
 
 /** Check status follows the ordinary chat delivery/task/run. This outbox never
  * schedules an agent. Assessments are published by the governed review tool. */
@@ -135,16 +165,30 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
             await lease.commit(async tx => {
+              // The projection worker then supersedes this check's own older review.
+              if (currentState.disposition === "superseded")
+                await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
+              // A check that can no longer publish still settles its own review
+              // once that review's run has ended, so the review does not stay queued.
+              if (currentState.disposition === "connection_changed" && currentState.review && currentState.terminal)
+                await settleOwnReview(tx, action, currentState.review, currentState.state, currentState.run?.id);
               await tx.update(chatActions).set({
-                status: currentState.disposition === "connection_changed" ? "cancelled" : "processed",
+                status: currentState.disposition === "connection_changed" || currentState.disposition === "superseded"
+                  ? "cancelled" : "processed",
                 result: { code: currentState.disposition,
-                  ...(currentState.disposition === "assessment_owns_check" ? { reviewId: currentState.reviewId } : {}) },
+                  ...(currentState.disposition === "assessment_owns_check" || currentState.disposition === "superseded"
+                    ? { reviewId: currentState.reviewId } : {}) },
                 updatedAt: new Date(),
               }).where(eq(chatActions.id, id));
             });
             return;
           }
-          const { source, review, run, terminal, state, status } = currentState;
+          const { source, review, run, terminal, state, status, generation } = currentState;
+          if (generation !== fresh.payload.runtimeGeneration)
+            await lease.commit(async tx => {
+              await tx.update(chatActions).set({ payload: { ...fresh.payload, runtimeGeneration: generation }, updatedAt: new Date() })
+                .where(eq(chatActions.id, id));
+            });
           const policy = review?.policySnapshot ?? {
             ...source.configuration.defaults,
             ...source.configuration.repositories[event.repositoryId],
@@ -204,7 +248,21 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
             return;
           }
-          if (fresh.result?.state !== state) {
+          // A closed or merged pull request gets no more check text. The
+          // check settles its own unassessed review here, without publishing.
+          // Until its own review's run has ended, the check keeps following that
+          // run without publishing: the run can still claim the review.
+          const closed = current.state === "closed";
+          if (closed && (review ? terminal : status === "completed")) {
+            await lease.commit(async (tx) => {
+              if (review) await settleOwnReview(tx, action, review, state, run?.id);
+              await tx.update(chatActions).set({ status: "processed",
+                result: { code: "pull_request_closed", state }, updatedAt: new Date() })
+                .where(eq(chatActions.id, id));
+            });
+            return;
+          }
+          if (!closed && fresh.result?.state !== state) {
             const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
               `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
             );
@@ -310,18 +368,35 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             return;
           }
           attempts++;
+          // A refused App credential (HTTP 401, as during a key rotation) or a
+          // temporary GitHub fault can outlast the fast retries. Those retry
+          // hourly for about a day; a permanent refusal stops after the fast
+          // retries.
+          const details = error instanceof HttpError && error.details && typeof error.details === "object"
+            ? error.details as { retryable?: unknown; providerStatus?: unknown }
+            : undefined;
+          const temporary = details?.providerStatus === 401 || details?.retryable !== false;
+          const retryable = attempts < GITHUB_PUBLICATION_MAX_ATTEMPTS ||
+            (temporary && attempts < GITHUB_PUBLICATION_MAX_ATTEMPTS + GITHUB_REVIEW_CHECK_HOURLY_RETRIES);
+          // This action is the review's last writer once its run has stopped
+          // using the review tools. When it stops retrying, it settles the
+          // unassessed review so the review does not stay queued or running.
+          const settled = retryable ? null : await githubReviewCheckState(db, fresh);
           await lease.commit(async (tx) => {
+            if ((settled?.disposition === "publish" || settled?.disposition === "connection_changed") && settled.review)
+              await settleOwnReview(tx, action, settled.review, settled.terminal ? settled.state : "error", settled.run?.id);
             await tx
               .update(chatActions)
               .set({
                 status: "failed",
                 result: {
                   attempts,
-                  retryable: attempts < 8,
+                  retryable,
                   retryAt: new Date(
-                    Date.now() + Math.min(300000, 1000 * 2 ** attempts),
+                    Date.now() + (attempts < GITHUB_PUBLICATION_MAX_ATTEMPTS
+                      ? Math.min(300000, 1000 * 2 ** attempts) : 3_600_000),
                   ).toISOString(),
-                  code: "check_publication_failed",
+                  code: retryable ? "check_publication_failed" : "check_publication_exhausted",
                 },
                 updatedAt: new Date(),
               })
