@@ -51,6 +51,7 @@ import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifi
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
   retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { systemNoticePresentation } from "../recovery/notice-format.js";
@@ -4017,6 +4018,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 if (!origin || origin.commentId !== retry.boardMessageOrigin.commentId ||
                     origin.identityContextId !== retry.boardMessageOrigin.identityContextId)
                   return declineRetry("retry_source_changed", "The saved message this Retry continues has changed.");
+              }
+              if (retry.acceptedConfirmationOrigin) {
+                const card = await readStrandedAcceptedConfirmation(tx as unknown as Db, {
+                  companyId: agent.companyId,
+                  issueId,
+                  interactionId: retry.acceptedConfirmationOrigin.interactionId,
+                  requiredResolvedByUserId: retry.acceptedConfirmationOrigin.resolvedByUserId,
+                });
+                if (!card || card.kind !== retry.acceptedConfirmationOrigin.interactionKind)
+                  return declineRetry("retry_source_changed", "The accepted confirmation this Retry continues has already been applied or changed.");
+                const wakeFields = buildAcceptedConfirmationWakeFields(card);
+                payload = { ...payload, ...wakeFields.payload };
+                Object.assign(enrichedContextSnapshot, wakeFields.contextSnapshot);
               }
             }
             if (opts.queuedCommentRequestId) {

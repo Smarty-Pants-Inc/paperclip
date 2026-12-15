@@ -26,7 +26,7 @@ import { readSystemRecovery } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
-import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
+import { hasAcknowledgedNativeRunStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { redactCurrentUserText } from "../log-redaction.js";
@@ -81,6 +81,17 @@ const AUTOMATIC_DISPOSITION_GRACE_MS = 2 * 60_000;
 const WAITING_CONTINUATION_MOVE_FORWARD_MS = 15 * 60_000;
 const NO_WORK_CONTINUATION_HANDOFF_GRACE_MS = 30_000;
 const NO_WORK_CONTINUATION_CAUSES = new Set(["native_predecessor_retirement_unproven", "native_failed_before_provider_turn"]);
+export const STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON = "stopped_accepted_confirmation";
+export const STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE =
+  "Your accepted confirmation was not applied because the run was stopped.";
+export const LIVE_STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE =
+  "Your accepted confirmation may not have been fully applied because the run was stopped. Review what happened, then press Retry to continue.";
+export const STOPPED_WITH_COMMENT_RETRY_MESSAGE =
+  "The stopped run posted a comment, so your accepted confirmation may already have been applied. Review the comment, then press Retry if it still needs to run.";
+export const STOPPED_WITH_TOOL_ACTION_RETRY_MESSAGE =
+  "The stopped run ran a tool action, so your accepted confirmation may already have been applied. Review what happened, then press Retry if it still needs to run.";
+export const STOPPED_WITH_COMMENT_AND_TOOL_RETRY_MESSAGE =
+  "The stopped run posted a comment and ran a tool action, so your accepted confirmation may already have been applied. Review what happened, then press Retry if it still needs to run.";
 
 function awaitsExactRemoteResume(issue: Pick<typeof issues.$inferSelect, "status" | "executionRunId">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "processPid" | "processGroupId">,
@@ -116,6 +127,16 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   piChatTerminalAttempt?: PiChatTerminalAttempt | null;
   /** A cleanup-gate refusal after this run's own provider turn completed; its work is saved. */
   completedTurnCleanup?: boolean;
+  /** A person-accepted confirmation card has no succeeded run applying it after this stopped run. */
+  strandedAcceptedConfirmation?: boolean;
+  /** A succeeded native run ended by a confirmed live in-turn person Stop. */
+  confirmedPersonStop?: boolean;
+  /** The stopped confirmation run posted a non-marker agent comment before stopping. */
+  stoppedRunPostedComment?: boolean;
+  /** The stopped confirmation run committed a runner tool receipt before stopping. */
+  stoppedRunCommittedToolAction?: boolean;
+  /** An acknowledged native cancellation settled before the provider turn started. */
+  nativeStopBeforeProviderTurn?: boolean;
 };
 type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | null; executionWaitReason?: string | null;
   preparationStatus?: string | null; preparationRetryAt?: number | string | null; preparationUpdatedAt?: Date | null;
@@ -371,8 +392,23 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // Retry took effect: the saved result is being applied again.
   if (run.status === "succeeded" && run.nativeFinalizationRetryPending)
     return { ...base, state: "working", recoveryStep: "finishing_recovery" };
-  if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry) return issue.status === "blocked" && input.agentBlockerNeedsPerson
-    ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;
+  const unrelatedParkedWait = Boolean(
+    wait &&
+    wait.sourceRunId !== run.id &&
+    !(wait.queuedComment && wait.requestedAt.getTime() > now - 10_000),
+  );
+  const hasOwnRetryWait = Boolean(retryWait && retryWait.sourceRunId === run.id);
+  const noBlockingWaitForAcceptedCard = !hasOwnRetryWait && (!wait || unrelatedParkedWait);
+  const livePiStoppedAcceptedCard = Boolean(
+    run.status === "succeeded" &&
+    run.confirmedPersonStop === true &&
+    run.strandedAcceptedConfirmation &&
+    run.agentId === issue.assigneeAgentId &&
+    noBlockingWaitForAcceptedCard,
+  );
+  if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry && !livePiStoppedAcceptedCard)
+    return issue.status === "blocked" && input.agentBlockerNeedsPerson
+      ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;
   const providerFailure = run.status === "failed" || run.status === "scheduled_retry"
     ? readProviderFailure(run.resultJson?.providerFailure) : null;
   if (providerFailure) base.providerFailure = providerFailure;
@@ -420,11 +456,62 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // The task's existing dependency UI owns this wait. Keep actual recovery and
   // Retry preparation failures authoritative; this does not change admission.
   if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
-  if (!wait && !action && isAcknowledgedLegacyUserStop(run)) return base;
-  // Intentional Stop is not an unsuccessful attempt. This is presentation only;
-  // physical containment and pending cleanup keep their execution-side gates.
-  if (!wait && run.runtimeMode === "native" && run.companyId === issue.companyId && run.nativeIssueId === issue.id
-      && isAcknowledgedNativeStop({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId })) return base;
+  // Intentional Stop is not an unsuccessful attempt unless it stranded a
+  // person-accepted confirmation card (which has no draft to re-send). This is
+  // presentation only; physical containment and pending cleanup keep their
+  // execution-side gates, and no automatic replay runs. Legacy runs only qualify
+  // when preparation settled without starting a process (`legacyUserStop`); a
+  // started legacy process keeps its existing reconciliation presentation.
+  const canOfferStoppedAcceptedCard = Boolean(run.strandedAcceptedConfirmation && run.agentId === issue.assigneeAgentId);
+  const legacyUserStop = !wait && !action && isAcknowledgedLegacyUserStop(run);
+  const nativeUserStop = !wait && run.runtimeMode === "native" && run.companyId === issue.companyId && run.nativeIssueId === issue.id
+      && isAcknowledgedNativeStop({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
+  const legacyAcceptedCardStop = noBlockingWaitForAcceptedCard && !action && isAcknowledgedLegacyUserStop(run);
+  const nativeAcceptedCardStop = noBlockingWaitForAcceptedCard && run.runtimeMode === "native"
+      && run.companyId === issue.companyId && run.nativeIssueId === issue.id
+      && isAcknowledgedNativeStop({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
+  const nativeBeforeTurnUserStop = noBlockingWaitForAcceptedCard && run.runtimeMode === "native" && run.status === "cancelled"
+      && run.companyId === issue.companyId && run.nativeIssueId === issue.id
+      && run.resultJson?.cancelledByActorType === "user"
+      && typeof run.resultJson?.cancelledByUserId === "string" && Boolean(run.resultJson.cancelledByUserId)
+      && (run.nativeStopBeforeProviderTurn === true
+        || (run.resultJson?.nativeCancellation as Record<string, unknown> | undefined)?.beforeProviderTurn === true)
+      && hasAcknowledgedNativeRunStopRequest({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
+  const livePiUserStop = livePiStoppedAcceptedCard;
+  if (
+    legacyUserStop ||
+    nativeUserStop ||
+    (canOfferStoppedAcceptedCard && (legacyAcceptedCardStop || nativeAcceptedCardStop || nativeBeforeTurnUserStop || livePiUserStop))
+  ) {
+    if (canOfferStoppedAcceptedCard) {
+      const recoveryActive = Boolean(
+        action && (system?.state === "running" || (system?.nextAttemptAt && system.nextAttemptAt > now)),
+      );
+      if (input.cleanupSettling || recoveryActive) return { ...base, state: "working", canRetry: false };
+      const postedComment = run.stoppedRunPostedComment === true;
+      const committedTool = run.stoppedRunCommittedToolAction === true;
+      const mayHaveActed = livePiUserStop || (nativeAcceptedCardStop && run.startedAt != null);
+      const message = postedComment && committedTool
+        ? STOPPED_WITH_COMMENT_AND_TOOL_RETRY_MESSAGE
+        : postedComment
+          ? STOPPED_WITH_COMMENT_RETRY_MESSAGE
+          : committedTool
+            ? STOPPED_WITH_TOOL_ACTION_RETRY_MESSAGE
+            : mayHaveActed
+              ? LIVE_STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE
+              : STOPPED_ACCEPTED_CONFIRMATION_RETRY_MESSAGE;
+      return {
+        ...base,
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON,
+          message,
+        },
+      };
+    }
+    return base;
+  }
   // A queued-message Interrupt stops this run to deliver that exact message.
   // The stop is the user's intent and the message starts next, so show the
   // hand-off as working, not as a failed attempt.
@@ -1057,6 +1144,7 @@ export async function taskInterruptionPresentations(
     result.set(issue.id, presentation);
     const changedAt = taskInterruptionChangedAt(facts);
     if (!options?.liftPause && presentation?.responsibility === "system" && presentation.state === "failed" && run && runStatus
+        && presentation.retryWait?.reason !== STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON
         && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
       captureTaskInterruptionFailure({ companyId, taskId: issue.id, agentId: run.agentId,
         runId: run.id, runStatus, intentId: presentation.intentId, runErrorCode: run.errorCode ?? null,

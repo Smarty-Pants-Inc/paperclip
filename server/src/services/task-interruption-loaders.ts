@@ -24,6 +24,12 @@ import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
+import {
+  confirmedNativePersonStopSql,
+  stoppedRunCommittedToolActionSql,
+  stoppedRunPostedCommentSql,
+  strandedAcceptedConfirmationSql,
+} from "./stopped-accepted-confirmation.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
 
@@ -126,7 +132,14 @@ export async function loadLatestInterruptionRuns(
 
   const selectedRunId = sql<string>`coalesce(${ownerRun.id}, ${legacyCandidate.id}, ${firstClassCandidate.id}, ${nativeCandidate.id})`;
 
-  const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked')`;
+  const confirmedNativePersonStop = confirmedNativePersonStopSql({
+    companyId: heartbeatRuns.companyId,
+    runId: heartbeatRuns.id,
+    status: heartbeatRuns.status,
+    runtimeMode: heartbeatRuns.runtimeMode,
+    resultJson: heartbeatRuns.resultJson,
+  });
+  const needsResultJson = sql`(${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked' or ${confirmedNativePersonStop})`;
   const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else null end) as rj(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
@@ -201,6 +214,17 @@ export async function loadLatestInterruptionRuns(
       piChatModelRetrySource: sql<boolean>`coalesce(${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
         and ${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}' = 'pi_rpc'
         and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${reqIssue.conversationSessionGeneration}::text, false)`,
+      // A person-accepted confirmation card bound by exact provenance on this
+      // cancelled or live-stopped native run with no durable delivery receipt.
+      strandedAcceptedConfirmation: strandedAcceptedConfirmationSql({
+        requestedUuid,
+        requestedIssueId,
+        issueStatus: reqIssue.status,
+      }),
+      confirmedPersonStop: confirmedNativePersonStop,
+      stoppedRunPostedComment: stoppedRunPostedCommentSql({ requestedUuid }),
+      stoppedRunCommittedToolAction: stoppedRunCommittedToolActionSql(),
+      nativeStopBeforeProviderTurn: sql<boolean>`coalesce(${rjCol("nativeCancellation")}->'beforeProviderTurn' = 'true'::jsonb, false)`,
       // The terminal attempt's own typed refusal (pi-chat-model-retry.ts); the run row keeps the first attempt's.
       piChatTerminalAttempt: sql<PiChatTerminalAttempt | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
         and ${nrf.runId} is not null then jsonb_build_object('phase', ${nrf.phase}, 'failureCode', ${nrf.failureCode},
