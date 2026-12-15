@@ -507,7 +507,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     // grant, a confirmation still to come) keep the copy pending as before.
     const finalRefusal = rejection !== null && (failure as HttpError).details != null
       && (failure as HttpError & { details: { reason?: unknown } }).details.reason === "deny_low_trust_boundary";
-    if (!stopped && finalRefusal && row.receipt?.warm === true) {
+    // Only a sandbox copy: its close costs a Runner relaunch. A local copy keeps today's close and collection.
+    if (!stopped && finalRefusal && row.receipt?.warm === true && row.location !== "local" && target?.kind === "remote") {
       const reverted = await revertRefused(row, target, rejection!).catch(error => {
         logger.warn({ err: error, runId: row.runId }, "Agent files could not be put back after a refused save; collecting after provider stop");
         return null;
@@ -523,16 +524,12 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
   }
   /** Restores a warm copy whose save this run may not make to the saved agent files, then proves it with a capture. */
   async function revertRefused(row: Copy, target: AdapterExecutionTarget | null | undefined, refusal: string): Promise<Copy> {
-    const remote = row.location !== "local" ? target : null;
-    if (row.location !== "local" && remote?.kind !== "remote") throw new Error("Agent directory transport is unavailable");
+    const remote = target;
+    if (row.location === "local" || remote?.kind !== "remote") throw new Error("Agent directory transport is unavailable");
     // The saved files as the store holds them now, read with this run's own read access.
     const snapshot = await store.locked(row.companyId, row.agentId, actor(row), false, async (_tx, _agent, canonical) => {
       const { snapshot: saved } = await inspectAgentDirectory(canonical, false);
-      // A local copy is the run's working directory: move the refused files aside. A remote copy's host projection
-      // holds only the files staged at preparation, so it is simply refreshed.
-      if (!remote) await fs.rename(row.localRoot, `${row.localRoot}.refused-${Date.now()}`).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
+      // The host projection holds only the files staged at preparation, so it is simply refreshed.
       await fs.mkdir(row.localRoot, { recursive: true, mode: 0o700 });
       for (const entry of await fs.readdir(row.localRoot)) await fs.rm(path.join(row.localRoot, entry), { recursive: true, force: true });
       await fs.cp(canonical, row.localRoot, { recursive: true, preserveTimestamps: true });
@@ -541,7 +538,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     const baseHash = directorySnapshotSha256(snapshot);
     const restored = { ...row, baseHash, receipt: { ...row.receipt, baseline: serializeDirectorySnapshot(snapshot) } };
     const aside = `${row.executionRoot}.refused-${Date.now()}`;
-    if (remote?.kind === "remote") {
+    {
       const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
       // Move the refused files aside in the sandbox, never deleting them (kept like a failed save's copy), then
       // upload the saved files as preparation does.

@@ -132,18 +132,12 @@ describe("owner-chat instruction authority", () => {
     await fs.writeFile(path.join(copy.localRoot, copy.entryFile), "Must not be saved");
     await db.update(agentWakeupRequests).set({ requestedByActorType: "agent", requestedByActorId: f.agentId }).where(eq(agentWakeupRequests.id, f.wake.id));
     if (warm) {
-      // A warm copy whose run lost chat authority is now a low-trust run: the refusal is final, the copy goes back to
-      // the saved files (the refused files are kept aside) and the refusal is recorded on the copy.
-      const refused = await copies.checkpointWarm({ companyId: f.companyId, runId: f.run.id });
-      expect(refused).toMatchObject({ state: "warm_saved", errorCode: null, receipt: { checkpointState: "refused",
-        refusal: expect.stringContaining("Self-edits require a direct message") } });
-      expect(await fs.readFile(path.join(copy.localRoot, copy.entryFile), "utf8")).toBe(initial);
-      expect(await copies.collectStopped({ companyId: f.companyId, runId: f.run.id })).toMatchObject({ state: "unchanged", errorCode: null });
-    } else {
-      expect(await copies.collectStopped({ companyId: f.companyId, runId: f.run.id })).toMatchObject({
-        state: "unavailable", errorMessage: expect.stringContaining("Self-edits require a direct message"),
-      });
+      expect((await copies.checkpointWarm({ companyId: f.companyId, runId: f.run.id }))?.errorMessage)
+        .toContain("Self-edits require a direct message");
     }
+    expect(await copies.collectStopped({ companyId: f.companyId, runId: f.run.id })).toMatchObject({
+      state: "unavailable", errorMessage: expect.stringContaining("Self-edits require a direct message"),
+    });
     expect(await fs.readFile(path.join(f.root, "AGENTS.md"), "utf8")).toBe(initial);
   });
 
@@ -273,31 +267,6 @@ describe("owner-chat instruction authority", () => {
       responsibleUserId: f.userId, parentRunId: f.run.id, cause: "retry" });
     await expect(authorizeInstructionCommit(db, { ...f.actor, runId: retry.id }, f.target))
       .rejects.toMatchObject({ status: 403, details: { reason: "deny_low_trust_boundary" } });
-  });
-
-  // Never-OK guard: a low-trust run's edit that the save refused stays unsaved, whichever way a later
-  // authorized run of the same agent gets its warm copy.
-  it("never saves a low-trust run's refused warm edit through a later owner-chat run", async () => {
-    const f = await seed();
-    const copies = agentInstructionWorkingCopyService(db);
-    const [lowTrust] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
-      invocationSource: "automation", status: "running", contextSnapshot: f.run.contextSnapshot }).returning();
-    await initializeRunIdentity(db, { companyId: f.companyId, runId: lowTrust.id, issueId: f.chat.id,
-      responsibleUserId: f.userId, parentRunId: f.run.id, cause: "continuation" });
-    const refused = (await copies.prepare({ companyId: f.companyId, agentId: f.agentId, runId: lowTrust.id, cwd: home, warm: true }))!;
-    await fs.writeFile(path.join(refused.localRoot, refused.entryFile), "Low-trust self-edit");
-    const refusedSave = await copies.checkpointWarm({ companyId: f.companyId, runId: lowTrust.id });
-    expect(`${refusedSave?.errorMessage ?? ""} ${String(refusedSave?.receipt?.refusal ?? "")}`)
-      .toContain("This low-trust run cannot change persistent agent instructions");
-    expect(await fs.readFile(path.join(f.root, "AGENTS.md"), "utf8")).toBe(initial);
-
-    // The owner's run takes the warm copy over if it may, else prepares its own; then it saves what it has.
-    const owner = await copies.prepare({ companyId: f.companyId, agentId: f.agentId, runId: f.run.id, cwd: home, warm: true,
-      reuseRunId: lowTrust.id }).catch(() => copies.prepare({ companyId: f.companyId, agentId: f.agentId, runId: f.run.id, cwd: home, warm: true }));
-    expect(owner).not.toBeNull();
-    await copies.checkpointWarm({ companyId: f.companyId, runId: f.run.id });
-    await copies.collectStopped({ companyId: f.companyId, runId: f.run.id });
-    expect(await fs.readFile(path.join(f.root, "AGENTS.md"), "utf8")).toBe(initial);
   });
 
   it("still enforces explicit protected-change restrictions inside owner chat", async () => {

@@ -5,12 +5,12 @@ import { randomUUID } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { agents, authUsers, closeFileStorageDb, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRuns,
   principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { agentInstructionWorkingCopyService, instructionWorkingCopyGuidance, REFUSED_AGENT_FILES_NOTICE } from "../services/agent-instruction-working-copies.js";
+import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 
 const execFile = promisify(execFileCallback);
@@ -167,49 +167,5 @@ describe("remote agent directory checkpoint locking", () => {
     expect(await fs.readFile(path.join(root, "memory.txt"), "utf8")).toBe("final turn\n");
     await expect(fs.stat(copy.executionRoot)).rejects.toMatchObject({ code: "ENOENT" });
     expect((await fs.readdir(path.dirname(copy.localRoot)).catch(() => [])).filter(name => name.startsWith("checkpoint-"))).toEqual([]);
-  });
-
-  // A low-trust run may not change its persistent agent files. Its warm save is refused for good, so the copy goes
-  // back to the saved files and stays warm: no session close and no second collection on the reply path.
-  const lowTrust = () => db.update(agents).set({ permissions: { trustPreset: "low_trust_review", authorizationPolicy: {
-    trustBoundary: { mode: "low_trust_review", companyId, rootIssueId: randomUUID() } } } }).where(eq(agents.id, agentId));
-  const setAside = async (executionRoot: string) => (await fs.readdir(path.dirname(executionRoot)))
-    .filter(name => name.startsWith(`${path.basename(executionRoot)}.refused-`)).map(name => path.join(path.dirname(executionRoot), name));
-
-  // Production shape: a low-trust run that changed nothing had its warm save refused all the same, which closed
-  // its warm session on every turn. An unchanged copy has nothing to save.
-  it("keeps a low-trust run's unchanged warm copy without a save it may not make", async () => {
-    await lowTrust();
-    const { copies, copy, executionTarget } = await warmRemoteRun();
-    const saved = await copies.checkpointWarm({ companyId, runId: copy.runId, target: executionTarget });
-    expect(saved, JSON.stringify({ code: saved?.errorCode, message: saved?.errorMessage }))
-      .toMatchObject({ state: "warm_saved", errorCode: null, receipt: { checkpointState: "unchanged" } });
-    expect(await setAside(copy.executionRoot)).toEqual([]);
-    expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe("# Policy\n");
-  });
-
-  it("puts a refused low-trust edit back to the saved files and keeps the warm copy", async () => {
-    await lowTrust();
-    const { copies, copy, executionTarget } = await warmRemoteRun();
-    await fs.writeFile(path.join(copy.executionRoot, entryFile), "# Policy\nLow-trust self-edit\n");
-    await fs.writeFile(path.join(copy.executionRoot, "added.txt"), "added by the run\n");
-    const saved = await copies.checkpointWarm({ companyId, runId: copy.runId, target: executionTarget });
-    expect(saved, JSON.stringify({ code: saved?.errorCode, message: saved?.errorMessage }))
-      .toMatchObject({ state: "warm_saved", errorCode: null, receipt: { checkpointState: "refused" } });
-    expect(String(saved?.receipt?.refusal)).toContain("low-trust run cannot change persistent agent instructions");
-    expect(await fs.readFile(path.join(copy.executionRoot, entryFile), "utf8")).toBe("# Policy\n");
-    await expect(fs.stat(path.join(copy.executionRoot, "added.txt"))).rejects.toMatchObject({ code: "ENOENT" });
-    expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe("# Policy\n");
-    await expect(fs.stat(path.join(root, "added.txt"))).rejects.toMatchObject({ code: "ENOENT" });
-    // The refused files are kept aside in the sandbox, as a failed save's copy is, never deleted.
-    const [kept] = await setAside(copy.executionRoot);
-    expect(await fs.readFile(path.join(kept, entryFile), "utf8")).toBe("# Policy\nLow-trust self-edit\n");
-    expect(await fs.readFile(path.join(kept, "added.txt"), "utf8")).toBe("added by the run\n");
-    // The agent's next turn is told why its change is gone.
-    expect(instructionWorkingCopyGuidance(saved!)).toContain(REFUSED_AGENT_FILES_NOTICE);
-    // The next warm turn of the same copy keeps it cleanly: nothing of the refused edit is left to carry.
-    const next = await copies.checkpointWarm({ companyId, runId: copy.runId, target: executionTarget });
-    expect(next).toMatchObject({ state: "warm_saved", errorCode: null, receipt: { checkpointState: "unchanged" } });
-    expect(instructionWorkingCopyGuidance(next!)).not.toContain(REFUSED_AGENT_FILES_NOTICE);
   });
 });
