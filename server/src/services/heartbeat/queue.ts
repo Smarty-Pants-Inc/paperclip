@@ -2628,7 +2628,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         isNull(issues.executionRunId),
         sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
         // Never promoted directly: a receipt the gate parked behind a recovery hold goes through ordinary admission.
-        sql`not coalesce(${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}, false)`,
+        // A linked chat's inbound message is the exception: this drain does not promote it but hands it to its own
+        // reauthorization (resumeDeferredChatWake below), which the resolved-hold resumer never runs.
+        sql`(not coalesce(${agentWakeupRequests.payload} ? ${PARKED_BEHIND_RECOVERY_HOLD_KEY}, false)
+          or coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%')`,
         or(and(
           sql`jsonb_typeof(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}') = 'array'`,
           sql`${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
