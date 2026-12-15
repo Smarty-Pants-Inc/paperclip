@@ -36,7 +36,13 @@ const isBounded = (value: unknown): value is BoundedLogError =>
 
 /** The logger's error serializer: bounded fields for an error that defines
  * them, the standard serialization for any other. The request logger hands it
- * the standard serialization, whose `raw` is the error itself. */
+ * the standard serialization, whose `raw` is the error itself.
+ *
+ * `standard` is not bounded. The server passes pino's standard error serializer
+ * (pino.stdSerializers.err), which keeps the message and stack with their causes
+ * and copies every own enumerable field of the error. That is the logging every
+ * error without bounded fields has always had; only errors that define
+ * BOUNDED_LOG_FIELDS are kept to bounded fields. */
 export function boundedErrorSerializer(standard: (error: any) => unknown) {
   return (error: unknown) => {
     const raw = error && typeof error === "object" ? (error as { raw?: unknown }).raw : undefined;
@@ -44,7 +50,8 @@ export function boundedErrorSerializer(standard: (error: any) => unknown) {
     if (isBounded(error)) return error[BOUNDED_LOG_FIELDS]();
     // pino-http hands over a plain object whose `raw` is the original Error and
     // which is already serialized; anything else, including an error that merely
-    // has its own `raw` field, gets the standard serialization.
+    // has its own `raw` field, gets the standard serialization, with its message,
+    // stack and own enumerable fields.
     return raw instanceof Error && !(error instanceof Error) ? error : standard(error);
   };
 }

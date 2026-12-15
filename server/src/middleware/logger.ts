@@ -70,7 +70,9 @@ function prettyTransport() {
 }
 
 // An error that defines bounded log fields is logged by them alone, never by its
-// message, fields or cause.
+// message, fields or cause. Any other error gets pino's standard error serializer
+// unchanged: its message, stack, causes and every own enumerable field. That
+// serializer is not bounded.
 const errorSerializer = boundedErrorSerializer(pino.stdSerializers.err);
 
 export const logger = isProduction
