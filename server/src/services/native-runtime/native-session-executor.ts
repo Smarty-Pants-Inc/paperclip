@@ -12747,7 +12747,21 @@ async function executePaperclipNativeSessionAttempt(
   // run's, so its Runner suspends and saves the last turn before this turn resumes the
   // conversation cold. Left alone, it holds the only copy of that turn until its idle
   // timer fires after this run, and this run starts a new provider session.
+  // Ours: a conversation refused on resume resumes only its own provider session or stops by name. Read once, here,
+  // before any warm owner is closed, recovered or attached: while it holds, no kept warm owner (remote or in memory)
+  // is closed, checkpointed, recovered, attached or saved; only the stored, identity-filtered checkpoint is resumed (or
+  // the runtime stops it). A kept warm owner, idle or busy, stops the run by name with nothing touched.
+  const resumeRequirement = await nativeSessionResumeRequirement(input.db, input.execution.binding.companyId,
+    nativeSessionKey(input.execution));
+  // Refused with no trusted provider owner (unknown or conflicting): nothing can be proven to be that session, so the
+  // run holds here, before any recovery, attach or replay. Never a wildcard.
+  if (resumeRequirement && !resumeRequirement.providerSessionId) {
+    throw new NativeResumeRequirementUnmetError(resumeRequirement, "no trusted provider session is recorded for it");
+  }
   const supersededWarmOwner = warmNativeSessions.get(restartedOwnerScope);
+  if (resumeRequirement && supersededWarmOwner) {
+    throw new NativeResumeRequirementUnmetError(resumeRequirement, "a kept warm session of this conversation is held; it was not closed or attached");
+  }
   if (canRecoverWarmOwner && input.execution.session.lifecyclePolicy.mode !== "warm"
     && input.execution.provider.kind === "pi_rpc"
     && supersededWarmOwner && !supersededWarmOwner.released && !supersededWarmOwner.busy
@@ -12900,16 +12914,6 @@ async function executePaperclipNativeSessionAttempt(
   });
   let retainedTransition: VerifiedWarmTransitionBinding | undefined;
   let remoteWarmRecovery: RemoteWarmSessionRecovery | undefined;
-  // Ours: a conversation refused on resume resumes only its own provider session or stops by name. Read once, here,
-  // before any warm recovery or attach: while it holds, no kept warm owner (remote or in memory) is recovered,
-  // attached or saved; only the stored, identity-filtered checkpoint is resumed (or the runtime stops it).
-  const resumeRequirement = await nativeSessionResumeRequirement(input.db, input.execution.binding.companyId,
-    nativeSessionKey(input.execution));
-  // Refused with no trusted provider owner (unknown or conflicting): nothing can be proven to be that session, so the
-  // run holds here, before any recovery, attach or replay. Never a wildcard.
-  if (resumeRequirement && !resumeRequirement.providerSessionId) {
-    throw new NativeResumeRequirementUnmetError(resumeRequirement, "no trusted provider session is recorded for it");
-  }
   let pluginTaskDescription: PluginTaskDescription | undefined;
   let portableSource: Awaited<ReturnType<typeof readyPortableTaskSource>>;
   if (portableTarget?.runnerTask && portableTarget.leaseId) {
@@ -14210,10 +14214,11 @@ async function executePaperclipNativeSessionAttempt(
   const leaseRenewal = nativeSessionStartups.get(input.execution.binding.runId)?.executionLeaseRenewal;
   if (!leaseRenewal) throw new Error("native_session_renewal_owner_missing");
   if (warmSessionId !== null && warmConfigDigest !== null && canRecoverWarmOwner) {
-    const warmEntry = warmNativeSessions.get(warmSessionId);
-    // A refused conversation never reuses a kept warm owner; an idle one is retired, never attached.
-    if (resumeRequirement && warmEntry && !warmEntry.busy) await retireWarmEntry(warmSessionId, warmEntry);
-    const entry = resumeRequirement ? undefined : warmEntry;
+    const entry = warmNativeSessions.get(warmSessionId);
+    // A refused conversation never closes, checkpoints, reuses or waits behind a kept warm owner (idle or busy).
+    if (resumeRequirement && entry) {
+      throw new NativeResumeRequirementUnmetError(resumeRequirement, "a kept warm session of this conversation is held; it was not closed or attached");
+    }
     const releasedSource = entry?.released ? releasedWarmSource(input, entry.pluginTaskId ?? null) : undefined;
     if (entry || remoteWarmRecovery?.releasedSource) {
       if (input.execution.provider.kind === "codex" ||
