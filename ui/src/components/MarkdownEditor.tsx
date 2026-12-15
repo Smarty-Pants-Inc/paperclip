@@ -120,6 +120,8 @@ export interface MarkdownEditorRef {
   focus: () => void;
   insertMarkdown: (markdown: string) => void;
   clear: () => void;
+  /** Give the editor a new value now, before the owner's re-render, so a keystroke in between edits it. */
+  setValue?: (value: string) => void;
 }
 
 class MarkdownEditorRichErrorBoundary extends Component<
@@ -928,7 +930,24 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     });
   }, [onChange, readOnly, richEditorError, value]);
 
+  // External transfers (Send/Stop) must reach the editor before the same paint
+  // removes their source row or draws their thread echo.
+  const applyExternalValue = useCallback((next: string) => {
+    if (next === latestValueRef.current || !ref.current) return;
+    // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
+    echoIgnoreMarkdownRef.current = next;
+    // Replacing the content moves the caret to the start; while the person
+    // is typing, keep it with their text (a Stop can return text mid-word).
+    // MDXEditor skips a value whose trimmed markdown is unchanged.
+    const lexical = lexicalRef.current;
+    const caret = lexical && next.trim() !== ref.current.getMarkdown().trim() ? readCaret(lexical) : null;
+    ref.current.setMarkdown(next);
+    if (lexical && caret) lexical.update(() => $restoreCaret(caret));
+    latestValueRef.current = next;
+  }, []);
+
   useImperativeHandle(forwardedRef, () => ({
+    setValue: (next: string) => { if (!richEditorError) applyExternalValue(prepareMarkdownForEditor(next)); },
     focus: () => {
       if (richEditorError) {
         fallbackTextareaRef.current?.focus();
@@ -943,7 +962,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       ref.current?.setMarkdown("");
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = "";
     },
-  }), [insertMarkdown, richEditorError]);
+  }), [applyExternalValue, insertMarkdown, richEditorError]);
 
   const autoSizeFallbackTextarea = useCallback((element: HTMLTextAreaElement | null) => {
     if (!element) return;
@@ -1076,24 +1095,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     return all;
   }, [hasImageUpload]);
 
-  // External transfers (Send/Stop) must reach the editor before the same paint
-  // removes their source row or draws their thread echo.
-  useLayoutEffect(() => {
-    if (editorValue !== latestValueRef.current) {
-      if (ref.current) {
-        // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
-        echoIgnoreMarkdownRef.current = editorValue;
-        // Replacing the content moves the caret to the start; while the person
-        // is typing, keep it with their text (a Stop can return text mid-word).
-        // MDXEditor skips a value whose trimmed markdown is unchanged.
-        const lexical = lexicalRef.current;
-        const caret = lexical && editorValue.trim() !== ref.current.getMarkdown().trim() ? readCaret(lexical) : null;
-        ref.current.setMarkdown(editorValue);
-        if (lexical && caret) lexical.update(() => $restoreCaret(caret));
-        latestValueRef.current = editorValue;
-      }
-    }
-  }, [editorValue]);
+  useLayoutEffect(() => applyExternalValue(editorValue), [applyExternalValue, editorValue]);
 
   const decorateProjectMentions = useCallback(() => {
     const editable = containerRef.current?.querySelector('[contenteditable="true"]');
