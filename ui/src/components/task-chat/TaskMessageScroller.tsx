@@ -381,8 +381,12 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     });
     observer.observe(el);
     // The viewport itself does not resize when an image or historical row
-    // grows. Observe the content box too, before the browser paints it.
-    for (const child of el.children) observer.observe(child);
+    // grows. Observe the content too, before the browser paints it. Its border
+    // box includes the bottom padding that reserves room for an overlaid
+    // composer and status line: when they grow (a send's first status), a
+    // pinned reader still follows, so the latest message is never left
+    // underneath them.
+    for (const child of el.children) observer.observe(child, { box: "border-box" });
     return () => observer.disconnect();
   }, [followViewportResize, hidePill, reconcileContent, navigation.ready]);
 

@@ -280,6 +280,7 @@ function RunnerTurnContent({
   savedResponseAnchorIds,
   savedResponses,
   readReceipt,
+  awaitingSavedReply = false,
   status,
   execution,
   preparationLabel,
@@ -324,6 +325,8 @@ function RunnerTurnContent({
   /** Every durable answer owned by this segment, in addition to its final. */
   savedResponses?: readonly TaskChatMessageItem[];
   readReceipt?: Pick<TaskChatMessageItem, "id" | "createdAtIso">;
+  /** The final is complete and its saved copy is expected but not on the page yet. */
+  awaitingSavedReply?: boolean;
   status: string;
   execution?: ExecutionProjection | null;
   /** Receipt-backed progress, or neutral feedback while Send/Retry has no run yet. */
@@ -591,8 +594,12 @@ function RunnerTurnContent({
   // its saved final never adds a second "Worked for" line under "Couldn't finish".
   // Keep the answer's reserved slot, not a second ending.
   const answerFooter = response
-    ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
-        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse || failed} /> : null;
+    // A saved answer ends at its saved time, as in every other view of it. While its saved
+    // copy is on its way, the reserved slot stays empty rather than show a second clock.
+    ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso,
+        completedAtMs: readReceipt || response.origin ? undefined : response.completedAtMs }}
+        runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} awaitingSave={awaitingSavedReply && !readReceipt && !response.origin}
+        endingOwnedByRun={personStopped || savedMarkerResponse || failed} /> : null;
   const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} cancelled={cancelled} waiting={Boolean(pendingWait) || waitingForContinuation}
     duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null

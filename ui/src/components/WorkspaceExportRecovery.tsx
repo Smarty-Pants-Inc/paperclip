@@ -25,6 +25,12 @@ function ReportRecoveryControl({ owns, onChange }: { owns: boolean; onChange?: (
   return null;
 }
 
+/** A Retry that restored the last saved files leaves one hold active as the person's wait. It keeps its old failure
+ * as history, so this panel must not read that failure as current: the task's restored notice owns the next step. */
+function restoredSavedFiles(action: IssueRecoveryAction | null | undefined) {
+  return action?.evidence.gitStateRestored != null;
+}
+
 const CONTROLLER_HOST_UNVERIFIED = "native_controller_host_unverified";
 const OWNER_UNPROVABLE = "ownership_owner_unprovable";
 
@@ -55,6 +61,8 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
   /** A board hold refuses Retry (the task's notice names it): never say Retry is the way on. */
   retryHeld?: boolean;
 }) {
+  // The task detail that draws the restored notice carries this action, so both change in the same paint.
+  if (restoredSavedFiles(action)) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
   // A restart killed the copyback owner of retained saved-work recovery. Recovery
   // and any accepted Retry wait on its receipt; the confirmation is the one action.
   const retainedOwnerToken = action && issueId && companyId && isRetainedExport(action, issueId, companyId)
@@ -376,6 +384,8 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
   // `waiting` already excludes a failed accepted request, so the reason stays
   // visible after a failed attempt and hides only while recovery is running.
   const unverified = Boolean(current && !verified && !saved && !waiting);
+  // This panel's own read can see the restore before the task detail does.
+  if (restoredSavedFiles(current)) return <ReportRecoveryControl owns={false} onChange={onRecoveryControlChange} />;
   return <div className={cn("flex flex-col gap-2 text-sm", className)} data-testid="retained-file-recovery">
     <ReportRecoveryControl owns={ownsRecoveryControl} onChange={onRecoveryControlChange} />
     <p role="status">{saved ? "Saved files recovered. Task recovery is still being checked."

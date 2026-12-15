@@ -1040,6 +1040,7 @@ export function transcriptToTaskChatItems(
             channel,
             streaming: running,
             completedAtMs: channel === "final" && !entry.delta ? atMs : undefined,
+            ...(entry.itemId ? { nativeItemId: entry.itemId } : {}),
             // Explicit final-answer items stream durably. Unclassified text
             // remains transient for backwards compatibility and fail-closed
             // handling of a delta whose start metadata was missed.

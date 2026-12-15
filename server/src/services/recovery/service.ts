@@ -134,6 +134,7 @@ import {
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
@@ -859,8 +860,9 @@ export function classifyContinuationFailure(
       errorCode,
     };
   }
+  // A process that exited with an error code by itself would fail the same way again.
   if (isAiAuthenticationBlocked(latestRun) || isProviderQuotaActionRequired(latestRun)
-      || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode))) {
+      || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode)) || (latestRun && isUnclassifiedExitFailure(latestRun))) {
     return {
       kind: "non_retryable",
       maxAttempts: 0,
@@ -5038,7 +5040,9 @@ export function recoveryService(
           opts?.issueCreatedAtGte
             ? gte(issues.createdAt, opts.issueCreatedAtGte)
             : undefined,
-          isNull(issues.hiddenAt),
+          // A hidden Agent Chat is still its person's live conversation: it stays a candidate so a message held
+          // while its agent was paused is delivered on resume; nothing else below runs for it.
+          or(isNull(issues.hiddenAt), isNotNull(issues.conversationAgentId)),
           not(unadmittedChatWakeupCondition(issues.id, issues.companyId)),
           notExists(db.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
             eq(caseHandoffs.companyId, issues.companyId),
@@ -5148,7 +5152,7 @@ export function recoveryService(
           }
         }
       }
-      if (isWaitingConversation(issue)) { result.skipped += 1; continue; }
+      if (issue.hiddenAt || isWaitingConversation(issue)) { result.skipped += 1; continue; }
       const executionState = issue.status === "in_review"
         ? parseIssueExecutionState(issue.executionState)
         : null;
