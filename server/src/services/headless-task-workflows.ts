@@ -647,6 +647,7 @@ export async function cancelTask(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
+  opts?: { heartbeat?: ReturnType<typeof heartbeatService> },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.cancel" });
   const parsed = TaskCancelSchema.safeParse(rawInput ?? {});
@@ -735,6 +736,8 @@ export async function cancelTask(
               claimHolderProfile: null,
               checkoutRunId: null,
               executionRunId: null,
+              executionAgentNameKey: null,
+              executionLockedAt: null,
             }
           : {}),
         updatedAt: now,
@@ -777,10 +780,26 @@ export async function cancelTask(
     });
 
     const view = await loadHeadlessIssueView(tx, updated!.id, event.cursor);
-    return { view, event };
+    const unboundRunIds = clearingActiveWork
+      ? [...new Set([issue.executionRunId, issue.checkoutRunId].filter((id): id is string => Boolean(id)))]
+      : [];
+    return { view, event, unboundRunIds };
   });
 
   publishCommittedBoardEvent(committed.event);
+  // A cancelled task's live run stops with it, as when the task is set to cancelled through the issue route.
+  // Dropping the binding alone left the run working on a cancelled task until it finished.
+  for (const runId of committed.unboundRunIds) {
+    const run = await opts?.heartbeat?.getRun(runId).catch(() => null);
+    if (!run || !["queued", "running"].includes(run.status)) continue;
+    await opts!.heartbeat!.cancelRun(runId, "Cancelled because the issue was set to cancelled", {
+      errorCode: "issue_cancelled",
+      eventMessage: "run cancelled because the issue was set to cancelled",
+      eventPayload: { issueId },
+    }).catch(() => {
+      // The task is already cancelled; the run's own release settles it if this stop fails.
+    });
+  }
   return committed.view;
 }
 
