@@ -9,8 +9,8 @@ import { userStopBoundaryAt } from "./run-cancellation.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { and, desc, eq, gte, inArray, isNull, lte, notExists, or, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, issueTreeHolds, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
@@ -24,7 +24,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeupCondition } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
-import { liveExecutionOwnerCondition, scheduledTaskRetryBinding, taskAttemptCondition } from "./task-retry-eligibility.js";
+import { canonicalTaskRetryReceipt, liveExecutionOwnerCondition, scheduledTaskRetryBinding, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
@@ -219,17 +219,44 @@ async function readBoardMessageRetrySource(db: Db, input: {
 export async function retireSupersededTaskRetry(db: Db, input: {
   companyId: string; issueId: string; requestId: string; sourceRunId: string;
 }) {
-  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId),
+  const attempt = and(eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
-  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition());
+  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(attempt)
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
-  const [wake] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
+  const [wake] = await db.select({ agentId: agentWakeupRequests.agentId, requestedAt: agentWakeupRequests.requestedAt,
+    parked: sql<boolean>`${canonicalTaskRetryReceipt()} and ${agentWakeupRequests.runId} is null
+      and ${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'issue_tree_hold_active'
+      and ${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${input.sourceRunId}`,
+  }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
     inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
   )).for("update");
   if (!wake) return false;
+  if (wake.parked) {
+    // A person's verified interaction with a paused task answers that comment,
+    // not the parked Retry. Look past only those turns: another intervening
+    // attempt must still supersede the click even if a comment came last.
+    const run = heartbeatRuns;
+    const context = run.contextSnapshot;
+    const interaction = db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .innerJoin(issueComments, and(eq(issueComments.companyId, agentWakeupRequests.companyId),
+        eq(issueComments.issueId, input.issueId), eq(issueComments.authorUserId, agentWakeupRequests.requestedByActorId),
+        sql`${issueComments.id}::text = ${agentWakeupRequests.payload}->>'commentId'`))
+      .innerJoin(issueTreeHolds, and(eq(issueTreeHolds.companyId, agentWakeupRequests.companyId),
+        eq(issueTreeHolds.mode, "pause"), sql`${issueTreeHolds.id}::text = ${context}#>>'{activeTreeHold,holdId}'`))
+      .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
+        eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+        eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.reason, "issue_commented"),
+        eq(run.agentId, wake.agentId), isNull(run.retryOfRunId), gte(run.createdAt, wake.requestedAt),
+        lte(issueTreeHolds.createdAt, run.createdAt), or(isNull(issueTreeHolds.releasedAt), gte(issueTreeHolds.releasedAt, run.createdAt)),
+        sql`${context}->'treeHoldInteraction' = 'true'::jsonb and ${context}->>'source' = 'issue.comment'
+          and ${context}->>'wakeCommentId' = ${issueComments.id}::text`));
+    const [owner] = await db.select({ id: run.id }).from(run).where(and(attempt, notExists(interaction)))
+      .orderBy(desc(run.createdAt), desc(run.id)).limit(1);
+    if (owner?.id === input.sourceRunId) return false;
+  }
   await notifyStrandedAgentStatus(db, { companyId: input.companyId, agentId: wake.agentId });
   await notifyExternalConversationSettlement(db, input);
   const retired = await db.update(agentWakeupRequests).set({ status: "skipped", error: "task_retry_superseded",
