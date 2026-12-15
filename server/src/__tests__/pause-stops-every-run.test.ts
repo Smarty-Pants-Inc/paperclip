@@ -243,8 +243,8 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     }
   }, 90_000);
 
-  it("a Pause names a run inside a live Pi turn whose stop it hands to the run's controller, beside another pending run, and answers 202", async () => {
-    // This is an api process: the controller that owns the run ends its live turn.
+  it("a Pause names a run inside a live Pi turn whose turn handling it defers, beside another pending run, and answers 202", async () => {
+    // This is an api process: it only reads that a turn is active, and sends no interrupt.
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_SERVER_ROLE", "api");
     const companyId = await newCompany();
@@ -257,9 +257,9 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
 
     expect(await runStatus(liveRunId!)).toBe("cancelled");
-    // Its controller ends the turn; the run is still live when the Pause answers.
+    // The run is still live when the Pause answers.
     expect(await runStatus(turnRunId!)).toBe("running");
-    const named = sorted([`${turnRunId}:handed_off`, `${pendingRunId}:pending`]);
+    const named = sorted([`${turnRunId}:turn_deferred`, `${pendingRunId}:pending`]);
     const paused = await pausedRecords(companyId, agentId);
     expect(paused).toHaveLength(1);
     const stop = stopOf(paused[0]!.details)!;

@@ -207,7 +207,7 @@ export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?:
 
 /** Why a run did not take its Stop. Only these words, never an error's own text,
  * reach a caller or an activity record. */
-export type RunStopFailureReason = "pending" | "handed_off" | "ownership_unverified" | "unconfirmed" | "failed";
+export type RunStopFailureReason = "pending" | "turn_deferred" | "ownership_unverified" | "unconfirmed" | "failed";
 export type RunStopFailure = { runId: string; agentId: string; reason: RunStopFailureReason; code?: string; error: unknown };
 /** Work after a Stop that is not any run's Stop: cleanup after a run already
  * ended, starting the agent's next run, reading its runs, cancelling its wakes. */
@@ -230,7 +230,7 @@ export function classifyRunStopFailure(error: unknown): { reason: RunStopFailure
 
 const REASON_WORDS: Record<RunStopFailureReason, string> = {
   pending: "Stop recorded; its owning controller has not acknowledged it yet",
-  handed_off: "its turn handling was deferred; the Stop is not confirmed",
+  turn_deferred: "its turn handling was deferred; the Stop is not confirmed",
   ownership_unverified: "its runner ownership could not be verified",
   unconfirmed: "its termination was not confirmed",
   failed: "Stop failed",
@@ -2147,9 +2147,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const attempt = async (runId: string, agentId: string, firstPass: boolean): Promise<{ error: unknown } | null> => {
         try {
           if (firstPass && await deferManualPauseForAcceptedResult(db, runId, reason)) {
-            // A live Pi turn: the pause ends the turn (or hands it to the controller that runs it), and the
-            // run finishes through its result. It is still live now.
-            unsettled.push({ runId, agentId, reason: "handed_off", error: undefined });
+            // A live Pi turn: the pause defers its turn handling instead of cancelling the run.
+            // Nothing here confirms the turn or the run has stopped.
+            unsettled.push({ runId, agentId, reason: "turn_deferred", error: undefined });
             return null;
           }
           if (firstPass && await keepQueuedRunForCompanyPause(db, runId, reason, stop)) return null;
