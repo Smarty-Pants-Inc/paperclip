@@ -33,7 +33,7 @@ import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancel
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
-import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../../../services/queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
 import {
   activityLog,
@@ -67,7 +67,7 @@ import { executionRetryAccounting } from "../../../services/execution-recovery-a
 import { issueService, resolveChatOriginPublicationBindings } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
-import { admitExplicitNativeContinuation, undeliveredLegacyUserCommentIds } from "../../../services/explicit-native-continuation.js";
+import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
@@ -949,12 +949,6 @@ async function ownRetryTheDrainPromotes(tx: Db, deps: WakeQueuePostgresAdapterDe
   return await personStoppedRun(tx, run) ? null : w.id;
 }
 
-function isSupersededGitHubReviewStop(run: ReleaseRun): boolean {
-  const cancellation = readRunCancellation(run.resultJson);
-  return run.status === "cancelled" && run.errorCode === "github_review_superseded"
-    && cancellation?.expected === true && cancellation.initiator.type === "system";
-}
-
 async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
   const applies =
     run.runtimeMode === "native" &&
@@ -962,10 +956,6 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
-  // A GitHub review stopped because a newer head's review is queued is an
-  // intended stop with nothing to continue. The queued review owns the task
-  // next, so the release opens no incident and leaves the status alone.
-  if (isSupersededGitHubReviewStop(run)) return false;
   // A pause's stop is intentional: the task keeps its status and resuming
   // continues it. It is never a reconciliation incident with no control. A
   // termination that replaced the pause shares its stop reason, so the agent

@@ -488,7 +488,7 @@ import {
   NativeSessionSteeringError,
 } from "../services/native-runtime/native-session-executor.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
-import { undeliveredLegacyUserCommentIds } from "../services/explicit-native-continuation.js";
+import { undeliveredLegacyUserCommentIds } from "../services/queued-comment-delivery.js";
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,

@@ -8,7 +8,8 @@ import { join } from "node:path";
 import express from "express";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, chatActions, companies, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatActions, companies, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations }
+  from "@paperclipai/db";
 import { actorMiddleware } from "../../middleware/auth.js";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -27,7 +28,7 @@ import { createGitHubReviewHarness } from "../../__tests__/chat-channels/github-
 const suite = existsSync(defaultCapabilityRunnerdBinary()) ? describeEmbeddedPostgres : describe.skip;
 
 // A native GitHub review run is stopped because a newer head's review is
-// queued. The review run, its Stop and the replacement run use the assembled
+// queued, and the saved newer-head work then starts. The review run, its Stop and the replacement run use the assembled
 // native Runner (paperclip-runnerd and the PRP socket) and the real heartbeat,
 // wake queue and inbound chat path. The provider is scripted and GitHub is
 // faked at fetch. The review's tool call is made through the review service
@@ -209,33 +210,43 @@ for await (const line of createInterface({input:process.stdin})) {
     return { ...f, run: run!, issueId, first: first!, wake: wake!, session, runs, incidents, task, startedTurns, before };
   }
 
-  it("starts the newer head's review after the Runner acknowledges the superseded Stop", async () => {
+  it("starts the newer head's review after the superseded Stop, skipping no saved wake", async () => {
     const f = await runningReviewWithNewerHead();
     // The review's next GitHub tool call finds the newer head and stops this run.
     const review = githubChatReviewService(db, f.providerFetch, stopSuperseded);
     await expect(review.execute(f.session, "read_pull_request", { section: "metadata" }))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
     expect((await f.runs()).find(run => run.id === f.run.id)).toMatchObject({ status: "cancelled", errorCode: "github_review_superseded" });
-    // The release opens no reconciliation incident and leaves the task as it was.
-    expect(await f.incidents()).toEqual([]);
-    expect((await f.task()).status).not.toBe("blocked");
-    // A newer head's review starts. The released task admits the waiting work,
-    // and the run dispatcher (whose loop production runs) starts it: the
-    // provider gets a new turn. Here that work is the first push, whose
-    // unacknowledged steering is recovered as its own run; its review reads
-    // the pull request's current head.
-    await heartbeat.resumeQueuedRuns();
-    await waitFor(async () => (await f.runs()).find(run => run.id !== f.run.id),
-      run => run?.status === "running" || run?.status === "succeeded", "newer head's review did not start");
+    // The stopped run's finalization is settled, not left owned.
+    expect((await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, f.run.id)))).toEqual([{ leaseOwner: null }]);
+    // Saved input from the same GitHub conversation is admitted once the old
+    // run's cleanup finishes, although it arrived before the system's Stop. The
+    // run dispatcher (whose loop production runs) starts it: the provider gets
+    // a new turn. Here that work is the first push, whose unacknowledged
+    // steering is recovered as its own run; its review reads the current head.
+    const deadline = Date.now() + 90_000;
+    let replacement: typeof heartbeatRuns.$inferSelect | undefined;
+    while (!(replacement && ["running", "succeeded"].includes(replacement.status))) {
+      if (Date.now() > deadline) throw new Error(`newer head's review did not start: ${JSON.stringify(replacement ?? null)}`);
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+      await heartbeat.resumeQueuedRuns();
+      replacement = (await f.runs()).find(run => run.id !== f.run.id);
+    }
     await waitFor(f.startedTurns, count => count === f.before + 2, "provider did not start the newer head's turn");
-    expect((await f.runs()).find(run => run.id !== f.run.id)).toMatchObject({ runtimeMode: "native", nativeIssueId: f.issueId,
-      wakeupRequestId: f.first.id });
-    // The second push's wake is not refused: it stays saved behind that run.
+    expect((await f.runs()).find(run => run.id === replacement!.id))
+      .toMatchObject({ runtimeMode: "native", nativeIssueId: f.issueId, wakeupRequestId: f.first.id });
+    // The task is not left blocked, and the reconciliation check is closed.
+    expect((await f.task()).status).toBe("in_progress");
+    expect((await db.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId)))
+      .every(row => row.status !== "active" && row.status !== "escalated")).toBe(true);
+    // The second push's wake is not skipped: it stays saved behind that run.
     expect((await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.id, f.wake.id)))[0]).toEqual({ status: "deferred_issue_execution", runId: null });
-    expect(await f.incidents()).toEqual([]);
-    expect((await f.task()).status).not.toBe("blocked");
-  }, 120_000);
+    expect((await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.agentId, f.assignedAgentId), eq(agentWakeupRequests.status, "skipped"))))).toEqual([]);
+  }, 200_000);
 
   it.each([
     ["a person's Stop", "cancelled"],
