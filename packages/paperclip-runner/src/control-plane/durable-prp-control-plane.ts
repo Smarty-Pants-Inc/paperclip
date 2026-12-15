@@ -3490,7 +3490,10 @@ export class DurablePrpControlPlane {
       if (this.#pendingSemanticCalls.has(commandId) || this.#getCommand(commandId)) continue;
       this.#pendingSemanticCalls.add(commandId);
       try {
-        // A copy: the callback must not be able to edit the journal record, which the checkpoint holds as-is.
+        // The result's digest is taken from the journal input before the callback runs. The callback gets
+        // a copy, so it cannot edit the journal record the checkpoint holds, and an edit to its copy cannot
+        // make the result disagree with the journal it settles.
+        const inputDigest = canonicalDigest(semantic.input);
         const call = { callId: semantic.callId, operationId: semantic.operationId, input: structuredClone(semantic.input),
           sourceEventId: event.sourceEventId, sourceEventType: event.eventType,
           correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
@@ -3500,8 +3503,8 @@ export class DurablePrpControlPlane {
         const outcome = await this.#recoverSemanticToolInput({ ...call, admission });
         if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return;
         if (!outcome || this.#getCommand(commandId)) continue;
-        const { input, ...metadata } = call;
-        this.#queueSemanticToolResult({ ...metadata, inputDigest: canonicalDigest(input) },
+        const { input: _callbackInput, ...metadata } = call;
+        this.#queueSemanticToolResult({ ...metadata, inputDigest },
           outcome.result, outcome.isError === true, commandId);
         await this.flushCheckpoint();
       } finally {
