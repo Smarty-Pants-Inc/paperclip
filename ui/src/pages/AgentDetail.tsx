@@ -563,7 +563,7 @@ export function AgentDetail() {
     onSuccess: (updated, { target }) => {
       if (resolvedCompanyId) queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(target.id) });
-      if (target.status === "terminated" || !syncAgentRouteAfterRename(queryClient, navigate, target, updated, urlTab ?? "overview")) {
+      if (!syncAgentRouteAfterRename(queryClient, navigate, target, updated, urlTab ?? "overview")) {
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(target.id) });
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentRouteRef(target)) });
       }
