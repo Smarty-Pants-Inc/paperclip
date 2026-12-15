@@ -921,7 +921,7 @@ export function resolveHeartbeatSchedulingSuppression(
   return { suppressed: false, reason: null };
 }
 
-/** The issue values a live-reply fence expects after this run (#22134, LR-WIRE-2): what preparation
+/** The issue values a live-reply fence expects after this run: what preparation
  * read, except the columns this run itself wrote, verified against what it wrote. Null when any column moved
  * for another reason: the entry then keeps no stamp and the next message takes the full path. */
 async function expectedIssueAfterOwnWrites(db: Db, input: {
@@ -2372,7 +2372,7 @@ export function heartbeatService(
     let readFailureReportSecrets: () => string[] = () => [];
     let identityRedactor = createAgentIdentityRedactor();
 
-    // Live reply (#22134): this run's configuration stamp, read before any configuration read so a
+    // Live reply: this run's configuration stamp, read before any configuration read so a
     // change during preparation is never recorded as the state it prepared under. When this process holds
     // the conversation's open session, the same read gates its lease and prior run and decides the live path.
     const liveIssueId = runOptions.nativeLeaseOwner || runOptions.nativeRestartRecovery ? null
@@ -3270,7 +3270,7 @@ export function heartbeatService(
         ...(liveWarm?.leaseId && liveWarm.providerLeaseId && liveWarm.environmentId ? { liveWarmLease: {
           leaseId: liveWarm.leaseId, providerLeaseId: liveWarm.providerLeaseId, environmentId: liveWarm.environmentId,
           remoteCwd: liveWarm.remoteCwd, priorRunId: liveWarm.priorRunId,
-          // Re-proved at the handoff and before each resume retry (S1-2), never admission's answer alone.
+          // Re-proved at the handoff and before each resume retry, never admission's answer alone.
           isLive: ((environmentId: string, providerLeaseId: string, priorRunId: string) =>
             () => liveWarmNativeSessionOnLease({ environmentId, providerLeaseId, priorRunId }))(
             liveWarm.environmentId, liveWarm.providerLeaseId, liveWarm.priorRunId),
@@ -4095,7 +4095,7 @@ export function heartbeatService(
           if (!(await pending.probed)) await timePreparation("github_launchers", pending.restage);
           githubLaunchersPending = undefined;
         }
-        // STAMP-2 fence, run by the executor at this run's successful warm release (LR-WIRE-2). The expected
+        // The configuration fence, run by the executor at this run's successful warm release. The expected
         // issue values are the ones preparation read, plus only this run's verified own writes: its first
         // workspace binding and its responsible-person initialization. The stamp is kept only when every
         // issue column still holds those values, the saved task session names this run (its own publication),

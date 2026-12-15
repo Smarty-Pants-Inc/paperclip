@@ -151,7 +151,7 @@ type Lifecycle = ReturnType<typeof createHeartbeatLifecycle>;
 export interface HeartbeatRuntimeExecutionInput {
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
-  /** The live-reply configuration fence, recorded on the warm entry this run registers (#22134). */
+  /** The live-reply configuration fence, recorded on the warm entry this run registers. */
   liveReply?: { resolveConfigurationStamp: () => Promise<string | null> };
   options: {
     nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup" }) => NativeSessionBackend;

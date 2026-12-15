@@ -1244,7 +1244,7 @@ function liveWarmEntryIdle(sessionId: string, entry: WarmNativeSession): boolean
 
 /** Re-proof at the live lease handoff (and before each resume retry): this process's warm entry that the
  * prior run registered on this box is still idle, and its transport positively reports one authenticated
- * Runner connection with nothing closing (S1-2). Synchronous; false, or a session that cannot report,
+ * Runner connection with nothing closing. Synchronous; false, or a session that cannot report,
  * sends acquisition to the ordinary resume. */
 export function liveWarmNativeSessionOnLease(input: { environmentId: string; providerLeaseId: string; priorRunId: string }): boolean {
   for (const [sessionId, entry] of warmNativeSessions) {
@@ -16539,7 +16539,7 @@ async function executePaperclipNativeSessionAttempt(
           }
         };
       } else {
-        // The live-reply fence runs once the turn has settled and published its task session (LR-WIRE-2),
+        // The live-reply fence runs once the turn has settled and published its task session,
         // so a first reply after a new chat or /new can match; it stamps only this registration's entry.
         const releasedEntry = retainSession ? warmNativeSessions.get(warmSessionId) : undefined;
         await timeController("warm_release", () => releaseWarmNativeSession(
