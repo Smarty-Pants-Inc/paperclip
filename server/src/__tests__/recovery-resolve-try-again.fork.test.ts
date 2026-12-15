@@ -4,7 +4,7 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns,
-  issueComments, issues } from "@paperclipai/db";
+  issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -46,6 +46,12 @@ describe.skipIf(!support.supported)("Try again on a still-held task", () => {
       await db.execute(sql`insert into ${sql.identifier(table)}
         select * from json_populate_recordset(null::${sql.identifier(table)}, ${JSON.stringify(list)}::json)`);
     }
+    // As in production: the stopped run had started, and its finalization ended terminal after one attempt.
+    const [started] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, ids.runId));
+    await db.update(heartbeatRuns).set({ startedAt: new Date(started!.finishedAt!.getTime() - 120_000) })
+      .where(eq(heartbeatRuns.id, ids.runId));
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", attempt: 1 })
+      .where(eq(nativeRunFinalizations.runId, ids.runId));
     if (options.stoppedBy === "person") {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, ids.runId));
       await db.update(heartbeatRuns).set({ errorCode: "operator_interrupted", resultJson: { ...run!.resultJson,
