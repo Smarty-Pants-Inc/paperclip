@@ -61,10 +61,11 @@ export function systemRecordedContinuation(evidence: Record<string, unknown> | n
 
 /** The row-level SQL twin of `runStoppedByPerson`, over any result_json expression (a column of an aliased table, or heartbeatRuns.resultJson). */
 export function personStoppedResultSql(result: SQL): SQL {
-  return sql`((${result} ? 'personStop' and (${result}#>'{personStop,pending}' is null or jsonb_array_length(coalesce(${result}#>'{personStop,pending}', '[]'::jsonb)) > 0))
+  // coalesce: an absent key reads NULL, and `not NULL` would drop every row nobody stopped from the lanes that exclude stopped runs.
+  return sql`coalesce(((${result} ? 'personStop' and (${result}#>'{personStop,pending}' is null or jsonb_array_length(coalesce(${result}#>'{personStop,pending}', '[]'::jsonb)) > 0))
     or ${result} ? 'personStopHeld' or ${result}#>>'{startupCancellation,requestedBy,type}' in ('board', 'user') or ${result} ? 'retirementRetryStop'
     or ${result}->>'operatorInterrupted' = 'true' or ${result}->>'cancelledByActorType' = 'user'
-    or ${result}#>>'{cancellation,initiator,type}' in ('user', 'agent'))`;
+    or ${result}#>>'{cancellation,initiator,type}' in ('user', 'agent')), false)`;
 }
 
 /** The same reading in SQL, for a task's runs: any run of this issue that a person stopped at or after `since`, by the Stop's OWN time
