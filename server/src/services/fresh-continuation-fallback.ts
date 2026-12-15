@@ -659,7 +659,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // is the person's request: the hourly cap does not pace it.
   let personInput = false;
   const personCommentIds: string[] = [];
-  const personMessageWakeIds: string[] = [];
   for (const wake of savedWakes) {
     const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
     if (refused && !commentIds.length && object(wake.payload).taskRetry) {
@@ -672,10 +671,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       // Only a message not yet delivered, or a Retry, is a person's request;
       // other saved wakes (an annotation reply, a status change) are not.
       personInput ||= wake.personOwn === true && (undelivered.length > 0 || Boolean(object(wake.payload).taskRetry));
-      if (wake.personOwn === true && undelivered.length) {
-        personCommentIds.push(...undelivered);
-        personMessageWakeIds.push(wake.id);
-      }
+      if (wake.personOwn === true) personCommentIds.push(...undelivered);
     }
   }
   // A person's Retry that was refused at dispatch is still that person's request.
@@ -763,14 +759,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     reason: "exact_resumption_unavailable", isolation, unverifiedActions: unverified, recordedAt: now.toISOString(),
     ...(owned.some(isRestoreHold) ? { heldFiles: "kept_not_applied" } : {}),
     ...(refused ? { refusedAtDispatchRunId: refused.id, requestedBy: personAsked ? "person_retry" : "system" } : {}) };
-  // The recorded continuation carries the person's messages, so their saved
-  // wakes are consumed with it: none stays waiting on the board after the run.
-  if (boundPersonInput.length) {
-    await tx.update(agentWakeupRequests).set({ status: "coalesced", finishedAt: now, updatedAt: now,
-      payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ coalescedIntoFreshContinuationOf: run.id })}::jsonb` })
-      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-        inArray(agentWakeupRequests.id, personMessageWakeIds)));
-  }
+  // The person's saved wakes stay deferred until a run actually carries their
+  // messages: the delivery that creates that run consumes them (execution-recovery-resolution.ts).
   // A person's continuation is delivered by the person-input pass, not after the system's spacing.
   if (personInput && delivery === "recorded") await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionPersonInput);
   if (refused && delivery === "recorded") {

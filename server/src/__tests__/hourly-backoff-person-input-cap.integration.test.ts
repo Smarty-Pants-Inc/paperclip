@@ -153,6 +153,11 @@ suite("hourly back-off and a person's own input", () => {
       payload: withQueuedCommentIdsInWakePayload({ issueId: f.issueId, commentId: message!.id }, [message!.id]) });
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
       .toMatchObject({ kind: "continued", isolation: "fresh_isolated_workspace", delivery: "recorded" });
+    // Recorded is not delivered: until a run carries the message, its saved wake keeps waiting,
+    // so any other path that starts the task still leaves the message to run.
+    expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`)))
+      .toHaveLength(1);
     // Keep the agent's one slot busy so the delivered continuation stays queued and readable.
     const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
     await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
