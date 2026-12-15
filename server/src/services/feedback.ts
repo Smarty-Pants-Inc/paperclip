@@ -2,7 +2,7 @@ import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notificatio
 import { sessionUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { and, asc, desc, eq, getTableColumns, gte, isNull, lt, lte, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gte, isNotNull, isNull, lt, lte, ne, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1946,41 +1946,76 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
 
       for (const row of rows) {
         if (input?.signal?.aborted) break;
-        // Nothing leaves the instance unless its preference is "allowed" right
-        // before each upload; the remaining traces stay pending until it is.
+        // A quick check before the bundle is built; the check that authorizes the upload is at dispatch, below.
         if (await effectiveFeedbackSharingPreference(db) !== "allowed") break;
+        // Only a shared export with an id is ever sent.
+        const exportId = row.exportId;
+        if (!exportId || !row.destination) continue;
         const attemptAt = input?.now ?? new Date();
-        attempted += 1;
+        // Every write for this export names its generation, so a later vote's revision (a new exportId, or a refused
+        // share saved local_only) is never marked sent or failed by an older attempt.
+        const thisExport = and(eq(feedbackExports.id, row.id), eq(feedbackExports.exportId, exportId));
+        const failedWrite = (attemptCount: number, error: unknown) => ({
+          status: "failed",
+          attemptCount: attemptCount + 1,
+          lastAttemptedAt: attemptAt,
+          failureReason: truncateFailureReason(error),
+          updatedAt: attemptAt,
+        });
 
+        let bundle: Awaited<ReturnType<typeof buildFeedbackTraceBundleFromRow>>;
         try {
-          const bundle = await buildFeedbackTraceBundleFromRow(db, row);
-          await shareClient.uploadTraceBundle(bundle, input?.signal);
+          bundle = await buildFeedbackTraceBundleFromRow(db, row);
+        } catch (error) {
+          attempted += 1;
+          failed += 1;
+          await db.update(feedbackExports).set(failedWrite(row.attemptCount, error)).where(and(
+            thisExport,
+            or(eq(feedbackExports.status, "pending"), eq(feedbackExports.status, "failed")),
+          ));
+          continue;
+        }
 
-          await db
+        // Dispatch runs in one transaction. The settings row is read FOR SHARE, so a revocation committed while the
+        // bundle was built is seen here and nothing is sent; a revocation made during the upload waits until it settles
+        // (at most the upload timeout). The export row is locked SKIP LOCKED for this generation only, so one controller
+        // sends it; another skips it and then finds it sent. A crash rolls back and leaves the row unsent.
+        const outcome = await db.transaction(async (tx) => {
+          if (await effectiveFeedbackSharingPreference(tx) !== "allowed") return "stopped" as const;
+          const [claimed] = await tx
+            .select({ attemptCount: feedbackExports.attemptCount })
+            .from(feedbackExports)
+            .where(and(
+              thisExport,
+              isNotNull(feedbackExports.destination),
+              or(eq(feedbackExports.status, "pending"), eq(feedbackExports.status, "failed")),
+            ))
+            .for("update", { skipLocked: true });
+          if (!claimed) return "skipped" as const;
+          try {
+            await shareClient.uploadTraceBundle(bundle, input?.signal);
+          } catch (error) {
+            await tx.update(feedbackExports).set(failedWrite(claimed.attemptCount, error)).where(thisExport);
+            return "failed" as const;
+          }
+          await tx
             .update(feedbackExports)
             .set({
               status: "sent",
-              attemptCount: row.attemptCount + 1,
+              attemptCount: claimed.attemptCount + 1,
               lastAttemptedAt: attemptAt,
               exportedAt: attemptAt,
               failureReason: null,
               updatedAt: attemptAt,
             })
-            .where(eq(feedbackExports.id, row.id));
-          sent += 1;
-        } catch (error) {
-          await db
-            .update(feedbackExports)
-            .set({
-              status: "failed",
-              attemptCount: row.attemptCount + 1,
-              lastAttemptedAt: attemptAt,
-              failureReason: truncateFailureReason(error),
-              updatedAt: attemptAt,
-            })
-            .where(eq(feedbackExports.id, row.id));
-          failed += 1;
-        }
+            .where(thisExport);
+          return "sent" as const;
+        });
+        if (outcome === "stopped") break;
+        if (outcome === "skipped") continue;
+        attempted += 1;
+        if (outcome === "sent") sent += 1;
+        else failed += 1;
       }
 
       return {
