@@ -1,3 +1,4 @@
+import { runStoppedByPerson } from "../person-stop-result.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
@@ -2174,9 +2175,14 @@ export async function claimNativeRestartRecoveries(input: {
 
       const hold = admission.exhausted;
       const preserveExecutionBinding = hold !== null;
-      const claimKind = hold || ownershipChanged || exhaustedRemoteRetry || interruptionExpired ? null : classification.claimKind;
+      // A run a person stopped is the person's move: a restart never launches its runner again (resume or bootstrap), whatever the evidence says. A runner
+      // that survived is still reattached below: that supervises the live run to its own end and starts no turn.
+      const stoppedByPerson = runStoppedByPerson(row.run)
+        && (classification.claimKind === "resume_dead_runner" || classification.claimKind === "bootstrap_incomplete");
+      const claimKind = hold || ownershipChanged || exhaustedRemoteRetry || interruptionExpired || stoppedByPerson ? null : classification.claimKind;
       const reason = hold?.reason ?? (ownershipChanged
         ? "task_ownership_or_status_changed"
+        : stoppedByPerson ? "stopped_by_person"
         : exhaustedRemoteRetry ? "execution_recovery_budget_exhausted"
           : interruptionExpired ? "native_interruption_deadline_exceeded" : classification.reason);
       // No person is asked to inspect or reconcile: unless the cause is the
