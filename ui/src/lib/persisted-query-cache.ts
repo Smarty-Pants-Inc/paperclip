@@ -163,6 +163,19 @@ function companyIdsFor(client: QueryClient, userId: string): string[] {
   return (result?.companies ?? []).map(company => company.id).filter(id => typeof id === "string" && id.length > 0);
 }
 
+/**
+ * True for the sidebar Recents' navigation summary batch of this person: every
+ * row carries the viewer's navigation facts. Restoring it lets the saved task
+ * rows draw in the same first frame as the saved chat rows; the batch is
+ * revalidated on mount like every other restored read.
+ */
+function isNavigationSummaryBatch(key: readonly unknown[], data: unknown, userId: string): boolean {
+  const [root, companyId, kind, keyUserId, ids] = key;
+  return root === "issues" && kind === "summaries" && key.length === 5 && keyUserId === userId && Array.isArray(ids)
+    && Array.isArray(data) && data.length > 0
+    && data.every(row => object(row)?.companyId === companyId && typeof object(row)?.isRecentEligibleForMe === "boolean");
+}
+
 export function persistedQueryScope(key: readonly unknown[], data: unknown, userId: string, companyIds: readonly string[], taskCompanies?: ReadonlyMap<string, string>): string | null | undefined {
   const [root, second, third] = key;
   const chatRef = taskChatFirstFrameRef(key);
@@ -190,6 +203,7 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
   if (["sidebar-badges", "agents", "built-in-agents"].includes(String(root)) && key.length === 2) return second;
   if (root === "projects" && key.length <= 3) return second;
   if (root === "agent-chats" && key.length === 3 && third === userId) return second;
+  if (isNavigationSummaryBatch(key, data, userId)) return second;
   if (root === "primary-agent" && third === userId && key.length === 3) return second;
   if (root === "issues" && third === "mine-context" && key.length === 4 && key[3] === userId && object(data)?.userId === userId) return second;
   if (root === "inbox" && third === "mine-reveal-sources" && key.length === 4 && key[3] === userId
@@ -465,6 +479,19 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     for (const query of state.queries) {
       const key = hashKey(query.queryKey);
       if (!merged.has(key) || merged.get(key)!.state.dataUpdatedAt <= query.state.dataUpdatedAt) merged.set(key, query);
+    }
+    // Each change to the Recents membership is a new batch key: keep only the
+    // newest navigation batch per company.
+    const newestBatch = new Map<string, SavedQuery>();
+    for (const query of merged.values()) {
+      if (!isNavigationSummaryBatch(query.queryKey, query.state.data, userId)) continue;
+      const companyId = String(query.queryKey[1]);
+      const kept = newestBatch.get(companyId);
+      if (!kept || kept.state.dataUpdatedAt < query.state.dataUpdatedAt) newestBatch.set(companyId, query);
+    }
+    for (const [key, query] of merged) {
+      if (isNavigationSummaryBatch(query.queryKey, query.state.data, userId)
+        && newestBatch.get(String(query.queryKey[1])) !== query) merged.delete(key);
     }
     const rank = (query: SavedQuery) => {
       const visit = visits.get(issueIdentity(query));
