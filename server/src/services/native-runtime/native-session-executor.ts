@@ -9036,18 +9036,46 @@ async function pluginRunnerReceiptNamesOlderRun(input: { db: Db; execution: Nati
   } catch { return false; }
 }
 
-/** The Runner state a product-stopped box leaves (lost_box_stopped): never 'suspended'. Settled enough to be ignored only when it is 'ready' or 'recoverable_failure', has no
- * warm transition, no pending terminal delivery and no pending provider cleanup, and every undelivered outbox item belongs to the finalized failed owner itself. Anything
- * else (an item of another run, an item with no readable run) keeps runner_not_settled. */
-export function lostBoxRunnerStateSettled(state: Record<string, unknown>, ownerRunId: string): boolean {
+/** Runs whose restore admitted a result-less owner whose box the product stopped (lost_box_stopped), by the continuation's run id, to the owner's run id: carried from the restore
+ * to launch preparation, which must accept that owner's not-suspended Runner state and nothing else. Set once, read once, never persisted. */
+const lostBoxAdmissions = new Map<string, string>();
+
+/** The Runner state a product-stopped box leaves (lost_box_stopped): never 'suspended'. Settled enough to be ignored only when it is 'ready' or 'recoverable_failure' and has no
+ * warm transition, and every undelivered thing in it belongs to the finalized failed owner itself or is a completed command's terminal result: an outbox item of the owner
+ * (anything else, or an item with no readable run, keeps runner_not_settled), a pending terminal delivery that is a well-formed command result (command id, a positive
+ * controller sequence, a command type, and the lifecycle the state itself holds: the result of a command that completed and was never acknowledged, never a turn in flight),
+ * and a pending provider cleanup only when it names the owner's run. None of it is replayed or adopted. */
+export function lostBoxRunnerStateSettled(state: Record<string, unknown>, ownerRunId: string, terminalRunIds: ReadonlySet<string> = new Set()): boolean {
   if (!["ready", "recoverable_failure"].includes(String(state.lifecycle))) return false;
-  if (state.warmTransition != null || state.pendingTerminalDelivery != null || state.pendingProviderCleanup != null) return false;
+  if (state.warmTransition != null) return false;
+  if (state.pendingTerminalDelivery != null) {
+    const pending = record(state.pendingTerminalDelivery);
+    if (typeof pending.commandId !== "string" || !pending.commandId || typeof pending.commandType !== "string" || !pending.commandType
+      || !Number.isSafeInteger(pending.controllerSeq) || Number(pending.controllerSeq) <= 0 || pending.lifecycle !== state.lifecycle) return false;
+  }
+  if (state.pendingProviderCleanup != null && record(state.pendingProviderCleanup).runId !== ownerRunId) return false;
   if (!Array.isArray(state.outbox)) return false;
   return state.outbox.every(item => {
     const envelope = record(record(item).envelope);
     const runId = envelope.runId ?? record(envelope.payload).runId;
-    return runId === ownerRunId;
+    return typeof runId === "string" && (runId === ownerRunId || terminalRunIds.has(runId));
   });
+}
+
+/** The runs named by the Runner state's undelivered outbox that are TERMINAL runs of this very session (same company, agent and session): an unacknowledged event of the run
+ * before the failed one belongs to a run that ended, and nothing of it is replayed. A run that is not terminal, or not this session's, is never in the set. */
+export async function lostBoxOutboxTerminalRunIds(input: { db: Db; execution: NativeExecutionInput }, state: Record<string, unknown>): Promise<Set<string>> {
+  const ids = new Set<string>();
+  if (Array.isArray(state.outbox)) for (const item of state.outbox) {
+    const envelope = record(record(item).envelope);
+    const runId = envelope.runId ?? record(envelope.payload).runId;
+    if (typeof runId === "string" && runId) ids.add(runId);
+  }
+  if (ids.size === 0 || ids.size > 16) return new Set();
+  const { binding } = input.execution;
+  const rows = await input.db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)), inArray(heartbeatRuns.id, [...ids])));
+  return new Set(rows.filter(row => TERMINAL_HEARTBEAT_RUN_STATUSES.has(row.status)).map(row => row.id));
 }
 
 /** The controller checkpoint and Runner lifecycle have separate authorities.
@@ -9111,9 +9139,10 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   // suspended (only a controller's runner.suspend writes that). It is accepted only as settled evidence of a dead run and is NEVER adopted live or saved as a checkpoint: the
   // new run attaches the durable provider session to a fresh run authority. The undelivered outbox of the finalized failed run is not replayed.
   if (lostBoxOwner && state.lifecycle !== "suspended") {
-    if (!lostBoxRunnerStateSettled(state, prior.runId)) throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
+    if (!lostBoxRunnerStateSettled(state, prior.runId, await lostBoxOutboxTerminalRunIds(input, state))) throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
     logger.warn({ priorRunId: prior.runId, lifecycle: String(state.lifecycle), outbox: (state.outbox as unknown[]).length },
       "a product-stopped box's Runner state was not adopted; its outbox is not replayed (lost_box_stopped)");
+    lostBoxAdmissions.set(input.execution.binding.runId, prior.runId);
     return;
   }
   // A running warm source keeps the existing live-adoption identity, idle,
@@ -20957,7 +20986,7 @@ async function createRunnerdBackendWithinSessionClaim(
   let transientResumeProviderStateReadFailure: Error | undefined;
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
-    accept: "suspended" | "idle_ready" | "idle_suspended" = "suspended",
+    accept: "suspended" | "idle_ready" | "idle_suspended" | "lost_box" = "suspended",
   ): Promise<{
     complete: boolean;
     runnerState: Record<string, unknown> | null;
@@ -21065,7 +21094,12 @@ async function createRunnerdBackendWithinSessionClaim(
     ) {
       throw new Error("runner_harness_state_mismatch: runner_identity");
     }
-    if (runnerState.lifecycle !== (accept === "idle_ready" ? "ready" : "suspended")) {
+    // lost_box: the Runner state of the owner a product-stopped box was admitted for (its restore recorded it): that owner's own run, 'ready' or 'recoverable_failure', nothing in
+    // flight but its own unsent events. Any other state is read as not suspended, as before.
+    const lostBoxOwnerRunId = accept === "lost_box" ? lostBoxAdmissions.get(input.execution.binding.runId) : undefined;
+    const lostBoxStateAccepted = accept === "lost_box" && lostBoxOwnerRunId !== undefined && runnerState.runId === lostBoxOwnerRunId
+      && lostBoxRunnerStateSettled(runnerState, lostBoxOwnerRunId, await lostBoxOutboxTerminalRunIds(input, runnerState));
+    if (accept === "lost_box" ? !lostBoxStateAccepted : runnerState.lifecycle !== (accept === "idle_ready" ? "ready" : "suspended")) {
       const notSuspendedRunId = typeof runnerState.runId === "string" ? runnerState.runId : null;
       if (source === "host_preparation" && notSuspendedRunId === input.execution.binding.runId) {
         await inspectOwnUnpreparedBootstrap();
@@ -21108,7 +21142,7 @@ async function createRunnerdBackendWithinSessionClaim(
       if (transientReadRefused) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
-    if (accept !== "suspended" && !idleReadyHarnessStateIsSettled(runnerState, providerState,
+    if (accept !== "suspended" && accept !== "lost_box" && !idleReadyHarnessStateIsSettled(runnerState, providerState,
         accept === "idle_ready" ? "ready" : "suspended")) {
       return { complete: false, runnerState: null, providerSessionIdentity: null, incompleteReason: "not_suspended" };
     }
@@ -21806,7 +21840,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     await input.onLog?.("stdout", "[paperclip-runner] Starting a new runner from the saved state of the runner whose connection lease ended.\n");
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed") {
                     const reuseStartedAtMs = Date.now();
-                    const state = await measureNativeRunnerSpan(
+                    let state = await measureNativeRunnerSpan(
                       input.trace,
                       "sandbox.lease.resume",
                       () => inspectRemoteHarnessState("host_preparation"),
@@ -21820,6 +21854,13 @@ async function createRunnerdBackendWithinSessionClaim(
                         },
                       },
                     );
+                    // The restore admitted a result-less owner whose box the product stopped: its Runner state is not suspended, and it is read once more as that owner's own
+                    // leftovers (lostBoxRunnerStateSettled), never adopted: runnerd is relaunched in place on this box and attaches the durable provider session to a fresh run
+                    // authority. Any other not-suspended state still refuses below.
+                    if (!state.complete && state.incompleteReason === "not_suspended" && lostBoxAdmissions.has(input.execution.binding.runId)) {
+                      state = await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", () => inspectRemoteHarnessState("host_preparation", "lost_box"));
+                    }
+                    lostBoxAdmissions.delete(input.execution.binding.runId);
                     if (
                       !state.complete ||
                       !state.runnerState ||
