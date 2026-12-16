@@ -4,6 +4,9 @@
 // heartbeat and wake queue on embedded Postgres, with real local processes as the agents' turns; the task drain only
 // holds new runs from starting until the case releases them.
 import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import express, { type Request } from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
@@ -18,6 +21,22 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
+
+// The one pause in the claim of a queued run that the interleaving case needs: the claim has read the run and not yet
+// written it. The real check still runs after the pause. Armed by one case only; every other call passes straight through.
+const claimPause = vi.hoisted(() => ({ once: null as null | (() => Promise<void>) }));
+vi.mock("../services/queued-interaction-response.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/queued-interaction-response.js")>();
+  return {
+    ...actual,
+    isVerifiedDependencyInteractionResponse: async (...args: Parameters<typeof actual.isVerifiedDependencyInteractionResponse>) => {
+      const pause = claimPause.once;
+      claimPause.once = null;
+      if (pause) await pause();
+      return actual.isVerifiedDependencyInteractionResponse(...args);
+    },
+  };
+});
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a comment that joins a waiting review stage wake", () => {
@@ -48,7 +67,7 @@ const support = await getEmbeddedPostgresTestSupport();
     return server;
   }
 
-  async function task() {
+  async function task(reviewerTurn?: string) {
     const companyId = randomUUID(), projectId = randomUUID();
     const prefix = `S${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`;
     await db.insert(companies).values({ id: companyId, name: "Stage wake", issuePrefix: prefix,
@@ -58,7 +77,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const [worker] = await db.insert(agents).values({ companyId, name: "Worker", role: "engineer", status: "idle",
       adapterType: "process", adapterConfig: idle }).returning();
     const [reviewer] = await db.insert(agents).values({ companyId, name: "Reviewer", role: "qa", status: "idle",
-      adapterType: "process", adapterConfig: idle }).returning();
+      adapterType: "process", adapterConfig: reviewerTurn ? { ...idle, args: ["-e", reviewerTurn] } : idle }).returning();
     await db.insert(companyMemberships).values([
       { companyId, principalId: boardUser, principalType: "user", status: "active", membershipRole: "owner" },
       { companyId, principalId: worker!.id, principalType: "agent", status: "active", membershipRole: "member" },
@@ -183,4 +202,78 @@ const support = await getEmbeddedPostgresTestSupport();
     const [after] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, t.issueId));
     expect(after!.executionState).toMatchObject({ status: "pending", currentStageId: t.stageId });
   }, 60_000);
+
+  it("keeps a second comment that joins the queued review run while the claim answers the first as a reply", async () => {
+    const t = await task();
+    const [company] = await db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, t.companyId));
+    const [blocker] = await db.insert(issues).values({ companyId: t.companyId, title: "Import the ledger", status: "todo",
+      issueNumber: 2, identifier: `${company!.prefix}-2` }).returning();
+    startTaskDrain();
+    await toReview(t);
+    await vi.waitFor(async () => expect((await stageWakes(t)).map(wake => wake.status)).toEqual(["queued"]), { timeout: 10_000 });
+    const [stage] = await stageWakes(t);
+    const runContext = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, stage!.runId!)))[0]?.contextSnapshot;
+    const edited = await request(app(t.board)).patch(`/api/issues/${t.issueId}`)
+      .send({ blockedByIssueIds: [blocker!.id], comment: "The ledger import has to land first; meanwhile, are the totals right?" });
+    expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+    const [first] = await db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId));
+    await vi.waitFor(async () => expect(queuedCommentIdsFromRunContext(await runContext())).toEqual([first!.id]), { timeout: 10_000 });
+
+    // The claim has read the run holding the first comment and not yet written it as a reply; a second comment joins the run.
+    let secondId = "";
+    claimPause.once = async () => {
+      secondId = await comment(t, "And is the rounding in the totals right?");
+      await vi.waitFor(async () => expect(queuedCommentIdsFromRunContext(await runContext())).toContain(secondId), { timeout: 10_000 });
+    };
+    stopTaskDrain();
+    await heartbeat.resumeQueuedRunsForAgent(t.companyId, t.reviewer.id);
+    await vi.waitFor(async () => expect(["queued", "running"]).not.toContain((await db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, stage!.runId!)))[0]?.status), { timeout: 20_000 });
+    await heartbeat.drainActiveRunExecutions();
+    expect(claimPause.once, "the claim reached its pause").toBeNull();
+    // Both comments reach the reviewer, in the reply.
+    const delivered = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, t.reviewer.id)))
+      .filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(secondId));
+    expect(delivered.map(run => run.status)).toEqual(["succeeded"]);
+    expect(queuedCommentIdsFromRunContext(delivered[0]!.contextSnapshot)).toEqual(expect.arrayContaining([first!.id, secondId]));
+    expect(delivered[0]!.contextSnapshot).not.toHaveProperty("executionStage");
+  }, 60_000);
+
+  it("does not answer the joined comment again when a blocker is added during a silent review turn", async () => {
+    // The reviewer's turn stays live until the case opens the gate, then ends without a comment or a verdict.
+    const gate = join(mkdtempSync(join(tmpdir(), "stage-wake-gate-")), "open");
+    const t = await task(`const gate = ${JSON.stringify(gate)}; const wait = setInterval(() => { if (require("node:fs").existsSync(gate)) clearInterval(wait); }, 50);`);
+    const [company] = await db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, t.companyId));
+    const [blocker] = await db.insert(issues).values({ companyId: t.companyId, title: "Import the ledger", status: "todo",
+      issueNumber: 2, identifier: `${company!.prefix}-2` }).returning();
+    startTaskDrain();
+    await toReview(t);
+    await vi.waitFor(async () => expect((await stageWakes(t)).map(wake => wake.status)).toEqual(["queued"]), { timeout: 10_000 });
+    const [stage] = await stageWakes(t);
+    const commentId = await comment(t, "Please also check the totals.");
+    await vi.waitFor(async () => expect(queuedCommentIdsFromRunContext((await db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, stage!.runId!)))[0]?.contextSnapshot)).toEqual([commentId]), { timeout: 10_000 });
+    stopTaskDrain();
+    await heartbeat.resumeQueuedRunsForAgent(t.companyId, t.reviewer.id);
+    await vi.waitFor(async () => expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, stage!.runId!)))[0]?.status)
+      .toBe("running"), { timeout: 20_000 });
+    // A blocker is added while the review turn is live, then the turn ends silent.
+    const blocked = await request(app(t.board)).patch(`/api/issues/${t.issueId}`).send({ blockedByIssueIds: [blocker!.id] });
+    expect(blocked.status, JSON.stringify(blocked.body)).toBe(200);
+    writeFileSync(gate, "open");
+    await vi.waitFor(async () => expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, stage!.runId!)))[0]?.status)
+      .toBe("succeeded"), { timeout: 20_000 });
+    await heartbeat.drainActiveRunExecutions();
+    // The silent review is asked again; with the blocker open that retry waits for the blocker.
+    await vi.waitFor(async () => expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.reviewer.id)))
+      .filter(wake => wake.reason === "missing_issue_comment")).toHaveLength(1), { timeout: 10_000 });
+    await vi.waitFor(async () => expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, t.reviewer.id)))
+      .filter(run => ["queued", "running"].includes(run.status))).toEqual([]), { timeout: 20_000 });
+    await heartbeat.drainActiveRunExecutions();
+    // No run answers the comment again: no new input arrived.
+    const answers = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, t.reviewer.id)))
+      .filter(run => run.id !== stage!.runId && (run.contextSnapshot as Record<string, unknown>).wakeReason === "issue_commented");
+    expect(answers.map(run => run.id)).toEqual([]);
+    expect(existsSync(gate)).toBe(true);
+  }, 90_000);
 });

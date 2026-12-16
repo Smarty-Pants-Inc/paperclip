@@ -37,6 +37,7 @@ export {
   deriveCommentId,
   allowsIssueInteractionWake,
   allowsDependencyBlockedWake,
+  EXECUTION_STAGE_WAKE_REASONS,
   STAGE_JOINED_COMMENT_KEY,
   joinedCommentReplyContext,
   isResolvedInteractionContinuationWakeContext,

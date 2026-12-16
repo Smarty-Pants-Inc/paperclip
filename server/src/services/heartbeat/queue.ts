@@ -1471,7 +1471,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const treeHoldInteractionWake =
         activePauseHold &&
         (await pauseHoldInteraction(context)
-          || Boolean(pauseReply && await pauseHoldInteraction(pauseReply) && await runAsJoinedCommentReply(run, context, pauseReply)));
+          || Boolean(pauseReply && await runAsJoinedCommentReply(run, context, pauseHoldInteraction)));
       if (activePauseHold && !treeHoldInteractionWake) {
         const refuse = async () => {
           // Record the covering hold so its release re-dispatches this work once.
@@ -1549,7 +1549,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           monitorWakeVerified,
         ) &&
         !(reply && allowsIssueInteractionWake(reply, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)
-          && await runAsJoinedCommentReply(run, context, reply))
+          && await runAsJoinedCommentReply(run, context,
+            joined => allowsIssueInteractionWake(joined, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)))
       ) {
         await cancelQueuedRunForBlockedDependencies(
           run,
@@ -2283,16 +2284,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   /**
    * Runs a queued stage run as the reply of the person's comment that joined
    * it, when the task's open blockers or pause hold the stage but admit the
-   * comment.
+   * comment. The reply is built from the run row read under its lock, the
+   * lock a comment that joins the run takes, so a comment that joined after
+   * this claim read the run is in the reply too.
    */
   async function runAsJoinedCommentReply(
     run: typeof heartbeatRuns.$inferSelect,
     context: Record<string, unknown>,
-    reply: Record<string, unknown>,
+    admits: (reply: Record<string, unknown>) => boolean | Promise<boolean>,
   ) {
-    const [updated] = await db.update(heartbeatRuns).set({ contextSnapshot: reply, updatedAt: new Date() })
-      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"))).returning({ id: heartbeatRuns.id });
-    if (!updated) return false;
+    const reply = await db.transaction(async (tx) => {
+      const [current] = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"))).for("update");
+      const joined = current ? joinedCommentReplyContext(current.contextSnapshot) : null;
+      if (!joined || !(await admits(joined))) return null;
+      await tx.update(heartbeatRuns).set({ contextSnapshot: joined, updatedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      return joined;
+    });
+    if (!reply) return false;
     for (const key of Object.keys(context)) if (!(key in reply)) delete context[key];
     Object.assign(context, reply);
     run.contextSnapshot = context;

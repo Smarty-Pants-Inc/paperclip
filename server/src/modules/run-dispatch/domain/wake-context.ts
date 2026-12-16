@@ -162,15 +162,24 @@ export function wakeChatConversationsConflict(existing: unknown, incoming: unkno
 /** Where a stage wake keeps the own source and reason of a person's comment that joined it. */
 export const STAGE_JOINED_COMMENT_KEY = "stageJoinedComment";
 
+/** The wake reasons of a stage hand-off: it asks its participant to review, approve or address changes. */
+export const EXECUTION_STAGE_WAKE_REASONS: ReadonlySet<string> = new Set([
+  "execution_review_requested", "execution_approval_requested", "execution_changes_requested",
+]);
+
 /**
  * A stage run that a person's comment joined, read as that comment's own wake
  * (its source and reason), for a gate that admits the comment but not the
  * stage: a reply while the task waits on blockers or is paused. The reply
  * carries no stage or recovery request, so it can only answer the comment.
- * Null when no comment joined the run's latest merge.
+ * Null when no comment joined the run's latest merge, and when the run is no
+ * longer a stage wake (a system retry of a silent review copies the record, but
+ * brings no new input).
  */
 export function joinedCommentReplyContext(contextSnapshot: unknown): Record<string, unknown> | null {
   const context = parseObject(contextSnapshot);
+  const own = readNonEmptyString(context.wakeReason);
+  if (!own || !EXECUTION_STAGE_WAKE_REASONS.has(own)) return null;
   const joined = parseObject(context[STAGE_JOINED_COMMENT_KEY]);
   const source = readNonEmptyString(joined.source);
   const wakeReason = readNonEmptyString(joined.wakeReason);

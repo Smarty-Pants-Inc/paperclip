@@ -4,7 +4,7 @@
 // shape; this file holds only the small pieces that are specific to
 // building the release half's promoted-run snapshot.
 
-import { extractWakeCommentIds, STAGE_JOINED_COMMENT_KEY, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
+import { EXECUTION_STAGE_WAKE_REASONS, extractWakeCommentIds, STAGE_JOINED_COMMENT_KEY, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
 import { parseObject, readNonEmptyString } from "./values.js";
 
 const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
@@ -97,7 +97,6 @@ function readWakeReasons(context: unknown): string[] {
   return [...listed, parsed.wakeReason].flatMap((value) => readNonEmptyString(value) ?? []);
 }
 
-const EXECUTION_STAGE_WAKE_REASONS = new Set(["execution_review_requested", "execution_approval_requested", "execution_changes_requested"]);
 const COMMENT_WAKE_REASONS = new Set(["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"]);
 
 /** A stage hand-off's wake: it asks its participant to review, approve or address changes for the stage. */
