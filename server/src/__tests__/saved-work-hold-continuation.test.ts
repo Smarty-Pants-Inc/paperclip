@@ -288,8 +288,10 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
       "the stopped review's work is held for recovery, never silently dropped").toEqual({ status: "blocked", held: true, drained: false });
   }, 60_000);
 
-  it.each([["at the Stop's release", false], ["on a later pass over the saved queue", true]] as const)(
-    "a superseded review's replacement does not start before the stopped review's files are kept (%s)", async (_when, stranded) => {
+  it.each(([["at the Stop's release", false], ["on a later pass over the saved queue", true]] as const)
+    .flatMap(([when, stranded]) => (["unchanged", "a decided hold"] as const).map(settledBy => [when, stranded, settledBy] as const)))(
+    "a superseded review's replacement does not start before the stopped review's files are kept (%s, saved-queue pass %s; then %s)",
+    async (_when, stranded, settledBy) => {
     const issueId = randomUUID(), runId = randomUUID();
     const startedAt = new Date(Date.now() - 5 * 60_000), finishedAt = new Date(Date.now() - 60_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Review the pull request", status: "in_progress",
@@ -317,9 +319,19 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
       return drained;
     };
     expect(await release(), "the replacement waits while the stopped review's files are not kept").toBe(false);
-    // The stopped review's workspace is settled: it ended without changing its files, so it was handed on at its saved
-    // version. Nothing is left to keep, and the replacement goes on.
-    await db.update(heartbeatRuns).set({ runnerProfileJson: { remoteWorkspace: { state: "saved" } } }).where(eq(heartbeatRuns.id, runId));
+    if (settledBy === "unchanged") {
+      // The stopped review's workspace is settled: it ended without changing its files, so it was handed on at its saved
+      // version. Nothing is left to keep, and the replacement goes on.
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { remoteWorkspace: { state: "saved" } } }).where(eq(heartbeatRuns.id, runId));
+    } else {
+      // A hold for the stopped review's files was recorded and decided (here the fallback continued from the last save,
+      // the files attached). The workspace stays as the run prepared it, with no restore record on the run: that hold,
+      // not the release, decided the files.
+      await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+        status: "resolved", outcome: "restored", resolvedAt: new Date(), ownerType: "system", returnOwnerAgentId: null,
+        cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${runId}`, nextAction: "Settled",
+        maxAttempts: 3, evidence: { runId } });
+    }
     expect(await release(), "with nothing left to keep, the replacement goes on").toBe(true);
   }, 60_000);
 
