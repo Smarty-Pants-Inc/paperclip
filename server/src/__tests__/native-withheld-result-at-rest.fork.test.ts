@@ -26,7 +26,7 @@ import {
 } from "../vendor/paperclip-runner/testing.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { withAcceptedNativeResult } from "../services/heartbeat/run-completion.js";
-import { finalizeNativeRun, readRegisteredSecrets, recordNativeFinalizationFailure } from "../services/native-runtime/native-run-finalizer.js";
+import { finalizeNativeRun, readRegisteredSecrets, recordNativeFinalizationFailure, recordNativeSecretProtectionFailure } from "../services/native-runtime/native-run-finalizer.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { nativeResponsePresentationWork } from "../services/native-runtime/native-response-presentation-work.js";
@@ -65,7 +65,7 @@ describe("a withheld native run's stored result", () => {
   });
 
   /** A native run that posted its result (a unique marker as its summary) and is waiting for settlement. */
-  async function acceptedRun(options: { conversation?: boolean; secretInSummary?: boolean } = {}) {
+  async function acceptedRun(options: { conversation?: boolean; secretInSummary?: "whole" | "fragment" } = {}) {
     const n = ++next;
     const id = (part: number) => `73000000-0000-4000-8000-${String(n * 10 + part).padStart(12, "0")}`;
     const [issueId, contractId, runId] = [id(3), id(4), id(5)];
@@ -121,7 +121,8 @@ describe("a withheld native run's stored result", () => {
       sourceInstanceId: contractId,
     });
     await port.completeRun({
-      result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: options.secretInSummary ? `${marker} holds ${registeredValue(runId)}` : marker },
+      result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: options.secretInSummary === "whole" ? `${marker} holds ${registeredValue(runId)}`
+        : options.secretInSummary === "fragment" ? `${marker} ends ${registeredValue(runId).slice(0, 6)}` : marker },
       terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
       callerResultId: `withheld-result-${n}`,
     });
@@ -139,12 +140,17 @@ describe("a withheld native run's stored result", () => {
     return { issueId, runId, marker, userId };
   }
 
-  const registeredValue = (runId: string) => `registered-value-${runId}`;
+  // Independent of the run's id, so that no piece of the value is also a piece of the marker text.
+  const registeredValues = new Map<string, string>();
+  const registeredValue = (runId: string) => {
+    if (!registeredValues.has(runId)) registeredValues.set(runId, `sec-${randomUUID()}`);
+    return registeredValues.get(runId)!;
+  };
 
   /** The run's own registered secret value, stored by the real store. */
   async function registerSecret(runId: string) {
-    await secretStore.createRunOutputSecretStore(db).registerAll(companyId, runId, [`registered-value-${runId}`]);
-    expect(await secretStore.createRunOutputSecretStore(db).valuesForRun(companyId, runId)).toEqual([`registered-value-${runId}`]);
+    await secretStore.createRunOutputSecretStore(db).registerAll(companyId, runId, [registeredValue(runId)]);
+    expect(await secretStore.createRunOutputSecretStore(db).valuesForRun(companyId, runId)).toEqual([registeredValue(runId)]);
   }
 
   /** The stored values cannot be decrypted: the real read fails, with no mock. */
@@ -182,9 +188,7 @@ describe("a withheld native run's stored result", () => {
   it("is withheld in the same transaction that records the permanent failure, keeping its structure and digest", async () => {
     const { issueId, runId, marker } = await acceptedRun();
     const before = await storedResult(runId);
-    await recordNativeFinalizationFailure({
-      db, runId, error: new Error(WITHHELD), projectRunStatus: true, permanent: true,
-    });
+    await recordNativeSecretProtectionFailure({ db, runId, projectRunStatus: true, withhold: { mode: "replace" } });
     const after = await storedResult(runId);
     const envelope = after.resultJson as Record<string, any>;
     expect(JSON.stringify(after.resultJson)).not.toContain(marker);
@@ -199,6 +203,17 @@ describe("a withheld native run's stored result", () => {
     expect(await db.select().from(issues).where(eq(issues.id, issueId))).toEqual([expect.objectContaining({ status: "blocked" })]);
   });
 
+  it("has no default withhold mode: a permanent secret-protection failure is recorded only with one, and `defer` rewrites nothing", async () => {
+    const { runId, marker } = await acceptedRun();
+    await expect(recordNativeFinalizationFailure({ db, runId, error: new Error(WITHHELD), projectRunStatus: true, permanent: true }))
+      .rejects.toThrow(/recordNativeSecretProtectionFailure/);
+    expect(await finalization(runId)).not.toMatchObject({ phase: "terminal_failure" });
+    await recordNativeSecretProtectionFailure({ db, runId, projectRunStatus: true, withhold: { mode: "defer" } });
+    expect(await finalization(runId)).toMatchObject({ phase: "retryable_failure", failureCode: "native_run_secrets_unavailable" });
+    expect(JSON.stringify((await storedResult(runId)).resultJson)).toContain(marker);
+    expect((await storedResult(runId)).resultJson).not.toHaveProperty("outputWithheldAt");
+  });
+
   it("is rolled back with the failure record when a later write of that transaction fails", async () => {
     const { runId, marker } = await acceptedRun();
     const before = await finalization(runId);
@@ -207,8 +222,8 @@ describe("a withheld native run's stored result", () => {
       if new.id = '${runId}' then raise exception 'fixture: the run row refuses this update'; end if; return new; end $$`));
     await db.execute(sql.raw(`create trigger ${name} before update on heartbeat_runs for each row execute function ${name}()`));
     try {
-      await expect(recordNativeFinalizationFailure({
-        db, runId, error: new Error(WITHHELD), projectRunStatus: true, permanent: true,
+      await expect(recordNativeSecretProtectionFailure({
+        db, runId, projectRunStatus: true, withhold: { mode: "replace" },
       })).rejects.toMatchObject({ cause: expect.objectContaining({ message: expect.stringContaining("the run row refuses this update") }) });
     } finally {
       await db.execute(sql.raw(`drop trigger ${name} on heartbeat_runs`));
@@ -226,7 +241,7 @@ describe("a withheld native run's stored result", () => {
     expect(after.resultJson).not.toHaveProperty("outputWithheldAt");
   });
 
-  it("is withheld when another process recovers the run and its registered secrets cannot be read, and no comment is posted", async () => {
+  it("is withheld when another process recovers the run and no other registration exists: no complete mask can ever be made", async () => {
     const { issueId, runId, marker } = await acceptedRun();
     await corruptRegisteredSecret(runId);
     const before = await storedResult(runId);
@@ -473,6 +488,36 @@ describe("a withheld native run's stored result", () => {
       expect(await replies()).toHaveLength(1);
     }, 60_000);
 
+    it("leaves a plain task alone on Retry while an unrelated active chat exists, and rolls nothing back", async () => {
+      // The chat: an active conversation whose turn is the run its task executes, with a matching generation.
+      const chat = await acceptedRun({ conversation: true });
+      const plain = await acceptedRun();
+      // The plain task's run carries the same marks (a generation in its context), but its task is not a conversation.
+      await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"conversationSessionGeneration":0}'::jsonb`,
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"prpRunTerminalState":"succeeded"}'::jsonb` }).where(eq(heartbeatRuns.id, plain.runId));
+      await db.update(issues).set({ executionRunId: plain.runId }).where(eq(issues.id, plain.issueId));
+      await registerSecret(plain.runId);
+      const original = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", missingKeyFile(plain.runId));
+      let row = await finalization(plain.runId);
+      for (let pickup = 1; pickup <= 9 && row.phase !== "terminal_failure"; pickup += 1) {
+        [row] = await reconcileNativeFinalizations(db, [plain.runId]);
+        if (row.phase !== "terminal_failure") await dueAgain(plain.runId);
+      }
+      expect(row).toMatchObject({ phase: "terminal_failure" });
+      // A later write for the exhaustion left the plain task in review, still named as its run's task.
+      await db.update(issues).set({ executionRunId: plain.runId, status: "in_review" }).where(eq(issues.id, plain.issueId));
+      await restoreKey(original);
+      const [owner] = await db.select({ id: issues.createdByUserId }).from(issues).where(eq(issues.id, plain.issueId));
+      const receipt = await requestTaskRetry({ db, companyId, issueId: plain.issueId, actorId: owner?.id ?? "board-user", actorSource: "session",
+        idempotencyKey: `retry-${plain.runId}`, observedRunId: plain.runId });
+      expect(receipt).toMatchObject({ accepted: true, finalizeRunId: plain.runId });
+      // The rearm took effect (nothing rolled back) and left the plain task's status as the exhaustion set it.
+      expect(await finalization(plain.runId)).toMatchObject({ phase: expect.stringMatching(/workspace_finalizing|arbitrating/), failureCode: null });
+      expect(await db.select().from(issues).where(eq(issues.id, plain.issueId))).toEqual([expect.objectContaining({ status: "in_review" })]);
+      expect(await db.select().from(issues).where(eq(issues.id, chat.issueId))).toEqual([expect.objectContaining({ status: "in_progress", conversationState: "active" })]);
+    }, 60_000);
+
     it("recovers by itself when the key returns during a backoff, before the budget is used up", async () => {
       const { runId, marker } = await acceptedRun();
       await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"prpRunTerminalState":"succeeded"}'::jsonb` }).where(eq(heartbeatRuns.id, runId));
@@ -495,7 +540,7 @@ describe("a withheld native run's stored result", () => {
     }, 60_000);
   });
 
-  describe("when the output copy of the registered values is malformed and the tool registry holds the same values", () => {
+  describe("when the output copy of the registered values is malformed", () => {
     const toolRegistry = () => secretStore.createRunSecretRedactionRegistry(db);
     const corrupt = (runId: string, key: string) => db.execute(sql`update heartbeat_runs set context_snapshot = jsonb_set(context_snapshot,
       ${sql.raw(`'{${key},0,material}'`)}, '{"corrupt": true}'::jsonb) where id = ${runId}`);
@@ -506,57 +551,147 @@ describe("a withheld native run's stored result", () => {
       expect(await toolRegistry().redactionValuesForRun(companyId, runId)).toEqual([registeredValue(runId)]);
     }
     const text = async (runId: string) => JSON.stringify((await storedResult(runId)).resultJson);
+    const pieces = (value: string) => Array.from({ length: value.length - 5 }, (_, at) => value.slice(at, at + 6));
+    const expectNoPiece = async (runId: string) => {
+      for (const piece of pieces(registeredValue(runId))) expect(await text(runId), `piece ${piece}`).not.toContain(piece);
+    };
+    const pickup = (runId: string) => reconcileNativeFinalizations(db, [runId]);
+    const deferred = { phase: "retryable_failure", failureCode: "native_run_secrets_unavailable" };
 
-    it("keeps the answer, masked by the values the tool registry supplies, and keeps publication closed", async () => {
-      const { issueId, runId, marker } = await acceptedRun({ secretInSummary: true });
+    it("keeps the answer, masked by the values the tool registry proves it holds, and keeps publication closed", async () => {
+      const { issueId, runId, marker } = await acceptedRun({ secretInSummary: "whole" });
       await registerInBothStores(runId);
       await corrupt(runId, "paperclipOutputSecretRedactions");
       const before = await storedResult(runId);
       expect(await text(runId)).toContain(registeredValue(runId));
-      await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([
-        expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD }),
-      ]);
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
       const after = await storedResult(runId);
       expect(await text(runId)).toContain(marker);
-      expect(await text(runId)).not.toContain(registeredValue(runId));
+      await expectNoPiece(runId);
       expect(after.resultJson).toHaveProperty("outputWithheldAt");
       expect(after.canonicalSha256).toBe(before.canonicalSha256);
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toEqual([expect.objectContaining({ status: "failed" })]);
       expect(JSON.stringify(await commentsOf(issueId))).not.toContain(marker);
     });
 
-    it("defers while the tool registry cannot be read for a reason that may pass, then withholds with the mask", async () => {
-      const { runId, marker } = await acceptedRun({ secretInSummary: true });
+    it("leaves no 6-character piece of a value at the edge of a kept string (the redaction floor is 8)", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "fragment" });
+      await registerInBothStores(runId);
+      await corrupt(runId, "paperclipOutputSecretRedactions");
+      expect(await text(runId)).toContain(registeredValue(runId).slice(0, 6));
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(runId)).toContain(marker);
+      await expectNoPiece(runId);
+    });
+
+    it("replaces the text when the retained answer would still carry a piece of a value that masking cannot reach", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "whole" });
+      await registerInBothStores(runId);
+      await corrupt(runId, "paperclipOutputSecretRedactions");
+      // A piece in the middle of another string cannot be masked: the check then replaces the free text.
+      await db.update(nativeRunResults).set({ resultJson: sql`jsonb_set(${nativeRunResults.resultJson}, '{result,summary}',
+        to_jsonb(${`${marker} then ${registeredValue(runId).slice(2, 12)} and more text`}::text))` }).where(eq(nativeRunResults.runId, runId));
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(runId)).not.toContain(marker);
+      await expectNoPiece(runId);
+    });
+
+    it("replaces the text only when the lookup succeeded and the registry holds none of the output values", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "whole" });
+      await registerSecret(runId);
+      await toolRegistry().registerToolValues(companyId, runId, [`other-${randomUUID()}`]);
+      await corrupt(runId, "paperclipOutputSecretRedactions");
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(runId)).not.toContain(marker);
+      await expectNoPiece(runId);
+    });
+
+    it("replaces the text when the registry lacks one of the output values: a complete mask is proven impossible", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "whole" });
+      const second = `sec-${randomUUID()}`;
+      await secretStore.createRunOutputSecretStore(db).registerAll(companyId, runId, [registeredValue(runId), second]);
+      await toolRegistry().registerToolValues(companyId, runId, [registeredValue(runId)]);
+      await corrupt(runId, "paperclipOutputSecretRedactions");
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(runId)).not.toContain(marker);
+      await expectNoPiece(runId);
+    });
+
+    it("replaces the text when the registry holds the fingerprint but its value does not hash to it", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "whole" });
+      await registerSecret(runId);
+      await toolRegistry().registerToolValues(companyId, runId, [`impostor-${randomUUID()}`]);
+      // The registry entry claims the output value's fingerprint, but its material resolves to another value.
+      const [fingerprint] = await db.execute(sql`select context_snapshot #>> '{paperclipOutputSecretRedactions,0,fingerprintSha256}' as f from heartbeat_runs where id = ${runId}`) as unknown as Array<{ f: string }>;
+      await db.execute(sql`update heartbeat_runs set context_snapshot = jsonb_set(context_snapshot,
+        '{paperclipSecretRedactions,0,fingerprintSha256}', to_jsonb(${fingerprint.f}::text)) where id = ${runId}`);
+      await corrupt(runId, "paperclipOutputSecretRedactions");
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(runId)).not.toContain(marker);
+    });
+
+    it("replaces the text when the registry is empty, or is itself malformed: a malformed fallback is a permanent cause", async () => {
+      const empty = await acceptedRun({ secretInSummary: "whole" });
+      await registerSecret(empty.runId);
+      await corrupt(empty.runId, "paperclipOutputSecretRedactions");
+      await expect(pickup(empty.runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(empty.runId)).not.toContain(empty.marker);
+      const both = await acceptedRun({ secretInSummary: "whole" });
+      await registerInBothStores(both.runId);
+      await corrupt(both.runId, "paperclipOutputSecretRedactions");
+      await corrupt(both.runId, "paperclipSecretRedactions");
+      await expect(pickup(both.runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(both.runId)).not.toContain(both.marker);
+      await expectNoPiece(both.runId);
+    });
+
+    it("defers, erasing nothing, when an output value's fingerprint is absent, so coverage cannot be told", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "whole" });
+      // Two output values. The first one's material is malformed. The second one lost its fingerprint (an ordinary read
+      // skips such an entry), so the registry cannot be matched against it.
+      await secretStore.createRunOutputSecretStore(db).registerAll(companyId, runId, [registeredValue(runId), `sec-${randomUUID()}`]);
+      await toolRegistry().registerToolValues(companyId, runId, [registeredValue(runId)]);
+      await corrupt(runId, "paperclipOutputSecretRedactions");
+      await db.execute(sql`update heartbeat_runs set context_snapshot = context_snapshot #- '{paperclipOutputSecretRedactions,1,fingerprintSha256}' where id = ${runId}`);
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining(deferred)]);
+      expect(await text(runId)).toContain(marker);
+      expect((await storedResult(runId)).resultJson).not.toHaveProperty("outputWithheldAt");
+    });
+
+    it("defers when the registry's material has a valid shape but fails authentication, then masks once the registry is repaired", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "whole" });
+      await registerInBothStores(runId);
+      const [good] = await db.execute(sql`select context_snapshot #> '{paperclipSecretRedactions,0,material}' as m from heartbeat_runs where id = ${runId}`) as unknown as Array<{ m: unknown }>;
+      // Valid scheme, iv, tag and a ciphertext of the right shape: only the authentication fails (no stand-in).
+      await db.execute(sql`update heartbeat_runs set context_snapshot = jsonb_set(context_snapshot,
+        '{paperclipSecretRedactions,0,material,ciphertext}', to_jsonb(encode(decode(md5(random()::text), 'hex'), 'base64'))) where id = ${runId}`);
+      await corrupt(runId, "paperclipOutputSecretRedactions");
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining(deferred)]);
+      expect(await text(runId)).toContain(marker);
+      expect(await text(runId)).toContain(registeredValue(runId));
+      await db.execute(sql`update heartbeat_runs set context_snapshot = jsonb_set(context_snapshot,
+        '{paperclipSecretRedactions,0,material}', ${JSON.stringify(good.m)}::jsonb) where id = ${runId}`);
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      await expectNoPiece(runId);
+      expect(await text(runId)).toContain(marker);
+    });
+
+    it("defers while the tool registry cannot be read for a reason that may pass (a missing key file), then masks", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "whole" });
       await registerInBothStores(runId);
       await corrupt(runId, "paperclipOutputSecretRedactions");
       const original = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
       vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", `/nonexistent-${runId}/master.key`);
-      await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([
-        expect.objectContaining({ phase: "retryable_failure", failureCode: "native_run_secrets_unavailable" }),
-      ]);
-      // Nothing is erased while the second store may still supply the mask.
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining(deferred)]);
       expect(await text(runId)).toContain(marker);
       expect((await storedResult(runId)).resultJson).not.toHaveProperty("outputWithheldAt");
       vi.unstubAllEnvs();
       if (original !== undefined) process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = original;
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
-      await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([
-        expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD }),
-      ]);
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
       expect(await text(runId)).toContain(marker);
-      expect(await text(runId)).not.toContain(registeredValue(runId));
-    });
-
-    it("replaces the text only when both copies are malformed, so that no registration can supply a mask", async () => {
-      const { runId, marker } = await acceptedRun({ secretInSummary: true });
-      await registerInBothStores(runId);
-      await corrupt(runId, "paperclipOutputSecretRedactions");
-      await corrupt(runId, "paperclipSecretRedactions");
-      await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([
-        expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD }),
-      ]);
-      expect(await text(runId)).not.toContain(marker);
-      expect(await text(runId)).not.toContain(registeredValue(runId));
+      await expectNoPiece(runId);
     });
   });
 

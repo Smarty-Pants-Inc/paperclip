@@ -76,24 +76,61 @@ export function redactionForms(values: string[]) {
 /** A string cut out of a longer text (a run-log byte range, a streamed delta) can begin or end inside a value, or lie
  * inside one: mask an edge, or the whole string, that is 8+ characters of a form (the floor for a registered value).
  * Edges are found on the text as read, before whole forms are replaced. */
-function redactText(input: string, values: string[]) {
+function redactText(input: string, values: string[], edge = 8) {
   const forms = redactionForms(values);
   if (!input || forms.length === 0) return input; // Nothing to mask: an empty or unregistered string stays as it is.
-  if (input.length >= 8 && forms.some(form => form.length > input.length && form.includes(input))) return REDACTED_EVENT_VALUE;
+  if (input.length >= edge && forms.some(form => form.length > input.length && form.includes(input))) return REDACTED_EVENT_VALUE;
   let head = 0, tail = input.length;
   for (const form of forms) {
-    if (form.length <= 8) continue;
-    const end = input.slice(-(form.length - 1)), lead = form.slice(0, 8);
+    if (form.length <= edge) continue;
+    const end = input.slice(-(form.length - 1)), lead = form.slice(0, edge);
     for (let at = end.indexOf(lead); at >= 0; at = end.indexOf(lead, at + 1))
       if (form.startsWith(end.slice(at))) { tail = Math.min(tail, input.length - end.length + at); break; }
-    const start = input.slice(0, form.length - 1), last = form.slice(-8);
+    const start = input.slice(0, form.length - 1), last = form.slice(-edge);
     for (let at = start.lastIndexOf(last); at >= 0; at = at > 0 ? start.lastIndexOf(last, at - 1) : -1)
-      if (form.endsWith(start.slice(0, at + 8))) { head = Math.max(head, at + 8); break; }
+      if (form.endsWith(start.slice(0, at + edge))) { head = Math.max(head, at + edge); break; }
   }
   if (head >= tail) return REDACTED_EVENT_VALUE;
   const middle = forms.reduce((result, value) => value.length > 0 ? result.split(value).join(REDACTED_EVENT_VALUE) : result,
     input.slice(head, tail));
   return (head ? REDACTED_EVENT_VALUE : "") + middle + (tail < input.length ? REDACTED_EVENT_VALUE : "");
+}
+
+/** The edge a retained answer is held to: a piece of a registered value this long, at the start or end of a string, is masked. */
+export const RETAINED_TEXT_PIECE_LENGTH = 6;
+
+/**
+ * `input` with every registered value masked, and with an edge fragment of a value masked from RETAINED_TEXT_PIECE_LENGTH
+ * characters (redaction's own floor is 8): an answer kept at rest is held to the stricter rule.
+ */
+export function maskRetainedText<T>(input: T, values: string[]): T {
+  if (typeof input === "string") return redactText(input, values, RETAINED_TEXT_PIECE_LENGTH) as T;
+  if (Array.isArray(input)) return input.map((value) => maskRetainedText(value, values)) as T;
+  if (input instanceof Date) return input;
+  const record = asRecord(input);
+  if (!record) return input;
+  return Object.fromEntries(Object.entries(record).map(([key, value]) => [key, maskRetainedText(value, values)])) as T;
+}
+
+/** True when any string of `input` holds a contiguous piece of RETAINED_TEXT_PIECE_LENGTH characters of a value. */
+export function carriesSecretPiece(input: unknown, values: readonly string[]): boolean {
+  const pieces = new Set<string>();
+  for (const value of values) {
+    for (const form of new Set([value, value.trim(), escaped(value)])) {
+      for (let at = 0; at + RETAINED_TEXT_PIECE_LENGTH <= form.length; at += 1) pieces.add(form.slice(at, at + RETAINED_TEXT_PIECE_LENGTH));
+    }
+  }
+  if (pieces.size === 0) return false;
+  const visit = (node: unknown): boolean => {
+    if (typeof node === "string") {
+      for (let at = 0; at + RETAINED_TEXT_PIECE_LENGTH <= node.length; at += 1) if (pieces.has(node.slice(at, at + RETAINED_TEXT_PIECE_LENGTH))) return true;
+      return false;
+    }
+    if (Array.isArray(node)) return node.some(visit);
+    const record = asRecord(node);
+    return record ? Object.values(record).some(visit) : false;
+  };
+  return visit(input);
 }
 
 export function redactRegisteredSecretValues<T>(input: T, values: string[], credentialConnectionName: string | null = null): T {
@@ -219,6 +256,55 @@ export function isMalformedMaterial(error: unknown): boolean {
     error = cause;
   }
   return false;
+}
+
+/** What the redaction registry (the tool copy of the same values) proves about the output copy that could not be read. */
+export type SecondRegistryCoverage =
+  | { kind: "covered"; values: string[] } // every output value is in it, proven by its fingerprint and by resolving it
+  | { kind: "none" } // proven: some output value has no mask in it, and none can be made (an empty registry, a value it lacks, damaged material)
+  | { kind: "unknown" }; // it cannot be told: a fault that may pass, or fingerprints that are absent
+
+/**
+ * Compare the two stores value by value. An entry keeps the sha256 of its value in clear beside its encrypted material, so
+ * the output copy's fingerprints can be read even when its material cannot. A value is covered only when the registry holds
+ * the same fingerprint and its material resolves to a value that hashes to it. `none` is returned only on proof that a
+ * complete mask cannot exist; a fault that may pass, or an entry whose fingerprint is absent, is `unknown`.
+ */
+export async function secondRegistryCoverage(db: Db, companyId: string, runId: string): Promise<SecondRegistryCoverage> {
+  const provider = getSecretProvider("local_encrypted");
+  const [row] = await db.select({
+    output: sql<unknown>`${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${OUTPUT_SECRET_KEY}'`)}`,
+    tool: sql<unknown>`${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${REGISTRY_KEY}'`)}`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+  if (!row || !Array.isArray(row.output) || row.output.length === 0) return { kind: "unknown" };
+  const fingerprintOf = (entry: unknown) => typeof asRecord(entry)?.fingerprintSha256 === "string" ? asRecord(entry)!.fingerprintSha256 as string : null;
+  const wanted = row.output.map(fingerprintOf);
+  if (wanted.includes(null)) return { kind: "unknown" }; // an output value whose fingerprint is gone cannot be matched
+  const held = Array.isArray(row.tool) ? row.tool as unknown[] : [];
+  if (held.length === 0) return { kind: "none" }; // a successful lookup, and no other registration exists
+  const heldFingerprints = held.map(fingerprintOf);
+  const verdicts = await Promise.all([...new Set(wanted as string[])].map(async (fingerprint): Promise<
+    { kind: "value"; value: string } | { kind: "none" } | { kind: "unknown" }> => {
+    const entries = held.filter((entry) => fingerprintOf(entry) === fingerprint);
+    // Not there: proof only if every entry of the registry names its fingerprint (else the one that matters may be unnamed).
+    if (entries.length === 0) return heldFingerprints.includes(null) ? { kind: "unknown" } : { kind: "none" };
+    let transient = false;
+    for (const entry of entries) {
+      const material = asRecord(asRecord(entry)?.material);
+      if (!material) continue; // damaged for good: this entry can never supply the value
+      try {
+        const value = await provider.resolveVersion({ material: material as StoredSecretVersionMaterial, externalRef: null });
+        if (createHash("sha256").update(value).digest("hex") === fingerprint) return { kind: "value", value };
+      } catch (error) {
+        if (!isMalformedMaterial(error)) transient = true; // a key, authentication or provider fault may pass
+      }
+    }
+    return transient ? { kind: "unknown" } : { kind: "none" };
+  }));
+  if (verdicts.some((verdict) => verdict.kind === "none")) return { kind: "none" };
+  if (verdicts.some((verdict) => verdict.kind === "unknown")) return { kind: "unknown" };
+  const values = verdicts.map((verdict) => (verdict as { kind: "value"; value: string }).value);
+  return { kind: "covered", values: values.sort((left, right) => right.length - left.length) };
 }
 
 export function createRunOutputSecretStore(db: Db) {

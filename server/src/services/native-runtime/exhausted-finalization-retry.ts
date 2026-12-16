@@ -1,4 +1,4 @@
-import { and, eq, notExists, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, eq, isNull, notExists, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { nativeSha256 } from "./canonical.js";
@@ -204,7 +204,7 @@ async function restoreConversationTurnForReply(tx: Db, input: { companyId: strin
       sql`${issues.status} = 'in_review'`, sql`${issues.conversationState} = 'active'`,
       eq(issues.conversationAgentId, heartbeatRuns.agentId), sql`nullif(${issues.conversationUserId}, '') is not null`,
       eq(issues.conversationUserId, heartbeatRuns.responsibleUserId),
-      sql`${issues.executionRunId} is null or ${issues.executionRunId} = ${heartbeatRuns.id}`,
+      or(isNull(issues.executionRunId), eq(issues.executionRunId, heartbeatRuns.id)),
       sql`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration') = 'number'`,
       sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
       notExists(tx.select({ id: laterTurns.id }).from(laterTurns).where(laterConversationTurn(sql`${issues.id}::text`)))))
