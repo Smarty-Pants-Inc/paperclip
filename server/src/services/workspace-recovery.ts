@@ -766,8 +766,7 @@ type CandidateLane = { rows: CandidateRow[]; index: number; advance: (actionId: 
  * export, hundreds of waiting holds) starves another. */
 export async function reconcileRetainedWorkspaces(db: Db, runtime: EnvironmentRuntimeService,
   onRecovered: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>, obligationsOnly = false,
-  onFinished?: (continueSweep: boolean) => void, passiveSweep?: PassiveSweep,
-  admit?: (action: typeof issueRecoveryActions.$inferSelect) => Promise<boolean>) {
+  onFinished?: (continueSweep: boolean) => void, passiveSweep?: PassiveSweep) {
   await adoptHistoricalWorkspaceRecoveries(db);
   let pending = workInFlight.get(db);
   if (!pending) { pending = new Set(); workInFlight.set(db, pending); }
@@ -841,7 +840,7 @@ export async function reconcileRetainedWorkspaces(db: Db, runtime: EnvironmentRu
     const finish = beginIdleTrackedWork();
     const physical = actions.some(action => ["scheduled", "running", "awaiting_evidence"].includes(readSystemRecovery(action.evidence)?.state ?? ""));
     work.push((async () => { try {
-      for (const action of actions) if (!admit || await admit(action)) await recoverRunAction(db, runtime, onRecovered, action, run);
+      for (const action of actions) await recoverRunAction(db, runtime, onRecovered, action, run);
     } finally { pending.delete(run.id); finish(); onFinished?.(physical || hasUnvisited); } })());
   }
   return work;

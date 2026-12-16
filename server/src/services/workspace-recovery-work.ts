@@ -3,7 +3,6 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./execution-control-work.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
-import { issueTreeControlService } from "./issue-tree-control.js";
 import { reconcileRetainedWorkspaces, type PassiveSweep } from "./workspace-recovery.js";
 
 export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -15,11 +14,6 @@ export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<ty
   let wakeWhileBusy = false;
   const passiveSweep: PassiveSweep = {};
   const schedule = executionControlSchedule(db);
-  // A task under an active Pause-subtree hold keeps its sandbox as it is. The
-  // worker passes it and reaches it again on its normal schedule after release.
-  const treeControl = issueTreeControlService(db);
-  const unheld = async (action: { companyId: string; sourceIssueId: string }) =>
-    !(await treeControl.getActivePauseHoldGate(action.companyId, action.sourceIssueId));
   const worker = registerExecutionControlWork(coordinator, [{
     queue: DELIVERY_QUEUES.workspaceRecovery,
     onSettled: () => { passiveSweep.restart = true; if (pending.size >= 2) wakeWhileBusy = true; },
@@ -27,7 +21,7 @@ export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<ty
       const sweep = passiveSweep, cursor = sweep.cursor;
       const work = await reconcileRetainedWorkspaces(db, runtime, onRecovered, true, continueSweep => {
         if (!stopped && (continueSweep || wakeWhileBusy)) { wakeWhileBusy = false; worker.wake(); }
-      }, sweep, unheld);
+      }, sweep);
       if (sweep.restart && !sweep.complete && sweep.cursor !== cursor && !stopped) worker.wake();
       for (const job of work ?? []) {
         pending.add(job);
