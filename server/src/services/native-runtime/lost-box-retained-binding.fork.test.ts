@@ -7,7 +7,9 @@ import {
 } from "@paperclipai/db";
 import { assertNativeRetainedSandboxBinding } from "./native-controller-recovery.js";
 import { lostBoxOwnerAdmitted } from "./lost-box-owner.js";
-import { lostBoxRunnerStateSettled } from "./native-session-executor.js";
+import { lostBoxOutboxTerminalRunIds, lostBoxRunnerStateSettled } from "./native-session-executor.js";
+import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -132,12 +134,25 @@ describe("the Runner state a product-stopped box leaves", () => {
     expect(lostBoxRunnerStateSettled(settled(), OWNER)).toBe(true);
     expect(lostBoxRunnerStateSettled(settled({ lifecycle: "recoverable_failure" }), OWNER)).toBe(true);
     expect(lostBoxRunnerStateSettled(settled({ outbox: [{ envelope: { runId: OWNER } }, { envelope: { payload: { runId: OWNER } } }] }), OWNER)).toBe(true);
+    // A completed command's result that was never acknowledged (the box was stopped before the acknowledgement), and a cleanup that names the owner itself.
+    expect(lostBoxRunnerStateSettled(settled({ pendingTerminalDelivery: { commandId: "c1", commandType: "runner.close", controllerSeq: 4, lifecycle: "ready" } }), OWNER)).toBe(true);
+    expect(lostBoxRunnerStateSettled(settled({ lifecycle: "recoverable_failure", pendingTerminalDelivery: { commandId: "c1", commandType: "runner.close", controllerSeq: 4, lifecycle: "recoverable_failure" } }), OWNER)).toBe(true);
+    expect(lostBoxRunnerStateSettled(settled({ pendingProviderCleanup: { commandId: "c2", runId: OWNER } }), OWNER)).toBe(true);
+  });
+  it("accepts an outbox item of another run only when that run is a terminal run of the session", () => {
+    const state = settled({ outbox: [{ envelope: { runId: "run-before" } }, { envelope: { runId: OWNER } }] });
+    expect(lostBoxRunnerStateSettled(state, OWNER, new Set(["run-before"]))).toBe(true);
+    expect(lostBoxRunnerStateSettled(state, OWNER, new Set(["run-elsewhere"]))).toBe(false);
+    expect(lostBoxRunnerStateSettled(state, OWNER)).toBe(false);
   });
   it.each([
     ["a running turn", { lifecycle: "running" }],
     ["a closed runner", { lifecycle: "closed" }],
-    ["a pending provider cleanup", { pendingProviderCleanup: { commandId: "c1" } }],
-    ["a pending terminal delivery", { pendingTerminalDelivery: { commandType: "runner.suspend" } }],
+    ["a pending provider cleanup that names no run", { pendingProviderCleanup: { commandId: "c1" } }],
+    ["a pending provider cleanup that names another run", { pendingProviderCleanup: { commandId: "c1", runId: "run-other" } }],
+    ["a pending terminal delivery with no command id", { pendingTerminalDelivery: { commandType: "runner.close", controllerSeq: 4, lifecycle: "ready" } }],
+    ["a pending terminal delivery with no controller sequence", { pendingTerminalDelivery: { commandId: "c1", commandType: "runner.close", lifecycle: "ready" } }],
+    ["a pending terminal delivery whose lifecycle is not the state's own", { pendingTerminalDelivery: { commandId: "c1", commandType: "runner.suspend", controllerSeq: 4, lifecycle: "suspended" } }],
     ["a warm transition in flight", { warmTransition: { id: "t1" } }],
     ["an outbox item of another run", { outbox: [{ envelope: { runId: "run-other" } }] }],
     ["an outbox item with no readable run", { outbox: [{ envelope: {} }] }],
@@ -145,4 +160,26 @@ describe("the Runner state a product-stopped box leaves", () => {
   ])("is refused with %s", (_name, extra) => {
     expect(lostBoxRunnerStateSettled(settled(extra as Record<string, unknown>), OWNER)).toBe(false);
   });
+});
+
+describe("the runs of the Runner state's outbox that are terminal runs of this session", () => {
+  it("names only terminal runs of the same company, agent and session", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sessionId = randomUUID(), currentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Example", issuePrefix: `T${companyId.replaceAll("-", "").slice(0, 12)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc" } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Example", assigneeAgentId: agentId });
+    const run = async (status: string, nativeSessionId: string) => {
+      const id = randomUUID();
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", driverKind: "pi_rpc", status, nativeSessionId });
+      return id;
+    };
+    const ended = await run("succeeded", sessionId), failed = await run("failed", sessionId), running = await run("running", sessionId), otherSession = await run("succeeded", randomUUID());
+    const execution = buildNativeExecutionInput({ companyId, runId: currentId, issue: { id: issueId, identifier: "DOT-2", title: "Test", description: null, workMode: "standard" }, taskPrompt: "x",
+      agentId, workspace: { id: currentId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: sessionId, provider: "pi_rpc",
+      completionContract: { id: "70000000-0000-4000-8000-000000000007", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Test", criteria: [{ id: "objective", requirement: "Answer" }] } }, runtimeContext: nativeRuntimeContextFixture() });
+    const state = { outbox: [ended, failed, running, otherSession, randomUUID()].map(runId => ({ envelope: { runId } })) };
+    const ids = await lostBoxOutboxTerminalRunIds({ db: db as never, execution }, state);
+    expect([...ids].sort()).toEqual([ended, failed].sort());
+  }, 60_000);
 });

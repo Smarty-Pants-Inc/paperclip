@@ -9036,18 +9036,42 @@ async function pluginRunnerReceiptNamesOlderRun(input: { db: Db; execution: Nati
   } catch { return false; }
 }
 
-/** The Runner state a product-stopped box leaves (lost_box_stopped): never 'suspended'. Settled enough to be ignored only when it is 'ready' or 'recoverable_failure', has no
- * warm transition, no pending terminal delivery and no pending provider cleanup, and every undelivered outbox item belongs to the finalized failed owner itself. Anything
- * else (an item of another run, an item with no readable run) keeps runner_not_settled. */
-export function lostBoxRunnerStateSettled(state: Record<string, unknown>, ownerRunId: string): boolean {
+/** The Runner state a product-stopped box leaves (lost_box_stopped): never 'suspended'. Settled enough to be ignored only when it is 'ready' or 'recoverable_failure' and has no
+ * warm transition, and every undelivered thing in it belongs to the finalized failed owner itself or is a completed command's terminal result: an outbox item of the owner
+ * (anything else, or an item with no readable run, keeps runner_not_settled), a pending terminal delivery that is a well-formed command result (command id, a positive
+ * controller sequence, a command type, and the lifecycle the state itself holds: the result of a command that completed and was never acknowledged, never a turn in flight),
+ * and a pending provider cleanup only when it names the owner's run. None of it is replayed or adopted. */
+export function lostBoxRunnerStateSettled(state: Record<string, unknown>, ownerRunId: string, terminalRunIds: ReadonlySet<string> = new Set()): boolean {
   if (!["ready", "recoverable_failure"].includes(String(state.lifecycle))) return false;
-  if (state.warmTransition != null || state.pendingTerminalDelivery != null || state.pendingProviderCleanup != null) return false;
+  if (state.warmTransition != null) return false;
+  if (state.pendingTerminalDelivery != null) {
+    const pending = record(state.pendingTerminalDelivery);
+    if (typeof pending.commandId !== "string" || !pending.commandId || typeof pending.commandType !== "string" || !pending.commandType
+      || !Number.isSafeInteger(pending.controllerSeq) || Number(pending.controllerSeq) <= 0 || pending.lifecycle !== state.lifecycle) return false;
+  }
+  if (state.pendingProviderCleanup != null && record(state.pendingProviderCleanup).runId !== ownerRunId) return false;
   if (!Array.isArray(state.outbox)) return false;
   return state.outbox.every(item => {
     const envelope = record(record(item).envelope);
     const runId = envelope.runId ?? record(envelope.payload).runId;
-    return runId === ownerRunId;
+    return typeof runId === "string" && (runId === ownerRunId || terminalRunIds.has(runId));
   });
+}
+
+/** The runs named by the Runner state's undelivered outbox that are TERMINAL runs of this very session (same company, agent and session): an unacknowledged event of the run
+ * before the failed one belongs to a run that ended, and nothing of it is replayed. A run that is not terminal, or not this session's, is never in the set. */
+export async function lostBoxOutboxTerminalRunIds(input: { db: Db; execution: NativeExecutionInput }, state: Record<string, unknown>): Promise<Set<string>> {
+  const ids = new Set<string>();
+  if (Array.isArray(state.outbox)) for (const item of state.outbox) {
+    const envelope = record(record(item).envelope);
+    const runId = envelope.runId ?? record(envelope.payload).runId;
+    if (typeof runId === "string" && runId) ids.add(runId);
+  }
+  if (ids.size === 0 || ids.size > 16) return new Set();
+  const { binding } = input.execution;
+  const rows = await input.db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)), inArray(heartbeatRuns.id, [...ids])));
+  return new Set(rows.filter(row => TERMINAL_HEARTBEAT_RUN_STATUSES.has(row.status)).map(row => row.id));
 }
 
 /** The controller checkpoint and Runner lifecycle have separate authorities.
@@ -9111,7 +9135,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   // suspended (only a controller's runner.suspend writes that). It is accepted only as settled evidence of a dead run and is NEVER adopted live or saved as a checkpoint: the
   // new run attaches the durable provider session to a fresh run authority. The undelivered outbox of the finalized failed run is not replayed.
   if (lostBoxOwner && state.lifecycle !== "suspended") {
-    if (!lostBoxRunnerStateSettled(state, prior.runId)) throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
+    if (!lostBoxRunnerStateSettled(state, prior.runId, await lostBoxOutboxTerminalRunIds(input, state))) throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
     logger.warn({ priorRunId: prior.runId, lifecycle: String(state.lifecycle), outbox: (state.outbox as unknown[]).length },
       "a product-stopped box's Runner state was not adopted; its outbox is not replayed (lost_box_stopped)");
     return;
