@@ -535,12 +535,17 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         // here already counts it. It keeps its stored row, once it is shown to be the same event: the same source
         // sequence, and the same digest of the event as sent (a row without a digest predates it).
         // The stored event itself, delivered again (a recovery re-appends what `replayEvents` returned, with the tails
-        // the server added), is that event too.
+        // the server added), is that event too. A row without a digest (stored before digests, or with no key) is
+        // compared as before them: the delivery, masked on its own, against the stored row, by the store's canonical
+        // hash, so a changed one is a conflict, never a duplicate. Held output is not consumed for it.
         const storedReplay = originalSha === nativeSha256(stored.event);
-        if (!storedReplay && (stored.event.sourceSeq !== event.sourceSeq || (stored.digest !== null && stored.digest !== sourceDigest))) {
+        if (!storedReplay && stored.digest === null) {
+          // `event` is the delivery masked on its own (above): the store compares it with the row.
+        } else if (!storedReplay && (stored.event.sourceSeq !== event.sourceSeq || stored.digest !== sourceDigest)) {
           throw new Error("native_event_source_payload_conflict");
+        } else {
+          event = stored.event;
         }
-        event = stored.event;
       } else {
         const stream = `${event.sourceInstanceId}:${event.turnId}:${event.itemId}`;
         event = { ...event, payload: event.eventType === "item.delta"

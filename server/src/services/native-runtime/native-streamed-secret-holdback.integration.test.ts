@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -39,7 +39,7 @@ suite("streamed output split across deltas", () => {
    * restart: a new port takes the run over (with an empty memory), and the runner may deliver its last event again, as
    * it was or ("changed") with other text under the same id and sequence. */
   type Chunk = string | { text: string; messageId: string } | { tool: string }
-    | { restart: true; redeliverLast?: boolean | "changed" | "stored" } | { interrupt: true };
+    | { restart: true; redeliverLast?: boolean | "changed" | "stored"; legacy?: boolean } | { interrupt: true };
   async function stream(chunks: Chunk[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" | "none" = "item",
     protectedTexts: string[] = [], runnerTail?: string) {
     const runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
@@ -65,6 +65,8 @@ suite("streamed output split across deltas", () => {
       if (typeof chunk === "string") {
         await port.appendEvent(last = event(++seq, "item.delta", { itemId: "item-1", kind: "commandExecution", text: chunk }));
       } else if ("restart" in chunk) {
+        // Rows stored before source digests: the same rows without them.
+        if (chunk.legacy) await db.execute(sql`update heartbeat_run_events set payload = payload - 'paperclipSourceDigest' where run_id = ${runId}`);
         port = await openPort();
         if (chunk.redeliverLast === "stored" && last) {
           // A recovery re-appends the stored event as the port's replay returns it.
@@ -355,6 +357,19 @@ suite("streamed output split across deltas", () => {
 
   // After a restart, an event delivered again under the same id and sequence with other text is a conflict, as it is
   // without a restart; the stored row is not taken for it. The same delivery repeated succeeds (above).
+  // A row stored before source digests (a controller upgraded mid-run): a changed delivery is compared with the row
+  // by the store's canonical hash, and is a conflict.
+  it("refuses a changed event delivered again after a restart onto a row stored before source digests", async () => {
+    await expect(stream(["Checked check_status.", { restart: true, redeliverLast: "changed", legacy: true }], [], "interrupted"))
+      .rejects.toThrow(/conflict/);
+  }, 60_000);
+
+  // The same delivery onto such a row (its text masked the same on its own) is still the duplicate it was before.
+  it("accepts the same event delivered again after a restart onto a row stored before source digests", async () => {
+    const read = await stream(["Checked the build.\n", { restart: true, redeliverLast: true, legacy: true }], [], "interrupted");
+    expect(read.stored).toBe("Checked the build.\n");
+  }, 60_000);
+
   it("refuses a changed event delivered again after a controller restart", async () => {
     await expect(stream(["Checked check_status.", { restart: true, redeliverLast: "changed" }], [], "interrupted"))
       .rejects.toThrow("native_event_source_payload_conflict");

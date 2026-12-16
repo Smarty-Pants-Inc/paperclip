@@ -134,4 +134,16 @@ describe("a held word settled after its message", () => {
     expect(rows(live)).toEqual([...(shown ? [`assistant: ${shown}`] : []), "tool_call"]);
     expect(rows(replay)).toEqual([...(shown ? [`assistant: ${shown}`] : []), `assistant: ${held}`, "tool_call"]);
   });
+
+  // A transport failure ends the session before the turn: the session's end settles the message's held end, and the
+  // conversation view keeps it (it shows nothing else of that event).
+  it("ends a message with the tail its session's failure settled", () => {
+    const rows = nativeRunEventsToTranscript([
+      delta(1, "msg_a", "Checked "),
+      event(2, "session.failed", { error: { message: "transport closed" }, outputTails: [tail("msg_a", "check_status.")] }),
+      event(3, "turn.failed", { error: { message: "transport closed" } }),
+    ]).flatMap(entry => entry.kind === "assistant" ? [entry.text] : []);
+    expect(rows.join("")).toBe("Checked check_status.");
+  });
 });
+
