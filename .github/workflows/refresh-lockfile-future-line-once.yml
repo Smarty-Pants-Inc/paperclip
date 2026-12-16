@@ -342,6 +342,8 @@ jobs:
           leased_push "$GITHUB_SHA" "$HEAD_SHA:refs/heads/$REFRESH_BRANCH"
           left="created $REFRESH_BRANCH at $GITHUB_SHA and pushed the candidate $HEAD_SHA to it"
 
+          # The title and body are constant text. Only the branch name (BASE_BRANCH, fixed in env) and the commit sha
+          # (GITHUB_SHA) are interpolated: never a log, a path or another environment value.
           body="$RUNNER_TEMP/pr-body.md"
           cat > "$body" <<PR_BODY
           ## Thinking Path
@@ -368,7 +370,7 @@ jobs:
 
           ## What Changed
 
-          - Source run: Actions run $GITHUB_RUN_ID of this repository, on $BASE_BRANCH at $GITHUB_SHA.
+          - Source: $BASE_BRANCH at $GITHUB_SHA.
           - Refresh the dependency lock and the sandbox provider lockfiles from the manifests on $BASE_BRANCH.
           - Include the matching offline report correction and the resynced SDK lock pins.
           - This changes lock content only: no manifest, source or workflow file.
