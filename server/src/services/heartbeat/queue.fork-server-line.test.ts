@@ -6,6 +6,15 @@ import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, star
 import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
 import { createHeartbeatQueue } from "./queue.js";
 
+// A per-task gate the server line's SQL cannot see: the task's previous native session is still
+// cleaning up, so its queued run is declined at the claim and stays queued.
+const cleanupHeldIssues = vi.hoisted(() => new Set<string>());
+vi.mock("../native-runtime/native-cleanup-admission-hold.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../native-runtime/native-cleanup-admission-hold.js")>();
+  return { ...actual, nativeCleanupHoldsAdmission: async (...args: Parameters<typeof actual.nativeCleanupHoldsAdmission>) =>
+    cleanupHeldIssues.has(args[1].issueId) ? "pending" as const : actual.nativeCleanupHoldsAdmission(...args) };
+});
+
 // The fork's server-wide run limit (PAPERCLIP_SERVER_MAX_RUNNING_RUNS) gives every company
 // one shared pool of run slots. When one company's burst held them all, each slot one of its
 // runs freed went straight back to it: the finishing agent's own dispatch pass claims before
@@ -27,6 +36,7 @@ describe.skipIf(!support.supported)("the server line under a shared server run l
   });
   beforeEach(async () => {
     await db.execute(sql`truncate table companies restart identity cascade`);
+    cleanupHeldIssues.clear();
     vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "4");
   });
   afterEach(() => {
@@ -187,7 +197,7 @@ describe.skipIf(!support.supported)("the server line under a shared server run l
     expect(await serverRunning()).toBe(4);
   }, 120_000);
 
-  it("a turn in the line admits one claim: the line is read again before the next slot", async () => {
+  it("a visit takes a second slot only when the line gives it: the line is read before each claim", async () => {
     const f = await twoCompanies({ burstRunning: 1 });
     // Equal running counts (1 and 1) with two slots free. The burst's backlog is older, so it is
     // first in line, but only for one slot: after it the other company runs fewer.
@@ -226,5 +236,137 @@ describe.skipIf(!support.supported)("the server line under a shared server run l
     await f.queue.resumeQueuedRunsAfterDrain();
     await f.settle();
     expect(await running(f.burst.id)).toBe(4);
+  }, 120_000);
+
+  // Companies and agents for the counterexamples below, each company's ids filled with its own digit.
+  async function lineWorld() {
+    const userId = "server-line-owner";
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: "server-line@paperclip.test",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockImplementation(async (agentId: string) => (await db.select().from(agents).where(eq(agents.id, agentId)))[0] ?? null);
+    deps.instanceSettings.getExperimental.mockResolvedValue({} as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+    const queue = createHeartbeatQueue(db, deps);
+    const settle = async () => {
+      while (deps.activeRunExecutionPromises.size > 0) await Promise.allSettled([...deps.activeRunExecutionPromises]);
+    };
+    deps.canStartNewExternalBotWork.mockResolvedValue(false);
+    const company = async (fill: string, name: string) => {
+      const [row] = await db.insert(companies).values({ id: id(fill, 1), name, issuePrefix: name.slice(0, 3).toUpperCase() }).returning();
+      await db.insert(companyMemberships).values({ companyId: row!.id, principalType: "user", principalId: userId,
+        status: "active", membershipRole: "operator" });
+      await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, row!.id));
+      return row!;
+    };
+    const agent = async (companyId: string, fill: string, last: number, name: string) => (await db.insert(agents).values({
+      id: id(fill, last), companyId, name, role: "engineer", status: "idle", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 5 } } }).returning())[0]!;
+    // A queued run through the real wake path, dispatch held, then aged.
+    const queueRun = async (target: typeof agents.$inferSelect, title: string, queuedAgo: number) => {
+      const [issue] = await db.insert(issues).values({ companyId: target.companyId, title, status: "todo",
+        assigneeAgentId: target.id }).returning();
+      await queue.enqueueWakeup(target.id, { source: "automation", triggerDetail: "system", reason: "issue_assigned",
+        payload: { issueId: issue!.id }, requestedByActorType: "system", requestedByActorId: null,
+        contextSnapshot: { issueId: issue!.id, taskId: issue!.id, wakeReason: "issue_assigned" } });
+      await settle();
+      const [run] = await db.update(heartbeatRuns).set({ createdAt: earlierBy(queuedAgo) })
+        .where(and(eq(heartbeatRuns.agentId, target.id), eq(heartbeatRuns.status, "queued"),
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue!.id}`)).returning();
+      expect(run).toBeDefined();
+      return { ...run!, issueId: issue!.id };
+    };
+    const holdRunning = async (target: typeof agents.$inferSelect, count: number) => {
+      for (let index = 0; index < count; index++) {
+        await db.insert(heartbeatRuns).values({ companyId: target.companyId, agentId: target.id, status: "running",
+          invocationSource: "automation", triggerDetail: "system", startedAt: earlierBy(5), createdAt: earlierBy(90) });
+      }
+    };
+    // Lift the hold; agents of `gated` companies stay held by a gate the line's SQL cannot see.
+    const open = (...gated: string[]) =>
+      deps.canStartNewExternalBotWork.mockImplementation(async target => !gated.includes(target.companyId));
+    return { deps, queue, settle, company, agent, queueRun, holdRunning, open };
+  }
+
+  it("a run that cannot start does not lend its place in the line to newer work of its own agent", async () => {
+    vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "3");
+    const w = await lineWorld();
+    const a = await w.company("1", "Alpha"), b = await w.company("2", "Beta");
+    const alpha = await w.agent(a.id, "1", 2, "Alpha"), beta = await w.agent(b.id, "2", 2, "Beta");
+    // One run each and one free slot. Alpha's oldest run is held; Beta's run came next; Alpha's newer run last.
+    const a1 = await w.queueRun(alpha, "Alpha held", 30);
+    const b1 = await w.queueRun(beta, "Beta ready", 20);
+    const a2 = await w.queueRun(alpha, "Alpha newer", 10);
+    cleanupHeldIssues.add(a1.issueId);
+    await w.holdRunning(alpha, 1);
+    await w.holdRunning(beta, 1);
+    w.open();
+    await w.queue.resumeQueuedRunsAfterDrain();
+    await w.settle();
+    expect(await statusOf(a1.id)).toBe("queued");
+    expect(await statusOf(b1.id)).toBe("running");
+    expect(await statusOf(a2.id)).toBe("queued");
+    expect(await serverRunning()).toBe(3);
+  }, 120_000);
+
+  it("does not leave a slot idle when a visit spends its claim attempts on runs that cannot start", async () => {
+    vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "2");
+    const w = await lineWorld();
+    const c = await w.company("3", "Gamma"), x = await w.company("4", "Xray");
+    const gamma = await w.agent(c.id, "3", 2, "Gamma"), xray = await w.agent(x.id, "4", 2, "Xray");
+    // Gamma runs nothing, so it is first in line, but a gate the SQL cannot see holds it.
+    await w.queueRun(gamma, "Gamma gated", 60);
+    // Xray's agent has 24 older runs held by cleanup (one pass's claim attempts), then one that can start.
+    for (let index = 0; index < 24; index++) {
+      cleanupHeldIssues.add((await w.queueRun(xray, `Xray held ${index}`, 50 - index)).issueId);
+    }
+    const ready = await w.queueRun(xray, "Xray ready", 5);
+    await w.holdRunning(xray, 1);
+    w.open(c.id);
+    await w.queue.resumeQueuedRunsAfterDrain();
+    await w.settle();
+    expect(await statusOf(ready.id)).toBe("running");
+    expect(await serverRunning()).toBe(2);
+  }, 180_000);
+
+  it("the finishing agent does not take its freed slot ahead of an older run of another agent in its own company", async () => {
+    vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "2");
+    const w = await lineWorld();
+    const only = await w.company("5", "Solo");
+    const busy = await w.agent(only.id, "5", 2, "Busy"), waiting = await w.agent(only.id, "5", 3, "Waiting");
+    const older = await w.queueRun(waiting, "Waiting since earlier", 30);
+    const backlog = [await w.queueRun(busy, "Busy 1", 10), await w.queueRun(busy, "Busy 2", 9)];
+    await w.holdRunning(busy, 2);
+    w.open();
+    // One of the busy agent's runs ends; its own pass runs at once.
+    const [done] = await db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.agentId, busy.id), eq(heartbeatRuns.status, "running"))).limit(1);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, done!.id));
+    await w.queue.startNextQueuedRunForAgent(busy.id);
+    await w.settle();
+    expect(await statusOf(backlog[0]!.id)).toBe("queued");
+    await w.queue.resumeQueuedRunsAfterDrain();
+    await w.settle();
+    expect(await statusOf(older.id)).toBe("running");
+    expect(await statusOf(backlog[0]!.id)).toBe("queued");
+    expect(await serverRunning()).toBe(2);
+  }, 120_000);
+
+  it("after a company that cannot start, the next slot goes on along the line, not to a company already running more", async () => {
+    const w = await lineWorld();
+    const a = await w.company("6", "Alpha"), b = await w.company("7", "Beta"), c = await w.company("8", "Gamma");
+    const alpha = await w.agent(a.id, "6", 2, "Alpha"), beta = await w.agent(b.id, "7", 2, "Beta");
+    const gamma = await w.agent(c.id, "8", 2, "Gamma");
+    // Limit 4. Alpha 0 running with two ready runs on one agent, the oldest first; Beta 0 running with one
+    // run held by a gate the SQL cannot see; Gamma 2 running with one ready run.
+    const alphaRuns = [await w.queueRun(alpha, "Alpha first", 30), await w.queueRun(alpha, "Alpha second", 25)];
+    await w.queueRun(beta, "Beta gated", 28);
+    const gammaRun = await w.queueRun(gamma, "Gamma ready", 40);
+    await w.holdRunning(gamma, 2);
+    w.open(b.id);
+    await w.queue.resumeQueuedRunsAfterDrain();
+    await w.settle();
+    expect([await running(a.id), await running(b.id), await running(c.id)]).toEqual([2, 0, 2]);
+    expect(await statusOf(alphaRuns[1]!.id)).toBe("running");
+    expect(await statusOf(gammaRun.id)).toBe("queued");
   }, 120_000);
 });

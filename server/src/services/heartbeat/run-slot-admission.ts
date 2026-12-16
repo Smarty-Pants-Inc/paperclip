@@ -2,7 +2,7 @@ import { agents, agentWakeupRequests, companies, heartbeatRuns, issueComments, i
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
-import { countRunsAheadInServerLine, readServerRunningCount } from "./server-run-line.js";
+import { countRunsAheadInServerLine, type ServerLinePass } from "./server-run-line.js";
 
 export class AgentRunSlotsFull extends Error {
   constructor(readonly agentId: string, readonly running: number, readonly limit: number) {
@@ -13,11 +13,8 @@ export class AgentRunSlotsFull extends Error {
 
 export class ServerRunSlotsFull extends Error {}
 
-/** The server has a free slot, but it belongs to a company ahead of this claim in the server line. */
+/** The server has a free slot, but it belongs to a run ahead of this claim in the server line. */
 export class ServerRunLineYield extends ServerRunSlotsFull {}
-
-/** A broad dispatch pass's turn in the server line: its first claim takes a free slot without the line check. */
-export type ServerRunTurn = { held: boolean };
 
 export function serverRunLimit(): number | null {
   const value = process.env.PAPERCLIP_SERVER_MAX_RUNNING_RUNS;
@@ -30,14 +27,19 @@ export function serverRunLimit(): number | null {
   return limit;
 }
 
-export function serverRunHasRoomSql(limit: number) {
-  return sql<boolean>`(select count(*) < ${limit}::bigint from (
+/** Runs running on the server, counted up to `limit`. */
+function serverRunningCountSql(limit: number) {
+  return sql<number>`(select count(*) from (
     select 1 from ${companies} cross join lateral (
       select 1 from ${heartbeatRuns}
       where ${heartbeatRuns.companyId} = ${companies.id} and ${heartbeatRuns.status} = 'running'
       limit ${limit}::bigint
     ) as company_running limit ${limit}::bigint
   ) as server_running)`;
+}
+
+export function serverRunHasRoomSql(limit: number) {
+  return sql<boolean>`(${serverRunningCountSql(limit)} < ${limit}::bigint)`;
 }
 
 export async function serverRunAtCapacity(db: Pick<Db, "execute">): Promise<boolean> {
@@ -124,25 +126,26 @@ export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: C
   return true;
 }
 
-export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun, turn?: ServerRunTurn) {
-  if (await assertAgentLocalRunSlotFree(tx, run)) await assertServerRunSlotFree(tx, run, turn);
+export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun, line?: ServerLinePass) {
+  if (await assertAgentLocalRunSlotFree(tx, run)) await assertServerRunSlotFree(tx, run, line);
 }
 
 export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">,
-  run: Pick<ClaimingRun, "id" | "companyId">, turn?: ServerRunTurn) {
+  run: Pick<ClaimingRun, "id" | "companyId">, line?: ServerLinePass) {
   const limit = serverRunLimit();
   if (limit === null) return;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
   // Separate READ COMMITTED statements see claims committed while we waited.
-  const free = limit - await readServerRunningCount(tx, limit);
+  const [row] = await tx.execute<{ running: number }>(sql`select ${serverRunningCountSql(limit)}::int as running`);
+  const free = limit - Number(row.running);
   const ownerChat = async () => (await readOwnerChatRunIds(tx, [run.id])).has(run.id);
   if (free <= 0) {
     if (!(await ownerChat())) throw new ServerRunSlotsFull("The server has no free run slots.");
     return;
   }
-  // A freed slot goes to the server line, not to whichever pass claims first: the broad
-  // pass hands out turns in line order, and any other claim gives way to companies ahead.
-  if (turn?.held) return;
-  if (await countRunsAheadInServerLine(tx, run, free) >= free && !(await ownerChat()))
+  // A freed slot goes to the server line, not to whichever pass claims first: a claim gives
+  // way when the runs ahead of it fill the free slots. A broad pass's claims leave out the
+  // runs and agents that pass found unable to start (server-run-line.ts).
+  if (await countRunsAheadInServerLine(tx, run, free, line) >= free && !(await ownerChat()))
     throw new ServerRunLineYield("The free server run slots belong to runs ahead in the server line.");
 }
