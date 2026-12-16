@@ -8,6 +8,7 @@ import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
+import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
 import { Fragment, useLayoutEffect, useRef, type ReactNode } from "react";
 import type { ExecutionProjection, RunStartupStage } from "@paperclipai/shared";
@@ -693,6 +694,7 @@ function RunnerTurnContent({
         parts={parts} renderParts={renderParts}
       />
       {footer}
+      <PluginChatTurnEmbeds runId={runId} />
       {stopReturnNotice ? <p className="px-1 pt-1 text-xs text-muted-foreground" data-testid="task-chat-stop-returned">{stopReturnNotice}</p> : null}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}

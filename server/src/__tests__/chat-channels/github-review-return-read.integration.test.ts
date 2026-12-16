@@ -294,7 +294,9 @@ describeEmbeddedPostgres("chat channels: github review-return read", () => {
     // The secret resolution happens once, for exactly the three mint secrets, each audited once.
     const audits = transactions.flatMap((t) => t.statements).filter((s) => shape(s.query) === "insert secret_access_events");
     expect(audits).toHaveLength(3);
-    expect(transactions[0]!.statements.filter((s) => shape(s.query) === "select company_secret_versions")).toHaveLength(3);
+    // Upstream's batched resolution (#25056) reads each secret with its version in one joined company_secrets read.
+    expect(transactions[0]!.statements.filter((s) => shape(s.query) === "select company_secrets"
+      && /join "company_secret_versions"/i.test(s.query))).toHaveLength(3);
 
     // Bound values: only this read's ids, the three mint secrets, and fixed literals. No token, key or other id.
     const ids = new Set([x.ids.companyId, x.ids.endpointId, x.ids.resourceId, x.bound.connectionId, ...mintSecretIds]);

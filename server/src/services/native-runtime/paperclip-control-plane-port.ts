@@ -45,6 +45,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { nativeSha256 } from "./canonical.js";
 import { redactRunnerApiEvent, redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
+import { assertNoRetiredCaseHandoffResult } from "./native-session-resume.js";
 import { createNativeControllerRecovery, NATIVE_CONTROLLER_RECOVERY_MAX_BYTES, type NativeControllerCompatibility } from "./native-controller-recovery.js";
 import { eligibleNativeTaskSessionPublication, publishNativeTaskSessionInTransaction, NATIVE_TASK_SESSION_PUBLICATION_KEY,
   type NativeTaskSessionPublicationContext, type NativeTaskSessionPublicationIssue } from "./native-task-session-publication.js";
@@ -173,6 +174,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #onOwnerLost?: () => void;
   readonly #deferredEventObservers = new Map<string, Promise<void>>();
   #deferredObserverFailure: { error: unknown } | null = null;
+  #eventPersistenceTail: Promise<void> = Promise.resolve();
+  #pendingEventPersistenceCount = 0;
   /**
    * Text deltas commit in batches. A caller may start the next append before
    * a delta's receipt settles; the receipt settles after its batch commits.
@@ -250,31 +253,49 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     options?.signal.throwIfAborted();
   }
 
+  async #waitWhilePending(
+    hasPending: () => boolean,
+    nextBatch: () => Promise<unknown>,
+    abortMessage: string,
+    options?: { signal?: AbortSignal; onStep?: () => void },
+  ): Promise<void> {
+    options?.onStep?.();
+    if (!hasPending()) return;
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    let removeAbort = () => {};
+    const aborted = new Promise<never>((_resolve, reject) => {
+      if (!signal) return;
+      const abort = () => reject(signal.reason ?? new Error(abortMessage));
+      signal.addEventListener("abort", abort, { once: true });
+      removeAbort = () => signal.removeEventListener("abort", abort);
+      if (signal.aborted) abort();
+    });
+    void aborted.catch(() => {});
+    try {
+      while (hasPending()) {
+        await Promise.race([nextBatch(), aborted]);
+        options?.onStep?.();
+      }
+    } finally {
+      removeAbort();
+    }
+    options?.onStep?.();
+  }
+
   async #settleDeferredObservers(options?: { signal: AbortSignal }): Promise<void> {
     const assertActive = () => {
       this.#assertActive(options);
       if (this.#deferredObserverFailure) throw this.#deferredObserverFailure.error;
     };
-    assertActive();
-    if (this.#deferredEventObservers.size === 0) return;
-    const signal = options?.signal;
-    let removeAbort = () => {};
-    const aborted = new Promise<never>((_resolve, reject) => {
-      if (!signal) return;
-      const abort = () => reject(signal.reason ?? new Error("native event observation aborted"));
-      signal.addEventListener("abort", abort, { once: true });
-      removeAbort = () => signal.removeEventListener("abort", abort);
-      if (signal.aborted) abort();
-    });
-    try {
-      // Aborting a checkpoint revokes its writes, not already-owned accounting
-      // or output observation. Each retained promise remains observed below.
-      while (this.#deferredEventObservers.size > 0) {
-        await Promise.race([Promise.all([...this.#deferredEventObservers.values()]), aborted]);
-        assertActive();
-      }
-    } finally { removeAbort(); }
-    assertActive();
+    // Aborting a checkpoint revokes its writes, not already-owned accounting
+    // or output observation. Each retained promise remains observed below.
+    await this.#waitWhilePending(
+      () => this.#deferredEventObservers.size > 0,
+      () => Promise.all([...this.#deferredEventObservers.values()]),
+      "native event observation aborted",
+      { signal: options?.signal, onStep: assertActive },
+    );
   }
 
   #matchesPersistedBinding(run: Pick<typeof heartbeatRuns.$inferSelect,
@@ -705,6 +726,31 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     };
   }
 
+  #enqueueEventPersistence(event: PrpEvent, startedAtMs: number, endedAtMs: number): void {
+    const observer = this.#onEventPersistence;
+    if (!observer) return;
+    this.#pendingEventPersistenceCount += 1;
+    const next = this.#eventPersistenceTail.then(async () => {
+      try {
+        await observer(event, startedAtMs, endedAtMs);
+      } catch {
+      } finally {
+        this.#pendingEventPersistenceCount -= 1;
+      }
+    });
+    this.#eventPersistenceTail = next;
+    void next;
+  }
+
+  async flushEventPersistenceObservers(options?: { signal?: AbortSignal }): Promise<void> {
+    await this.#waitWhilePending(
+      () => this.#pendingEventPersistenceCount > 0,
+      () => this.#eventPersistenceTail,
+      "native event persistence observation aborted",
+      { signal: options?.signal, onStep: () => options?.signal?.throwIfAborted() },
+    );
+  }
+
   async #observePersistedEvent(
     event: PrpEvent,
     persisted: AppendHeartbeatRunEventResult,
@@ -712,7 +758,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     persistenceEndedAt: number,
     committedAtMs: number,
   ): Promise<void> {
-    try { await this.#onEventPersistence?.(event, persistenceStartedAt, persistenceEndedAt); } catch {}
+    this.#enqueueEventPersistence(event, persistenceStartedAt, persistenceEndedAt);
     // A reader can fetch the run or remove a restored comment as soon as we publish.
     // Commit the Stop handback first, outside the append's run-row lock. A replay or
     // late clear_queue still needs the same click-time check, even after finalization.
@@ -914,11 +960,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
+    if (this.#pendingEventPersistenceCount > 0) await this.flushEventPersistenceObservers(options);
     value = redactRunnerApiPayloads(this.#identityRedactor.redact(value, undefined, protectedResultExemptions(["result"], (value as { result?: unknown }).result)));
     if (!isCompleteInput(value)) throw new Error("native_structured_result_required");
     // Capture compatibility diagnostics before canonical validation removes
     // legacy/non-actionable attention payloads. They are operator evidence,
     // not part of the authoritative semantic result.
+    assertNoRetiredCaseHandoffResult(value.result);
     const normalizationDiagnostics = normalizePrpResultSignals(value.result);
     const validated = validatePrpStructuredRunResult(value.result);
     if (!validated.ok) throw new Error(`native_result_schema_invalid:${validated.issues[0]?.message ?? "unknown"}`);

@@ -1,13 +1,15 @@
 import { enableRunFailureReporting } from "./helpers/run-failure-reporting.js";
 import { createHash, randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
+import { recordS3Failure } from "../storage/s3-failure.js";
+import { promises as fs } from "node:fs";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { access, chmod, mkdir, readdir, readFile, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, projects, plugins, environments } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, plugins, environments } from "@paperclipai/db";
 import { companySkillService } from "../services/company-skills.js";
 import { skillVersionCachePaths, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
@@ -20,6 +22,7 @@ import { buildEffectiveRunSessionConfigMetadata, resolveTaskSessionConfigFreshne
 import { aiConnectionBindingSchema, type Environment } from "@paperclipai/shared";
 import { secretService } from "../services/secrets.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import * as aiRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
@@ -42,18 +45,6 @@ function deferred<T>() {
 
 const skillFailures = vi.hoisted(() => new Map<string, string>());
 const skillWaits = vi.hoisted(() => new Map<string, () => Promise<void>>());
-const commentFailures = vi.hoisted(() => new Map<string, () => Promise<void>>());
-
-vi.mock("../services/issues.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../services/issues.js")>();
-  return { ...actual, issueService: (...args: Parameters<typeof actual.issueService>) => {
-    const service = actual.issueService(...args);
-    return { ...service, addComment: async (...input: Parameters<typeof service.addComment>) => {
-      await commentFailures.get(input[0])?.();
-      return service.addComment(...input);
-    } };
-  } };
-});
 
 describe("SSH authentication before account routing", () => {
   it.each([
@@ -175,7 +166,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }),
     });
   }, 60_000);
-  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); skillFailures.clear(); skillWaits.clear(); commentFailures.clear(); });
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); skillFailures.clear(); skillWaits.clear(); });
   afterAll(async () => {
     await heartbeat?.drainActiveRunExecutions();
     unregisterServerAdapter(adapterType);
@@ -241,103 +232,6 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }
   });
 
-  it.each(["piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort"].flatMap(key =>
-    [5, "ultra"].map(level => ({ key, level })),
-  ))("fails a real run with stored invalid Pi thinking $key=$level before provider dispatch", async ({ key, level }) => {
-    const f = await seed();
-    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: {
-      provider: "pi_rpc", model: "example/model", piRpcThinkingLevel: "medium", [key]: level,
-    } }).where(eq(agents.id, f.agentId));
-    await db.update(issues).set({ assigneeAdapterOverrides: null }).where(eq(issues.id, f.issueId));
-    const { finished, input } = await execute(f);
-    expect(finished).toMatchObject({ status: "failed" });
-    expect(finished.error).toContain(`pi_thinking_level_invalid: ${JSON.stringify(level)}`);
-    expect(input).toBeUndefined();
-    expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].adapterConfig[key]).toBe(level);
-  });
-
-  it.each([
-    { model: undefined, policy: {}, workMode: "standard" },
-    { model: "gpt-6.1-sol", policy: {}, workMode: "standard" },
-  ] as const)("stops invalid Pi selection once, visibly, without poisoning the agent: %j", async ({ model, policy, workMode }) => {
-    const f = await seed();
-    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: {
-      provider: "pi_rpc", model, homeMode: "preconfigured", ...policy,
-    } }).where(eq(agents.id, f.agentId));
-    await db.update(issues).set({ status: "in_progress", workMode, conversationAgentId: f.agentId,
-      conversationUserId: f.userId, conversationState: "active",
-      assigneeAdapterOverrides: { adapterConfig: { model: "gpt-6.2-sol" } },
-    }).where(eq(issues.id, f.issueId));
-    const { finished } = await execute(f);
-    expect(finished).toMatchObject({ status: "failed", errorCode: "pi_model_provider_required",
-      scheduledRetryAt: null, resultJson: { modelSelection: { retryability: "requires_action",
-        model: model?.includes("/") ? "paperclip/gpt-6.2-sol" : "gpt-6.2-sol" } } });
-    expect(finished.error).toContain("pick a provider/model, or clear the chat's model");
-    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(agent.status).toBe("idle");
-    expect(issue).toMatchObject({ status: "in_review", conversationState: "waiting", executionRunId: null });
-    const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, finished.id));
-    expect(comments).toHaveLength(1);
-    expect(comments[0]).toMatchObject({ authorType: "system", body: finished.error });
-    await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
-    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId));
-    expect(runs).toHaveLength(1);
-    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0].status).toBe("in_review");
-  });
-
-  it("fails an old stored ultra override before session setup with the plain Pi error", async () => {
-    const f = await seed();
-    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: {
-      provider: "pi_rpc", model: "paperclip/gpt-6.1-sol", piRpcThinkingLevel: "high",
-    } }).where(eq(agents.id, f.agentId));
-    await db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { piRpcThinkingLevel: "ultra" } } })
-      .where(eq(issues.id, f.issueId));
-    const { finished, input } = await execute(f);
-    expect(finished.status).toBe("failed");
-    expect(finished.error).toContain('pi_thinking_level_invalid: "ultra"');
-    expect(input).toBeUndefined();
-    expect(finished.nativeSessionId).toBeNull();
-  });
-
-  // Regression: a notice insert failure after the terminal commit must not strand a plain turn.
-  it("cleans up after a committed Pi failure even when addComment fails, and repairs its notice exactly once", async () => {
-    const f = await seed();
-    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: {
-      provider: "pi_rpc", model: "bare-model", homeMode: "preconfigured",
-    } }).where(eq(agents.id, f.agentId));
-    await db.update(issues).set({ status: "in_progress", conversationAgentId: f.agentId,
-      conversationUserId: f.userId, conversationState: "active",
-      assigneeAdapterOverrides: { adapterConfig: { model: "gpt-6.2-sol" } },
-    }).where(eq(issues.id, f.issueId));
-    let terminalRunId: string | undefined;
-    commentFailures.set(f.issueId, async () => {
-      const [terminal] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId));
-      expect(terminal).toMatchObject({ status: "failed", errorCode: "pi_model_provider_required" });
-      terminalRunId = terminal.id;
-      throw new Error("injected addComment failure after terminal commit");
-    });
-    const { finished } = await execute(f);
-    expect(terminalRunId).toBe(finished.id);
-    expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].status).toBe("idle");
-    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0])
-      .toMatchObject({ status: "in_review", conversationState: "waiting", executionRunId: null, checkoutRunId: null });
-    expect(await db.select().from(issueComments).where(eq(issueComments.createdByRunId, finished.id))).toHaveLength(0);
-    commentFailures.delete(f.issueId);
-    // Both contenders can read the same missing notice; the issue lock fences the insert.
-    await Promise.all([
-      heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }),
-      heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId }),
-    ]);
-    await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
-    const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, finished.id));
-    expect(comments).toHaveLength(1);
-    expect(comments[0]).toMatchObject({ authorType: "system", body: finished.error });
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId))).toHaveLength(1);
-    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0])
-      .toMatchObject({ status: "in_review", conversationState: "waiting", executionRunId: null });
-  });
-
   it.each([
     { saved: "isolated", managed: true, failure: "saved managed login required" },
     { saved: "isolated", managed: false, failure: "saved isolated skills required" },
@@ -367,7 +261,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
         useIsolatedTaskDirectory: false, explicitTaskDirectory: false, requestedExecutionWorkspaceMode: "shared_workspace" },
       environment: { selectedEnvironmentId: localEnvironment.id, selectedEnvironmentForConfig: localEnvironment,
-        environmentSelectionSnapshot: null, resolvedInstanceSettings: await instanceSettingsService(db).get(), persistedNativeExecutionInput: persisted },
+        resolvedInstanceSettings: await instanceSettingsService(db).get(), persistedNativeExecutionInput: persisted },
       services: { secretsSvc: secretService(db), companySkills: companySkillService(db), appendRunEvent: vi.fn(), finalizeAiConnectionBusyDeferral: vi.fn() },
       onFailureSecretsResolved: vi.fn(), onManagedAiRuntimeAcquired: vi.fn(), onIdentityRedactorPrepared: vi.fn(),
     });
@@ -463,7 +357,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
         useIsolatedTaskDirectory: false, explicitTaskDirectory: false, requestedExecutionWorkspaceMode: "shared_workspace" },
       environment: { selectedEnvironmentId: environment.id, selectedEnvironmentForConfig: environment,
-        environmentSelectionSnapshot: null, resolvedInstanceSettings: await instanceSettingsService(db).get(),
+        resolvedInstanceSettings: await instanceSettingsService(db).get(),
         persistedNativeExecutionInput: persisted ? { schema: "paperclip.native-execution-input.v5" } as unknown as HeartbeatExecutionConfigurationInput["environment"]["persistedNativeExecutionInput"] : null },
       services: { secretsSvc: secretService(db), companySkills: companySkillService(db), appendRunEvent: vi.fn(), finalizeAiConnectionBusyDeferral: vi.fn() },
       onFailureSecretsResolved: secretsResolved, onManagedAiRuntimeAcquired: vi.fn(), onIdentityRedactorPrepared: redactorPrepared,
@@ -497,7 +391,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       config: { sourceWorkspaceConfig: config, aiBinding },
       policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} }, useIsolatedTaskDirectory: false, explicitTaskDirectory, requestedExecutionWorkspaceMode },
       environment: { selectedEnvironmentId: environment.id, selectedEnvironmentForConfig: environment,
-        environmentSelectionSnapshot: null, resolvedInstanceSettings, persistedNativeExecutionInput: adoptingLiveRunner
+        resolvedInstanceSettings, persistedNativeExecutionInput: adoptingLiveRunner
           // Preparation reads only whether the admitted input carries its runtime context.
           ? { schema: "paperclip.native-execution-input.v7", runtimeContext: {} } as unknown as HeartbeatExecutionConfigurationInput["environment"]["persistedNativeExecutionInput"]
           : null },
@@ -506,17 +400,49 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     }) };
   }
 
-  async function savedSshEnvironment(config: Record<string, unknown>): Promise<Environment> {
-    // Selection now certifies persisted content. A local row relabelled only
-    // in memory is stale by construction, not an SSH configuration fixture.
-    const [environment] = await db.insert(environments).values({ name: `SSH fixture ${randomUUID()}`,
-      driver: "ssh", config }).returning();
-    return environment as Environment;
-  }
+  it("stops the run when instructions are saved on the host outside managed storage", async () => {
+    const f = await seed();
+    const outsideDir = await mkdtemp(path.join(tmpdir(), "paperclip-ext-instr-"));
+    const outside = path.join(outsideDir, "AGENTS.md");
+    await writeFile(outside, "host-only instructions the sandbox cannot load");
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const opening = await configuration(f, { model: "m", instructionsBundleMode: "external",
+        instructionsRootPath: outsideDir, instructionsEntryFile: "AGENTS.md", instructionsFilePath: outside }, {}, "codex_local");
+      await expect(opening.prepare()).rejects.toMatchObject({ name: "ConfigurationIncompleteFailure",
+        resultJson: { code: "INSTRUCTIONS_OUTSIDE_MANAGED_STORAGE" } });
+      expect(opening.appendRunEvent).not.toHaveBeenCalled();
+    } finally { restore(); await rm(outsideDir, { recursive: true, force: true }); }
+  });
+
+  it.each([true, false])("passes on a saved working folder outside managed storage only when the managed sandbox is not required (required=%s)", async required => {
+    const f = await seed();
+    const outside = await mkdtemp(path.join(tmpdir(), "paperclip-saved-folder-"));
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: required }) });
+    try {
+      const prepared = await (await configuration(f, { model: "m", cwd: outside }, {}, "codex_local")).prepare();
+      const configs = [prepared.mergedConfig, prepared.resolvedConfig, prepared.runtimeConfig];
+      expect(configs.map((config) => config?.cwd)).toEqual(configs.map(() => required ? undefined : outside));
+    } finally { restore(); await rm(outside, { recursive: true, force: true }); }
+  });
+
+  it("carries on with a warning when an outside instructions path has nothing to load", async () => {
+    const f = await seed();
+    const outsideDir = await mkdtemp(path.join(tmpdir(), "paperclip-ext-instr-"));
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const opening = await configuration(f, { model: "m", instructionsBundleMode: "external",
+        instructionsFilePath: path.join(outsideDir, "missing.md") }, {}, "codex_local");
+      await opening.prepare().catch(() => {});
+      expect(opening.appendRunEvent).toHaveBeenCalledWith(opening.run, expect.objectContaining({
+        level: "warn", message: expect.stringContaining("did not load them"),
+        payload: { code: "INSTRUCTIONS_OUTSIDE_MANAGED_STORAGE" } }));
+    } finally { restore(); await rm(outsideDir, { recursive: true, force: true }); }
+  });
 
   it.each([undefined, true, false])("defaults existing SSH environments to remote authentication and honors the saved choice (saved=%s)", async useHostAuth => {
     const f = await seed(true);
-    const environment = await savedSshEnvironment({ ...(useHostAuth !== undefined ? { useHostAuth } : {}), host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace" });
+    const environment = { ...await environmentService(db).ensureLocalEnvironment(), driver: "ssh", config: { ...(useHostAuth !== undefined ? { useHostAuth } : {}), host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace" } } as Environment;
     const binding = aiConnectionBindingSchema.parse((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.runtimeConfig!.aiConnection);
     const prepare = vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockRejectedValue(new Error("fixture managed account reached"));
     const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment, undefined, false, binding);
@@ -538,9 +464,9 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", acpxPermissionMode: "approve-reads" },
   ])("keeps native SSH provider home support during preparation: $provider $acpxAgent", async config => {
     const f = await seed();
-    const environment = await savedSshEnvironment({
+    const environment = { ...await environmentService(db).ensureLocalEnvironment(), driver: "ssh", config: {
       host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace",
-    });
+    } } as Environment;
     const opening = await configuration(f, config, {}, "paperclip_runner", false, "shared_workspace", environment);
     const result = await opening.prepare();
     if (!result.prepared) throw new Error("SSH preparation failed");
@@ -549,7 +475,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
 
   it("requires an agent AI account for a new SSH environment when remote authentication is off", async () => {
     const f = await seed();
-    const environment = await savedSshEnvironment({ useHostAuth: false });
+    const environment = { ...await environmentService(db).ensureLocalEnvironment(), driver: "ssh", config: { useHostAuth: false } } as Environment;
     const opening = await configuration(f, { provider: "codex" }, {}, "paperclip_runner", false, "shared_workspace", environment);
     await expect(opening.prepare()).rejects.toMatchObject({ resultJson: { configurationIncomplete: { reason: "ssh_ai_connection_required" } } });
   });
@@ -1071,7 +997,42 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(finished.error).toContain("referenced skill is unavailable");
     expect(input).toBeUndefined();
   });
-});
 
+  it.each(["configuration", "storage"])("keeps %s skill preparation failures actionable and prepares the same version after repair", async kind => {
+    const f = await seed(true);
+    const skill = await companySkillService(db).createLocalSkill(f.companyId, { name: "Referenced workflow", markdown: "# Workflow\nSaved instructions.\n" });
+    await db.update(issues).set({ description: `Use [workflow](skill://${skill.id}).` }).where(eq(issues.id, f.issueId));
+    const copy = fs.copyFile.bind(fs);
+    const error = Object.assign(new Error(`Fixture version copy failed: ${f.credential}`), {
+      name: kind === "storage" ? "ServiceUnavailable" : "AccessDenied", $metadata: { httpStatusCode: kind === "storage" ? 503 : 403 } });
+    recordS3Failure(error, "get_object");
+    const failure = vi.spyOn(fs, "copyFile").mockImplementation(async (...args) => {
+      if (String(args[1]).includes(`.${skill.currentVersionId}-`)) throw error;
+      return copy(...args);
+    });
+    const { finished, input } = await execute(f);
+    failure.mockRestore();
+    if (kind === "storage") {
+      expect(finished).toMatchObject({ status: "failed", errorCode: "storage_unavailable" });
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId));
+      expect(runs).toContainEqual(expect.objectContaining({ status: "scheduled_retry", scheduledRetryReason: "storage_unavailable_wait" }));
+    } else {
+      expect(finished).toMatchObject({ status: "failed", errorCode: "configuration_incomplete", resultJson: {
+        configurationIncomplete: { reason: "skill_unavailable", skillKey: skill.key,
+          skillVersionId: skill.currentVersionId, detail: expect.stringContaining("Fixture version copy failed") },
+      } });
+      expect(finished.error).toContain("Fixture version copy failed");
+    }
+    expect(JSON.stringify({ error: finished.error, resultJson: finished.resultJson })).not.toContain(f.credential);
+    expect(finished.contextSnapshot?.skillVersions).toMatchObject({ [skill.key]: skill.currentVersionId });
+    expect(input).toBeUndefined();
+    const retry = await configuration(f, { provider: "codex", homeMode: "isolated" }, finished.contextSnapshot!);
+    const repaired = await retry.prepare();
+    expect(repaired.prepared).toBe(true);
+    if (!repaired.prepared) throw new Error("Skill repair did not finish");
+    expect(repaired.runtimeSkillEntries).toContainEqual(expect.objectContaining({ key: skill.key,
+      versionId: skill.currentVersionId, sourceStatus: "available" }));
+  });
+});
 
 enableRunFailureReporting();

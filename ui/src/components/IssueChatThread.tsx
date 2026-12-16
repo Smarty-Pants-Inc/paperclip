@@ -359,8 +359,6 @@ interface IssueChatMessageContext {
   issueAssigneeAgentId?: string | null;
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   externalReferences?: MarkdownExternalReferenceMap;
-  /** Linkify `PAP-C7` case chips in comment bodies (experimental Cases flag). */
-  linkCaseReferences?: boolean;
 }
 
 const IssueChatCtx = createContext<IssueChatMessageContext>({
@@ -785,8 +783,6 @@ interface IssueChatThreadProps {
    */
   onRefreshLatestComments?: () => Promise<unknown> | void;
   externalReferences?: MarkdownExternalReferenceMap;
-  /** Linkify `PAP-C7` case chips in comment bodies (experimental Cases flag). */
-  linkCaseReferences?: boolean;
 }
 
 type IssueChatErrorBoundaryProps = {
@@ -1075,7 +1071,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
   onAccent?: boolean;
   replayContent: "customer" | "work";
 }) {
-  const { onImageClick, externalReferences, linkCaseReferences } =
+  const { onImageClick, externalReferences } =
     useContext(IssueChatCtx);
   if (isSuccessfulRunHandoffComment(text)) {
     return (
@@ -1097,7 +1093,6 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
       softBreaks
       onImageClick={onImageClick}
       externalReferences={externalReferences}
-      linkCaseReferences={linkCaseReferences}
     >
       {text}
     </WorkspaceFileMarkdownBody>
@@ -5952,7 +5947,6 @@ export function IssueChatThread({
   onRetryFailedRun: _onRetryFailedRun,
   retryFailedRunId: _retryFailedRunId,
   externalReferences,
-  linkCaseReferences = false,
 }: IssueChatThreadProps) {
   const workspaceRetry = useCurrentWorkspaceRetry();
   const location = useLocation();
@@ -6650,7 +6644,6 @@ export function IssueChatThread({
       issueAssigneeAgentId,
       successfulRunHandoff: successfulRunHandoffWithLiveness,
       externalReferences,
-      linkCaseReferences,
     }),
     [
       feedbackDataSharingPreference,
@@ -6680,7 +6673,6 @@ export function IssueChatThread({
       issueAssigneeAgentId,
       successfulRunHandoffWithLiveness,
       externalReferences,
-      linkCaseReferences,
     ],
   );
 

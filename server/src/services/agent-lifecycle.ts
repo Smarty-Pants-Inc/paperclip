@@ -25,6 +25,7 @@ import { deleteAgentDependencies } from "./agent-deletion.js";
 import { lockAgentConfigurationInteractions, prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
 import { prepareAgentHire, initializeAgentHire, prepareAgentHireApproval, completeAgentHireApproval } from "./agent-hiring.js";
 import { resolveApprovedHireRunner } from "./hire-proposal.js";
+import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { fenceActiveCompanyAgentStopsInTransaction as fenceActiveCompanyStops } from "../modules/agent-lifecycle/index.js";
 import { applyAgentPolicyHoldsInTransaction } from "../modules/agent-lifecycle/index.js";
@@ -108,6 +109,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     resolveApprovedHireRunner,
     prepareHire: prepareAgentHire,
     initializeHire: initializeAgentHire,
+    initializeHeadless: initializeDurableAgentFiles,
     prepareHireApproval: prepareAgentHireApproval,
     completeHireApproval: completeAgentHireApproval,
   };

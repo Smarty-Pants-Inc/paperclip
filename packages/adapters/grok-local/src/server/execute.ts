@@ -15,6 +15,7 @@ import {
   adapterExecutionTargetSessionIdentity,
   adapterExecutionTargetSessionMatches,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
@@ -516,8 +517,8 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
     if (executionTargetIsRemote && config.managedAiConnection && (!isGrokSubscriptionMode || useSshHostAuth)) {
       delete guestEnv.GROK_HOME;
     }
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, executionTargetIsRemote ? guestEnv : runtimeEnv, {
-      ...(executionTargetIsRemote ? { localEnv: runtimeEnv } : {}),
+    const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, guestEnv, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
       installCommand: ctx.runtimeCommandSpec?.installCommand ?? null,
       timeoutSec,
     });
