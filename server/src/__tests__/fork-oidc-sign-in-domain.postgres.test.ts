@@ -5,7 +5,8 @@
  * exchange), which answer with an ID token signed by a key the case holds.
  */
 
-import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
+import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
+import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -41,6 +42,8 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
   let closedApp!: express.Express; // password sign-up closed: the organization's setup
   let openApp!: express.Express; // password sign-up open
   let offApp!: express.Express; // no provider configured
+  let multiOriginApp!: express.Express; // a second origin on the trusted list
+  let directAuth!: ReturnType<typeof createBetterAuthInstance>;
   let kiteApp!: express.Express; // another allowed domain, one with a letter that has a non-ASCII look-alike
   let tokenRequests: string[] = [];
   const signingKey = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -64,9 +67,9 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
     ...extra,
   }) as unknown as Config;
 
-  const mount = (config: Config) => {
+  const mount = (config: Config, trustedOrigins: string[] = [ORIGIN]) => {
     const app = express();
-    app.all("/api/auth/{*authPath}", createBetterAuthHandler(createBetterAuthInstance(db, config, [ORIGIN])));
+    app.all("/api/auth/{*authPath}", createBetterAuthHandler(createBetterAuthInstance(db, config, trustedOrigins)));
     return app;
   };
 
@@ -111,6 +114,8 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
     closedApp = mount(baseConfig({ authDisableSignUp: true, authOidc: google }));
     openApp = mount(baseConfig({ authDisableSignUp: false, authOidc: google }));
     offApp = mount(baseConfig({ authDisableSignUp: true, authOidc: undefined }));
+    multiOriginApp = mount(baseConfig({ authDisableSignUp: true, authOidc: google }), [ORIGIN, "https://second.test"]);
+    directAuth = createBetterAuthInstance(db, baseConfig({ authDisableSignUp: true, authOidc: google }), [ORIGIN]);
     kiteApp = mount(baseConfig({ authDisableSignUp: true, authOidc: { ...google!, allowedDomain: "kite.test" } }));
   }, 60_000);
 
@@ -290,12 +295,41 @@ describeEmbeddedPostgres("OpenID Connect sign-in with an allowed domain against 
   });
 
   it("stops the start for a domain that is not one plain domain, instead of turning the sign-in off", () => {
-    for (const bad of ["@acme.test", "@", "*", "acme.test,other.test"]) {
+    // The last one folds to ASCII when lower-cased (the Kelvin sign): it must be refused as written.
+    for (const bad of ["@acme.test", "@", "*", "acme.test,other.test", "\u212Aite.test"]) {
       setEnv("PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN", bad);
       expect(() => loadConfig(null as never)).toThrow(/ALLOWED_DOMAIN/);
     }
     setEnv("PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN", DOMAIN);
     expect(loadConfig(null as never).authOidc).toMatchObject({ providerId: "google", allowedDomain: DOMAIN });
+  });
+
+  // A refresh updates the account row with the new tokens and names no provider. Whatever the row held before, and whatever the
+  // update carries, nothing of the provider is kept.
+  it("keeps no token of an account whose stored tokens are refreshed by a partial update", async () => {
+    await user(`mona@${DOMAIN}`, false);
+    const id = `acct-${randomUUID()}`;
+    await db.insert(authAccounts).values({
+      id, userId: `u-mona@${DOMAIN}`, providerId: "google", accountId: "g-mona", accessToken: "old-access", refreshToken: "old-refresh",
+      idToken: "old-id-token", createdAt: new Date(), updatedAt: new Date(),
+    });
+    const context = await directAuth.$context;
+    await context.internalAdapter.updateAccount(id, { accessToken: "new-access" });
+    const [row] = await db.select().from(authAccounts).where(eq(authAccounts.id, id));
+    expect(row).toMatchObject({ accessToken: null, refreshToken: null, idToken: null });
+  });
+
+  // The library accepts every origin of the trusted list as a return address; the sign-in returns to the application only.
+  it("returns only to the application's own address, though the trusted list holds another origin", async () => {
+    const start = (app: express.Express, extra: Record<string, unknown>) =>
+      request(app).post("/api/auth/sign-in/social").set("origin", ORIGIN).send({ provider: "google", ...extra });
+    expect((await start(multiOriginApp, { callbackURL: "/" })).status).toBe(200);
+    expect((await start(multiOriginApp, { callbackURL: `${ORIGIN}/board` })).status).toBe(200);
+    for (const callbackURL of ["https://second.test/board", "//evil.test/x", "/\\evil.test", "https://evil.test/"]) {
+      expect((await start(multiOriginApp, { callbackURL })).status).toBe(400);
+    }
+    expect((await start(multiOriginApp, { callbackURL: "/", errorCallbackURL: "https://second.test/auth" })).status).toBe(400);
+    expect((await start(multiOriginApp, { callbackURL: "/", newUserCallbackURL: "https://second.test/welcome" })).status).toBe(400);
   });
 
   it("is off with no provider configured: no Google sign-in is offered", async () => {
