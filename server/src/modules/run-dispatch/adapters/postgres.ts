@@ -6,6 +6,7 @@ import { readNativeWorkspaceSyncReference } from "../../../services/native-runti
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
 import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
+import { sealLegacyAnswers } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
@@ -1656,11 +1657,14 @@ export function createPostgresRunDispatchAdapter(
           eq(nativeRunFinalizations.leaseOwner, input.recoveryLeaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`)) : [];
         if (!owner) return { dispatched: false as const, admissionBlockReason: "Native recovery no longer owns provider dispatch" };
       }
+      const taskId = readNonEmptyString(run.contextSnapshot?.issueId);
+      const answers = run.runtimeMode === "legacy" && taskId ? await sealLegacyAnswers(tx, {
+        companyId: run.companyId, issueId: taskId, runId: run.id, agentId: run.agentId }) : undefined;
       await tx.update(heartbeatRuns).set({ usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb)
         || ${JSON.stringify({ budgetDispatch: { ...claim, handedOffAt: new Date().toISOString() } })}::jsonb` })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
       let resultPromise: Promise<T>;
-      try { resultPromise = Promise.resolve(input.dispatch(() => {})); }
+      try { resultPromise = Promise.resolve(input.dispatch(() => {}, answers)); }
       catch (error) { resultPromise = Promise.reject(error); }
       void resultPromise.catch(() => {});
       return { dispatched: true as const, resultPromise };

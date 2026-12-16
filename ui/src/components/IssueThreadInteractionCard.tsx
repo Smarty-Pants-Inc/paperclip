@@ -1647,6 +1647,12 @@ function AskUserQuestionsCard({
             );
           })}
 
+          {interaction.result?.reason ? (
+            <p className="text-sm text-muted-foreground">
+              {interaction.result.reason}
+            </p>
+          ) : null}
+
           {interaction.result?.summaryMarkdown ? (
             <div className="rounded-2xl border border-emerald-300/60 bg-emerald-50/85 p-4">
               <div className="mb-2 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-emerald-700">

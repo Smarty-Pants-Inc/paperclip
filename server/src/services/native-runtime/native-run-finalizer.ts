@@ -22,6 +22,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
+import { answerCustody } from "../question-response-delivery.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
 import { conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -2394,7 +2395,10 @@ export async function finalizeNativeRun(input: {
         await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
         await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId: coordinator.issueId });
         const [after] = await projectRun(tx);
-        if (after && input.projectRunStatus) await settleNativeTerminalWake(tx, after);
+        if (after && input.projectRunStatus) {
+          await answerCustody.release(tx, after);
+          await settleNativeTerminalWake(tx, after);
+        }
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;

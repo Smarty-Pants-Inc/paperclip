@@ -347,7 +347,7 @@ import {
   NATIVE_CURRENT_WAKE_COMMENTS_UNREAD,
   resolveCurrentWakeCommentsBinding,
 } from "./current-wake-comments.js";
-import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { claimFirstTurnQueuedInputInTransaction } from "./first-turn-queued-input.js";
 import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import {
@@ -14974,11 +14974,9 @@ async function executePaperclipNativeSessionAttempt(
             // no wake attachments, queued messages or handoff text join it (upstream).
             prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : input.prepareAttachmentPrompt,
             getFirstTurnQueuedInput: async () => {
-              // Stop and dispatch share issue -> run ownership. This reservation
-              // commit, NOT turn.submitted, is the delivery boundary: after it,
-              // Stop interrupts the reserved turn. claimFirstTurnQueuedInput seals
-              // durable input before runtime startTurn; revoking only the fence
-              // afterwards would strand that receipt. No provider I/O under locks.
+              // Stop and dispatch share issue -> run ownership. Seal the exact
+              // first-turn input in the dispatch commit. Only provider acceptance
+              // settles an answer. No provider I/O under locks.
               // Commit settlement before throwing so returned input survives.
               const admitted = await input.db.transaction(async tx => {
                 const binding = input.execution.binding;
@@ -15005,16 +15003,18 @@ async function executePaperclipNativeSessionAttempt(
                   sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
                     and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
                 )).returning({ id: heartbeatRuns.id });
-                return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
+                if (!reserved) return null;
+                if (isAntigravitySwarmExecution(input.execution)) return { text: null };
+                try {
+                  return { text: await claimFirstTurnQueuedInputInTransaction(tx as unknown as Db, binding) };
+                } catch (error) {
+                  if (run && parkedInputOpeningIds(run).length) throw new ParkedOpeningNotSealedError(binding.runId, error);
+                  throw error;
+                }
               }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
                 error => { input.afterFirstTurnAdmitted?.(false); throw error; });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
-              if (isAntigravitySwarmExecution(input.execution)) return null;
-              return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
-                if (admitted.parkedOpening) throw new ParkedOpeningNotSealedError(input.execution.binding.runId, error);
-                logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
-                return null;
-              });
+              return admitted.text;
             },
             getUnreadSteeredMessages: () => readUnreadSteeredMessages(input.db, {
               companyId: input.execution.binding.companyId,

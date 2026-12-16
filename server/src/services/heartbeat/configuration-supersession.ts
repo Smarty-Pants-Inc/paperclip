@@ -1,3 +1,4 @@
+import { answerCustody } from "../question-response-delivery.js";
 import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import { agents, authUsers, agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -133,6 +134,7 @@ async function recordConfigurationRecoveryFailure(db: Db, original: Run, availab
       })}::jsonb`, updatedAt: now,
     }).where(eq(heartbeatRuns.id, run.id)).returning();
     if (!exhausted) return null;
+    await answerCustody.release(tx, updated);
     if (run.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "failed", error: message, finishedAt: now, updatedAt: now })
       .where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.companyId, run.companyId)));
     if (issue) {

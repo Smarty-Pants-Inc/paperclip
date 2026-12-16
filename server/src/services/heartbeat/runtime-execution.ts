@@ -216,7 +216,7 @@ export interface HeartbeatRuntimeExecutionInput {
   control: {
     executionControl: ReturnType<typeof createAdapterExecutionControl>;
     executionPhaseContext: Parameters<typeof withAdapterExecutionPhase>[0];
-    dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void) => Promise<T>) => Promise<
+    dispatchResolvedInteractionContinuationWithAtomicGate: <T>(dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>) => Promise<
       { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
     >;
   };
@@ -977,8 +977,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       const guardedDispatch =
         await dispatchWithTiming(
-          (markDispatchStarted) => {
+          (markDispatchStarted, answers) => {
             input.effects.onLegacyAdapterEntered();
+            // Both the fresh and compact legacy templates select assignment
+            // markdown. Keep the dispatch-only supplement out of retry context.
+            const full = adapterContext.paperclipTaskMarkdownAssignment ?? adapterContext.paperclipTaskMarkdown ?? "";
+            const compact = adapterContext.paperclipTaskMarkdownAssignmentCompact ?? adapterContext.paperclipTaskMarkdownCompact ?? full;
             return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
               getFreshSessionHandoff,
               agentIdentity,
@@ -987,7 +991,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runtime: runtimeForAdapter,
               config: runtimeConfig,
-              context: adapterContext,
+              context: answers ? { ...adapterContext,
+                paperclipTaskMarkdownAssignment: `${full}\n\n${answers}`,
+                paperclipTaskMarkdownAssignmentCompact: `${compact}\n\n${answers}`,
+              } : adapterContext,
               executionContinuation: executionContinuation ?? null,
               runtimeCommandSpec:
                 adapter.getRuntimeCommandSpec?.(runtimeConfig) ?? null,
