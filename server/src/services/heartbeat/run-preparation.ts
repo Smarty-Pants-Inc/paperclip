@@ -3,7 +3,7 @@ import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
-import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
+import { readByEarlierTurnCommentIds, steerAcknowledgedByEarlierRunCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
@@ -2493,9 +2493,10 @@ export async function buildPaperclipWakePayload(input: {
     commentRows.map((comment) => [comment.id, comment]),
   );
   const readByEarlierTurn = issueId && input.agentId
-    ? await readByEarlierTurnCommentIds(input.db, { companyId: input.companyId, issueId, agentId: input.agentId,
+    ? await Promise.all([readByEarlierTurnCommentIds, steerAcknowledgedByEarlierRunCommentIds].map(read => read(input.db, {
+      companyId: input.companyId, issueId, agentId: input.agentId!,
       commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
-      .catch(() => new Set<string>())
+      .catch(() => new Set<string>()))).then(sets => new Set(sets.flatMap(set => [...set])))
     : new Set<string>();
   const issueDescription = conversationMode ? null : issueSummary?.description ?? null;
   const issueDescriptionTruncated =

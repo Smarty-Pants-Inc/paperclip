@@ -8,7 +8,7 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments } from "@paperclipai/db";
-import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, steerAcknowledgedByEarlierRunCommentIds } from "../services/queued-comment-delivery.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { createIssueQueuedCommentsHarness, type QueuedCommentsDb } from "./helpers/issue-queued-comments-harness.js";
 
@@ -90,5 +90,16 @@ describeEmbeddedPostgres("a Pi steer keeps its wake until Pi has heard it", () =
       createdAt: new Date("2026-08-22T15:03:00.000Z"),
     } as any);
     expect([...await deliveredQueuedCommentIds(db, scope)]).toEqual([steer]);
+  });
+
+  // A steer Pi acknowledged but whose entry is not heard is delivered again, and flagged like any
+  // message an earlier turn may have applied (Pi can have appended it before the driver reported it).
+  it.each([["pi_rpc", true], ["codex", false]] as const)("flags a redelivered steer a %s run had acknowledged: %s", async (kind, flagged) => {
+    const { seeded } = await steerFirst(kind);
+    const [steer, other] = seeded.commentIds;
+    const scope = { companyId: seeded.companyId, issueId: seeded.issueId, agentId: seeded.agentId, commentIds: [steer!, other!] };
+    expect([...await steerAcknowledgedByEarlierRunCommentIds(db, { ...scope, currentRunId: randomUUID() })]).toEqual(flagged ? [steer] : []);
+    // The run that holds the acknowledgement is not "earlier" for itself.
+    expect([...await steerAcknowledgedByEarlierRunCommentIds(db, { ...scope, currentRunId: seeded.runId })]).toEqual([]);
   });
 });
