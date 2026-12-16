@@ -69,8 +69,10 @@ type ValueDrop = {
   phase: "gap" | "scheme" | "afterScheme" | "value" | "quoted"; word: string; quote: string; escapedQuote: boolean;
   /** The end of what was dropped, to find a known value the drop stopped inside. */
   dropped: string;
-  /** The rest of a known value the drop stopped inside, dropped as it arrives. */
+  /** The rest of a known value the drop may have stopped inside: text is held while it matches. */
   knownRest: string;
+  /** The text held while it matched the known value's rest; streamed as usual if the text turns out to differ. */
+  tentative: string;
 };
 
 /**
@@ -322,9 +324,19 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     while (common < maskedContext.length && joined[common] === maskedContext[common]) common++;
     return joined.slice(common);
   };
-  const deltaStreams = new Map<string, {
-    scope: string; itemId?: string; payload: Record<string, unknown>; paths: string[];
-  }>();
+  type DeltaStream = { scope: string; itemId?: string; messageId?: string; payload: Record<string, unknown>; paths: string[] };
+  const deltaStreams = new Map<string, DeltaStream>();
+  /** Releases a stream's held text, masked (finish), as an output tail of the stream's item and provider message. */
+  const settleStream = (stream: string, descriptor: DeltaStream) => {
+    const primary = descriptor.paths.find(path => path === `${stream}:.text`) ?? descriptor.paths[0];
+    let text = "";
+    for (const path of descriptor.paths) {
+      const tail = redactor.finish(path);
+      if (path === primary) text = tail;
+    }
+    deltaStreams.delete(stream);
+    return text ? { itemId: descriptor.itemId, payload: { ...descriptor.payload, text } } : null;
+  };
   const redactor = {
     values,
     secretSources,
@@ -364,18 +376,26 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         // value the drop stops inside is dropped to its end, so no part of it is emitted.
         pending.delete(stream);
         if (overflow.knownRest) {
+          // Held while it matches the known value's rest: dropped when the whole value has arrived; streamed as usual,
+          // with what was held, as soon as it differs (the drop had stopped at the value's end after all).
           const taken = Math.min(overflow.knownRest.length, text.length);
-          overflow.knownRest = overflow.knownRest.slice(taken);
-          if (overflow.knownRest) return "";
-          overflowing.delete(stream);
-          text = text.slice(taken);
+          if (text.slice(0, taken) !== overflow.knownRest.slice(0, taken)) {
+            overflowing.delete(stream);
+            text = overflow.tentative + text;
+          } else {
+            overflow.knownRest = overflow.knownRest.slice(taken);
+            overflow.tentative += text.slice(0, taken);
+            if (overflow.knownRest) return "";
+            overflowing.delete(stream);
+            text = text.slice(taken);
+          }
         } else {
           const stop = dropValue(overflow, text);
           const longest = candidates[0]?.length ?? 0;
           overflow.dropped = longest ? (overflow.dropped + (stop === -1 ? text : text.slice(0, stop))).slice(-longest) : "";
           if (stop === -1) return "";
           const straddle = knownStraddle(overflow.dropped, text.slice(stop), candidates);
-          if (straddle.rest) { overflow.knownRest = straddle.rest; return ""; }
+          if (straddle.rest) { overflow.knownRest = straddle.rest; overflow.tentative = text.slice(stop); return ""; }
           overflowing.delete(stream);
           text = text.slice(stop + straddle.extra);
         }
@@ -455,7 +475,8 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       maskedPending.delete(stream);
       const released = shapeMask(stream, output) + REDACTED_EVENT_VALUE;
       shapeContext.set(stream, ((shapeContext.get(stream) ?? "") + REDACTED_EVENT_VALUE).slice(-SHAPE_CONTEXT_CHARS));
-      overflowing.set(stream, { phase: overflowFrom.value, word: "", quote: "", escapedQuote: false, dropped: "", knownRest: "" });
+      overflowing.set(stream, { phase: overflowFrom.value, word: "", quote: "", escapedQuote: false, dropped: "", knownRest: "",
+        tentative: "" });
       return released + redactor.chunk(stream, text.slice(overflowFrom.index), true);
     },
     // An interrupted partial secret must not be flushed as plaintext.
@@ -491,8 +512,21 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       const scope = stream;
       const paths: string[] = [];
       const payload = value as Record<string, unknown>;
+      // One streamed item can carry several provider messages, named at the top level or in the update. Text is held
+      // per message, and a message's held text is released when the next message of the item starts, as its own tail:
+      // it stays in its own message, never joins the next one.
+      const update = payload.update && typeof payload.update === "object" && !Array.isArray(payload.update)
+        ? payload.update as Record<string, unknown> : {};
+      const messageId = typeof payload.providerItemId === "string" ? payload.providerItemId
+        : typeof update.providerItemId === "string" ? update.providerItemId : undefined;
       // Durable transports can share one envelope item ID across provider items.
-      stream = JSON.stringify([stream, payload.itemId, payload.providerItemId, payload.channel, payload.stream]);
+      stream = JSON.stringify([stream, payload.itemId, messageId, payload.channel, payload.stream]);
+      const released: Array<{ itemId?: string; payload: Record<string, unknown> }> = [];
+      if (messageId) for (const [other, descriptor] of deltaStreams) {
+        if (descriptor.scope !== scope || !descriptor.messageId || descriptor.messageId === messageId) continue;
+        const tail = settleStream(other, descriptor);
+        if (tail) released.push(tail);
+      }
       const visit = (entry: unknown, path: string, field: string): unknown => {
         if (typeof entry === "string") {
           if (!/^(text|delta|output|patch)$/.test(field)) return redactor.redact(entry, field || undefined);
@@ -507,15 +541,22 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         );
         return entry;
       };
-      const result = visit(value, "", "") as T;
+      let result = visit(value, "", "") as T;
       for (const previous of deltaStreams.get(stream)?.paths ?? []) {
         if (pending.has(previous) && !paths.includes(previous)) paths.push(previous);
       }
-      if (paths.length) deltaStreams.set(stream, { scope, itemId, paths,
-        payload: Object.fromEntries(["itemId", "providerItemId", "kind", "channel", "stream"]
-          .filter(key => typeof payload[key] === "string").map(key => [key, redactor.redact(payload[key], key)])),
+      if (paths.length) deltaStreams.set(stream, { scope, itemId, messageId, paths,
+        payload: {
+          ...Object.fromEntries(["itemId", "providerItemId", "kind", "channel", "stream"]
+            .filter(key => typeof payload[key] === "string").map(key => [key, redactor.redact(payload[key], key)])),
+          ...(messageId ? { providerItemId: redactor.redact(messageId, "providerItemId") } : {}),
+        },
       });
       else deltaStreams.delete(stream);
+      // The earlier message's held text goes before this delta's text, as a tail of its own message.
+      if (released.length) result = { ...(result as Record<string, unknown>), outputTails: [
+        ...released, ...(Array.isArray(payload.outputTails) ? payload.outputTails : []),
+      ] } as T;
       return result;
     },
     /** Settle output in the terminal event, preserving its source receipt identity. */
@@ -524,14 +565,8 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       for (const [stream, descriptor] of deltaStreams) {
         if (wholeTurn ? !descriptor.scope.startsWith(scope) : descriptor.scope !== scope) continue;
         if (!wholeTurn && payload.itemId && descriptor.payload.itemId && payload.itemId !== descriptor.payload.itemId) continue;
-        const primary = descriptor.paths.find(path => path === `${stream}:.text`) ?? descriptor.paths[0];
-        let text = "";
-        for (const path of descriptor.paths) {
-          const tail = redactor.finish(path);
-          if (path === primary) text = tail;
-        }
-        deltaStreams.delete(stream);
-        if (text) tails.push({ itemId: descriptor.itemId, payload: { ...descriptor.payload, text } });
+        const tail = settleStream(stream, descriptor);
+        if (tail) tails.push(tail);
       }
       if (!tails.length) return payload;
       // The server held its tail from text it received before the runner's own tail of the same item: it goes first.

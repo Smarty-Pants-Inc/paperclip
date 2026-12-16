@@ -1,0 +1,88 @@
+import { describe, expect, it } from "vitest";
+import type { HeartbeatRunEvent } from "@paperclipai/shared";
+import { nativeRunEventsToTranscript } from "./native-run-events";
+import { transcriptToTaskChatItems } from "../task-chat/transcript-adapter";
+
+// The server holds a message's last word while it could still grow into a secret, and settles it later as an output
+// tail of its own provider message: on the next message's first delta, or at the item's end. The transcript shows it
+// at the end of its own message, never in a later row.
+const RUN_ID = "10000000-0000-4000-8000-000000000001";
+const ITEM = "assistant-turn-1";
+
+function event(seq: number, eventType: string, payload: Record<string, unknown>, itemId?: string): HeartbeatRunEvent {
+  return {
+    id: seq,
+    companyId: "10000000-0000-4000-8000-000000000002",
+    runId: RUN_ID,
+    agentId: "10000000-0000-4000-8000-000000000003",
+    seq,
+    eventType,
+    stream: "system",
+    level: "info",
+    color: null,
+    message: null,
+    payload: {
+      prpEvent: {
+        schema: "paperclip.prp.event.v1",
+        sourceEventId: `event-${seq}`,
+        sourceSeq: seq,
+        sourceInstanceId: "runner-1",
+        sourceKind: "runner",
+        runId: RUN_ID,
+        normalizedSessionId: "session-1",
+        turnId: "turn-1",
+        ...(itemId ? { itemId } : {}),
+        eventType,
+        schemaVersion: 1,
+        priority: 1,
+        emittedAt: `2026-08-25T18:00:${String(seq).padStart(2, "0")}.000Z`,
+        payload,
+      },
+    },
+    createdAt: new Date("2026-08-25T18:00:00.000Z"),
+  };
+}
+
+const tail = (messageId: string, text: string) =>
+  ({ itemId: ITEM, payload: { itemId: ITEM, kind: "agentMessage", providerItemId: messageId, text } });
+const delta = (seq: number, messageId: string, text: string, tails: unknown[] = []) =>
+  event(seq, "item.delta", {
+    kind: "agentMessage",
+    channel: "unknown",
+    text,
+    update: { kind: "agentMessage", channel: "progress", providerItemId: messageId, text, delta: text },
+    ...(tails.length ? { outputTails: tails } : {}),
+  }, ITEM);
+const toolStarted = (seq: number) =>
+  event(seq, "tool.execution.started", {
+    schema: "paperclip.tool.execution.v1",
+    executionId: `exec-${seq}`,
+    transport: "process",
+    operation: "execute",
+    name: "rg status",
+    status: "running",
+    output: null,
+    outputBytes: 0,
+    outputTruncated: false,
+    outputDigest: null,
+  });
+const messages = (events: HeartbeatRunEvent[]) =>
+  transcriptToTaskChatItems(nativeRunEventsToTranscript(events), { runId: RUN_ID, agentName: "Engineer", running: true })
+    .flatMap((item) => (item.kind === "message" ? [item.text] : []));
+
+describe("a held word settled after its message", () => {
+  it("shows it at the end of its own message when a tool call separates the messages", () => {
+    expect(messages([
+      delta(1, "msg_a", "Checked "),
+      toolStarted(2),
+      delta(3, "msg_b", "Moving on.", [tail("msg_a", "check_status.")]),
+    ])).toEqual(["Checked check_status.", "Moving on."]);
+  });
+
+  it("shows it at the end of its own message when the next message follows at once", () => {
+    expect(messages([
+      delta(1, "msg_a", "Checked "),
+      delta(2, "msg_b", "Moving on.", [tail("msg_a", "check_status.")]),
+    ])).toEqual(["Checked check_status.\n\nMoving on."]);
+  });
+});

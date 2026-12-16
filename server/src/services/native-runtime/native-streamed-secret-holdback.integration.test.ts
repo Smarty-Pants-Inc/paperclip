@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
+import { validatePrpEvent, type PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { registerRunProtectedText } from "../run-protected-text.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
@@ -36,7 +36,9 @@ suite("streamed output split across deltas", () => {
 
   /** Streams `chunks` as one item's deltas through the real port, then completes the item; reads back what is stored,
    * what the events route serves and what the run log writes. */
-  async function stream(chunks: string[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" = "item",
+  /** A chunk is a delta's text, a delta of a provider message on the shared item, or a tool call starting. */
+  type Chunk = string | { text: string; messageId: string } | { tool: string };
+  async function stream(chunks: Chunk[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" = "item",
     protectedTexts: string[] = [], runnerTail?: string) {
     const runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
@@ -52,7 +54,18 @@ suite("streamed output split across deltas", () => {
       runId, normalizedSessionId: sessionId, turnId: "turn-1", itemId: "item-1", eventType, schemaVersion: 1, priority: 1,
       emittedAt: new Date().toISOString(), payload });
     let seq = 0;
-    for (const text of chunks) await port.appendEvent(event(++seq, "item.delta", { itemId: "item-1", kind: "commandExecution", text }));
+    for (const chunk of chunks) {
+      if (typeof chunk === "string") {
+        await port.appendEvent(event(++seq, "item.delta", { itemId: "item-1", kind: "commandExecution", text: chunk }));
+      } else if ("tool" in chunk) {
+        await port.appendEvent({ ...event(++seq, "tool.execution.started", { schema: "paperclip.tool.execution.v1",
+          executionId: chunk.tool, transport: "process", operation: "execute", name: "rg status", status: "running", output: null,
+          outputBytes: 0, outputTruncated: false, outputDigest: null }), itemId: undefined });
+      } else {
+        await port.appendEvent(event(++seq, "item.delta", { itemId: "item-1", kind: "agentMessage", channel: "unknown", text: chunk.text,
+          update: { kind: "agentMessage", channel: "progress", providerItemId: chunk.messageId, text: chunk.text, delta: chunk.text } }));
+      }
+    }
     // The runner's own held end of the item, as it settles it (an outputTails entry on the terminal event).
     const tails = runnerTail === undefined ? {}
       : { outputTails: [{ itemId: "item-1", payload: { itemId: "item-1", kind: "commandExecution", text: runnerTail } }] };
@@ -62,13 +75,29 @@ suite("streamed output split across deltas", () => {
     const rows = (await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId)))
       .sort((left, right) => Number(left.seq) - Number(right.seq));
     const prp = (payload: unknown) => (payload as { prpEvent?: { payload?: Record<string, unknown> } }).prpEvent?.payload ?? {};
+    // Held ends of the stream, released as outputTails, come before the event's own text, as the transcript shows them.
+    const tailsOf = (payload: Record<string, unknown>) => Array.isArray(payload.outputTails)
+      ? payload.outputTails.map(tail => tail as { payload?: { text?: unknown; providerItemId?: unknown } }) : [];
     const streamed = (payload: Record<string, unknown>) => [
+      ...tailsOf(payload).map(tail => String(tail.payload?.text ?? "")),
       typeof payload.text === "string" ? payload.text : "",
-      // The held end of the stream, released in the terminal event's outputTails.
-      ...(Array.isArray(payload.outputTails)
-        ? payload.outputTails.map(tail => String((tail as { payload?: { text?: unknown } }).payload?.text ?? "")) : []),
     ].join("");
+    // The text of each provider message, in stored order: its deltas and its own released tails.
+    const messages = new Map<string, string>();
+    for (const row of rows) {
+      const payload = prp(row.payload);
+      for (const tail of tailsOf(payload)) {
+        const id = String(tail.payload?.providerItemId ?? "");
+        messages.set(id, (messages.get(id) ?? "") + String(tail.payload?.text ?? ""));
+      }
+      if (row.eventType !== "item.delta" || typeof payload.text !== "string") continue;
+      const id = String((payload.update as { providerItemId?: unknown } | undefined)?.providerItemId ?? "");
+      messages.set(id, (messages.get(id) ?? "") + payload.text);
+    }
     return {
+      messages,
+      // Every stored event still reads back as a valid protocol event (a replay reads them).
+      valid: rows.every(row => validatePrpEvent((row.payload as { prpEvent: unknown }).prpEvent).ok),
       stored: rows.map(row => streamed(prp(row.payload))).join(""),
       served: rows.map(row => streamed(prp(redactEventPayload(row.payload as Record<string, unknown>)))).join(""),
       logged: rows.map(row => redactCanonicalNativeRunLogChunk(
@@ -219,6 +248,35 @@ suite("streamed output split across deltas", () => {
       expect(copy).not.toContain("registered tail");
     }
     expect(read.stored).toBe("Starting.\npassword=***REDACTED*** and done\nNext.\n");
+  }, 60_000);
+
+  // A drop that stopped where a known value could go on holds the following text only while it matches the value; text
+  // that differs streams as usual.
+  it("keeps the text after a dropped value that only began like a registered value", async () => {
+    const registered = "synthetic registered tail-SYNTH-9f3k";
+    const line = `password=${"x".repeat(16_400)}synthetic `;
+    const read = await stream(["Starting.\n", line.slice(0, 16_000), line.slice(16_000), "done.\nNext line.\n"], [registered]);
+    for (const copy of [read.stored, read.served, read.logged]) {
+      // The run log writes each event as a JSON line, its line breaks escaped.
+      expect(copy.replaceAll("\\n", "\n")).toContain(" done.\nNext line.\n");
+      expect(copy).not.toContain("x".repeat(64));
+    }
+    expect(read.stored).toBe("Starting.\npassword=***REDACTED*** done.\nNext line.\n");
+  }, 60_000);
+
+  // One streamed item can carry several provider messages. A message's held last word stays in its own message: it is
+  // released when the next message starts, as that message's tail, also across a tool call.
+  it.each([
+    ["next to each other", false],
+    ["separated by a tool call", true],
+  ] as const)("keeps a held word in its own message when the messages are %s", async (_case, tool) => {
+    const read = await stream([
+      { text: "Checked ", messageId: "msg_a" }, { text: "check_status.", messageId: "msg_a" },
+      ...(tool ? [{ tool: "exec-1" }] : []),
+      { text: "Moving on.", messageId: "msg_b" },
+    ]);
+    expect([...read.messages]).toEqual([["msg_a", "Checked check_status."], ["msg_b", "Moving on."]]);
+    expect(read.valid).toBe(true);
   }, 60_000);
 
   // The server's held end comes from text it received before the runner's own held end of the same item.
