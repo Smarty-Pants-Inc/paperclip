@@ -641,6 +641,9 @@ function RunnerTurnContent({
       ? "" : answerEndState({ duration, failed, cancelled, personStopped,
         waitingLabel: waitingForContinuation ? continuationLabel : null }))}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
+    // A person's Stop ends at the press, but its reply is authored after it: placed by the press time, the line
+    // would sort above the reply it ends. It stays under its own reply; its time and length still come from the press.
+    placedWithAnswer={personStopped && Boolean(response)}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
     notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;
   if (response) {
