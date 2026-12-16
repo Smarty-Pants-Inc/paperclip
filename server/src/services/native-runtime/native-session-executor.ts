@@ -15521,6 +15521,13 @@ async function executePaperclipNativeSessionAttempt(
         lastFastPathOutcome = { hit: false, missReason: fastPathMissReason ?? "no_warm_attach_state" };
         return null;
       }
+      // A protected warm Pi turn saves its idle custody copy through the full backend's checkpointWarm, bound to
+      // this run and lease. The direct attach supplies no such callback (and must not keep the prior run's), so
+      // it would leave this turn without a custody copy. Take full setup until it can supply a current one.
+      if (warmHarnessCheckpointEnabled(input.execution, input.runnerExecutionTarget)) {
+        lastFastPathOutcome = { hit: false, missReason: "warm_idle_checkpoint_requires_full_setup" };
+        return null;
+      }
       const assignedMcpUrl = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL;
       const assignedMcpToken = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN;
       const assignedMcpName = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_NAME;
