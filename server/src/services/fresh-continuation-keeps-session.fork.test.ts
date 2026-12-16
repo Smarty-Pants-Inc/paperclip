@@ -1,0 +1,121 @@
+// test-budget:allow-standalone-db: fork-only real-Postgres case kept out of the upstream fresh-continuation suites so upstream syncs merge cleanly
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  agentTaskSessions, agents, authUsers, chatConversations, chatEndpoints, companies, createDb, heartbeatRuns, issueRecoveryActions, issues,
+  nativeRunFinalizations, toolApplications, toolConnections,
+} from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
+import { resetBacklogContinuationPacingForTests } from "./fresh-continuation-fallback.js";
+import { heartbeatService } from "./heartbeat.js";
+// The context key a kept-session continuation carries (one resume per failed chain).
+const KEPT_SESSION_CONTINUATION_KEY = "keptSessionContinuation";
+
+const support = await getEmbeddedPostgresTestSupport();
+const suite = support.supported ? describe : describe.skip;
+
+/**
+ * A transient failure must not cost the agent its completed turns. The system's continuation of a failed Pi run keeps the task's session under exactly
+ * the rule a person's Retry of the same run does (retryKeepsSession), once per chain. Real Postgres, the real fallback and delivery, no stand-ins.
+ */
+suite("the fresh-continuation fallback keeps the task's Pi session after a transient failure", () => {
+  let db!: ReturnType<typeof createDb>;
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let companyId = "", agentId = "", userId = "";
+
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("paperclip-continuation-keeps-session-");
+    db = createDb(temporary.connectionString);
+    companyId = randomUUID(); agentId = randomUUID(); userId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Board", email: `${userId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "KSC", requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: userId });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer", status: "idle", adapterType: "paperclip_runner", adapterConfig: {},
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } }, permissions: {} });
+  }, 60_000);
+
+  afterEach(async () => {
+    resetBacklogContinuationPacingForTests(db);
+    await heartbeatService(db).drainActiveRunExecutions();
+    await db.execute(sql`truncate table issue_recovery_actions, native_run_finalizations, agent_task_sessions, chat_conversations, issue_approvals, approvals,
+      issue_thread_interactions, activity_log, agent_wakeup_requests, environment_leases, execution_workspaces, heartbeat_runs, issues cascade`);
+  });
+  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+
+  /** A Pi run that ended on a transient failure, the way staging leaves it, with its own sealed checkpoint and the task's saved session pointing at it. */
+  async function failedPiRun(options: { driverKind?: string | null; errorCode?: string; context?: Record<string, unknown>; resultJson?: Record<string, unknown>;
+    pointer?: boolean } = {}) {
+    const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
+    const finishedAt = new Date(Date.now() - 60_000);
+    const errorCode = options.errorCode ?? "native_session_interrupted";
+    await db.insert(issues).values({ id: issueId, companyId, title: "Ship the release notes", status: "blocked", assigneeAgentId: agentId, statusVersion: 4, blockedTransitionAt: finishedAt });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "assignment", issueId, nativeIssueId: issueId, runtimeMode: "native",
+      driverKind: options.driverKind === undefined ? "pi_rpc" : options.driverKind, nativeSessionId: sessionId,
+      status: "failed", errorCode, error: "runner_ingress_auth_failed: Runner ingress did not complete PRP authentication",
+      startedAt: new Date(finishedAt.getTime() - 10 * 60_000), finishedAt, createdAt: new Date(finishedAt.getTime() - 11 * 60_000), responsibleUserId: userId,
+      nativePhase: "terminal_failure", contextSnapshot: { issueId, wakeReason: "issue_assigned", ...options.context },
+      ...(options.resultJson ? { resultJson: options.resultJson } : {}),
+      runnerProfileJson: { sessionCheckpoint: { sessionId, identity: { companyId, issueId, runId, agentId, sessionId } } } });
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure", recoveryState: "blocked",
+      failureCode: "native_continuation_requires_reconciliation", leaseOwner: null });
+    if (options.pointer !== false)
+      await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: { sessionId }, lastRunId: runId });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active", ownerType: "board", returnOwnerAgentId: agentId,
+      cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${runId}`,
+      nextAction: "Inspect the original failure and reconcile the previous execution before continuing. Automatic recovery cannot start another incident.",
+      maxAttempts: 3, createdAt: finishedAt,
+      evidence: { runId, originalFailureCode: errorCode, nativeFailureBlock: { runId, statusVersion: 4 } } });
+    return { issueId, runId, sessionId };
+  }
+
+  /** The fallback settles the held run into one continuation and delivers it; the successor's context is what session preparation reads. */
+  async function continuationOf(f: { issueId: string; runId: string }) {
+    await settleUnrecoverableExecutions(db);
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+    const heartbeat = heartbeatService(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const next = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    expect(next).toHaveLength(1);
+    return next[0]!.contextSnapshot as Record<string, unknown>;
+  }
+
+  it("keeps the session: the continuation of a failed Pi run does not ask for a fresh one, and is stamped as the chain's one kept resume", async () => {
+    const context = await continuationOf(await failedPiRun());
+    expect(context).toMatchObject({ wakeReason: "issue_recovery_action_restored", source: "execution.reconciled", [KEPT_SESSION_CONTINUATION_KEY]: true });
+    expect(context.forceFreshSession).toBeUndefined();
+  }, 60_000);
+
+  describe.each([
+    ["a continuation of a kept-session continuation (one resume per failed chain)", { context: { [KEPT_SESSION_CONTINUATION_KEY]: true } }],
+    ["a run that is not a Pi run", { driverKind: "codex" }],
+    ["a session its own failure says can never be loaded again", { errorCode: "native_provider_state_incompatible" }],
+    ["a session whose exact resume was already refused", { resultJson: { nativeExactResumeRefusal: { code: "native_resume_requirement_unmet" } } }],
+    ["a task whose saved session pointer is not this run's session", { pointer: false }],
+  ] as const)("stays a fresh session for %s", (_name, options) => {
+    it("asks for a fresh session, as before", async () => {
+      const context = await continuationOf(await failedPiRun(options as Parameters<typeof failedPiRun>[0]));
+      expect(context.forceFreshSession).toBe(true);
+      expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
+    }, 60_000);
+  });
+
+  it("stays a fresh session for a task bound to an external chat endpoint (a Board continuation never runs with the requester's authority)", async () => {
+    const f = await failedPiRun();
+    const applicationId = randomUUID(), connectionId = randomUUID(), endpointId = randomUUID();
+    await db.insert(toolApplications).values({ id: applicationId, companyId, name: "Slack", type: "chat" });
+    await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "Slack", uid: connectionId, transport: "chat_sdk",
+      connectionPurpose: "channel", status: "active", enabled: true });
+    await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId, provider: "slack", publicId: endpointId, assignedAgentId: agentId, status: "active" });
+    await db.insert(chatConversations).values({ companyId, endpointId, issueId: f.issueId, externalConversationId: "channel", externalLabel: "#work", state: "active" });
+    expect((await continuationOf(f)).forceFreshSession).toBe(true);
+  }, 60_000);
+
+  it("a workspace reconstruction chain stays fresh (its dispatch requires it)", async () => {
+    const context = await continuationOf(await failedPiRun({ context: { workspaceReconstructionActionId: randomUUID() } }));
+    expect(context.forceFreshSession).toBe(true);
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
+  }, 60_000);
+});
