@@ -696,34 +696,6 @@ export function issueTreeControlService(db: Db) {
     return new Set(rows.map(row => row.issueId));
   }
 
-  /** The nearest active pause hold on each task or any ancestor (the same hold getActivePauseHoldGate finds), in one query. */
-  async function listActivePauseHoldGates(companyId: string, issueIds: string[]): Promise<Map<string, {
-    holdId: string; rootIssueId: string; reason: string | null }>> {
-    if (issueIds.length === 0) return new Map();
-    const [anyHold] = await db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
-      eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"))).limit(1);
-    if (!anyHold) return new Map();
-    const result = await db.execute<{ issueId: string; holdId: string; rootIssueId: string; reason: string | null }>(sql`
-      with recursive chain(start_id, id, depth, path) as (
-        select requested.id, requested.id, 1, array[requested.id]
-        from unnest(${sql.param(issueIds)}::uuid[]) as requested(id)
-        union all
-        select chain.start_id, parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
-        from chain
-        join issues parent on parent.id = chain.id and parent.company_id = ${companyId}
-        where parent.parent_id is not null and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
-          and not parent.parent_id = any(chain.path)
-      )
-      select distinct on (chain.start_id) chain.start_id::text as "issueId", hold.id::text as "holdId",
-        hold.root_issue_id::text as "rootIssueId", hold.reason as "reason"
-      from chain join issue_tree_holds hold on hold.company_id = ${companyId}
-        and hold.status = 'active' and hold.mode = 'pause' and hold.root_issue_id = chain.id
-      order by chain.start_id, chain.depth, hold.created_at desc, hold.id desc`);
-    const rows = Array.isArray(result) ? result
-      : (result as { rows?: Array<{ issueId: string; holdId: string; rootIssueId: string; reason: string | null }> }).rows ?? [];
-    return new Map(rows.map(row => [row.issueId, { holdId: row.holdId, rootIssueId: row.rootIssueId, reason: row.reason ?? null }]));
-  }
-
   async function preview(
     companyId: string,
     rootIssueId: string,
@@ -1420,7 +1392,6 @@ export function issueTreeControlService(db: Db) {
     listHolds,
     getActivePauseHoldGate,
     listActivePauseHeldIssueIds,
-    listActivePauseHoldGates,
     releaseHold,
     findOwedPauseResume,
     cancelUnclaimedWakeupsForTree,

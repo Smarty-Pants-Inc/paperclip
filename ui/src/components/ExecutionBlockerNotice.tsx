@@ -336,7 +336,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Keep page-authorized legacy recovery actions. Added recovery actions
   // below still require their explicit server capability.
   canRetry = baseCanRetry;
-  // A held task refuses Retry by code: name the hold in the server's words, offer no Retry.
+  // The server refuses Retry by code (the restored wait): show its words, offer no Retry.
   const heldRefusal = presentation?.retryRefusal?.message;
   if (heldRefusal) return statusCopy(heldRefusal, <p role="status" data-testid="task-retry-held"
     className={cn("text-sm text-muted-foreground whitespace-pre-line break-words", className)}>{heldRefusal}</p>);

@@ -72,7 +72,7 @@ export function WorkspaceExportRecovery({ action, className, issueId, companyId,
    * ends, or that it has already ended (overdue). */
   recoveryWindow?: RecoveryWindow;
   onRecoveryControlChange?: (owns: boolean) => void;
-  /** A board hold refuses Retry (the task's notice names it): never say Retry is the way on. */
+  /** The server refuses Retry (the task's notice says why): never say Retry is the way on. */
   retryHeld?: boolean;
   /** A caller with no task detail to follow (the run page's one-off inspection) lets this panel's own read settle it. */
   settleOnOwnRead?: boolean;

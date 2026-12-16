@@ -926,11 +926,6 @@ export async function listExecutionBlockersForIssues(
     if (savedIdsByIssue.get(row.issueId)?.has(row.id)) savedCountByIssue.set(row.issueId, (savedCountByIssue.get(row.issueId) ?? 0) + 1);
   }
 
-  // A board hold (a paused subtree containing the task) refuses Retry by code (task-retry): never offer it here.
-  // The hold may sit on any ancestor (a task created under a held parent is held too, though not a member).
-  const { issueTreeControlService } = await import("./issue-tree-control.js");
-  const heldIssueIds = await issueTreeControlService(db).listActivePauseHeldIssueIds(companyId, actionIssueIds);
-
   const evaluated = issueContexts.map((ctx) => {
     const workspaceRepairRequired = Boolean(ctx.restoreHold && !ctx.withoutWorkspace && (!ctx.run || !verifiedRepairRunIds.has(ctx.run.id)));
     const workspaceRecoveryState = workspaceRecoveryDisplay(ctx.action.evidence, ctx.runId);
@@ -948,7 +943,7 @@ export async function listExecutionBlockersForIssues(
       && !["done", "cancelled"].includes(ctx.conversation.status) && canContinueCancelledRun(ctx.run));
     const recoveredFailure = Boolean(ctx.restoreHold && savedWorkOffersRetry(workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
     const canRetryCandidate = Boolean((!ctx.restoreHold || recoveredFailure) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
-      && !["done", "cancelled"].includes(ctx.conversation.status) && !heldIssueIds.has(ctx.issueId)
+      && !["done", "cancelled"].includes(ctx.conversation.status)
       // R53: after a refused Git-state Retry restored the saved files, only a message continues.
       && ctx.action.evidence.gitStateRestored === undefined);
     return { ...ctx, workspaceRepairRequired, workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, eligibleContinuation, recoveredFailure, canRetryCandidate };
