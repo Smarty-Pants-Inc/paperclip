@@ -2,6 +2,7 @@ name: Docker app image check
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/docker-app-check.yml
       - Dockerfile
@@ -18,6 +19,13 @@ concurrency:
 
 jobs:
   runner_path:
+    # Pull requests: CI only after review marks the exact head ready (see pr.yml).
+    # Drafts create no jobs here; ci-base/ and ci-tip/ baseline drafts keep CI.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'ready_for_review' && !github.event.pull_request.draft) ||
+      startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
+      startsWith(github.event.pull_request.head.ref, 'ci-tip/')
     name: Build the Runner path of the application image
     runs-on: ubuntu-latest
     timeout-minutes: 60

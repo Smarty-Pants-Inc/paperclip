@@ -53,6 +53,11 @@ function mergeStoppedOrder(existing: readonly string[], received: readonly strin
     : [...existing.slice(0, first), ...receivedIds, ...existing.slice(first).filter(id => !receivedIds.has(id))];
 }
 
+/** True when this browser's box took the returned message (its durable per-message record). */
+export function hasStoppedCommentDraft(draftKey: string, id: string): boolean {
+  try { return readStoppedBody(draftKey, id) !== undefined; } catch { return false; }
+}
+
 function readStoppedBody(draftKey: string, id: string): string | undefined {
   const row = JSON.parse(localStorage.getItem(stoppedKey(draftKey, id)) ?? "null");
   return row?.id === id && typeof row.body === "string" ? row.body : undefined;
@@ -103,6 +108,29 @@ export function discardStoppedCommentDrafts(draftKey: string, ids = includedComm
     if (remaining.length) localStorage.setItem(stoppedOrderKey(draftKey), JSON.stringify(remaining));
     else localStorage.removeItem(stoppedOrderKey(draftKey));
   } catch { /* The receipt copies are independent of their order hint. */ }
+}
+
+export function retireResubmittedDrafts(draftKey: string, body: string, resent: ReadonlySet<string>): string | null {
+  const included = includedComments.get(draftKey) ?? [];
+  const retired = included.filter(id => resent.has(id));
+  if (!retired.length) return null;
+  try {
+    const storage = draftStorage(draftKey);
+    if (storage.getItem(`${draftKey}:submission:v1`) !== null) return null;
+    const copies = included.map(id => readStoppedBody(draftKey, id));
+    if (copies.some(text => !text)) return null;
+    const block = copies.join("\n\n");
+    if (body !== block && !body.startsWith(`${block}\n\n`)) return null;
+    const rest = body.slice(block.length + 2);
+    const keep = included.filter(id => !resent.has(id));
+    const next = [...copies.filter((_, i) => !resent.has(included[i]!)), rest].filter(Boolean).join("\n\n");
+    storage.setItem(draftKey, next);
+    saveIncludedComments(draftKey, next, keep, rest);
+    discardStoppedCommentDrafts(draftKey, retired);
+    return next;
+  } catch {
+    return null;
+  }
 }
 
 /** Only this positive receipt permits a returned comment to leave the server. */

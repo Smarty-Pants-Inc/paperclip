@@ -4,9 +4,10 @@ name: Fork migration snapshots
 # Checks migration snapshot preservation; see .github/scripts/check-pr-migration-snapshots.mjs.
 # Verified fork renumbers must also pass the migration snapshot chain check and the schema/snapshot drift test.
 # The label events re-run it when `upstream-merge` is added or removed.
+# Pull requests: it runs only after review marks the exact head ready (see pr.yml).
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
 
 permissions:
   contents: read
@@ -18,6 +19,15 @@ concurrency:
 jobs:
   snapshots:
     name: Migration snapshots kept
+    # Drafts create no job here; ci-base/ and ci-tip/ baseline drafts keep it.
+    # On a ready PR every label event re-runs it, as before: a skipped run would
+    # replace the passing check that Mergify requires for migration PRs.
+    if: >-
+      (!github.event.pull_request.draft &&
+       (github.event.action == 'ready_for_review' ||
+        github.event.action == 'labeled' || github.event.action == 'unlabeled')) ||
+      startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
+      startsWith(github.event.pull_request.head.ref, 'ci-tip/')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
