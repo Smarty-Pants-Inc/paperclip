@@ -1845,7 +1845,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   .for("update")
                   .limit(1)
                   .then((rows) => rows[0] ?? null),
-                wake && wake.status === "queued" && wake.runId === run.id && authoritativeIds.length > 0
+                // Both admitted wake statuses: a configuration supersession requeue keeps its claimed wake.
+                wake && (wake.status === "queued" || wake.status === "claimed") && wake.runId === run.id && authoritativeIds.length > 0
                   ? tx
                       .select({
                         id: issueComments.id,
