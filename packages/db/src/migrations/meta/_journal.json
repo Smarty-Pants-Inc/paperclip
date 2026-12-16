@@ -3949,6 +3949,13 @@
       "when": 1797395504913,
       "tag": "0566_run_compaction_index",
       "breakpoints": true
+    },
+    {
+      "idx": 567,
+      "version": "7",
+      "when": 1797467409800,
+      "tag": "0567_agent_secret_binding_policy",
+      "breakpoints": true
     }
   ]
 }

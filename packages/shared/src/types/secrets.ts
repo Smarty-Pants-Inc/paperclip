@@ -1,5 +1,6 @@
 import type { AgentAppearance } from "../agent-appearance.js";
 import type {
+  AgentSecretBindingPolicyMode,
   SecretAccessOutcome,
   SecretBindingTargetType,
   SecretManagedMode,
@@ -426,6 +427,21 @@ export interface SecretProposalView {
 
   // --- resolution (terminal statuses only) ---
   resolvedByUserId: string | null;
+  /**
+   * The company policy that approved the proposal, when no person did:
+   * `automatic` means the agent secret binding policy applied the binding in
+   * the proposing request (the proposer already held the secret). Null when a
+   * person decided or it is still pending.
+   */
+  resolvedByPolicy: AgentSecretBindingPolicyMode | null;
+  /**
+   * `target_conversations` while the company policy holds a pending binding
+   * until its target has no kept conversation left; it then applies by itself
+   * (no person decides, and nothing starts over). Null otherwise.
+   */
+  waitsFor?: "target_conversations" | null;
+  /** Plain words for `waitsFor`, returned to the proposer and readable by the target. */
+  waitingNote?: string | null;
   resolvedAt: string | null;
   resolutionReason: string | null;
   createdSecretId: string | null;
@@ -444,6 +460,17 @@ export interface SecretProposalView {
 }
 
 /** Approve body: cascade a proposed dependency secret and/or re-folder/rename before landing. */
+/**
+ * `GET`/`PUT /api/companies/:companyId/agent-secret-binding-policy`, for company
+ * admins only. `personApprovalSecrets` are the live company secrets an admin
+ * marked as holding a client's or another party's data.
+ */
+export interface AgentSecretBindingPolicyView {
+  companyId: string;
+  mode: AgentSecretBindingPolicyMode;
+  personApprovalSecrets: Array<{ id: string; name: string; key: string }>;
+}
+
 export interface ApproveSecretProposalInput {
   /** Approve a pending dependency secret proposal in the same transaction. */
   cascade?: boolean;

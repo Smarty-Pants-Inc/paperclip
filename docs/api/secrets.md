@@ -100,11 +100,75 @@ Omit `targetAgentId` to target the proposing agent; under the default policy a
 manager may instead target one of its reports. `configPath` accepts
 `env.<KEY>` for environment injection or `access.<ALIAS>` for API-only access.
 
-For a run with a checked-out origin issue, a successful proposal automatically
-creates a human-only **Confirm secret binding** card in that issue. API clients
-must not create a second interaction. The card contains only non-secret
-metadata: the source label, target agent, new config path, justification, and
-expiry.
+### Agent secret binding policy
+
+Each company has a policy for these binding requests. It is `automatic` unless
+a company admin changed it, for every company, current and new.
+
+Under `automatic`, the policy may apply a binding request by itself when all of
+these hold:
+
+- it names, by `sourceConfigPath`, the proposing agent's own binding of an
+  active company-scope secret, so the target gains nothing the proposer does
+  not already use (a bare `secretId`, a `secretProposalId` and a person's own
+  user secret still wait for a person);
+- the target is the proposing agent or one of its reports, and not a person's
+  own main agent (their primary agent), whose bindings always go to a person;
+- no company admin marked the secret as needing a person.
+
+If the target holds no kept conversation, the binding is applied in the same
+request. If it holds some (a saved session on a task that is not done or
+cancelled), applying would start each of them over, so the binding stays
+`pending` with `waitsFor: "target_conversations"` and no card, and the policy
+applies it by itself once the target has none left: it checks again when a run
+of the target ends, and every ten minutes while it waits. The response's
+`waitingNote` says this in plain words; the target sees the same proposal on its
+own `GET /api/agents/me/secret-proposals`. If the policy no longer allows it
+by then (for example the company turned to `approval`), it gets a person's card;
+if the write fails, it is rejected with the reason. A waiting binding expires
+like any pending proposal.
+
+The request runs the same checks and the same write as a person's approval:
+the chain-of-command check, the agent configuration write, `agent.updated`, and
+`secret.binding.created` when the reference is new. The `201` response has
+`status: "approved"`, `resolvedByPolicy: "automatic"`, `resolvedByUserId: null`
+and `appliedBindingConfigPath`. The activity log records
+`secret.proposal.approved` with actor `system` / `agent_secret_binding_policy`.
+No card is made. If the write fails (for example the path already holds another
+value, `409`), the whole request is undone and nothing is left pending. An
+`access.*` binding can be fetched at once; an `env.*` binding reaches the agent's
+environment from its next run.
+
+Under `approval`, and for the requests above that do not qualify (for example
+a secret the proposing agent does not hold, or one named by `secretId`), the
+proposal stays `pending` until a person decides. A proposal of a new secret value (kind
+`secret`) always waits for a person.
+
+Only a company admin (owner or admin member, or an instance admin) reads or
+changes the policy; other members and every agent get `403`:
+
+```
+GET /api/companies/{companyId}/agent-secret-binding-policy
+PUT /api/companies/{companyId}/agent-secret-binding-policy
+{ "mode": "approval", "personApprovalSecretIds": ["<secret id>"] }
+```
+
+Both return `{ companyId, mode, personApprovalSecrets: [{ id, name, key }] }`.
+`personApprovalSecretIds`, when sent, replaces the set of marked secrets; each
+must be a live company secret of the company (`422` otherwise). The mark is for
+secrets that hold a client's or another party's data. The admin decides it, for
+the secrets the company has and each one it adds; agents never classify them,
+and an empty list does not mean none exist. Each change is logged as
+`company.agent_secret_binding_policy_updated`. Settings, Secrets, Requests shows
+the same setting to company admins.
+
+### Waiting proposals
+
+For a run with a checked-out origin issue, a waiting binding proposal
+automatically creates a human-only **Confirm secret binding** card in that
+issue. API clients must not create a second interaction. The card contains only
+non-secret metadata: the source label, target agent, new config path,
+justification, and expiry.
 
 Selecting **Create binding** accepts the card and then triggers a separate,
 freshly authorized binding write. Card acceptance is not execution. Read

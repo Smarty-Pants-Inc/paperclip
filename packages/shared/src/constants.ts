@@ -858,6 +858,15 @@ export const AI_BILLING_POLICIES = ["allow_paid", "subscription_only"] as const;
 export type AiBillingPolicy = (typeof AI_BILLING_POLICIES)[number];
 export const AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE = "ai_billing_policy_subscription_only" as const;
 
+/**
+ * A company's policy for an agent's binding of a company secret it already
+ * holds onto itself or one of its reports: `automatic` applies it in the same
+ * request, `approval` waits for a person. Only company admins read or change it.
+ */
+export const AGENT_SECRET_BINDING_POLICY_MODES = ["automatic", "approval"] as const;
+export type AgentSecretBindingPolicyMode = (typeof AGENT_SECRET_BINDING_POLICY_MODES)[number];
+export const DEFAULT_AGENT_SECRET_BINDING_POLICY_MODE: AgentSecretBindingPolicyMode = "automatic";
+
 export const PROJECT_COLORS = [
   "#6366f1", // indigo
   "#8b5cf6", // violet

@@ -37,6 +37,11 @@ export const companySecretProposals = pgTable(
     originRunId: uuid("origin_run_id").notNull().references(() => heartbeatRuns.id, { onDelete: "cascade" }),
     interactionId: uuid("interaction_id").references(() => issueThreadInteractions.id, { onDelete: "set null" }),
     resolvedByUserId: text("resolved_by_user_id"),
+    // The company policy that approved the proposal; null when a person decided.
+    resolvedByPolicy: text("resolved_by_policy"),
+    // Set while the company policy will apply a pending binding by itself once
+    // its target holds no kept conversation; null when a person decides.
+    waitsFor: text("waits_for"),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),
     resolutionReason: text("resolution_reason"),
     createdSecretId: uuid("created_secret_id").references(() => companySecrets.id, { onDelete: "set null" }),
@@ -55,6 +60,14 @@ export const companySecretProposals = pgTable(
     kindCheck: check("company_secret_proposals_kind_check", sql`${table.kind} in ('secret', 'binding')`),
     statusCheck: check("company_secret_proposals_status_check", sql`${table.status} in ('pending', 'approved', 'rejected', 'withdrawn', 'expired')`),
     projectionCheck: check("company_secret_proposals_projection_check", sql`${table.projectionClass} = 'unclassified'`),
+    resolvedByPolicyCheck: check(
+      "company_secret_proposals_resolved_by_policy_check",
+      sql`${table.resolvedByPolicy} is null or ${table.resolvedByPolicy} = 'automatic'`,
+    ),
+    waitsForCheck: check(
+      "company_secret_proposals_waits_for_check",
+      sql`${table.waitsFor} is null or ${table.waitsFor} = 'target_conversations'`,
+    ),
     shapeCheck: check("company_secret_proposals_shape_check", sql`(
       ${table.kind} = 'secret'
       and ${table.proposedName} is not null

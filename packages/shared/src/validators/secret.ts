@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  AGENT_SECRET_BINDING_POLICY_MODES,
   SECRET_BINDING_TARGET_TYPES,
   SECRET_MANAGED_MODES,
   SECRET_PROJECTION_CLASSES,
@@ -173,6 +174,23 @@ export const updateSecretSchema = z.object({
 });
 
 export type UpdateSecret = z.infer<typeof updateSecretSchema>;
+
+/**
+ * A company admin's change to the agent secret binding policy. `mode` sets
+ * whether an agent's binding of an existing company secret applies at once;
+ * `personApprovalSecretIds`, when given, replaces the set of secrets marked as
+ * holding a client's or another party's data, whose bindings always wait for a
+ * person.
+ */
+export const updateAgentSecretBindingPolicySchema = z.object({
+  mode: z.enum(AGENT_SECRET_BINDING_POLICY_MODES).optional(),
+  personApprovalSecretIds: z.array(z.string().guid()).optional()
+    .transform((ids) => (ids === undefined ? undefined : [...new Set(ids.map((id) => id.toLowerCase()))])),
+}).strict().refine((value) => value.mode !== undefined || value.personApprovalSecretIds !== undefined, {
+  message: "Provide mode or personApprovalSecretIds",
+});
+
+export type UpdateAgentSecretBindingPolicy = z.infer<typeof updateAgentSecretBindingPolicySchema>;
 
 export const secretBindingTargetSchema = z.object({
   targetType: z.enum(SECRET_BINDING_TARGET_TYPES),

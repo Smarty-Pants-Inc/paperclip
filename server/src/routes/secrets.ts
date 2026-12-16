@@ -11,6 +11,7 @@ import {
   rotateSecretSchema,
   rotateUserSecretValueSchema,
   secretProviderConfigDiscoveryPreviewSchema,
+  updateAgentSecretBindingPolicySchema,
   updateSecretProviderConfigSchema,
   updateSecretSchema,
   updateUserSecretDefinitionSchema,
@@ -315,6 +316,35 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       heartbeat,
     });
     res.json(await boardProposalView(req, await proposals.view(proposal)));
+  });
+
+  // The company's agent secret binding policy: whether an agent's binding of a
+  // company secret it already holds, onto itself or a report, applies at once
+  // (`automatic`, the default) or waits for a person (`approval`), and the
+  // secrets a company admin marked as holding a client's or another party's
+  // data, whose bindings always wait for a person. Company admins only, for
+  // reading and changing alike; no agent reaches either route.
+  router.get("/companies/:companyId/agent-secret-binding-policy", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertSecretDefinitionAdmin(req, companyId);
+    const policy = await proposals.getBindingPolicy(companyId);
+    if (!policy) throw notFound("Company not found");
+    res.json(policy);
+  });
+
+  router.put("/companies/:companyId/agent-secret-binding-policy", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertSecretDefinitionAdmin(req, companyId);
+    const parsed = updateAgentSecretBindingPolicySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw unprocessable(parsed.error.issues.map((issue) => issue.message).join("; "));
+    }
+    const actor = userSecretDefinitionActivityActor(req);
+    res.json(await proposals.updateBindingPolicy(companyId, {
+      mode: parsed.data.mode,
+      personApprovalSecretIds: parsed.data.personApprovalSecretIds,
+      actor: { ...actor, userId: req.actor.userId ?? null },
+    }));
   });
 
   router.get("/agents/me/secrets", async (req, res) => {

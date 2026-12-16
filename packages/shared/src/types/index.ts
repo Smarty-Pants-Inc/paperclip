@@ -1017,6 +1017,7 @@ export type {
   SecretProposalAgentRef,
   SecretProposalIssueRef,
   SecretProposalView,
+  AgentSecretBindingPolicyView,
   ApproveSecretProposalInput,
   RejectSecretProposalInput,
 } from "./secrets.js";

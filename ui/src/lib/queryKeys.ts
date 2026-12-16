@@ -750,6 +750,7 @@ export const queryKeys = {
       ["my-user-secrets", companyId] as const,
     proposals: (companyId: string, status: string = "pending") =>
       ["secret-proposals", companyId, status] as const,
+    agentBindingPolicy: (companyId: string) => ["agent-secret-binding-policy", companyId] as const,
   },
   companySearch: {
     search: (

@@ -14,6 +14,8 @@ import type {
   SecretStatus,
   SecretProposalView,
   SecretProposalStatus,
+  AgentSecretBindingPolicyView,
+  UpdateAgentSecretBindingPolicy,
   ApproveSecretProposalInput,
   RejectSecretProposalInput,
   UserSecretCoverageSummary,
@@ -258,4 +260,10 @@ export const secretsApi = {
       `/companies/${companyId}/secret-proposals/${proposalId}/reject`,
       data,
     ),
+  // Whether an agent's binding of an existing company secret applies at once or
+  // waits for a person, and the secrets that always wait. Company admins only.
+  getAgentSecretBindingPolicy: (companyId: string) =>
+    api.get<AgentSecretBindingPolicyView>(`/companies/${companyId}/agent-secret-binding-policy`),
+  updateAgentSecretBindingPolicy: (companyId: string, data: UpdateAgentSecretBindingPolicy) =>
+    api.put<AgentSecretBindingPolicyView>(`/companies/${companyId}/agent-secret-binding-policy`, data),
 };

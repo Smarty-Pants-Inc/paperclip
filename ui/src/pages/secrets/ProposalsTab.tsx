@@ -18,6 +18,7 @@ import { queryKeys } from "../../lib/queryKeys";
 import { deliveryModeForConfigPath } from "../../lib/secret-delivery";
 import { cn, relativeTime } from "../../lib/utils";
 import { EmptyState } from "../../components/EmptyState";
+import { AgentAccessPolicy } from "./AgentAccessPolicy";
 import {
   FingerprintChip,
   ProposalJustification,
@@ -267,6 +268,12 @@ function PendingProposal({
       ) : (
         <div className="flex flex-col gap-2">
           <DeliveryLine proposal={proposal} />
+          {proposal.waitsFor === "target_conversations" ? (
+            <p className="text-xs text-muted-foreground">
+              Applies by itself when {proposal.target?.name ?? "this agent"}’s open conversations end, so none of
+              them starts over. Approving now applies it at once.
+            </p>
+          ) : null}
           {needsSecret ? (
             <label className="flex items-start gap-2 text-xs text-muted-foreground">
               <Checkbox
@@ -375,7 +382,13 @@ function PendingProposal({
 
 function decidedLabel(proposal: SecretProposalView): string {
   const outcome =
-    proposal.status === "approved" ? "Approved" : proposal.status === "rejected" ? "Rejected" : "Expired";
+    proposal.status === "approved"
+      ? proposal.resolvedByPolicy
+        ? "Applied automatically"
+        : "Approved"
+      : proposal.status === "rejected"
+        ? "Rejected"
+        : "Expired";
   const at = proposal.resolvedAt ?? proposal.createdAt;
   return `${outcome} · ${relativeTime(at)}`;
 }
@@ -461,11 +474,14 @@ export function ProposalsTab({
 
   if (pending.length === 0 && decided.length === 0 && !decidedFailed) {
     return (
-      <EmptyState placement="upper"
-        icon={Inbox}
-        title="Nothing to review"
-        message="When an agent asks to save a secret or to use one, the request appears here."
-      />
+      <div className="flex flex-col gap-6">
+        <EmptyState placement="upper"
+          icon={Inbox}
+          title="Nothing to review"
+          message="When an agent asks to save a new secret, or to use one that needs a person, the request appears here."
+        />
+        <AgentAccessPolicy companyId={companyId} />
+      </div>
     );
   }
 
@@ -473,8 +489,8 @@ export function ProposalsTab({
     <div className="flex flex-col gap-6">
       <section aria-label="Waiting for a decision" className="flex flex-col gap-2">
         <p className="max-w-xl text-sm text-muted-foreground">
-          Agents ask here before they save a secret or use one they don’t have. Nothing changes
-          until you approve.
+          Agents ask here before they save a new secret, and before they use one that needs a
+          person. Nothing in a request changes until you approve it.
         </p>
         {pending.length > 0 ? (
           <ul className="divide-y divide-border border-y border-border">
@@ -537,6 +553,8 @@ export function ProposalsTab({
           ) : null}
         </section>
       ) : null}
+
+      <AgentAccessPolicy companyId={companyId} />
     </div>
   );
 }

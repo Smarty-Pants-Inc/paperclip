@@ -51,11 +51,12 @@ describe("secure company credential and Morgan-only binding",()=>{
 });
 
 it("admits only exact controller-bootstrap secrets while leaving deployment entry uncompleted",async()=>{
- const api={get:vi.fn(async(route:string)=>route==="/api/auth/get-session"?{user:{id:"person"}}:route.endsWith("/secret-providers")?[{id:"local_encrypted",configured:true}]:[controller])};
+ const api={get:vi.fn(async(route:string)=>route==="/api/auth/get-session"?{user:{id:"person"}}:route.endsWith("/secret-providers")?[{id:"local_encrypted",configured:true}]:[controller]),putSensitive:vi.fn(async()=>({}))};
  const ctx={input:{api,privateSecrets:[],fixtures:{company:{id:"company"},secretRefs:controllerRefs}}} as unknown as ChatCatalogContext;
  const state=await companySecretExternalCases[0]!.setup(ctx);
  expect(state).toMatchObject({morganId:"morgan",agentCreateStatus:403,controllerSecretBaseline:[controller]});
  expect(state.secretId).toBeUndefined();
+ expect(api.putSensitive).toHaveBeenCalledWith("/api/companies/company/agent-secret-binding-policy",{mode:"approval"});
 });
 
 it("rejects extra, foreign, personal, duplicated or precompleted deployment secrets in the controller baseline",()=>{
