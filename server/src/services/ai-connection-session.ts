@@ -14,14 +14,42 @@ function record(value: unknown): Record<string, unknown> {
     ? value as Record<string, unknown> : {};
 }
 
+/**
+ * The user part of a managed AI identity. An organization grant's credential, connection and account are
+ * the company's, whoever is responsible for the run, so its identity names no person. A person's grant
+ * keeps the responsible user: its credential is that person's.
+ */
+export function managedAiIdentityUser(grant: { kind: string }, responsibleUserId: string | null | undefined): string {
+  return grant.kind === "organization" ? "shared" : responsibleUserId ?? "shared";
+}
+
+/**
+ * The person a stored identity named, when it is the same organization-grant identity saved while identities
+ * still carried the responsible user: `<grant>:<user>:<same rest>` for the current `<grant>:shared:<rest>`.
+ */
+export function sharedGrantLegacyIdentityUser(stored: unknown, sharedIdentity: string): string | null {
+  const parts = /^([^:]+):shared:(.+)$/.exec(sharedIdentity);
+  if (!parts || typeof stored !== "string") return null;
+  const [, grantId, rest] = parts;
+  const prefix = `${grantId}:`, suffix = `:${rest}`;
+  if (!stored.startsWith(prefix) || !stored.endsWith(suffix)) return null;
+  const user = stored.slice(prefix.length, stored.length - suffix.length);
+  return user.length > 0 && user !== "shared" && !user.includes(":") ? user : null;
+}
+
 export function managedAiSessionIdentityCompatible(
   stored: unknown,
   sessionIdentity: string,
   credentialIdentity: string,
+  // Only for an organization grant whose session no other person's credential touched (the caller's guard).
+  sharedGrantMigration = false,
 ): boolean {
   // Legacy token identities can migrate only before any manual replacement.
   // Replacing even the same credential bytes increments the epoch.
-  return stored === sessionIdentity || (sessionIdentity.endsWith(":0") && stored === credentialIdentity);
+  if (stored === sessionIdentity || (sessionIdentity.endsWith(":0") && stored === credentialIdentity)) return true;
+  // An organization grant's session saved under one person's identity continues for the company, without a reset.
+  return sharedGrantMigration && (sharedGrantLegacyIdentityUser(stored, sessionIdentity) !== null
+    || (sessionIdentity.endsWith(":0") && sharedGrantLegacyIdentityUser(stored, credentialIdentity) !== null));
 }
 
 export function aiConnectionOnlyConfigRevision(revision: ConfigRevision): boolean {
@@ -52,14 +80,30 @@ export function aiConnectionSessionCompatibilityInputs(input: {
   sessionIdentity: string;
   credentialIdentity: string;
   revisions: readonly ConfigRevision[];
+  sharedGrantMigration?: boolean;
 }) {
-  if (!managedAiSessionIdentityCompatible(input.storedIdentity, input.sessionIdentity, input.credentialIdentity)) return [];
+  if (!managedAiSessionIdentityCompatible(input.storedIdentity, input.sessionIdentity, input.credentialIdentity,
+    input.sharedGrantMigration)) return [];
   const configs = [input.effectiveAdapterConfig];
   if (input.storedIdentity === input.credentialIdentity && input.sessionIdentity.endsWith(":0")) {
     const managed = { ...record(input.effectiveAdapterConfig.managedAiConnection) };
     delete managed.sessionIdentity;
     managed.identity = input.credentialIdentity;
     configs.push({ ...input.effectiveAdapterConfig, managedAiConnection: managed });
+  }
+  if (input.sharedGrantMigration) {
+    // The saved session's fingerprint carries the person who was responsible then, in both fields.
+    const managed = record(input.effectiveAdapterConfig.managedAiConnection);
+    const sessionUser = sharedGrantLegacyIdentityUser(input.storedIdentity, input.sessionIdentity);
+    if (sessionUser) configs.push({ ...input.effectiveAdapterConfig,
+      managedAiConnection: { ...managed, responsibleUserId: sessionUser, sessionIdentity: input.storedIdentity } });
+    const tokenUser = input.sessionIdentity.endsWith(":0")
+      ? sharedGrantLegacyIdentityUser(input.storedIdentity, input.credentialIdentity) : null;
+    if (tokenUser) {
+      const legacy: Record<string, unknown> = { ...managed, responsibleUserId: tokenUser, identity: input.storedIdentity };
+      delete legacy.sessionIdentity;
+      configs.push({ ...input.effectiveAdapterConfig, managedAiConnection: legacy });
+    }
   }
   const variants = [{ agentRuntimeConfig: input.agentRuntimeConfig, agentConfigRevision: input.agentConfigRevision }];
   if (input.router) {

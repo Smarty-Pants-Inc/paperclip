@@ -52,6 +52,7 @@ import { secretService } from "./secrets.js";
 import { probeAiConnectionUsage } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
+import { managedAiIdentityUser } from "./ai-connection-session.js";
 
 /** Same human audience displayed by the existing Connections identity controls. */
 function canUseCredential(
@@ -1138,7 +1139,9 @@ export function aiConnectionService(db: Db) {
         )).for("update");
         const value = await aiConnectionService(tx as unknown as Db).credential({ connection, grant });
         const generation = createHash("sha256").update(value).digest("hex").slice(0, 16);
-        if (attribution.identity !== `${grant.id}:${attribution.responsibleUserId ?? "shared"}:${generation}`) return;
+        // An organization grant's identity names no person; a run started before that kept its responsible user.
+        if (attribution.identity !== `${grant.id}:${managedAiIdentityUser(grant, attribution.responsibleUserId)}:${generation}`
+          && !(grant.kind === "organization" && attribution.identity === `${grant.id}:${attribution.responsibleUserId ?? "shared"}:${generation}`)) return;
         // A quota exchange may have consumed this run's token before a failed
         // database commit. Save its working replacement instead of revoking it.
         recovered = await recoverQuotaCredentialInTransaction(tx as unknown as Db, { connection, grant }, value) !== null;

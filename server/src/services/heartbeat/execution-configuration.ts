@@ -318,6 +318,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       savedAiAccount.sessionIdentity ?? savedAiAccount.identity,
       managedAiRuntime.sessionIdentity,
       managedAiRuntime.identity,
+      // The same run, suspended while an organization grant's identity still named its responsible user.
+      managedAiRuntime.sharedIdentity === true,
     )) {
       throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
     }

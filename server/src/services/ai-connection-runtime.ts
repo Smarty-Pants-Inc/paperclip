@@ -1,5 +1,22 @@
-import { managedAiHomeEnvironment } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
-export { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
+import { managedAiHomeEnvironment, managedAiSessionFingerprintConfig as adapterSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
+import { managedAiIdentityUser } from "./ai-connection-session.js";
+
+/**
+ * The managed AI connection as a saved session sees it. An organization grant's identity names no person
+ * (`<grant>:shared:...`), so the responsible user, which the account attribution still carries for usage,
+ * is not a session input either: a different person writing continues the same conversation.
+ */
+export function managedAiSessionFingerprintConfig(
+  config: Record<string, unknown>,
+  managedHome: string | undefined,
+): Record<string, unknown> {
+  const fingerprint = adapterSessionFingerprintConfig(config, managedHome);
+  const managed = fingerprint.managedAiConnection as Record<string, unknown> | undefined;
+  return typeof managed?.grantId === "string" && typeof managed.sessionIdentity === "string"
+    && managed.sessionIdentity.startsWith(`${managed.grantId}:shared:`)
+    ? { ...fingerprint, managedAiConnection: { ...managed, responsibleUserId: null } }
+    : fingerprint;
+}
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
 import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
@@ -426,8 +443,9 @@ export async function prepareManagedAiRuntime(
       .update(originalCredential)
       .digest("hex")
       .slice(0, 16);
-    const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
-    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
+    const identityUser = managedAiIdentityUser(selection.grant, input.responsibleUserId);
+    const identity = `${selection.grant.id}:${identityUser}:${generation}`;
+    const sessionIdentity = `${selection.grant.id}:${identityUser}:${noAuth ? "no-auth" : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
     let homeRemoved = false;
     let ownsGoogleRecovery = false;
     let removalOnly = false;
@@ -620,6 +638,8 @@ export async function prepareManagedAiRuntime(
       attribution,
       accountName: selection.connection.name,
       accountOwnerUserId: selection.grant.subjectUserId,
+      // An organization grant: its identity names no person (managedAiIdentityUser).
+      ...(selection.grant.kind === "organization" ? { sharedIdentity: true as const } : {}),
       // The Google account a subscription grant signs in with; the Runner compares only its digest.
       ...(antigravitySubscription && selection.grant.providerTenant?.name ? { accountEmail: selection.grant.providerTenant.name } : {}),
       identity,

@@ -5,6 +5,7 @@ import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclip
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { anotherPersonsCredentialInSession } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -62,6 +63,8 @@ export interface HeartbeatSessionPreparationInput {
     issueAssigneeOverrides: unknown;
     originalAiIssueOverrides: unknown;
     managedAiRuntime: ManagedAiRuntime | undefined;
+    /** The person responsible for this run; an organization grant's session checks it for personal data. */
+    responsibleUserId?: string | null;
     aiBinding: AiConnectionBinding | undefined;
     requestedAiBinding: AiRuntimeConnectionBinding | undefined;
     secretManifest: SessionMetadataInput["secretManifest"];
@@ -101,12 +104,49 @@ async function previousRunSkillVersionChanges(db: Db, companyId: string, lastRun
   return changes.length > 0 ? changes : null;
 }
 
+/**
+ * Whether a saved task session continues on this run's managed AI identity. An organization grant's identity
+ * names no person, so its conversation continues whoever is responsible, including a session saved while
+ * identities still named the responsible user, unless a run on that session used a different person's own
+ * credential: then the conversation starts over, as it did before for any person change.
+ */
+export async function managedAiTaskSessionCompatible(db: Db, input: {
+  companyId: string;
+  agentId: string;
+  responsibleUserId: string | null;
+  storedIdentity: unknown;
+  sessionIds: readonly (string | null | undefined)[];
+  managedAiRuntime: Pick<ManagedAiRuntime, "identity" | "sessionIdentity" | "sharedIdentity">;
+}): Promise<{ compatible: boolean; sharedGrantMigration: boolean; personalCredentialHeld: boolean }> {
+  const { storedIdentity, managedAiRuntime: runtime } = input;
+  if (!runtime.sharedIdentity) {
+    return { compatible: managedAiSessionIdentityCompatible(storedIdentity, runtime.sessionIdentity, runtime.identity),
+      sharedGrantMigration: false, personalCredentialHeld: false };
+  }
+  const personalCredentialHeld = storedIdentity != null && await anotherPersonsCredentialInSession(db, {
+    companyId: input.companyId, agentId: input.agentId, sessionIds: input.sessionIds, responsibleUserId: input.responsibleUserId,
+  });
+  return {
+    compatible: !personalCredentialHeld
+      && managedAiSessionIdentityCompatible(storedIdentity, runtime.sessionIdentity, runtime.identity, true),
+    sharedGrantMigration: !personalCredentialHeld,
+    personalCredentialHeld,
+  };
+}
+
 /** Selects a resumable session before workspace preparation; acquires no runtime resources. */
 export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPreparationInput) {
   const { run, agent, getLatestAgentConfigRevision } = input;
   const { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision } = input.task;
   const { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec } = input.session;
   const { runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides, managedAiRuntime, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext } = input.config;
+  const managedAiSession = managedAiRuntime && taskSession ? await managedAiTaskSessionCompatible(db, {
+    companyId: agent.companyId, agentId: agent.id, responsibleUserId: input.config.responsibleUserId ?? null,
+    storedIdentity: taskSession.sessionParamsJson?.paperclipAiCredentialIdentity,
+    sessionIds: [taskSession.sessionDisplayId, readNonEmptyString(taskSessionDecodedParams?.sessionId),
+      readNonEmptyString(taskSession.sessionParamsJson?.sessionId)],
+    managedAiRuntime,
+  }) : null;
   const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
   const { environmentResolution, selectedEnvironmentId, selectedEnvironmentForConfig } = input.environment;
   const latestAgentConfigRevision = await getLatestAgentConfigRevision(
@@ -203,6 +243,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       binding: aiBinding, router: requestedAiBinding?.mode === "router",
       storedIdentity: taskSession.sessionParamsJson?.paperclipAiCredentialIdentity,
       sessionIdentity: managedAiRuntime.sessionIdentity, credentialIdentity: managedAiRuntime.identity, revisions,
+      sharedGrantMigration: managedAiSession?.sharedGrantMigration === true,
     });
     compatibleInputs.push(...candidates.flatMap(candidate => [
       { ...sessionConfigMetadataInput, ...candidate },
@@ -301,11 +342,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const skillVersionsReplayed = !resetTaskSession && keptBySkillVersionReplay ? skillVersionChanges ?? [] : [];
   // Only a candidate, as for skills: the native layer must still prove a cold resume.
   const instructionsReplayed = !resetTaskSession && sessionConfigFreshness.keptChangedCategories.includes("instructions");
-  const taskSessionCredentialCompatible = !managedAiRuntime || managedAiSessionIdentityCompatible(
-    taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
-    managedAiRuntime.sessionIdentity,
-    managedAiRuntime.identity,
-  );
+  const taskSessionCredentialCompatible = !managedAiRuntime || (managedAiSession
+    ? managedAiSession.compatible
+    : managedAiSessionIdentityCompatible(
+      taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity,
+      managedAiRuntime.sessionIdentity,
+      managedAiRuntime.identity,
+    ));
   // A real stored identity change must let stock choose a new native session.
   const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
     !taskSessionCredentialCompatible ? run.id : null;
