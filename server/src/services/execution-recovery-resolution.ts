@@ -81,6 +81,21 @@ async function supersededReviewReplaced(db: Db, run: typeof heartbeatRuns.$infer
   return row?.replaced === true;
 }
 
+/** SQL, for the run joined as `heartbeat_runs`: a later run of its task follows it, by the fresh-continuation fallback's
+ * own rule (`continueFreshInTransaction`, "something already follows this run"): a live run of the task, or one created
+ * after it, except a run the execution gate cancelled before it started. The fallback then leaves the hold, so a completed
+ * save in that state is not selected: it would only be taken and left again on every pass. */
+function laterTaskRunFollowsSql() {
+  return sql`exists (select 1 from heartbeat_runs later_run
+    where later_run.company_id = ${heartbeatRuns.companyId} and later_run.id <> ${heartbeatRuns.id}
+      and (later_run.native_issue_id = ${issueRecoveryActions.sourceIssueId} or later_run.issue_id = ${issueRecoveryActions.sourceIssueId}
+        or later_run.context_snapshot->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text)
+      and not coalesce(later_run.status = 'cancelled' and later_run.started_at is null
+        and later_run.error_code = 'execution_reconciliation_required', false)
+      and (later_run.status in ('queued', 'running', 'scheduled_retry')
+        or (later_run.created_at, later_run.id) > (${heartbeatRuns.createdAt}, ${heartbeatRuns.id})))`;
+}
+
 const stoppedRunColumns = { id: sql`${heartbeatRuns.id}`, companyId: sql`${heartbeatRuns.companyId}`,
   agentId: sql`${heartbeatRuns.agentId}`, status: sql`${heartbeatRuns.status}`, errorCode: sql`${heartbeatRuns.errorCode}`,
   createdAt: sql`${heartbeatRuns.createdAt}` };
@@ -792,7 +807,8 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
                   and held_task.assignee_agent_id = ${issueRecoveryActions.returnOwnerAgentId}
                   and held_task.status not in ('done', 'cancelled')
                   and (held_task.execution_run_id is null or held_task.execution_run_id = ${heartbeatRuns.id})
-                  and (held_task.checkout_run_id is null or held_task.checkout_run_id = ${heartbeatRuns.id}))))))`,
+                  and (held_task.checkout_run_id is null or held_task.checkout_run_id = ${heartbeatRuns.id}))
+                and not ${laterTaskRunFollowsSql()}))))`,
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
         // A fresh continuation that backed off is checked again when due.
