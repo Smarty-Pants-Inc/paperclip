@@ -13,7 +13,8 @@
  *     because it was malformed or would be refused by the ingest.
  *   A search or eval query over 1,024 characters or 512 tokens is refused (trace_search_query_too_long), and a
  *   bm25 or hybrid query with a word over 255 bytes is refused (trace_search_query_word_too_long), never shortened.
- *   search and eval mark a result incomplete when fewer than top-k hits were shown while the index had more.
+ *   search and eval mark a result incomplete when a hit was withheld or the index has more candidates; eval then
+ *   reports a passage it did not find as "incomplete", not as a miss. Counts only, never what was withheld.
  *   A value flag takes the next argument as it is, or --flag=value; a missing value or an unknown flag is refused.
  *   eval --company <uuid> --queries queries.json [--passages passages.ndjson] [--top-k 10]
  *
@@ -151,7 +152,7 @@ async function main() {
     const started = performance.now();
     const { hits, incomplete } = await searchTracesCounted({ companyId: company, query, mode, topK: topKFlag(f.one("top-k"), 5) },
       { client: new S3VectorsClient({ region: region() }), embedder: createLocalEmbedder({ threads, cacheDir }), bucket: bucket() });
-    // incomplete: fewer hits than asked were shown while the index had more; it says nothing of what was withheld.
+    // incomplete: a hit was withheld or the index has more; it says nothing of what was withheld.
     print({ mode, query_sha256: queryHash(query), ms: Math.round(performance.now() - started), hits, ...(incomplete ? { incomplete: true } : {}) });
     return;
   }
@@ -194,7 +195,7 @@ async function main() {
           throw error;
         }
         const rank = hits.findIndex(hit => expected.includes(hit.key));
-        // Not found among fewer than K shown hits while the index had more: not a measured miss (the served tool reads on).
+        // Not found while a hit was withheld or the index had more: not a measured miss (the served tool reads on).
         modes[mode] = { rank: rank >= 0 ? rank + 1 : incomplete ? "incomplete" : "miss", ...(incomplete ? { incomplete: true } : {}),
           top3: hits.slice(0, 3).map(hit => hit.key), ms: Math.round(performance.now() - started) };
       }
