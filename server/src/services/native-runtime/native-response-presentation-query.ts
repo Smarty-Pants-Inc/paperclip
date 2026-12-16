@@ -168,16 +168,16 @@ function exactRunCandidateQuery(scope: QueryScope, after?: ScopeValue) {
           and(task, or(sql`${result.disposition} in ('done', 'needs_review')`, and(sql`${result.disposition} = 'blocked'`, blockedTask))),
           and(sql`${issues.conversationUserId} <> ''`, sql`${result.disposition} in ('done', 'yielded')`, conversationTurn),
         )),
+        // One line each: the run-scoped statement text must stay within the database
+        // client's prepared-statement text limit (PREPARED_QUERY_TEXT_MAX_LENGTH, 8192),
+        // or every recheck of this read is sent unprepared.
         and(sql`${result.disposition} = 'yielded'`,
-          sql`jsonb_typeof(${result.report}->'summary') = 'string'
-            and ${result.report}->>'summary' ~ '[^[:space:]]'`,
-          sql`jsonb_typeof(${result.continuation}->'idempotencyKey') = 'string'
-            and ${result.continuation}->>'idempotencyKey' ~ '[^[:space:]]'`,
+          sql`jsonb_typeof(${result.report}->'summary') = 'string' and ${result.report}->>'summary' ~ '[^[:space:]]'`,
+          sql`jsonb_typeof(${result.continuation}->'idempotencyKey') = 'string' and ${result.continuation}->>'idempotencyKey' ~ '[^[:space:]]'`,
           or(
             and(sql`${result.continuation}->>'kind' = 'response_wake'`,
               sql`${result.report}->'attentionRequests' = '[]'::jsonb`,
-              sql`jsonb_typeof(${result.continuation}->'summary') = 'string'
-                and ${result.continuation}->>'summary' ~ '[^[:space:]]'`),
+              sql`jsonb_typeof(${result.continuation}->'summary') = 'string' and ${result.continuation}->>'summary' ~ '[^[:space:]]'`),
             and(sql`${heartbeatRuns.status} = 'succeeded'`, or(
               and(sql`${result.continuation}->>'kind' = 'same_agent'`,
                 sql`${decision.reasonCode} = 'live_continuation_registered'`),
@@ -229,7 +229,7 @@ function succeededCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: S
             and(sql`${result.continuation}->>'kind' = 'same_agent'`,
               sql`${decision.reasonCode} = 'live_continuation_registered'`),
             and(sql`${result.continuation}->>'kind' = 'monitor'`,
-              sql`${decision.reasonCode} in ('scheduled_monitor_waiting', 'scheduled_monitor_dispatched', 'scheduled_monitor_preserved')`),
+              sql`${decision.reasonCode} in ('scheduled_monitor_waiting', 'scheduled_monitor_dispatched', 'scheduled_monitor_preserved', 'scheduled_monitor_cleared')`),
           )),
       ),
       pendingDecisionEffectsAbsence(db),

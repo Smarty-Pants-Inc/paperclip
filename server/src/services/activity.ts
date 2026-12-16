@@ -897,10 +897,14 @@ export function activityService(db: Db) {
       // A read-only SELECT on the pooled Db, outside any transaction. Each await
       // of the built query sends it again, so a dropped connection is replayed.
       let rows = await retryIdempotentDatabaseOperation(() => readRuns(innerLimit));
+      // Without an inner limit the own-run rule is already in the WHERE; only a limited read filters here.
+      let ownRunInWhere = innerLimit === undefined;
       if (innerLimit !== undefined && rows.length >= innerLimit && rows.some((row) => !row.ownRun)) {
         rows = await retryIdempotentDatabaseOperation(() => readRuns(undefined));
+        ownRunInWhere = true;
       }
-      const runs = rows.filter((row) => row.ownRun).map(({ ownRun: _ownRun, ...run }) => run);
+      const runs = (ownRunInWhere ? rows : rows.filter((row) => row.ownRun))
+        .map(({ ownRun: _ownRun, ...run }) => run);
       if (runs.length === 0) return [];
       const enriched = await enrichRunsForIssues(companyId, new Map([[issueId, runs]]), options.precomputedExecutionProjections);
       return enriched.get(issueId) ?? [];

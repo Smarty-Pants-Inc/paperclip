@@ -12567,9 +12567,12 @@ export function createToolGatewayService(
       const gateway = await retryTransientLockContention(() => db.transaction(async tx => {
         // The insert's connector trigger locks every agent of the company in id
         // order. Take those rows in that order first, so the agent lock below
-        // never holds one row while waiting on another creator's sweep.
+        // never holds one row while waiting on another creator's sweep. Use the
+        // trigger's own mode (FOR KEY SHARE since migration 0535): a stronger lock
+        // here blocks writers that hold the agent's runtime advisory lock and then
+        // read the agent row FOR SHARE, which deadlocks with this insert's trigger.
         await tx.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, input.companyId),
-          notInArray(agents.status, ["pending_approval", "terminated"]))).orderBy(asc(agents.id)).for("no key update");
+          notInArray(agents.status, ["pending_approval", "terminated"]))).orderBy(asc(agents.id)).for("key share");
         await assertAgentToolAssignmentInteractions(tx as unknown as Db,
           input.managementContext?.actor.type === "agent" ? input.managementContext.actor.agentId : input.actor?.agentId,
           input.companyId, input.body.agentId ? [input.body.agentId] : []);
