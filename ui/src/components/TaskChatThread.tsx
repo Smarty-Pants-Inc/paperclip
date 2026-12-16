@@ -197,7 +197,7 @@ import {
   selectAgentArtifactAttachments,
   workProductHref,
 } from "@/lib/issue-artifacts";
-import { heartbeatsApi, type RuntimeRequestResolution } from "@/api/heartbeats";
+import { heartbeatsApi, wasRunStoppedInThisTab, type RuntimeRequestResolution } from "@/api/heartbeats";
 import { issuesApi, queuedInterruptWitness, type QueuedInterruptWitness } from "@/api/issues";
 import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
@@ -1455,10 +1455,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [comments, attachments, workProducts],
   );
   const runFileCards = useMemo(() => runFileCardAttachments(workProducts), [workProducts]);
+  // A Stop's returned messages go back to the box of the tab that pressed it. Another screen that showed
+  // the run live (filled below, from the live run) leaves them to that tab and stops drawing them: they
+  // are leaving the thread, and its own copy of a row the first box deleted would read as sent.
+  const shownLiveRunIds = useRef(new Set<string>());
+  const returnedToAnotherScreen = useMemo(() => new Set([...linkedRunMetaById].flatMap(([runId, meta]) => {
+    const returned = (meta.resultJson?.personStop as { returned?: unknown } | undefined)?.returned;
+    return Array.isArray(returned) && shownLiveRunIds.current.has(runId) && !wasRunStoppedInThisTab(runId)
+      ? returned.filter((id): id is string => typeof id === "string") : [];
+  })), [linkedRunMetaById]);
   const projectedComments = useMemo(
     () => {
       return comments.flatMap((comment) => {
-        if (hiddenThreadCommentIds?.has(comment.id) || imageReceipts.has(comment.id)) return [];
+        if (hiddenThreadCommentIds?.has(comment.id) || returnedToAnotherScreen.has(comment.id) || imageReceipts.has(comment.id)) return [];
         const failure = retryRefusedRunIds.has(props.interruption?.observedRunId ?? "") ? props.interruption?.failure : undefined;
         if (failure && props.interruption?.observedRunId === nativeFailureNoticeRunId(comment)) return [{
           ...comment, body: `${failure.title}\n\n${executionFailureDetail(failure, linkedRunMetaById.get(props.interruption.observedRunId ?? "")?.resultJson)}`,
@@ -1481,7 +1490,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         return [summary ? { ...comment, body: summary } : comment];
       });
     },
-    [comments, hiddenThreadCommentIds, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds],
+    [comments, hiddenThreadCommentIds, returnedToAnotherScreen, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds],
   );
 
   const failureNoticeIds = useMemo(() => new Map(projectedComments.flatMap(comment => {
@@ -1876,15 +1885,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [issueId, nativeStopReturnedByRun, nativeTranscriptByRun, stopReturnedByRun, queryClient]);
   // Pi's Stop (Esc): the messages it hadn't taken go back into their author's input box, once. Several
   // people can stop one run, so each returned message goes to the person who wrote it, not to the run's
-  // first stopper. Keyed on state (the returned messages still exist), so a reload or another of the
-  // author's devices restores too.
+  // first stopper. Keyed on state (the returned messages still exist), so a reload restores too. They go
+  // to the screen the Stop was pressed on: another of the author's screens that showed the run live
+  // leaves them, since its box's copy would outlast the person clearing or sending it from the first.
   const restoredStopCommentIds = useRef(new Set<string>());
+  if (liveRun) shownLiveRunIds.current.add(liveRun.id);
   // The returned messages this screen itself put back in its box (the one line below reads them).
   const [restoredHere, setRestoredHere] = useState<ReadonlySet<string>>(new Set());
   useLayoutEffect(() => {
     const availableIds = new Set(comments.filter(comment => !comment.deletedAt && comment.authorUserId === currentUserId).map(comment => comment.id));
-    for (const orderedIds of stopReturnedByRun.values()) {
+    for (const [runId, orderedIds] of stopReturnedByRun) {
       if (!onRestoreStoppedMessages || !currentUserId) continue;
+      if (shownLiveRunIds.current.has(runId) && !wasRunStoppedInThisTab(runId)) continue;
       const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`));
       if (!returned.length) continue;
       // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
