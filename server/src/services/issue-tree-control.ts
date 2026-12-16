@@ -37,6 +37,7 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import type { IssuePostCommitAction } from "./issues.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { readRunCancellation } from "./run-cancellation.js";
+import { isSubtreePauseStopBeforeDispatch } from "./acknowledged-native-stop.js";
 
 type IssueRow = typeof issues.$inferSelect;
 type HoldRow = typeof issueTreeHolds.$inferSelect;
@@ -1320,6 +1321,7 @@ export function issueTreeControlService(db: Db) {
     const [run] = await db.select({
       id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
       finishedAt: heartbeatRuns.finishedAt, resultJson: heartbeatRuns.resultJson, errorCode: heartbeatRuns.errorCode,
+      companyId: heartbeatRuns.companyId, nativeIssueId: heartbeatRuns.nativeIssueId,
     }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId),
       sql`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
@@ -1365,7 +1367,8 @@ export function issueTreeControlService(db: Db) {
     }
     if (!hold) return null;
     if (await getActivePauseHoldGate(companyId, issueId)) return null;
-    return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt, turnStopped };
+    return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt, turnStopped,
+      stoppedBeforeDispatch: isSubtreePauseStopBeforeDispatch(run) };
   }
 
   async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string) {
