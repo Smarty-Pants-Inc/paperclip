@@ -1022,13 +1022,17 @@ async function buildReusableSandboxLeaseFingerprint(input: {
     version: string;
   } | null;
 }): Promise<ReusableSandboxLeaseFingerprint> {
-  const secretMetadata = await buildEnvironmentSecretMetadataForLeaseFingerprint({
-    db: input.db,
-    companyId: input.companyId,
-    environment: input.environment,
-  });
-  const workspaceMigration = input.executionWorkspaceId
-    ? await readNativeWorkspaceMigration(input.db, { companyId: input.companyId, id: input.executionWorkspaceId }) : null;
+  // Two independent reads (the environment's secret metadata and the workspace's migration record).
+  const [secretMetadata, workspaceMigration] = await Promise.all([
+    buildEnvironmentSecretMetadataForLeaseFingerprint({
+      db: input.db,
+      companyId: input.companyId,
+      environment: input.environment,
+    }),
+    input.executionWorkspaceId
+      ? readNativeWorkspaceMigration(input.db, { companyId: input.companyId, id: input.executionWorkspaceId })
+      : Promise.resolve(null),
+  ]);
   const lifecycleFree = { ...input.providerConfig };
   for (const key of RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS) delete lifecycleFree[key];
   const fingerprint = (providerConfig: Record<string, unknown>) => createEffectiveRunConfigFingerprints({
