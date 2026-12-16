@@ -1,7 +1,7 @@
 name: Refresh Lockfile (fix-line)
 
-# Keeps fix-line's lockfiles in step with its manifests. Master has its own refresh
-# (refresh-lockfile.yml); this one is for fix-line only and differs from it in three ways:
+# Keeps the lockfiles of fix-line and future-line in step with their manifests. Master has its own refresh
+# (refresh-lockfile.yml); this one is for those two lines only and differs from it in three ways:
 # - It holds no bot key, no environment and no admin merge. The pull request it opens is a
 #   draft that goes through normal review and the fix-line merge queue.
 # - It never force-pushes. The refresh branch is created from fix-line, or an existing
@@ -19,6 +19,7 @@ on:
   push:
     branches:
       - fix-line
+      - future-line
     paths:
       - "**/package.json"
       - "**/pnpm-workspace.yaml"
@@ -28,7 +29,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BASE_BRANCH: fix-line
+  # The pushed branch: fix-line or future-line. The refresh branch name stays one name for both,
+  # because the lockfile policy trusts only chore/refresh-lockfile; the concurrency group serializes the lines.
+  BASE_BRANCH: ${{ github.ref_name }}
   REFRESH_BRANCH: chore/refresh-lockfile
   # Every lockfile this workflow owns: the root one, then the sandbox providers' own
   # lockfiles. Keep it equal to LOCKFILES in .github/scripts/lockfile-trust.mjs and in
@@ -45,13 +48,15 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      # A dispatch can pick any branch that has this file. Only fix-line may run it.
-      - name: Require fix-line
+      # A dispatch can pick any branch that has this file. Only fix-line and future-line may run it.
+      - name: Require fix-line or future-line
         run: |
-          if [ "$GITHUB_REF" != "refs/heads/$BASE_BRANCH" ]; then
-            echo "::error title=Fix-line lockfile refresh refused::This workflow runs on $BASE_BRANCH only, not $GITHUB_REF."
-            exit 1
-          fi
+          case "$GITHUB_REF" in
+            refs/heads/fix-line|refs/heads/future-line) ;;
+            *)
+              echo "::error title=Fix-line lockfile refresh refused::This workflow runs on fix-line or future-line only, not $GITHUB_REF."
+              exit 1 ;;
+          esac
 
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
@@ -131,7 +136,7 @@ jobs:
           # The path lists are space-separated, so they must split.
           # shellcheck disable=SC2086
           git add $LOCKFILES $PROOF_FILES
-          git commit -qm "chore(lockfile): refresh fix-line pnpm lockfiles"
+          git commit -qm "chore(lockfile): refresh $BASE_BRANCH pnpm lockfiles"
           node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --write
           # shellcheck disable=SC2086
           git add -- $SDK_PINS
@@ -302,7 +307,7 @@ jobs:
           - [x] Lock content only, opened as a draft
           PR_BODY
           pr_url="$(gh pr create --draft --base "$BASE_BRANCH" --head "$REFRESH_BRANCH" \
-            --title "chore(lockfile): refresh fix-line pnpm lockfiles" --body-file "$body")"
+            --title "chore(lockfile): refresh $BASE_BRANCH pnpm lockfiles" --body-file "$body")"
           number="${pr_url##*/}"
           # The fields lockfile-trust.mjs classifies, plus the draft flag.
           gh api "repos/$GITHUB_REPOSITORY/pulls/$number" \
