@@ -14,7 +14,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { createNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import {
-  buildNativeExecutionWithCheckpoint, nativeToolContractFingerprintForTarget, findNativeSessionResumeRun, rebindNativeSessionCheckpoint, withLostBoxEvidence,
+  buildNativeExecutionWithCheckpoint, nativeToolContractFingerprintForTarget, findNativeSessionResumeRun, findNativeSessionResumeRunForKeep, rebindNativeSessionCheckpoint, withLostBoxEvidence,
 } from "./native-session-resume.js";
 import { continuationKeepsSession } from "./retry-keeps-session.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
@@ -36,6 +36,8 @@ afterAll(async () => { await db?.$client.end(); await postgres?.cleanup(); });
 const REMOTE_PI_FINGERPRINT = nativeToolContractFingerprintForTarget("remote", "pi_rpc");
 const REMOTE = { executionTargetKind: "remote" as const, assignedRemoteRoot: "/workspace" };
 
+/** The event the Codex-compatible facade ITSELF emits when the notification stream breaks (failProtocol): the lost box's own event, never a provider verdict. */
+const FACADE_EVENT = { eventType: "session.failed", payload: { error: { code: "notification_transport_failed", message: "Notification transport failed closed: runner_process_termination_unconfirmed: runnerd process supervision failed: Boat box is stopped" } } };
 const TRANSPORT_LOSS = { originalFailureCode: "notification_transport_failed", recoveryMode: "exact_checkpoint_resume", recoverable: false };
 
 function world() {
@@ -59,7 +61,7 @@ function world() {
     const id = randomUUID();
     await db.insert(heartbeatRuns).values({ id, companyId: w.companyId, agentId: w.agentId, issueId: w.issueId, nativeIssueId: w.issueId, runtimeMode: "native", driverKind: "pi_rpc",
       status: options.status ?? "succeeded", errorCode: options.errorCode ?? null, nativeSessionId: w.sessionId, sessionIdAfter: "provider-session",
-      createdAt: at(second), startedAt: at(second), finishedAt: at(second + 1), contextSnapshot: { issueId: w.issueId, ...(options.stamp ? { keptSessionContinuation: true } : {}) },
+      createdAt: at(second), startedAt: at(second), finishedAt: at(second + 1), responsibleUserId: "person-a", contextSnapshot: { issueId: w.issueId, ...(options.stamp ? { keptSessionContinuation: true } : {}) },
       runnerProfileJson: { nativeToolContractFingerprint: REMOTE_PI_FINGERPRINT, nativeExecutionInput: execution(id), sessionCheckpoint: checkpointOf(id, options.checkpoint) } });
     if (options.turn !== false) await db.insert(heartbeatRunEvents).values({ companyId: w.companyId, agentId: w.agentId, runId: id, eventType: "turn.started", seq: 1 });
     if (options.completed !== false && options.status !== "failed") await db.insert(heartbeatRunEvents).values({ companyId: w.companyId, agentId: w.agentId, runId: id, eventType: "turn.completed", seq: 2 });
@@ -76,12 +78,12 @@ function world() {
     return id;
   }
   /** A follow-up that failed before any provider work, holding only the checkpoint it inherited (rebound to itself). */
-  async function unstarted(second: number, from: string, options: { errorCode?: string; stamp?: boolean; phase?: string; failureDetail?: Record<string, unknown> } = {}) {
+  async function unstarted(second: number, from: string, options: { errorCode?: string; stamp?: boolean; phase?: string; failureDetail?: Record<string, unknown>; error?: string } = {}) {
     const id = randomUUID();
     const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, from));
     // The checkpoint the follow-up inherited IS the builder's own output for the run it resumed (with that run's real error code and lost-box evidence), as at runtime selection.
     const judged = await withLostBoxEvidence(db, source!, at(second), { keptSession: true });
-    const built = buildNativeExecutionWithCheckpoint({ previousRun: judged, normalizedSessionId: w.sessionId, ...REMOTE, buildExecution: ({ normalizedSessionId, resumedSession }) => {
+    const built = buildNativeExecutionWithCheckpoint({ previousRun: judged, normalizedSessionId: w.sessionId, ...REMOTE, keptSession: true, buildExecution: ({ normalizedSessionId, resumedSession }) => {
       const next = execution(id);
       next.session.normalizedSessionId = normalizedSessionId;
       next.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
@@ -91,7 +93,7 @@ function world() {
     expect(inherited).not.toBeNull();
     const errorCode = options.errorCode ?? "native_continuation_requires_reconciliation";
     await db.insert(heartbeatRuns).values({ id, companyId: w.companyId, agentId: w.agentId, issueId: w.issueId, nativeIssueId: w.issueId, runtimeMode: "native", driverKind: "pi_rpc",
-      status: "failed", errorCode, nativeSessionId: w.sessionId, createdAt: at(second), startedAt: at(second), finishedAt: at(second),
+      status: "failed", errorCode, ...(options.error ? { error: options.error } : {}), nativeSessionId: w.sessionId, responsibleUserId: "person-a", createdAt: at(second), startedAt: at(second), finishedAt: at(second),
       contextSnapshot: { issueId: w.issueId, ...(options.stamp ? { keptSessionContinuation: true } : {}) },
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
       runnerProfileJson: { nativeToolContractFingerprint: REMOTE_PI_FINGERPRINT, nativeExecutionInput: execution(id), sessionCheckpoint: inherited } });
@@ -107,16 +109,20 @@ function world() {
     await db.insert(issues).values({ id: w.issueId, companyId: w.companyId, title: "Example", assigneeAgentId: w.agentId });
   }
   const lookup = { companyId: w.companyId, agentId: w.agentId, issueId: w.issueId, normalizedSessionId: w.sessionId, currentRunId: w.currentRunId, beforeCreatedAt: at(20_000) };
-  const keeps = (sourceRunId: string, asOf?: Date) => continuationKeepsSession(db as unknown as Db, { companyId: w.companyId, issueId: w.issueId, agentId: w.agentId, sourceRunId, ...(asOf ? { asOf } : {}) });
+  const keeps = (sourceRunId: string, asOf?: Date, releasedByPerson?: string) => continuationKeepsSession(db as unknown as Db, { companyId: w.companyId, issueId: w.issueId, agentId: w.agentId, sourceRunId,
+    ...(asOf ? { asOf } : {}), ...(releasedByPerson !== undefined ? { releasedByPerson } : {}) });
   /** What runtime selection does for the next run: the selector's run goes to the builder. */
   /** `stamped` is whether the run carries the keep rule's stamp: runtime selection shows the lost-box evidence only then. */
   async function rebuilt(options: { stamped?: boolean } = {}) {
     // The run being prepared exists only while it is prepared: the keep rule decides before that run is created.
     await db.insert(heartbeatRuns).values({ id: w.currentRunId, companyId: w.companyId, agentId: w.agentId, nativeIssueId: w.issueId, nativeSessionId: w.sessionId, runtimeMode: "native",
       status: "running", createdAt: at(10_000), runnerProfileJson: {} });
-    const selected = await withLostBoxEvidence(db, await findNativeSessionResumeRun(db, lookup), at(10_000), { keptSession: options.stamped ?? false });
+    // What runtime selection does: only a stamped run gets the extended selection, the evidence and the builder's keep flag; every other run is selected and judged as before.
+    const keptSession = options.stamped ?? false;
+    const selected = keptSession ? await withLostBoxEvidence(db, await findNativeSessionResumeRunForKeep(db, lookup), at(10_000), { keptSession })
+      : await findNativeSessionResumeRun(db, lookup);
     await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, w.currentRunId));
-    const built = buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId: w.sessionId, ...REMOTE, buildExecution: ({ normalizedSessionId, resumedSession }) => {
+    const built = buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId: w.sessionId, ...REMOTE, keptSession, buildExecution: ({ normalizedSessionId, resumedSession }) => {
       const next = execution(w.currentRunId);
       next.session.normalizedSessionId = normalizedSessionId;
       next.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
@@ -130,7 +136,7 @@ function world() {
 describe("a lost box (the lease carries Paperclip's bound stop receipt) keeps the session through both hops", () => {
   it("keeps, the builder reuses the session, then keeps again after a continuation that failed before any provider work", async () => {
     const f = world(); await f.setup();
-    const lost = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", failureDetail: TRANSPORT_LOSS, lease: "stopped",
+    const lost = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", failureDetail: TRANSPORT_LOSS, lease: "stopped", events: [FACADE_EVENT],
       checkpoint: { terminal: null, activeTurnId: "turn-in-flight" } });
     await f.pointer(lost);
     expect(await f.keeps(lost)).toBe(true);
@@ -173,7 +179,7 @@ describe("a lost box (the lease carries Paperclip's bound stop receipt) keeps th
   // Ordinary selection (a wake nobody asked the keep rule about, a connected chat's follow-up included) never reuses a provider-terminal run, receipt or not.
   it("starts a new session for an ordinary follow-up after a lost box: the evidence is shown only to a run that carries the keep stamp", async () => {
     const f = world(); await f.setup();
-    const lost = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", failureDetail: TRANSPORT_LOSS, lease: "stopped" });
+    const lost = await f.ownRun(0, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", failureDetail: TRANSPORT_LOSS, lease: "stopped", events: [FACADE_EVENT] });
     await f.pointer(lost);
     expect((await f.rebuilt({ stamped: false })).reused).toBe(false);
     expect((await f.rebuilt({ stamped: true })).reused).toBe(true);
@@ -198,7 +204,7 @@ describe("an ordinary transient failure keeps the session through the second hop
     expect(await f.keeps(owner)).toBe(true);
     const hop1 = await f.unstarted(5, owner, { errorCode: "adapter_failed", stamp: true });
     expect(await f.keeps(hop1)).toBe(true);
-    const next = await f.rebuilt();
+    const next = await f.rebuilt({ stamped: true });
     expect(next.selected?.id).toBe(owner);
     expect(next.reused).toBe(true);
   }, 60_000);
@@ -269,14 +275,90 @@ describe("a due, unclaimed bootstrap_retry", () => {
   }, 60_000);
 });
 
+describe("the findings of the last reads, each with its own case", () => {
+  it.each(["native_session_interrupted", "native_session_retry_exhausted", "native_runner_process_exited"])(
+    "a provider exit under the outer code %s is not kept, whatever stop receipt follows: the rule declines and the stamped builder refuses", async errorCode => {
+      const f = world(); await f.setup();
+      const owner = await f.ownRun(0, { status: "failed", errorCode, completed: true, lease: "stopped", events: [{ eventType: "harness.diagnostic", payload: { code: "provider_process_exited" } }] });
+      await f.pointer(owner);
+      expect(await f.keeps(owner)).toBe(false);
+      expect((await f.rebuilt({ stamped: true })).reused).toBe(false);
+    }, 60_000);
+
+  it("a follow-up that failed because the controller restore failed does not look like no work: the continuation after it starts new", async () => {
+    const f = world(); await f.setup();
+    const owner = await f.ownRun(0, { status: "failed", errorCode: "native_session_interrupted", completed: true });
+    await f.pointer(owner);
+    const restoreFailed = await f.unstarted(5, owner, { errorCode: "adapter_failed", stamp: true, error: "native_controller_recovery_missing_evidence:snapshot_digest_or_checkpoint_binding" });
+    expect(await f.keeps(restoreFailed)).toBe(false);
+  }, 60_000);
+
+  it("a follow-up that failed before any provider work and carries NO stamp starts a new session at once, as before the keep rule", async () => {
+    const f = world(); await f.setup();
+    const owner = await f.ownRun(0, { status: "failed", errorCode: "native_session_interrupted", completed: true });
+    await f.pointer(owner);
+    const plain = await f.unstarted(5, owner, { errorCode: "adapter_failed" });
+    expect(await f.keeps(plain)).toBe(false);
+    const stamped = await f.unstarted(6, owner, { errorCode: "adapter_failed", stamp: true });
+    expect(await f.keeps(stamped)).toBe(true);
+  }, 60_000);
+
+  it("another person's move-forward does not keep the session the held run was responsible to another person for", async () => {
+    const f = world(); await f.setup();
+    const owner = await f.ownRun(0, { status: "failed", errorCode: "native_session_interrupted", completed: true });
+    await f.pointer(owner);
+    expect(await f.keeps(owner, undefined, "person-b")).toBe(false);
+    expect(await f.keeps(owner, undefined, "person-a")).toBe(true);
+    expect(await f.keeps(owner)).toBe(true);
+  }, 60_000);
+
+  // Ordinary and chat selection is O2's by construction: only a stamped run gets the extended search and the shared refusal list.
+  it("ordinary selection behind 33 unstarted follow-ups returns the newest follower as before; the stamped search reaches the owner", async () => {
+    const f = world(); await f.setup();
+    const owner = await f.ownRun(0);
+    await f.pointer(owner);
+    let newest = owner;
+    for (let index = 0; index < 33; index++) newest = await f.unstarted(2 + index, owner);
+    expect((await f.rebuilt({ stamped: false })).selected?.id).toBe(newest);
+    const stamped = await f.rebuilt({ stamped: true });
+    expect(stamped.selected?.id).toBe(owner);
+    expect(stamped.reused).toBe(true);
+  }, 120_000);
+
+  it("ordinary selection still skips an unstarted admission-refused follower to its owner, as before; the stamped search stops at it", async () => {
+    const f = world(); await f.setup();
+    const owner = await f.ownRun(0);
+    await f.pointer(owner);
+    const refused = await f.unstarted(5, owner, { errorCode: "runner_task_admission_rejected" });
+    const ordinary = await f.rebuilt({ stamped: false });
+    expect(ordinary.selected?.id).toBe(owner);
+    expect(ordinary.reused).toBe(true);
+    expect((await f.rebuilt({ stamped: true })).selected?.id).toBe(refused);
+  }, 60_000);
+
+  // A refusal with no checkpoint behind inherited followers ends the stamped search (a new session), it does not fall back to the newest follower's copy.
+  it("a checkpoint-less refusal behind two inherited followers stops the stamped search", async () => {
+    const f = world(); await f.setup();
+    const owner = await f.ownRun(0);
+    await f.pointer(owner);
+    await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, nativeIssueId: f.issueId, runtimeMode: "native", driverKind: "pi_rpc",
+      status: "failed", errorCode: "native_checkpoint_resume_refused", nativeSessionId: f.sessionId, createdAt: f.at(3), startedAt: f.at(3), finishedAt: f.at(3), runnerProfileJson: {}, contextSnapshot: { issueId: f.issueId } });
+    await f.unstarted(5, owner);
+    await f.unstarted(6, owner);
+    const next = await f.rebuilt({ stamped: true });
+    expect(next.selected).toBeNull();
+    expect(next.reused).toBe(false);
+  }, 60_000);
+});
+
 describe("the selector reaches the saved owner, and never crosses a run that ended the session", () => {
   it.each([31, 32, 140])("selects the saved owner behind %i unstarted follow-ups and the builder reuses it", async count => {
     const f = world(); await f.setup();
     const owner = await f.ownRun(0);
     await f.pointer(owner);
     let newest = owner;
-    for (let index = 0; index < count; index++) newest = await f.unstarted(2 + index, owner);
-    const next = await f.rebuilt();
+    for (let index = 0; index < count; index++) newest = await f.unstarted(2 + index, owner, { stamp: true });
+    const next = await f.rebuilt({ stamped: true });
     expect(next.selected?.id).toBe(owner);
     expect(next.reused).toBe(true);
     expect(await f.keeps(newest)).toBe(true);
@@ -289,7 +371,7 @@ describe("the selector reaches the saved owner, and never crosses a run that end
     await f.pointer(owner);
     for (let index = 0; index < count; index++) await f.unstarted(2 + index, owner);
     const barrier = await f.unstarted(2 + count, owner, { errorCode: "native_provider_state_incompatible" });
-    const next = await f.rebuilt();
+    const next = await f.rebuilt({ stamped: true });
     expect(next.selected?.id).toBe(barrier);
     expect(next.reused).toBe(false);
     expect(await f.keeps(barrier)).toBe(false);
@@ -297,15 +379,17 @@ describe("the selector reaches the saved owner, and never crosses a run that end
 
   // A provider-terminal run is a barrier however many unstarted follow-ups follow it: ordinary selection stops at it (fresh); only a run that carries the keep stamp is
   // shown the lost-box evidence, and then the builder resumes it. (Follow-ups can inherit its checkpoint only through that builder, so these carry the evidence.)
-  it("stops at a provider-terminal run behind 40 unstarted follow-ups: ordinary selection is fresh, a stamped one resumes it", async () => {
+  it("stops at a provider-terminal run behind 40 unstarted follow-ups: a stamped run resumes it only with the lost-box evidence, an ordinary one is selected as before", async () => {
     const f = world(); await f.setup();
-    const terminal = await f.ownRun(1, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", failureDetail: TRANSPORT_LOSS, lease: "stopped" });
+    const terminal = await f.ownRun(1, { status: "failed", errorCode: "native_provider_terminal_failed", completed: false, finalization: "terminal_failure", failureDetail: TRANSPORT_LOSS, lease: "stopped", events: [FACADE_EVENT] });
     await f.pointer(terminal);
-    for (let index = 0; index < 40; index++) await f.unstarted(3 + index, terminal);
-    const ordinary = await f.rebuilt({ stamped: false });
-    expect(ordinary.selected?.id).toBe(terminal);
-    expect(ordinary.reused).toBe(false);
-    expect((await f.rebuilt({ stamped: true })).reused).toBe(true);
+    let newest = terminal;
+    for (let index = 0; index < 40; index++) newest = await f.unstarted(3 + index, terminal, { stamp: true });
+    const stamped = await f.rebuilt({ stamped: true });
+    expect(stamped.selected?.id).toBe(terminal);
+    expect(stamped.reused).toBe(true);
+    // An ordinary run is selected exactly as before this change: the search is O2's own (32 skips), here it ends at the newest follower.
+    expect((await f.rebuilt({ stamped: false })).selected?.id).toBe(newest);
   }, 180_000);
 });
 
@@ -332,7 +416,7 @@ describe("controller recovery selects the same saved owner behind a long run of 
     await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: owner, phase: "committed", attempt: 1, resultId: null, leaseOwner: null, controllerPid: 17 });
     for (let index = 0; index < count; index++) await f.unstarted(2 + index, owner);
     await db.insert(heartbeatRuns).values({ id: f.currentRunId, companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId, nativeSessionId: f.sessionId, runtimeMode: "native",
-      status: "running", createdAt: f.at(10_000), runnerProfileJson: {} });
+      status: "running", createdAt: f.at(10_000), contextSnapshot: { keptSessionContinuation: true }, runnerProfileJson: {} });
     const recovered = await resolveNativeControllerRecovery(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, currentRunId: f.currentRunId, normalizedSessionId: f.sessionId });
     expect(recovered.kind).toBe("recoverable");
     if (recovered.kind === "recoverable") expect(recovered.checkpoint.runId).toBe(owner);

@@ -60,7 +60,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
       driverKind: options.driverKind === undefined ? "pi_rpc" : options.driverKind, nativeSessionId: sessionId,
       status: "failed", errorCode, error: "runner_ingress_auth_failed: Runner ingress did not complete PRP authentication",
       startedAt: new Date(finishedAt.getTime() - 10 * 60_000), finishedAt, createdAt: new Date(finishedAt.getTime() - 11 * 60_000), responsibleUserId: userId,
-      nativePhase: options.retryable ? "retryable_failure" : "terminal_failure", contextSnapshot: { issueId, wakeReason: "issue_assigned", ...options.context },
+      nativePhase: options.retryable ? "retryable_failure" : "terminal_failure", contextSnapshot: { issueId, wakeReason: "issue_assigned", ...(options.chain && !options.sourceProgress ? { keptSessionContinuation: true } : {}), ...options.context },
       ...(options.resultJson ? { resultJson: options.resultJson } : {}),
       runnerProfileJson: { sessionCheckpoint: { sessionId, driverKind: "pi_rpc", providerSessionId: "provider-session", identity: { companyId, issueId, runId, agentId, sessionId } } } });
     await db.insert(nativeRunFinalizations).values(options.retryable
@@ -394,14 +394,14 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(await continuationKeepsSession(db, { companyId, issueId: transient.issueId, agentId, sourceRunId: transient.runId })).toBe(true);
   }, 60_000);
 
-  // The shared exclusions hold for a person's or the restart lane's direct Retry too, not only for the system's continuation.
-  it("a direct Retry honours the reconstruction and typed-refusal exclusions", async () => {
+  // The continuation's exclusions: a reconstruction chain and a typed refusal stay fresh. (A person's or the restart lane's Retry is O2's own rule, `retryKeepsSession`.)
+  it("the continuation honours the reconstruction and typed-refusal exclusions", async () => {
     const reconstruction = await failedPiRun({ context: { workspaceReconstructionActionId: randomUUID() } });
-    expect(await retryKeepsSession(db, { companyId, issueId: reconstruction.issueId, agentId, adapterType: "paperclip_runner", sourceRunId: reconstruction.runId })).toBe(false);
+    expect(await continuationKeepsSession(db, { companyId, issueId: reconstruction.issueId, agentId, sourceRunId: reconstruction.runId })).toBe(false);
     const refused = await failedPiRun({ errorCode: "native_checkpoint_resume_refused" });
-    expect(await retryKeepsSession(db, { companyId, issueId: refused.issueId, agentId, adapterType: "paperclip_runner", sourceRunId: refused.runId })).toBe(false);
+    expect(await continuationKeepsSession(db, { companyId, issueId: refused.issueId, agentId, sourceRunId: refused.runId })).toBe(false);
     const plain = await failedPiRun();
-    expect(await retryKeepsSession(db, { companyId, issueId: plain.issueId, agentId, adapterType: "paperclip_runner", sourceRunId: plain.runId })).toBe(true);
+    expect(await continuationKeepsSession(db, { companyId, issueId: plain.issueId, agentId, sourceRunId: plain.runId })).toBe(true);
   }, 60_000);
 
   // One resume per failed chain across both paths: a person's plain Retry of a run that is itself a kept-session continuation stays fresh.
