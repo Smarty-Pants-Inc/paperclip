@@ -5736,7 +5736,15 @@ registry.registerPath({
   path: "/api/companies/{companyId}/projects",
   tags: ["projects"],
   summary: "List projects in a company",
-  request: { params: z.object({ companyId: z.string() }) },
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({
+      view: z.enum(["summary"]).optional().describe("Set to summary for compact rows (id, name, status, description, descriptionTruncated, archivedAt, taskCount) in pages; omit it for full project rows."),
+      limit: z.coerce.number().int().min(1).max(50).optional().describe("Page size, 1 to 50 (default 50). Summary view only."),
+      cursor: z.string().uuid().optional().describe("The nextCursor of the previous page. Summary view only."),
+      includeArchived: z.enum(["true", "false"]).optional().describe("Include archived projects (default false)."),
+    }),
+  },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
