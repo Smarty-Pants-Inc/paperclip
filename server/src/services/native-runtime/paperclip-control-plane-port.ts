@@ -9,6 +9,7 @@ import { createAgentIdentityRedactor, protectedCheckpointExemptions, protectedEv
 import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { createKeyedTrailingThrottle, isToolCompletedEvent } from "./steering-retry-trigger.js";
 import {
   heartbeatRunEvents,
   heartbeatRuns,
@@ -148,6 +149,22 @@ function assertTerminal(value: unknown): asserts value is PrpTerminalState {
 }
 
 /** The coordinator no longer names this checkpoint owner's boot and generation. */
+const STEERING_RETRY_WINDOW_MS = 2_000;
+const steeringRetries = new Map<Db, ReturnType<typeof createKeyedTrailingThrottle>>();
+/** One throttled retry per issue (at most one per STEERING_RETRY_WINDOW_MS, the last call always runs). */
+export function retryQueuedSteeringAtToolBoundary(db: Db, binding: { companyId: string; issueId: string; agentId: string }) {
+  let retry = steeringRetries.get(db);
+  if (!retry) {
+    retry = createKeyedTrailingThrottle(STEERING_RETRY_WINDOW_MS, key => {
+      const [companyId, issueId, agentId] = key.split("|") as [string, string, string];
+      void import("../../modules/wake-queue/index.js").then(({ reconsiderQueuedCommentSteering }) =>
+        reconsiderQueuedCommentSteering(db, { companyId, issueId, agentId })).catch(() => {});
+    });
+    steeringRetries.set(db, retry);
+  }
+  retry(`${binding.companyId}|${binding.issueId}|${binding.agentId}`);
+}
+
 class CheckpointOwnerTakenError extends Error {
   constructor() { super("native_runner_checkpoint_owner_lost"); }
 }
@@ -750,6 +767,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
           reconsiderQueuedCommentSteering(this.#db, { companyId: this.#binding.companyId,
             issueId: this.#binding.issueId, agentId: this.#binding.agentId }),
         ).catch(() => {});
+      } else if (isToolCompletedEvent(event)) {
+        // A tool boundary of the live turn: retry a steer that had no active turn when its message was saved.
+        retryQueuedSteeringAtToolBoundary(this.#db, this.#binding);
       }
       const diagnosticCodes = extractRunPlatformDiagnosticsFromEvent(
         persisted.row.eventType,
