@@ -88,6 +88,13 @@ export const agentWakeupRequests = pgTable(
       .on(table.companyId, table.idempotencyKey)
       .concurrently()
       .where(sql`${table.idempotencyKey} LIKE 'question-response:%'`),
+    // The conversation comment outbox and its readers look up one wake by
+    // 'conversation-comment:' || comment id. Queries add the LIKE so the
+    // planner can use this index instead of scanning the company's wakes.
+    conversationCommentIdx: index("agent_wakeup_requests_conversation_comment_idx")
+      .on(table.companyId, table.idempotencyKey)
+      .concurrently()
+      .where(sql`${table.idempotencyKey} LIKE 'conversation-comment:%'`),
     connectionIntentDeliveryIdempotencyUq: uniqueIndex("agent_wakeup_requests_connection_intent_delivery_idempotency_uq")
       .on(table.companyId, table.idempotencyKey)
       .where(sql`${table.idempotencyKey} LIKE 'connection-intent:%' AND ${table.status} NOT IN ('skipped', 'failed', 'cancelled')`),

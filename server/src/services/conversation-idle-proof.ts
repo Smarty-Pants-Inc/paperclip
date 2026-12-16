@@ -35,7 +35,8 @@ export function passiveIdleConversation(i: "i"): string {
       AND comment.deleted_at IS NULL AND comment.author_user_id IS NOT NULL AND comment.author_agent_id IS NULL
       AND comment.origin = 'comment' AND comment.client_request_id IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM agent_wakeup_requests w WHERE w.company_id = ${i}.company_id
-        AND w.agent_id = ${i}.conversation_agent_id AND w.idempotency_key = 'conversation-comment:' || comment.id::text
+        AND w.agent_id = ${i}.conversation_agent_id AND w.idempotency_key LIKE 'conversation-comment:%'
+        AND w.idempotency_key = 'conversation-comment:' || comment.id::text
         AND ${finishedIdleWake('w')}))
     AND NOT EXISTS (SELECT 1 FROM issue_thread_interactions interaction WHERE interaction.issue_id = ${i}.id
       AND (interaction.company_id <> ${i}.company_id OR interaction.status = 'pending'))

@@ -3760,6 +3760,13 @@
       "when": 1797339776102,
       "tag": "0539_run_compaction_index",
       "breakpoints": true
+    },
+    {
+      "idx": 540,
+      "version": "7",
+      "when": 1797358318868,
+      "tag": "0540_conversation_comment_wake_idx",
+      "breakpoints": true
     }
   ]
 }

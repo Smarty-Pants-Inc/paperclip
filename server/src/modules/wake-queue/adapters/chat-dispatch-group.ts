@@ -50,6 +50,7 @@ export async function readChatDispatchGroup(tx: Executor, issue: ChatDispatchIss
   const rows = await tx.select({ wake: agentWakeupRequests, comment: issueComments, slot: wakeDispatchSlot })
     .from(agentWakeupRequests)
     .leftJoin(issueComments, and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+      sql`${agentWakeupRequests.idempotencyKey} like 'conversation-comment:%'`,
       sql`${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text`,
       currentConversationCommentCondition(), isNull(issueComments.deletedAt)))
     .where(groupWakeScope(issue, agentId)).orderBy(...wakeDispatchOrder);
