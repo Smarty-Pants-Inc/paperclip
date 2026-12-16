@@ -1019,8 +1019,10 @@ async function wakesWaitingOnSettledHold(tx: Db, input: { companyId: string; iss
   return owned;
 }
 
-/** A stopped run's files are not kept yet: the workspace it prepared is not settled (still `prepared`), no files hold is
- * recorded on the run, and the run could change the task's files. The cancelled-workspace preservation decides it. */
+/** A stopped run's files are not decided yet: the workspace it prepared is not settled (still `prepared`), the run could
+ * change the task's files, and nothing about them is recorded: no restore record on the run, and no hold for the run in
+ * any state. The cancelled-workspace preservation decides them. Once a hold for the run exists, that hold decides: an
+ * open one holds the replacement, a settled one (saved, continued from the last save, or set aside) lets it go on. */
 async function supersededReviewFilesPending(tx: Db, scope: { companyId: string; runId: string }): Promise<boolean> {
   const [row] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, runtimeMode: heartbeatRuns.runtimeMode,
@@ -1031,7 +1033,12 @@ async function supersededReviewFilesPending(tx: Db, scope: { companyId: string; 
   const state = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>).state : undefined;
   const prepared = state(profile.nativeWorkspaceSync) === "prepared" || state(profile.remoteWorkspace) === "prepared";
-  return prepared && !hasRequiredWorkspaceRecovery(row.resultJson) && !nativeRunHasNoWorkspaceAccess(row);
+  if (!prepared || hasRequiredWorkspaceRecovery(row.resultJson) || nativeRunHasNoWorkspaceAccess(row)) return false;
+  const [hold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, scope.companyId),
+    sql`(${issueRecoveryActions.evidence}->>'runId' = ${scope.runId} or ${issueRecoveryActions.evidence}->>'sourceRunId' = ${scope.runId})`))
+    .limit(1);
+  return !hold;
 }
 
 async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
