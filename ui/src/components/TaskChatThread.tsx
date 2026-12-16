@@ -2489,12 +2489,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // A retained session's first read (or admission) can predate this request.
     // Bound only opening placement by every loaded starting input's send time;
     // keep the read clock and all later session-read splits unchanged.
-    for (const input of inputs.values()) for (const id of input.questionIds) {
+    for (const [runId, input] of inputs) for (const id of input.questionIds) {
       const comment = commentsById.get(id);
-      if (comment && !comment.deletedAt) input.placementMs = Math.max(input.placementMs, toMs(comment.createdAt));
+      if (!comment || comment.deletedAt) continue;
+      // A chat follow-up that waited for this run is drawn at the run's start (its saved anchor, as commentAnchor
+      // places it). The opening work is drawn after it, also before the run's own read of it arrives.
+      const savedAnchorMs = conversationMode && comment.followUpRequested && comment.consumedByRunId === runId &&
+        !comment.steeredIntoRunId && comment.conversationAnchorAt ? toMs(comment.conversationAnchorAt) : 0;
+      input.placementMs = Math.max(input.placementMs, toMs(comment.createdAt), Number.isFinite(savedAnchorMs) ? savedAnchorMs : 0);
     }
     return inputs;
-  }, [runs, linkedRunMetaById, deliveryPointsByRun, requestCommentByRun, comments, commentsById]);
+  }, [runs, linkedRunMetaById, deliveryPointsByRun, requestCommentByRun, comments, commentsById, conversationMode]);
 
   // A send is not a receipt. Keep unread mid-run input below the complete
   // rendered run (including its live tail and terminal notice). Recompute from
@@ -2505,6 +2510,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? []),
     ].map(entry => [entry.comment.id, queuedMessageQueue?.targetRunId]));
     const runsById = new Map(runs.map(run => [run.id, run]));
+    const runDrewWork = (runId: string) => isTerminalRunStatus(runsById.get(runId)?.status) ||
+      [rawTranscriptByRun.get(runId), nativeTranscriptByRun.get(runId)].some(entries => entries?.some(entry => !entry.steeringEvent &&
+        (entry.kind === "thinking" || entry.kind === "tool_call" || entry.kind === "tool_result" || entry.kind === "diff" ||
+          (entry.kind === "assistant" && Boolean(entry.text.trim())))));
     const pinned = new Set<string>();
     let olderUnheard = false;
     for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
@@ -2514,9 +2523,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
       const afterStop = queuedMessageQueue?.afterStopCommentIds?.has(comment.id);
       if (!afterStop && runId && finishedUnknownRunIds.has(runId)) continue;
-      const openingRunId = comment.consumedByRunId;
-      const heardOpening = openingRunId && deliveryPointsByRun.get(openingRunId)?.opening &&
-        openingInputsByRun.get(openingRunId)?.questionIds.has(comment.id);
+      // A run that took this message as its prompt has it once that run draws its own work (or ends). Its read of
+      // the opening input can come much later (a provider can publish it only once its history is saved), and the
+      // run-history row that names the run as the message's consumer can lag the live run. The run's own snapshot
+      // (openingInputsByRun) is the link; the message must not stay pinned below that run's newer work. No link, no release.
+      const openingRunId = comment.consumedByRunId && openingInputsByRun.get(comment.consumedByRunId)?.questionIds.has(comment.id)
+        ? comment.consumedByRunId
+        : comment.steeredIntoRunId ? undefined : runs.find(candidate => openingInputsByRun.get(candidate.id)?.questionIds.has(comment.id))?.id;
+      const heardOpening = openingRunId && (deliveryPointsByRun.get(openingRunId)?.opening || runDrewWork(openingRunId));
       if (heardOpening) continue;
       const run = runId ? runsById.get(runId) : undefined;
       const midRun = run && !openingInputsByRun.get(run.id)?.questionIds.has(comment.id) &&
@@ -2529,7 +2543,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     return pinned;
-  }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds]);
+  }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds,
+    rawTranscriptByRun, nativeTranscriptByRun]);
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
