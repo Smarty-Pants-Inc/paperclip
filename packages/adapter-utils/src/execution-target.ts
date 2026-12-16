@@ -772,12 +772,24 @@ function adapterExecutionTargetTimeoutMs(
   return target.transport === "sandbox" ? target.timeoutMs : undefined;
 }
 
+// Fork (7e618120 provenance): remote setup maps built from the run's own
+// environment hold no controller copy, so an explicit identity value (PATH,
+// HOME, ...) equal to the controller's is a guest binding and must survive.
+const isolatedRemoteEnvs = new WeakSet<object>();
+
+function remoteEnvComparisonBaseline(env: NodeJS.ProcessEnv, localEnv: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  return localEnv !== undefined || isolatedRemoteEnvs.has(env) ? {} : process.env;
+}
+
 export async function adapterExecutionTargetSetupEnv<Local extends NodeJS.ProcessEnv>(
   target: AdapterExecutionTarget | null | undefined,
   ownEnv: Record<string, string>,
   localEnv: Local,
 ): Promise<Record<string, string> | Local> {
-  return target?.kind === "remote" ? await remoteSetupEnvironment(ownEnv) : localEnv;
+  if (target?.kind !== "remote") return localEnv;
+  const setupEnv = await remoteSetupEnvironment(ownEnv);
+  isolatedRemoteEnvs.add(setupEnv);
+  return setupEnv;
 }
 
 export async function ensureAdapterExecutionTargetCommandResolvable(
@@ -796,7 +808,7 @@ export async function ensureAdapterExecutionTargetCommandResolvable(
     await ensureSandboxCommandResolvable(
       command,
       target,
-      sanitizeRemoteExecutionEnv(env, options.localEnv === undefined ? process.env : {}),
+      sanitizeRemoteExecutionEnv(env, remoteEnvComparisonBaseline(env, options.localEnv)),
       options.installCommand?.trim() || null,
       options.timeoutSec,
     );
@@ -978,7 +990,7 @@ export async function runAdapterExecutionTargetProcess(
 ): Promise<RunProcessResult> {
   if (target?.kind === "remote" && target.transport === "sandbox") {
     const runner = requireSandboxRunner(target);
-    const env = sanitizeRemoteExecutionEnv(options.env, options.localEnv === undefined ? process.env : {});
+    const env = sanitizeRemoteExecutionEnv(options.env, remoteEnvComparisonBaseline(options.env, options.localEnv));
     await options.onRuntimeProgress?.({
       phase: "adapter_startup",
       message: "Starting adapter in environment",
@@ -1029,7 +1041,7 @@ export async function runAdapterExecutionTargetProcess(
 
   const env =
     target?.kind === "remote" && target.transport === "ssh"
-      ? sanitizeRemoteExecutionEnv(options.env, options.localEnv === undefined ? process.env : {})
+      ? sanitizeRemoteExecutionEnv(options.env, remoteEnvComparisonBaseline(options.env, options.localEnv))
       : options.localEnv ?? options.env;
 
   const result = await runChildProcess(runId, command, args, {
