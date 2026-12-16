@@ -1,19 +1,19 @@
--- paperclip:migration-compat online_compatible: one new table no earlier release reads, and AFTER ROW triggers on company_secrets, connection_grants and connection_grant_members that only insert into it for a user-scope secret, a user-kind grant or a person in a grant's audience and return at once for every other row; the previous release's writes pass through unchanged. lock_timeout bounds the brief CREATE TRIGGER table locks.
+-- paperclip:migration-compat online_compatible: one new table no earlier release reads, and AFTER ROW triggers on company_secrets, connection_grants and connection_grant_members that only insert into it for a user-scope secret, a user-kind grant or a person in a grant's audience and return at once for every other row; the previous release's writes pass through unchanged. lock_timeout bounds the wait for the CREATE TRIGGER table locks, which are then held through the backfill. Every statement is idempotent on replay.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
-CREATE TABLE "personal_credential_holders" (
+CREATE TABLE IF NOT EXISTS "personal_credential_holders" (
 	"company_id" uuid NOT NULL,
 	"user_id" text NOT NULL,
 	"first_seen_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"last_removed_at" timestamp with time zone,
-	CONSTRAINT "personal_credential_holders_pk" PRIMARY KEY("company_id","user_id")
+	CONSTRAINT "personal_credential_holders_pk" PRIMARY KEY("company_id","user_id"),
+	CONSTRAINT "personal_credential_holders_company_id_companies_id_fk" FOREIGN KEY ("company_id") REFERENCES "public"."companies"("id") ON DELETE cascade ON UPDATE no action
 );
 --> statement-breakpoint
-ALTER TABLE "personal_credential_holders" ADD CONSTRAINT "personal_credential_holders_company_id_companies_id_fk" FOREIGN KEY ("company_id") REFERENCES "public"."companies"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 -- Everyone who ever held a person-owned credential in a company: a user-scope secret, a user-kind connection grant, or
 -- a place in the audience of an organization grant limited to named people (as private as a personal grant). Written
 -- in the writing transaction for every insert, ownership change and delete, cascades included, so a
--- credential removed later still names its holder. A row whose company is being deleted is skipped: the company and
--- this table's rows for it go together.
+-- credential removed later still names its holder; a removal sets last_removed_at. A row whose company is being deleted
+-- is skipped: the company and this table's rows for it go together (ON DELETE cascade).
 CREATE OR REPLACE FUNCTION paperclip_personal_credential_holder() RETURNS trigger
 LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
 DECLARE
