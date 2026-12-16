@@ -4798,6 +4798,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // for (a Board wake or Retry that sets it itself, as the Retry cleanup below also honours) is not withdrawn.
             if (keepsSession && !enrichedContextSnapshot.explicitStartFresh && opts.contextSnapshot?.forceFreshSession !== true)
               delete enrichedContextSnapshot.forceFreshSession;
+            // A run that starts fresh because the caller asked is not a kept continuation: it must not spend the chain's one resume.
+            if (enrichedContextSnapshot.forceFreshSession === true) delete enrichedContextSnapshot.keptSessionContinuation;
           }
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
