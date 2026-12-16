@@ -184,7 +184,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     }
     if (!ended) {
       // Before the first provider turn, Stop returns the prompt instead of delivering it.
-      const settled = await settleStartupStop(tx as unknown as Db, run, { pressedAt: input.pressedAt, userId: input.userId }, lockedWakeIds);
+      const settled = await settleStartupStop(tx as unknown as Db, run, { pressedAt: input.pressedAt, userId: input.userId, requestId: input.requestId }, lockedWakeIds);
       if (settled) {
         await writeRecords(tx, run.companyId, run.id, settled.resultJson, { mark: readRecords(settled.resultJson, run.id).mark, attempts,
           presses: [...presses, { ...press, target: "startup", attemptId: null }] });
