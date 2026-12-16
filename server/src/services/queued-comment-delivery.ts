@@ -358,11 +358,10 @@ export async function readByEarlierTurnCommentIds(tx: Pick<Db, "select">, input:
 }
 
 /**
- * Ours: comments an earlier run of this agent on this task had a Pi steer acknowledged for and
- * that no run has Pi's userMessage entry for (a heard one is already filtered as delivered).
- * Pi can append a steer to its conversation before the driver reports it heard, so a runner loss
- * in that window leaves the message in Pi's history and still owed to it. It is delivered once
- * more, flagged like any message an earlier turn may have applied, never dropped.
+ * Ours: comments handed back after an earlier run of this agent on this task lost its Pi turn with the steer
+ * unheard (recorded as unheardSteersAtLoss). Pi can have appended a steer to its conversation before the
+ * driver reported it heard, so a runner loss in that window leaves the message in Pi's history and still
+ * owed to it. It is delivered once more, flagged like any message an earlier turn may have applied.
  */
 export async function steerAcknowledgedByEarlierRunCommentIds(tx: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[]; currentRunId?: string | null;
@@ -376,8 +375,7 @@ export async function steerAcknowledgedByEarlierRunCommentIds(tx: Pick<Db, "sele
     sql`exists (select 1 from ${heartbeatRuns} steered_run
       where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
         and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId}) ${notCurrent}
-        and steered_run.runner_profile_json->'nativeExecutionInput'->'provider'->>'kind' = 'pi_rpc'
-        and steered_run.result_json->'queuedSteeringAcknowledgements'->(${issueComments.id}::text)->>'status' = 'acknowledged')`));
+        and coalesce(steered_run.result_json->'unheardSteersAtLoss', '[]'::jsonb) ? ${issueComments.id}::text)`));
   return new Set(rows.map(row => row.id));
 }
 
