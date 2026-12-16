@@ -275,6 +275,7 @@ function RunnerTurnContent({
   finalResponse,
   savedFinalIsStopMarker = false,
   nativeStopMarkerId,
+  unsavedNativeFinalIds,
   savedStopMarkerId,
   finalCommentAnchorId,
   savedResponseAnchorIds,
@@ -318,6 +319,8 @@ function RunnerTurnContent({
   savedFinalIsStopMarker?: boolean;
   /** The exact native and saved copies may also be present outside the final slot. */
   nativeStopMarkerId?: string;
+  /** Native finals that no saved comment of the run carries (the thread's answer matcher). */
+  unsavedNativeFinalIds?: readonly string[];
   savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
@@ -440,6 +443,16 @@ function RunnerTurnContent({
   ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
+  // A turn can write several answers, and each was readable. An earlier one
+  // that no saved comment carries stays as prose when the turn settles,
+  // instead of being skipped as the answer and drawn nowhere. It changes
+  // channel only in the settled rows, after the prose dedupe: that dedupe is
+  // for progress that repeats the answer, never for an answer the agent wrote.
+  const unsavedFinals = new Set(terminal ? unsavedNativeFinalIds : undefined);
+  const answerPosition = turnItems.findLastIndex(item => item.kind === "message" && item.channel === "final" && Boolean(item.text.trim()));
+  const unsavedFinalsAsProse = (items: readonly TaskChatItem[]) => unsavedFinals.size === 0 ? items : items.map(item =>
+    item.kind === "message" && item.channel === "final" && unsavedFinals.has(item.id) &&
+      turnItems.findIndex(candidate => candidate.id === item.id) < answerPosition ? { ...item, channel: "progress" as const } : item);
   // The latest streaming prose may acquire its final channel only at seal.
   // Give it the answer's shell now instead of replacing a timeline paragraph.
   const latestItem = timelineItems.at(-1);
@@ -465,7 +478,7 @@ function RunnerTurnContent({
   const replacesSavedStopMarker = showFooter && personStopped && duration != null && pendingWait == null && !footerNotice;
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
-    omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text),
+    unsavedFinalsAsProse(omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text)),
     !terminal && status !== "stopping",
     Boolean(final),
   ));

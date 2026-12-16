@@ -7,6 +7,7 @@ import {
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
+import { matchRunAnswers, type RunFinalOccurrence, type RunSavedComment } from "@/lib/run-answer-matching";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity } from "./task-chat/TaskChatBubble";
 import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
@@ -539,6 +540,50 @@ function nativeReplyKey(comment: TaskChatThreadProps["comments"][number], knownI
   const questionIds = suffix === "opening" ? [] : suffix.split(",");
   if (!questionIds.every(id => knownIds.has(id) || /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id))) return;
   return { runId, itemId: key.slice(prefix.length, separator), questionIds };
+}
+
+/** A run's completed final messages among these items, for matchRunAnswers. */
+function runFinalOccurrences(items: readonly TaskChatItem[], entries: readonly TranscriptEntry[]): RunFinalOccurrence[] {
+  return items.flatMap(item => {
+    if (item.kind !== "message" || item.channel !== "final" || item.transcriptIndex == null || !item.text.trim()) return [];
+    const entry = entries[item.transcriptIndex];
+    if (entry?.kind !== "assistant" || entry.channel !== "final" || entry.delta) return [];
+    return [{ key: item.id, sourceEventId: entry.contentVersion?.sourceEventId ?? null,
+      itemId: entry.itemId ?? item.nativeItemId ?? null, text: item.text }];
+  });
+}
+
+/**
+ * A run's comments, except its progress notes, with the identity the server
+ * recorded for each: the final events its decision or receipts name, and the
+ * native items its reply key or reply receipt names.
+ */
+function runSavedComments(
+  runId: string,
+  comments: readonly TaskChatThreadProps["comments"][number][],
+  resultJson: Record<string, unknown> | null | undefined,
+  nativeReplyKeysByCommentId: ReadonlyMap<string, { itemId: string }>,
+): RunSavedComment[] {
+  const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : {};
+  const result = record(resultJson);
+  const receipts = record(result.continuousReplies);
+  const keyPrefix = `native-final:${runId}:`;
+  const progress = semanticProgressCommentIds(resultJson);
+  return comments.filter(comment => !progress.has(comment.id)).map(comment => ({
+    id: comment.id,
+    body: comment.body,
+    sourceEventIds: ["presentationDecision", "presentationSource", "stoppedFinalReceipt", "boardResponseReply"].flatMap(key => {
+      const value = record(result[key]);
+      return value.commentId === comment.id && typeof value.sourceEventId === "string" ? [value.sourceEventId] : [];
+    }),
+    itemIds: [
+      // A key with its question suffix parses as a native reply key; an older unsuffixed key names the item.
+      ...(nativeReplyKeysByCommentId.has(comment.id) ? [nativeReplyKeysByCommentId.get(comment.id)!.itemId]
+        : comment.clientRequestId?.startsWith(keyPrefix) ? [comment.clientRequestId.slice(keyPrefix.length)] : []),
+      ...Object.entries(receipts).flatMap(([itemId, receipt]) => record(receipt).commentId === comment.id ? [itemId] : []),
+    ],
+  }));
 }
 
 function hasConflictingStopMarkerOwner(
@@ -1514,6 +1559,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return byRun;
   }, [projectedComments]);
+  // Every comment a run saved, deleted ones too, in saved order: the answer
+  // matcher's input. A deleted comment still carries its final, so that final
+  // is not drawn again as prose.
+  const answerCommentsByRun = useMemo(() => {
+    const byRun = new Map<string, typeof projectedComments>();
+    for (const comment of projectedComments) {
+      const runId = replyRunId(comment);
+      if (!runId || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") continue;
+      const owned = byRun.get(runId) ?? [];
+      owned.push(comment);
+      byRun.set(runId, owned);
+    }
+    for (const owned of byRun.values()) owned.sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id));
+    return byRun;
+  }, [projectedComments]);
 
   const commentItems = useMemo(
     () =>
@@ -1783,11 +1843,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [runs, createdTaskItems]);
   // Creation cards, heard steers and a person's Stop sit inside their run's work,
   // so a compact open needs that run's tool calls and read points, not only its answer.
+  // So does an earlier answer of a turn that wrote a later one: only the last is saved,
+  // and the earlier one is drawn from the transcript, as it was live.
   const placedWorkRunIds = useMemo(() => new Set([
     ...taskHandoffs.handoffs.map(handoff => handoff.sourceRunId),
     ...[...nativeTaskCardsByRun].flatMap(([id, cards]) => cards.length ? [id] : []),
     ...projectedComments.map(comment => comment.deletedAt ? undefined : comment.steeredIntoRunId),
     ...(linkedRuns ?? []).filter(run => isPersonStoppedRun(run)).map(run => run.runId),
+    ...(linkedRuns ?? []).filter(run => run.workPreview?.some(mark => mark.kind === "answer")).map(run => run.runId),
   ]), [taskHandoffs.handoffs, nativeTaskCardsByRun, projectedComments, linkedRuns]);
   const deferredTranscriptRunIds = useMemo(() => {
     const deferred = new Set<string>();
@@ -2637,15 +2700,30 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     comments, commentsById, linkedRunMetaById, runs, requestCommentByRun, openingInputsByRun]);
 
   // The run's own saved notes: its agent comments that are not a reply to the person (no native reply key or
-  // placement, not the text of an authored final). They split its turn (splitRunnerAtOwnNotes).
+  // placement, and the answer matcher pairs it with none of the run's finals). They split its turn
+  // (splitRunnerAtOwnNotes).
   const ownNoteMs = useCallback((runId: string, runEntries: readonly TranscriptEntry[]) => {
-    const finals = new Set(runEntries.flatMap(entry => entry.kind === "assistant" && entry.channel === "final"
-      ? [normalizedMessageText(entry.text)] : []));
+    // One occurrence per final message: its completed text, or its streamed text so far.
+    const finals = new Map<string, RunFinalOccurrence>();
+    const completed = new Set<string>();
+    runEntries.forEach((entry, index) => {
+      if (entry.kind !== "assistant" || entry.channel !== "final") return;
+      const key = entry.itemId ?? `entry:${index}`;
+      if (!entry.delta) {
+        completed.add(key);
+        finals.set(key, { key, sourceEventId: entry.contentVersion?.sourceEventId ?? null, itemId: entry.itemId ?? null, text: entry.text });
+      } else if (!completed.has(key)) {
+        finals.set(key, { key, itemId: entry.itemId ?? null, text: `${finals.get(key)?.text ?? ""}${entry.text}` });
+      }
+    });
+    const { finalsByComment } = matchRunAnswers([...finals.values()].filter(final => final.text.trim()),
+      runSavedComments(runId, answerCommentsByRun.get(runId) ?? [], linkedRunMetaById.get(runId)?.resultJson, nativeReplyKeysByCommentId),
+      companyPrefix);
     return (replyCommentsByRun.get(runId) ?? []).filter(comment => !replyPlacementByCommentId.has(comment.id) &&
       !nativeReplyKeysByCommentId.has(comment.id) && !comment.clientRequestId?.startsWith(`native-final:${runId}:`) &&
-      !finals.has(normalizedMessageText(comment.body)))
+      !finalsByComment.has(comment.id))
       .map(comment => toMs(comment.createdAt)).filter(Number.isFinite).sort((a, b) => a - b);
-  }, [replyCommentsByRun, replyPlacementByCommentId, nativeReplyKeysByCommentId]);
+  }, [replyCommentsByRun, answerCommentsByRun, linkedRunMetaById, replyPlacementByCommentId, nativeReplyKeysByCommentId, companyPrefix]);
 
   // Execution time belongs to the run, not to any message or steering segment.
   const runClocksById = useMemo(() => new Map(runs.flatMap(run => {
@@ -3968,29 +4046,31 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         stopMarkerCommentIds.add(compactStopComment.id);
         stopMarkerRunIds.add(source.id);
       }
-      const authoredFinalTexts = new Set(authoredFinals.map(final => normalizedMessageText(final?.text ?? "")).filter(Boolean));
-      const occurrences = new Map<string, number>();
-      const finalOccurrences = authoredFinals.map(final => {
-        const text = normalizedMessageText(final?.text ?? "");
-        const occurrence = occurrences.get(text) ?? 0;
-        occurrences.set(text, occurrence + 1);
-        return occurrence;
+      // The one pairing of this run's saved comments with its finals: each comment carries at most
+      // one final and each final at most one comment. A final no comment carries is drawn as prose.
+      const segmentFinals = projectedSegments.map(({ parsed }, index) => {
+        const finals = runFinalOccurrences(parsed, segments[index]!.entries);
+        // An older transcript's answer can have no final channel; it is still this segment's answer.
+        const authored = authoredFinals[index];
+        if (authored?.text.trim() && !finals.some(final => final.key === authored.id)) {
+          const entry = authored.transcriptIndex == null ? undefined : segments[index]!.entries[authored.transcriptIndex];
+          finals.push({ key: authored.id, sourceEventId: entry?.kind === "assistant" ? entry.contentVersion?.sourceEventId ?? null : null,
+            itemId: authored.nativeItemId ?? null, text: authored.text });
+        }
+        return finals;
       });
-      const repliesByText = new Map<string, typeof projectedComments>();
+      const answerMatches = matchRunAnswers(segmentFinals.flat(),
+        runSavedComments(source.id, answerCommentsByRun.get(source.id) ?? [], meta?.resultJson, nativeReplyKeysByCommentId),
+        companyPrefix);
       const replyByItem = new Map<string, typeof projectedComments[number]>();
       const sourceReplies = replyCommentsByRun.get(source.id) ?? [];
       for (const comment of sourceReplies) {
         if (progressCommentIds.has(comment.id)) continue;
-        const text = normalizedMessageText(comment.body);
-        const matching = repliesByText.get(text) ?? [];
-        matching.push(comment);
-        repliesByText.set(text, matching);
         const nativeKey = nativeReplyKeysByCommentId.get(comment.id);
         if (nativeKey) replyByItem.set(nativeKey.itemId, comment);
         else if (comment.clientRequestId?.startsWith(`native-final:${source.id}:`))
           replyByItem.set(comment.clientRequestId.slice(`native-final:${source.id}:`.length), comment);
       }
-      for (const replies of repliesByText.values()) replies.sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt));
       const continuousReplies = meta?.resultJson?.continuousReplies as Record<string, { commentId?: string }> | undefined;
       // Saving can rewrite links or redact text. The native item receipt owns
       // that saved reply even while the final event or run metadata is lagging.
@@ -4070,18 +4150,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         }
         if (final || timelineAnchors.length > 0 || openSegments) {
           const segment = segments[segmentIndex]!;
-          // Persistence may lag the next question; match repeated answers in transcript order.
-          const sameText = (text: string) => normalizedMessageText(text) === normalizedMessageText(final?.text ?? "");
-          const occurrence = final ? finalOccurrences[segmentIndex]! : 0;
-          const reply = (final ? repliesByText.get(normalizedMessageText(final.text)) ?? [] : sourceReplies).filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
+          // Persistence may lag the next question: the answer matcher pairs this final with its saved
+          // comment. With no final, a saved reply that carries none of the run's finals ends the segment.
+          const carrier = final ? answerMatches.commentByFinal.get(final.id) : undefined;
+          const reply = sourceReplies.filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
             comment.presentation?.kind !== "system_notice" && replyRunId(comment) === source.id &&
             !progressCommentIds.has(comment.id) &&
             (!replyPlacementByCommentId.has(comment.id) || ownsSlotReplies(segmentIndex) &&
               replyPlacementByCommentId.get(comment.id)!.segmentIndex === slotOf[segmentIndex]) &&
-            (final ? sameText(comment.body) : !authoredFinalTexts.has(normalizedMessageText(comment.body)) &&
+            (final ? comment.id === carrier : !answerMatches.finalsByComment.has(comment.id) &&
               (replyPlacementByCommentId.has(comment.id) ||
                 (toMs(comment.createdAt) >= segment.startMs && toMs(comment.createdAt) < segment.endMs))))
-            .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))[occurrence];
+            .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))[0];
           const saved = reply ? messageItemsById.get(reply.id) : undefined;
           // A steering anchor puts an accepted response wake here too. With no saved reply and no
           // authored final, its whole-run answer below must still render (#26319).
@@ -4229,6 +4309,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           savedFinalIsStopMarker,
           nativeStopMarkerId,
           savedStopMarkerId: slotReplies(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
+          // A comment of unknown ownership (deleted, with no recorded source) may carry any final: keep them all hidden.
+          unsavedNativeFinalIds: answerMatches.unknownCarrier ? [] :
+            segmentFinals[segmentIndex]!.flatMap(final => answerMatches.commentByFinal.has(final.key) ? [] : [final.key]),
           // A saved reply drawn here leaves the standalone thread (responseIds
           // below), and with it its comment permalink; the turn keeps the
           // anchor unless a row under a different client key still has it.
@@ -4918,6 +5001,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       normalizedMessageText(comment.body) === normalizedMessageText(tailFinalResponse?.text ?? ""));
     return commentItems.find((item): item is TaskChatMessageItem => item.kind === "message" && item.id === reply?.id);
   }, [tailReplyKey, tailRunId, tailFinalResponse?.text, projectedComments, commentItems]);
+  // The settled turn's rule for the live and settling tail: a final that no saved comment of the run
+  // carries stays as prose once the run ends.
+  const tailUnsavedNativeFinalIds = useMemo(() => {
+    if (!tailRunId || !paperclipRunnerTail) return undefined;
+    const finals = runFinalOccurrences(tailItems, tailEntries);
+    const { commentByFinal, unknownCarrier } = matchRunAnswers(finals, runSavedComments(tailRunId, answerCommentsByRun.get(tailRunId) ?? [],
+      linkedRunMetaById.get(tailRunId)?.resultJson, nativeReplyKeysByCommentId), companyPrefix);
+    return unknownCarrier ? [] : finals.flatMap(final => commentByFinal.has(final.key) ? [] : [final.key]);
+  }, [tailRunId, paperclipRunnerTail, tailItems, tailEntries, answerCommentsByRun, linkedRunMetaById, nativeReplyKeysByCommentId, companyPrefix]);
   // Match the runner turn's replay latch, including its yielded-wait reset.
   const tailFinalRef = useRef<{ runId: string | null; item?: TaskChatMessageItem; isStopMarker?: boolean }>({ runId: null });
   if (tailFinalRef.current.runId !== tailSegmentKey || (
@@ -6294,6 +6386,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       } : undefined}
                                       items={tailItems}
                                       nativeStopMarkerId={tailIsStopMarker ? tailFinalRef.current.item?.id : undefined}
+                                      unsavedNativeFinalIds={tailUnsavedNativeFinalIds}
                                       readReceipt={tailReadReceipt}
                                       startupStage={liveRun?.id === tailRunId && "startupStage" in liveRun ? liveRun.startupStage ?? null : null}
                                       startupSessionResumed={liveRun?.id === tailRunId && "startupSessionResumed" in liveRun && liveRun.startupSessionResumed === true}
