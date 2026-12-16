@@ -15,8 +15,10 @@ export const SEARCH_TRACES_DEFINITION = {
   description: "Search this company's past agent session traces. mode 'hybrid' (default) matches both meaning (a "
     + "paraphrase) and exact words; 'bm25' matches only whole words and identifiers (error strings, box ids, file "
     + "names, full commit hashes); a prefix of an identifier does not match. Each result is a passage with its run_id "
-    + "and a link to the run. Passages that carry a credential or a registered secret value are never shown, and an "
-    + "empty or short result is not proof that nothing matching exists.",
+    + "and a link to the run. Passages that carry a credential, or a secret value of 8 or more characters registered "
+    + "in this company, are not shown; a shorter registered value is masked only in its own run's passages. A query "
+    + "over 1,024 characters or 512 tokens is refused, not shortened. An empty or short result is not proof that "
+    + "nothing matching exists.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -106,6 +108,9 @@ export async function executeSearchTraces(binding: { companyId: string }, input:
     }
     if (error instanceof Error && error.message === "trace_search_query_refused") {
       return { mode: args.mode, results: [], note: "The query looks like it contains a credential, so it was not searched." };
+    }
+    if (error instanceof Error && error.message === "trace_search_query_too_long") {
+      return { mode: args.mode, results: [], note: "The query is over 512 tokens, so it was not searched. Shorten it." };
     }
     throw error;
   }

@@ -9,6 +9,9 @@
  *     or a line was not a valid passage (never written). Logs name a refusal only by a hash.
  *   search --company <uuid> --query "..." [--mode hybrid|bm25|vector] [--top-k N] [--json]
  *   measure [--session-prefix p]... < passages.ndjson   (tokens, over-limit, bytes per vector; no AWS)
+ *     every line is counted by disposition; exit 5 (complete: false) if a line was not measured
+ *     because it was malformed or would be refused by the ingest.
+ *   A search or eval query over 1,024 characters or 512 tokens is refused (trace_search_query_too_long), not shortened.
  *   eval --company <uuid> --queries queries.json [--passages passages.ndjson] [--top-k 10]
  *
  * PAPERCLIP_TRACE_SEARCH_BUCKET names the vector bucket (required). AWS credentials
@@ -164,6 +167,8 @@ async function main() {
         catch (error) {
           // A query that carries a credential is never sent; the row says so, by hash only.
           if (error instanceof Error && error.message === "trace_search_query_refused") { modes[mode] = { refused: true }; continue; }
+          // A query over the budget is never shortened: this mode did not search it.
+          if (error instanceof Error && error.message === "trace_search_query_too_long") { modes[mode] = { refused: true, reason: "query_too_long" }; continue; }
           throw error;
         }
         const rank = hits.findIndex(hit => expected.includes(hit.key));
@@ -217,11 +222,23 @@ async function main() {
     const nonFilterable = new Set<string>(NON_FILTERABLE_KEYS);
     const empty = () => ({ passages: 0, over: 0, mismatch: 0, textBytes: 0, filterableBytes: 0, nonFilterableBytes: 0, keyBytes: 0, tokens: [] as number[], sessions: new Set<string>() });
     const all = empty(), subset = empty();
+    // Every input line, by what happened to it. Only reason names are kept, never a value.
+    const lines = { total: 0, measured: 0, empty: 0, client: 0, malformed: 0, refusedSecret: 0, refusedMetadata: 0,
+      malformedReasons: {} as Record<string, number> };
     for await (const line of stdinLines()) {
+      lines.total += 1;
       const parsed = parsePassageLine(line);
-      if (parsed.kind !== "passage") continue;
+      if (parsed.kind === "empty") { lines.empty += 1; continue; }
+      // A client line is left out by design, as the ingest leaves it out.
+      if (parsed.kind === "client") { lines.client += 1; continue; }
+      if (parsed.kind !== "passage") {
+        lines.malformed += 1;
+        lines.malformedReasons[parsed.reason] = (lines.malformedReasons[parsed.reason] ?? 0) + 1;
+        continue;
+      }
       const built = storedRecord(parsed.passage, secretTools);
-      if (!built.ok) continue;
+      if (!built.ok) { if (built.secret) lines.refusedSecret += 1; else lines.refusedMetadata += 1; continue; }
+      lines.measured += 1;
       const { metadata } = built.record;
       const count = await embedder.countTokens(String(metadata.text));
       const session = String(parsed.passage.session_id ?? "");
@@ -265,7 +282,10 @@ async function main() {
     };
     // A prefix is printed only as a lower-case id prefix; anything else by its hash.
     const shownPrefixes = prefixes.map(prefix => /^[0-9a-f-]{1,36}$/.test(prefix) ? prefix : `sha256:${queryHash(prefix)}`);
-    print({ all: summary(all), ...(prefixes.length ? { subset: { prefixes: shownPrefixes, ...summary(subset) } } : {}) });
+    // "all" covers the measured lines only: a malformed or refused line makes the measurement incomplete.
+    const complete = lines.malformed + lines.refusedSecret + lines.refusedMetadata === 0;
+    print({ complete, lines, all: summary(all), ...(prefixes.length ? { subset: { prefixes: shownPrefixes, ...summary(subset) } } : {}) });
+    if (!complete) process.exitCode = 5;
     return;
   }
   throw new Error("trace_search_usage: paperclip-trace-search provision|ingest|search|measure|eval (see the file header)");
