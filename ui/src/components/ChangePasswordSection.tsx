@@ -30,14 +30,23 @@ export function ChangePasswordSection() {
   const [pending, setPending] = useState(false);
   const [result, setResult] = useState<{ kind: "success" | "error"; message: string } | null>(null);
 
+  // Every completed submit (a rejection or a validation exit too) leaves no password in the fields or in state.
+  function clearPasswords() {
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (pending) return;
     if (newPassword.length < MIN_PASSWORD_LENGTH) {
+      clearPasswords();
       setResult({ kind: "error", message: `Use at least ${MIN_PASSWORD_LENGTH} characters.` });
       return;
     }
     if (newPassword !== confirmPassword) {
+      clearPasswords();
       setResult({ kind: "error", message: "The new passwords don't match." });
       return;
     }
@@ -45,14 +54,12 @@ export function ChangePasswordSection() {
     setResult(null);
     try {
       await authApi.changePassword({ currentPassword, newPassword, revokeOtherSessions });
-      setCurrentPassword("");
-      setNewPassword("");
-      setConfirmPassword("");
       setRevokeOtherSessions(false);
       setResult({ kind: "success", message: "Password changed." });
     } catch (error) {
       setResult({ kind: "error", message: changePasswordErrorMessage(error) });
     } finally {
+      clearPasswords();
       setPending(false);
     }
   }
@@ -77,6 +84,7 @@ export function ChangePasswordSection() {
           value={currentPassword}
           onChange={(event) => setCurrentPassword(event.target.value)}
           required
+          disabled={pending}
         />
       </div>
       <div className="space-y-2">
@@ -88,6 +96,7 @@ export function ChangePasswordSection() {
           value={newPassword}
           onChange={(event) => setNewPassword(event.target.value)}
           required
+          disabled={pending}
         />
       </div>
       <div className="space-y-2">
@@ -99,6 +108,7 @@ export function ChangePasswordSection() {
           value={confirmPassword}
           onChange={(event) => setConfirmPassword(event.target.value)}
           required
+          disabled={pending}
         />
       </div>
       <div className="flex items-center gap-2">

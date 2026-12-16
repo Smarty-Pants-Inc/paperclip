@@ -187,8 +187,13 @@ export const authApi = {
   },
 
   /** The auth library's own route: the signed-in person changes their password. */
-  changePassword: async (input: { currentPassword: string; newPassword: string; revokeOtherSessions: boolean }) => {
-    await authPost("/change-password", input);
+  changePassword: async (input: { currentPassword: string; newPassword: string; revokeOtherSessions?: boolean }) => {
+    // The other-sessions flag is sent only when it is ticked.
+    await authPost("/change-password", {
+      currentPassword: input.currentPassword,
+      newPassword: input.newPassword,
+      ...(input.revokeOtherSessions ? { revokeOtherSessions: true } : {}),
+    });
   },
 
   signUpEmail: async (input: { name: string; email: string; password: string }) => {
