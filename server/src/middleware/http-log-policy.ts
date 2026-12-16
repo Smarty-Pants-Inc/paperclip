@@ -187,6 +187,7 @@ export function secretSensitiveRouteFamily(
   if (!method || !url) return null;
   // A failed Stop can include private run or wake data in a database error.
   if (method.toUpperCase() === "POST" && /^\/api\/agents\/[^/]+\/(?:pause|terminate)\/?$/i.test(normalizePath(url).replace(/^https?:\/\/[^/]*/i, ""))) return "agent_stop";
+  if (method.toUpperCase() === "POST" && /^\/api\/heartbeat-runs\/[^/]+\/cancel\/?$/i.test(normalizePath(url).replace(/^https?:\/\/[^/]*/i, ""))) return "agent_stop";
   if (/^\/api\/chat-slack\/(?:managed\/)?oauth(?:\/|$)/i.test(normalizePath(url).replace(/^https?:\/\/[^/]*/i, ""))) return "chat_slack_oauth";
   if (/^\/api\/chat-endpoints\/[^/]+\/slack(?:\/|$)/i.test(normalizePath(url).replace(/^https?:\/\/[^/]*/i, ""))) return "chat_endpoint_slack";
   if (/^\/api\/companies\/[^/]+\/ai-connections\/local\/attempts\/[^/]+\/code(?:\/|$)/i.test(normalizePath(url).replace(/^https?:\/\/[^/]*/i, ""))) return "local_ai_login_code";
