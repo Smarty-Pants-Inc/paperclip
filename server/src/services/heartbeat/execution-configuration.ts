@@ -110,8 +110,11 @@ export interface HeartbeatExecutionConfigurationInput {
   };
   policy: Pick<HeartbeatWorkspacePreparationInput["policy"],
     "trustPreset" | "useIsolatedTaskDirectory" | "requestedExecutionWorkspaceMode"> & { explicitTaskDirectory: boolean };
+  // environmentSelectionSnapshot is optional: upstream's callers do not carry the fork's fresh-selection
+  // snapshot, and readExecutionConfigurationRows treats an absent one as null (no selection fence).
   environment: Pick<EnvironmentSelection,
-    "selectedEnvironmentId" | "selectedEnvironmentForConfig" | "resolvedInstanceSettings" | "persistedNativeExecutionInput" | "environmentSelectionSnapshot"> & {
+    "selectedEnvironmentId" | "selectedEnvironmentForConfig" | "resolvedInstanceSettings" | "persistedNativeExecutionInput">
+    & Partial<Pick<EnvironmentSelection, "environmentSelectionSnapshot">> & {
       existingExecutionWorkspace?: { id: string } | null;
     };
   services: {

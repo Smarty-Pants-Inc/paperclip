@@ -3961,7 +3961,7 @@ export function heartbeatService(
         ]);
         if (runStartedEventResult.status === "rejected") throw runStartedEventResult.reason;
         if (runOutputBeginResult.status === "rejected") throw runOutputBeginResult.reason;
-        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch, onSpanEvent, onDeferredSpanEvents } =
+        const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch, onSpanEvent } =
           runOutputBeginResult.value;
         if (runScopedMentionedSkillKeys.length > 0) {
           await onLog(
@@ -4198,7 +4198,6 @@ export function heartbeatService(
             onAdapterEvent,
             onAdapterEventBatch,
             onSpanEvent,
-            onDeferredSpanEvents,
             onAdapterMeta,
           },
           services: {
@@ -4646,7 +4645,7 @@ export function heartbeatService(
             logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
       }
     } finally {
-      let runCleanupSettled = false;
+      let legacyCleanupSettled = false;
       let cleanupCompleted = false;
       let retirementCleanupFailed = false;
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
@@ -4799,7 +4798,7 @@ export function heartbeatService(
           }
           crashPoint("environment.lease.after_release_before_runtime_services");
           await releaseRuntimeServicesForRun(run.id).catch(() => { retirementCleanupFailed = true; });
-          runCleanupSettled = true;
+          legacyCleanupSettled = true;
         }
         if (
           runScratch &&
@@ -4817,7 +4816,7 @@ export function heartbeatService(
               isProcessGroupAlive,
             });
           } catch (scratchCleanupError) {
-            runCleanupSettled = false;
+            legacyCleanupSettled = false;
             logger.warn(
               {
                 err: scratchCleanupError,
@@ -4843,7 +4842,7 @@ export function heartbeatService(
           if (scratchCleanup) {
             // Scratch cleanup verifies the owned process group, including
             // grandchildren. The main adapter's exit is not this proof.
-            if (!scratchCleanup.removed) runCleanupSettled = false;
+            if (!scratchCleanup.removed) legacyCleanupSettled = false;
             await appendRunEvent(latestRun, {
               eventType: "lifecycle",
               stream: "system",
@@ -4927,7 +4926,7 @@ export function heartbeatService(
             logger.warn({ err: error, runId: run.id }, "failed to acknowledge Stop after native process settlement");
           });
         }
-        if (runCleanupSettled && latestRun?.resultJson?.preDispatchCancellationSettledAt) {
+        if (legacyCleanupSettled && latestRun?.resultJson?.preDispatchCancellationSettledAt) {
           await settlePreDispatchStopRecovery(db, run.companyId, run.id);
         }
         // A legacy row only. An attempt that claimed a remote native run has none to settle.
@@ -4964,14 +4963,14 @@ export function heartbeatService(
           adapterExecutionControls.delete(run.id);
         }
         if (retirementRetry.finish) {
-          const settled = cleanupCompleted && runCleanupSettled && !retirementCleanupFailed &&
+          const settled = cleanupCompleted && legacyCleanupSettled && !retirementCleanupFailed &&
             latestRun?.status === "failed";
           await retirementRetry.finish(settled)
             .catch(err => logger.error({ err, runId: run.id }, "failed to finish native retirement Retry settlement"));
         }
       }
       if (pluginWorkerWait) await heartbeatQueue.releaseRunForPluginWorker(run, pluginWorkerWait.pending);
-      if (configurationSuperseded && runCleanupSettled && await requeueConfigurationSupersession(db, run)) {
+      if (configurationSuperseded && legacyCleanupSettled && await requeueConfigurationSupersession(db, run)) {
         // Use the ordinary serialized queue claim, not a second direct executor
         // loop competing with the queued-work notification for this same run.
         await startNextQueuedRunForAgent(run.agentId);
@@ -4980,9 +4979,9 @@ export function heartbeatService(
       if (latestRun) await reconcileMuseNativeTerminalRun(db, latestRun);
       // Scratch preparation is optional. Its removal cannot be the only proof
       // that a local legacy adapter's closed-stdio descendants stopped.
-      if (runCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyLocalAdapterEntered) {
-        runCleanupSettled = hasStoppedLocalProcessTree(latestRun);
-        const canRecordSettlement = () => runCleanupSettled &&
+      if (legacyCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyLocalAdapterEntered) {
+        legacyCleanupSettled = hasStoppedLocalProcessTree(latestRun);
+        const canRecordSettlement = () => legacyCleanupSettled &&
           !nativeSessionResumeScheduled && !nativeWorkspaceFinalizeScheduled && !nativeOwnershipHeld &&
           !nativeStartupCleanupScheduled && !nativeStartupCleanupError && !failedProcessCancellationSeen &&
           !failedProcessRunCancellations.has(run.id) && !processRunCancellationSettlements.has(run.id) &&
@@ -4990,8 +4989,8 @@ export function heartbeatService(
         if (canRecordSettlement()) await recordLegacyProcessSettlement(db, latestRun, canRecordSettlement)
           .catch(error => logger.warn({ runId: run.id, error }, "Could not record optional legacy process settlement"));
       }
-      if (runCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyPreparationFailedBeforeDispatch) {
-        const canRecordPreparation = () => runCleanupSettled && legacyPreparationFailedBeforeDispatch &&
+      if (legacyCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyPreparationFailedBeforeDispatch) {
+        const canRecordPreparation = () => legacyCleanupSettled && legacyPreparationFailedBeforeDispatch &&
           !legacyAdapterEntered && !nativeDispatchStarted && !nativeSessionResumeScheduled && !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError && !failedProcessCancellationSeen &&
           !failedProcessRunCancellations.has(run.id) && !processRunCancellationSettlements.has(run.id) &&

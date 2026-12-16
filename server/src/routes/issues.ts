@@ -20381,6 +20381,14 @@ export function issueRoutes(
     }).allowed;
   }
 
+  function isNativeCompletionReviewInteraction(
+    interaction: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>[number],
+  ) {
+    if (interaction.kind !== "request_confirmation") return false;
+    const target = interaction.payload.target;
+    return target?.type === "custom" && target.key === "native_completion_review";
+  }
+
   async function projectResumeReviewActions(
     req: Request,
     issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
@@ -20455,12 +20463,20 @@ export function issueRoutes(
         issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
         .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
     }
+    // The access check reads only the narrow access-context row (upstream); the resume-review
+    // projection needs the full row (review policy, creator, conversation owner), so read it
+    // only when a native completion review is listed. Without one the projection is a no-op.
+    const reviewIssue = interactions.some(isNativeCompletionReviewInteraction)
+      ? await getIssueById(req, issue.id)
+      : null;
+    const projectReviewActions = async (items: typeof interactions) =>
+      reviewIssue ? projectResumeReviewActions(req, reviewIssue, items) : items;
     if (isCloudSupportSession(req.actor)) {
-      res.json(await projectResumeReviewActions(req, issue,
+      res.json(await projectReviewActions(
         (await withoutGoogleReviewsForSupportSession(req, issue.companyId, interactions)).map(presentReviewQuestion)));
       return;
     }
-    res.json(await projectResumeReviewActions(req, issue,
+    res.json(await projectReviewActions(
       req.actor.type === "agent" ? interactions : interactions.map(presentReviewQuestion)));
   });
 

@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, open, readdir, readFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
 import { posix, resolve } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import {
@@ -585,10 +584,18 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       const targets = [context.target.instructions.bundle, ...context.target.skills.map((skill: NativeRuntimeContextSnapshot["skills"][number]) => skill.bundle)];
       const assets = sources.map((bundle, index) => ({ sourcePath: bundle.rootPath,
         targetPath: targets[index]!.rootPath, mode: 0o555 }));
-      // Upstream: a sandbox whose runner allows concurrent sync operations stages bundles in parallel.
+      // Upstream: a sandbox whose runner allows concurrent sync operations stages the
+      // instructions bundle first, then the skill bundles in parallel (a failed
+      // instructions transfer starts no skill transfer).
+      const instructionsAsset = assets[0]!;
       const stageDirectories = async (bundles: typeof assets) => {
         if (allowConcurrent) {
-          await runWithConcurrency(bundles, RUNTIME_CONTEXT_STAGE_CONCURRENCY,
+          const skillBundles = bundles.filter((bundle) => bundle !== instructionsAsset);
+          if (skillBundles.length !== bundles.length) {
+            const { sourcePath, targetPath, mode } = instructionsAsset;
+            await input.stageDirectory({ sourcePath, targetPath, mode });
+          }
+          await runWithConcurrency(skillBundles, RUNTIME_CONTEXT_STAGE_CONCURRENCY,
             async ({ sourcePath, targetPath, mode }) => { await input.stageDirectory({ sourcePath, targetPath, mode }); });
         } else {
           for (const { sourcePath, targetPath, mode } of bundles) await input.stageDirectory({ sourcePath, targetPath, mode });

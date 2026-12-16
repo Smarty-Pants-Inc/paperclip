@@ -407,7 +407,8 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             startupFailureCode: "runner_ingress_unavailable" as const,
             checkpoint: effectiveCheckpoint,
             quiesce: () => { outbound?.quiesce(); },
-            release: async (reason) => {
+            // The fork wraps this return in timing.measure (to attach retireRunner), so it is not contextually typed.
+            release: async (reason?: "detach") => {
               if (!released) {
                 released = true;
                 if (ingressTransport.mode === "ssh_tunnel") {

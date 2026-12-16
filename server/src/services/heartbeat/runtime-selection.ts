@@ -785,6 +785,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     if (postInstructionInputsResult.status === "rejected") throw postInstructionInputsResult.reason;
     const completionContract = completionContractResult.value;
     const { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun } = resumeStateResult.value;
+    const requestedNativeSessionId =
+      run.nativeSessionId ?? resumableTaskSessionId;
     if (portable) pluginTaskDescription = portable.description;
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&

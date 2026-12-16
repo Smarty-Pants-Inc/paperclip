@@ -53,7 +53,7 @@ import { nativeProviderStartedTurns, nativeProviderTurnWaitOptions } from "./nat
 import { createNativeTurnAccounting, NATIVE_LOST_TURN_USAGE_EVIDENCE, nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage, usesNativeUsageDelivery, isNativeUsageAccountingEvent, isNativeUsageDeliveryEvent } from "./native-usage-accounting.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 export { nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage } from "./native-usage-accounting.js";
-import { measureRunnerOperationForRun, recordRunnerTimingReceipt } from "./runner-operation-timing.js";
+import { measureRunnerOperation, measureRunnerOperationForRun, recordRunnerTimingReceipt } from "./runner-operation-timing.js";
 import { formatNativeRunLogEvent } from "./native-run-log-export.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
@@ -15642,6 +15642,15 @@ async function executePaperclipNativeSessionAttempt(
         sessionToolAuthorityEpochs.get(sessionScopeId),
         trace,
       );
+      // Fork (J70/G30): the warm attach carries this run's own rebuilt tool catalog, as the
+      // ordinary runnerd backend does (createRunnerdBackend's "tool_authority" step).
+      let dynamicTools: Awaited<ReturnType<SessionAuthorityEpoch["definitions"]>>;
+      try {
+        dynamicTools = await authorityEpoch.definitions();
+      } catch (error) {
+        authorityEpoch.revoke();
+        throw error;
+      }
       executionContext?.assertOpen();
       const priorAuthorityEpoch = sessionToolAuthorityEpochs.get(sessionScopeId);
       if (priorAuthorityEpoch && priorAuthorityEpoch !== authorityEpoch) {
@@ -15671,6 +15680,7 @@ async function executePaperclipNativeSessionAttempt(
         },
         providerAdmissionRequired: () => false,
         warmAttachState: warmState,
+        dynamicTools,
       };
     };
     let runnerdBackend: ManagedRunnerdBackend | null = null;
@@ -24812,7 +24822,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   };
   const acceptRunnerMetadata = (
     stdout: string,
-    requiredMode: "dial_wss" | "listen_ws",
+    requiredMode: RemoteRunnerTransportMode,
     inspectProviderPacks: boolean,
   ) => {
     let metadata: Record<string, unknown>;
@@ -24832,7 +24842,7 @@ export function createRemoteNativeArtifactPreparation(input: {
     }
   };
 
-  const verifyFixedRunner = async (requiredMode: "dial_wss" | "listen_ws") => {
+  const verifyFixedRunner = async (requiredMode: RemoteRunnerTransportMode) => {
     const digest = (await cachedFileSha256(controllerRunnerBinary)).slice("sha256:".length);
     // Check the fixed install before running it. The workspace link preserves the
     // launch path used by existing controllers, including cold relaunch.

@@ -134,7 +134,10 @@ export interface HeartbeatEnvironmentSelectionInput {
       | "reopenClosedIsolatedExecutionWorkspaceForIssue" | "clearReopenPendingConsumptionForUnconsumedReopen">;
     environmentsSvc: Pick<ReturnType<typeof environmentService>,
       "ensureLocalEnvironment" | "findManagedSandboxEnvironment" | "findKubernetesEnvironment" | "ensureKubernetesEnvironment" | "getById" | "getLeaseById">;
-    instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "get" | "getExperimental" | "getReadOnly">;
+    // getReadOnly is optional: upstream's callers and test doubles supply only get/getExperimental;
+    // without it fresh selection falls back to the cached read.
+    instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "get" | "getExperimental">
+      & Partial<Pick<ReturnType<typeof instanceSettingsService>, "getReadOnly">>;
     findSharedWorkspaceHolder: ReturnType<typeof createHeartbeatRetries>["findSharedWorkspaceHolder"];
     findExecutionWorkspaceHolder: ReturnType<typeof createHeartbeatRetries>["findExecutionWorkspaceHolder"];
   };
@@ -199,7 +202,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       : Promise.resolve(null),
     environmentsSvc.ensureLocalEnvironment(agent.companyId),
     // Fresh admissions must see even a save committed just after the prior fence.
-    Promise.resolve(instanceSettings.getReadOnly()).then((settings) => settings ?? instanceSettings.get()),
+    instanceSettings.getReadOnly
+      ? Promise.resolve(instanceSettings.getReadOnly()).then((settings) => settings ?? instanceSettings.get())
+      : instanceSettings.get(),
     admittedLeaseId ? environmentsSvc.getLeaseById(admittedLeaseId) : Promise.resolve(null),
     candidateEnvironmentId ? environmentsSvc.getById(candidateEnvironmentId) : Promise.resolve(null),
   ]);

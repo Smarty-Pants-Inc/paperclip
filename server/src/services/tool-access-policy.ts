@@ -570,6 +570,8 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, displ
         redactedFieldCount: 0,
         redactedFields: [],
       },
+      // The plain pass over an empty value is {} too.
+      plainSha256: EMPTY_OBJECT_SHA256,
     };
   }
   const redactedFields: string[] = [];

@@ -1258,7 +1258,10 @@ export async function taskInterruptionPresentations(
   const owedInputs = await conversationOwedInputs(db, companyId, conversationCandidates.map(issue => issue.id));
   const modelRetryOwed = await modelRefusedRunsStillOwed(db, companyId,
     conversationCandidates.flatMap(issue => { const run = runMap.get(issue.id);
-      return run?.errorCode === "native_provider_model_rejected" ? [{ issueId: issue.id, run }] : []; }));
+      // Upstream's consolidated loader left-joins the run row, so agentId is typed nullable;
+      // a row carrying an errorCode has a run row, whose agent_id is NOT NULL.
+      return run?.errorCode === "native_provider_model_rejected" && run.agentId
+        ? [{ issueId: issue.id, run: { id: run.id, agentId: run.agentId } }] : []; }));
   // Do not borrow a failure from another message/session/assignee. The latest
   // run can be a succeeded resource-only recovery rather than an answer.
   const owedFailures = owedInputs.size ? await db.selectDistinctOn([issues.id], { issueId: issues.id,
