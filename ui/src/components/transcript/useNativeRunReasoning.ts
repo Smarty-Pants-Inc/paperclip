@@ -45,7 +45,10 @@ function settledReasoning(rows: HeartbeatRunEvent[], runId: string): AuthoredRea
   return [...items.values()].filter(item => item.text.trim() && Number.isFinite(item.atMs));
 }
 
-/** This cache cannot satisfy a conversation/full read, or trigger log fallback. */
+/**
+ * This cache cannot satisfy a conversation/full read, or trigger log fallback.
+ * `pending` holds while an enabled read has neither its reasoning nor an error.
+ */
 export function useNativeRunReasoning(source: NativeRunReasoningSource | undefined) {
   const client = useContext(QueryClientContext);
   const queries: UseQueryOptions<AuthoredReasoning[]>[] = client && source ? [{
@@ -70,5 +73,6 @@ export function useNativeRunReasoning(source: NativeRunReasoningSource | undefin
     // A finished run's reasoning never changes; a failed read follows the app's retry and refetch policy.
     staleTime: Infinity,
   }] : [];
-  return useQueries({ queries }, client ?? (detachedClient ??= new QueryClient()))[0]?.data;
+  const result = useQueries({ queries }, client ?? (detachedClient ??= new QueryClient()))[0];
+  return { reasoning: result?.data, pending: result?.isLoading === true };
 }
