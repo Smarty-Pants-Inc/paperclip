@@ -89,6 +89,8 @@ describe.skipIf(!support.supported)("a Pi run's steers Pi did not hear", () => {
     ["Pi heard it", async (f: Awaited<ReturnType<typeof lostTurn>>) => { await heard(f); }],
     ["the person took it back with Stop", async (f: Awaited<ReturnType<typeof lostTurn>>) => {
       await db.update(heartbeatRuns).set({ resultJson: { unheardSteersAtLoss: [f.steerId], personStop: { returned: [f.steerId] } } }).where(eq(heartbeatRuns.id, f.runId)); }],
+    ["it is a question answer, not a comment (stock behaviour: not handed back)", async (f: Awaited<ReturnType<typeof lostTurn>>) => {
+      await db.update(heartbeatRuns).set({ resultJson: { unheardSteersAtLoss: [randomUUID()] } }).where(eq(heartbeatRuns.id, f.runId)); }],
     ["another person wrote it", async (f: Awaited<ReturnType<typeof lostTurn>>) => {
       await db.update(issueComments).set({ authorUserId: "someone-else" }).where(eq(issueComments.id, f.steerId)); }],
     ["it came through a chat channel, whose inbound path owns its authority", async (f: Awaited<ReturnType<typeof lostTurn>>) => {
