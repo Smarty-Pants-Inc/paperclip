@@ -50,7 +50,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
 
   /** A Pi run that ended on a transient failure, the way staging leaves it, with its own sealed checkpoint and the task's saved session pointing at it. */
   async function failedPiRun(options: { driverKind?: string | null; errorCode?: string; context?: Record<string, unknown>; resultJson?: Record<string, unknown>;
-    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean } = {}) {
+    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string } } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
     const errorCode = options.errorCode ?? "native_session_interrupted";
@@ -87,8 +87,8 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
       await db.insert(heartbeatRuns).values({ id: earlier, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded", driverKind: "pi_rpc",
         nativeSessionId: sessionId, createdAt: new Date(finishedAt.getTime() - 31 * 60_000), startedAt: new Date(finishedAt.getTime() - 30 * 60_000),
         finishedAt: new Date(finishedAt.getTime() - 20 * 60_000), contextSnapshot: { issueId }, runnerProfileJson: checkpoint(earlier) });
-      await db.insert(heartbeatRuns).values({ id: cancelled, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "cancelled", driverKind: "pi_rpc",
-        nativeSessionId: sessionId, errorCode: "workspace_busy", createdAt: new Date(finishedAt.getTime() - 15 * 60_000), finishedAt: new Date(finishedAt.getTime() - 14 * 60_000),
+      await db.insert(heartbeatRuns).values({ id: cancelled, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: options.middle?.status ?? "cancelled", driverKind: "pi_rpc",
+        nativeSessionId: sessionId, errorCode: options.middle?.errorCode ?? "workspace_busy", createdAt: new Date(finishedAt.getTime() - 15 * 60_000), finishedAt: new Date(finishedAt.getTime() - 14 * 60_000),
         contextSnapshot: { issueId }, runnerProfileJson: checkpoint(cancelled) });
       await db.update(heartbeatRuns).set({ runnerProfileJson: checkpoint(runId) }).where(eq(heartbeatRuns.id, runId));
       pointerRunId = earlier;
@@ -156,6 +156,21 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(next).toHaveLength(1);
     return next[0]!.contextSnapshot as Record<string, unknown>;
   }
+
+  // An unstarted refusal in between is skipped by session selection like a workspace-busy cancellation, but it refused this session.
+  it.each(["runner_task_admission_rejected", "native_checkpoint_resume_refused", "native_event_replay_conflict"])("a no-work run between that carries %s vetoes the keep", async errorCode => {
+    const context = await continuationOf(await failedPiRun({ chain: true, errorCode: "native_continuation_requires_reconciliation", middle: { status: "failed", errorCode } }));
+    expect(context.forceFreshSession).toBe(true);
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
+  }, 60_000);
+
+  // A run whose context carries both the stamp and a fresh request (what the startup requeue, scheduled retries and saved-input promotion produce) did not
+  // resume: its failure can still be resumed once.
+  it("a stamped-but-fresh source has not spent the chain's one resume", async () => {
+    const context = await continuationOf(await failedPiRun({ context: { [KEPT_SESSION_CONTINUATION_KEY]: true, forceFreshSession: true } }));
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
+    expect(context.forceFreshSession).toBeUndefined();
+  }, 60_000);
 
   it("keeps the session for the original shape: a failed run whose scheduled same-run resume was never claimed (retryable_failure)", async () => {
     const context = await continuationAfterUnclaimedResume(await failedPiRun({ retryable: true, errorCode: "native_session_interrupted" }));
