@@ -73,7 +73,7 @@ import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-co
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
-import { and, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
@@ -237,9 +237,12 @@ export async function withAcceptedNativeResult(
     .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
       eq(nativeRunResults.companyId, nativeRunFinalizations.companyId), eq(nativeRunResults.runId, nativeRunFinalizations.runId),
       eq(nativeRunResults.schemaStatus, "accepted")))
-    // A withheld result never supplies the response, whatever its run's own copy carries.
+    // A withheld result never supplies the response, whatever its run's own copy carries; nor does a result kept only
+    // because the run's secrets could not be read yet (its finalization retries, or ended for that cause).
     .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
-      or(isNull(nativeRunFinalizations.failureCode), ne(nativeRunFinalizations.failureCode, "native_run_secret_protection_failed")))).limit(1);
+      or(isNull(nativeRunFinalizations.failureCode), notInArray(nativeRunFinalizations.failureCode,
+        ["native_run_secret_protection_failed", "native_run_secrets_unavailable"])),
+      sql`${nativeRunFinalizations.failureDetail}->>'originalFailureCode' is distinct from 'native_run_secrets_unavailable'`)).limit(1);
   const result = parseObject(accepted?.resultJson).result;
   return result && typeof result === "object" ? { ...resultJson, nativeResult: result } : resultJson;
 }

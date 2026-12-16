@@ -448,7 +448,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
     // An accepted result that only failed to finalize is applied again, never
     // replaced by a new provider run. The receipt coalesces into that run.
     const finalizeId = randomUUID();
-    const savedResult = latest.runtimeMode === "native" && latest.status === "succeeded"
+    const savedResult = latest.runtimeMode === "native" && (latest.status === "succeeded" || (latest.status === "failed"
+      && (latest.resultJson as { originalFailureCode?: unknown } | null)?.originalFailureCode === "native_run_secrets_unavailable"))
       ? await rearmExhaustedNativeFinalization(db, { companyId: issue.companyId, issueId: issue.id, runId: latest.id,
         generationId: active?.id ?? finalizeId, actorId: input.actorId })
       : { kind: "not_eligible" as const };

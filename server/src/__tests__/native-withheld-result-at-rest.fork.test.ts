@@ -1,5 +1,6 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +27,9 @@ import { withAcceptedNativeResult } from "../services/heartbeat/run-completion.j
 import { finalizeNativeRun, recordNativeFinalizationFailure } from "../services/native-runtime/native-run-finalizer.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { nativeResultCommitWork } from "../services/native-runtime/native-result-commit-work.js";
+import { exhaustedNativeFinalizationJoinedSql, refinalizeSavedNativeResult } from "../services/native-runtime/exhausted-finalization-retry.js";
+import { requestTaskRetry } from "../services/task-retry.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import * as secretStore from "../services/run-secret-redaction.js";
 
@@ -356,6 +360,85 @@ describe("a withheld native run's stored result", () => {
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toEqual([expect.objectContaining({ status: "running" })]);
       expect(JSON.stringify(await commentsOf(issueId))).not.toContain(marker);
     });
+  });
+
+  describe("when the run's secrets stay unreadable through every retry", () => {
+    const missingKeyFile = (runId: string) => `/nonexistent-${runId}/master.key`;
+
+    async function restoreKey(original: string | undefined) {
+      vi.unstubAllEnvs();
+      if (original !== undefined) process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = original;
+    }
+    const dueAgain = (runId: string) =>
+      db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+
+    it("never reads as succeeded: it fails with a fixed message, keeps the answer closed, and Retry commits it once the key is back", async () => {
+      const { issueId, runId, marker } = await acceptedRun();
+      // The run's accepted terminal state is what a succeeded run's exhausted finalization used to project.
+      await db.update(heartbeatRuns).set({ resultJson: { prpRunTerminalState: "succeeded" } }).where(eq(heartbeatRuns.id, runId));
+      await registerSecret(runId);
+      const original = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", missingKeyFile(runId));
+      // Three quick pickups, then the two automatic backoffs, each followed by three more: nine pickups in all.
+      let row = await finalization(runId);
+      for (let pickup = 1; pickup <= 9; pickup += 1) {
+        expect(row.phase, `before pickup ${pickup}`).not.toBe("terminal_failure");
+        [row] = await reconcileNativeFinalizations(db, [runId]);
+        expect(JSON.stringify((await storedResult(runId)).resultJson), `pickup ${pickup}`).toContain(marker);
+        if (row.phase !== "terminal_failure") await dueAgain(runId);
+      }
+      expect(row).toMatchObject({ phase: "terminal_failure", failureCode: "native_finalization_retry_exhausted" });
+      expect(row.failureDetail).toMatchObject({ originalFailureCode: "native_run_secrets_unavailable" });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run).toMatchObject({ status: "failed", errorCode: "native_run_secrets_unavailable" });
+      expect(run.error).toContain("kept and not published");
+      expect(JSON.stringify(run)).not.toContain(marker);
+      expect(JSON.stringify(await commentsOf(issueId))).not.toContain(marker);
+      expect((await storedResult(runId)).resultJson).not.toHaveProperty("outputWithheldAt");
+      const [loaded] = await db.select({ retry: exhaustedNativeFinalizationJoinedSql(nativeRunFinalizations) }).from(heartbeatRuns)
+        .leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(eq(heartbeatRuns.id, runId));
+      expect(loaded.retry).toBe(true);
+      // The saved answer never supplies a response while it is unpublished.
+      const runOwn = { nativeResult: { schema: (CONTROL_PLANE_CONFORMANCE_RESULT as { schema: string }).schema, summary: "masked copy" } };
+      expect(await withAcceptedNativeResult(db, run, runOwn)).toEqual(runOwn);
+      // The task offers Retry for it, and the run count shows no provider turn was started.
+      const task = () => db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+      expect(await taskInterruptionPresentation(db, await task())).toMatchObject({ state: "failed", canRetry: true, observedRunId: runId });
+      const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, issueId)).then((rows) => rows.length);
+      expect(await runs()).toBe(1);
+      // The key is repaired. Retry re-applies the saved answer, with no new provider run, and it commits unchanged.
+      await restoreKey(original);
+      const receipt = await requestTaskRetry({ db, companyId, issueId, actorId: "board-user", actorSource: "session",
+        idempotencyKey: `retry-${runId}`, observedRunId: runId });
+      expect(receipt).toMatchObject({ accepted: true, stale: false, observedRunId: runId, finalizeRunId: runId });
+      await refinalizeSavedNativeResult(db, { companyId, runId });
+      expect(await finalization(runId)).toMatchObject({ phase: "committed" });
+      expect(await runs()).toBe(1);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toEqual([expect.objectContaining({ status: "succeeded" })]);
+      expect(JSON.stringify((await storedResult(runId)).resultJson)).toContain(marker);
+      expect((await storedResult(runId)).resultJson).not.toHaveProperty("outputWithheldAt");
+    }, 60_000);
+
+    it("recovers by itself when the key returns during a backoff, before the budget is used up", async () => {
+      const { runId, marker } = await acceptedRun();
+      await db.update(heartbeatRuns).set({ resultJson: { prpRunTerminalState: "succeeded" } }).where(eq(heartbeatRuns.id, runId));
+      await registerSecret(runId);
+      const original = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", missingKeyFile(runId));
+      let row = await finalization(runId);
+      for (let pickup = 1; pickup <= 3; pickup += 1) {
+        [row] = await reconcileNativeFinalizations(db, [runId]);
+        await dueAgain(runId);
+      }
+      // The third failure used the quick budget: the longer backoff is scheduled and the run is still not finished.
+      expect(row).toMatchObject({ phase: "retryable_failure" });
+      expect(row.recoveryHistory).toEqual([expect.objectContaining({ kind: "automatic_finalization_backoff", delayMs: 120_000 })]);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toEqual([expect.objectContaining({ status: "running" })]);
+      await restoreKey(original);
+      await dueAgain(runId);
+      await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([expect.objectContaining({ phase: "committed" })]);
+      expect(JSON.stringify((await storedResult(runId)).resultJson)).toContain(marker);
+    }, 60_000);
   });
 
   it("never supplies a run's response from a result whose finalization was withheld, even before its text is rewritten", async () => {

@@ -14,6 +14,14 @@ import { nativeSha256 } from "./canonical.js";
  */
 export const EXHAUSTED_FINALIZATION_FAILURE_CODE = "native_finalization_retry_exhausted";
 export const EXHAUSTED_FINALIZATION_RETRY_KIND = "exhausted_finalization_retry";
+/**
+ * A run whose accepted answer is kept but not published because its secrets stayed unreadable fails (it never reads as
+ * done). Its finalization rests in the same exhausted state, so Retry re-applies the saved answer for it as well.
+ */
+const SECRETS_UNAVAILABLE_CODE = "native_run_secrets_unavailable";
+/** In the run's recovery history: Retry reopened the finalization that had ended for this cause. */
+const rearmedForSecretsUnavailable = JSON.stringify([{ kind: EXHAUSTED_FINALIZATION_RETRY_KIND,
+  previousFailureDetail: { originalFailureCode: SECRETS_UNAVAILABLE_CODE } }]);
 /** If the immediate re-finalization is lost (for example, a restart), the result-commit worker runs it then. */
 const REFINALIZATION_FALLBACK_DELAY_MS = 30_000;
 
@@ -31,7 +39,7 @@ type FinalizationRowColumns = {
 
 /** True for a run row whose saved result only needs finalizing again. Correlated on `heartbeat_runs`. */
 export function exhaustedNativeFinalizationCondition(): SQL<boolean> {
-  return sql<boolean>`(${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'succeeded'
+  return sql<boolean>`(${heartbeatRuns.runtimeMode} = 'native'
     and exists (select 1 from ${nativeRunFinalizations}
       inner join ${nativeRunResults} on ${nativeRunResults.id} = ${nativeRunFinalizations.resultId}
         and ${nativeRunResults.companyId} = ${nativeRunFinalizations.companyId}
@@ -43,7 +51,9 @@ export function exhaustedNativeFinalizationCondition(): SQL<boolean> {
         and ${nativeRunFinalizations.phase} = 'terminal_failure'
         and ${nativeRunFinalizations.failureCode} = ${EXHAUSTED_FINALIZATION_FAILURE_CODE}
         and ${nativeRunFinalizations.leaseOwner} is null
-        and ${nativeRunFinalizations.failureDetail}->'successorRunId' is null))`;
+        and ${nativeRunFinalizations.failureDetail}->'successorRunId' is null
+        and (${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} = 'failed'
+          and ${nativeRunFinalizations.failureDetail}->>'originalFailureCode' = ${SECRETS_UNAVAILABLE_CODE}))))`;
 }
 
 /**
@@ -52,7 +62,9 @@ export function exhaustedNativeFinalizationCondition(): SQL<boolean> {
  * extra correlated lookup per row.
  */
 export function exhaustedNativeFinalizationJoinedSql(nrf: FinalizationRowColumns): SQL<boolean> {
-  return sql<boolean>`case when ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'succeeded'
+  return sql<boolean>`case when ${heartbeatRuns.runtimeMode} = 'native'
+    and (${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} = 'failed'
+      and ${nrf.failureDetail}->>'originalFailureCode' = ${SECRETS_UNAVAILABLE_CODE}))
     and ${nrf.runId} is not null and ${nrf.issueId} = ${heartbeatRuns.nativeIssueId}
     and ${nrf.phase} = 'terminal_failure' and ${nrf.failureCode} = ${EXHAUSTED_FINALIZATION_FAILURE_CODE}
     and ${nrf.leaseOwner} is null and ${nrf.resultId} is not null
@@ -71,13 +83,15 @@ export function exhaustedNativeFinalizationJoinedSql(nrf: FinalizationRowColumns
  * The finalizer ends it by committing or by going terminal again.
  */
 export function savedResultRetryPendingCondition(): SQL<boolean> {
-  return sql<boolean>`(${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'succeeded'
+  return sql<boolean>`(${heartbeatRuns.runtimeMode} = 'native'
     and exists (select 1 from ${nativeRunFinalizations}
       where ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId}
         and ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
         and ${nativeRunFinalizations.resultId} is not null
         and ${nativeRunFinalizations.phase} not in ('committed', 'terminal_failure')
-        and ${nativeRunFinalizations.recoveryHistory} @> ${JSON.stringify([{ kind: EXHAUSTED_FINALIZATION_RETRY_KIND }])}::jsonb))`;
+        and ${nativeRunFinalizations.recoveryHistory} @> ${JSON.stringify([{ kind: EXHAUSTED_FINALIZATION_RETRY_KIND }])}::jsonb
+        and (${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} = 'failed'
+          and ${nativeRunFinalizations.recoveryHistory} @> ${rearmedForSecretsUnavailable}::jsonb))))`;
 }
 
 /**
@@ -85,10 +99,12 @@ export function savedResultRetryPendingCondition(): SQL<boolean> {
  * already-LEFT-JOINed `native_run_finalizations` alias (`nrf`).
  */
 export function savedResultRetryPendingJoinedSql(nrf: FinalizationRowColumns): SQL<boolean> {
-  return sql<boolean>`case when ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'succeeded'
+  return sql<boolean>`case when ${heartbeatRuns.runtimeMode} = 'native'
     and ${nrf.runId} is not null and ${nrf.resultId} is not null
     and ${nrf.phase} not in ('committed', 'terminal_failure')
-    then coalesce(${nrf.recoveryHistory} @> ${JSON.stringify([{ kind: EXHAUSTED_FINALIZATION_RETRY_KIND }])}::jsonb, false)
+    then coalesce(${nrf.recoveryHistory} @> ${JSON.stringify([{ kind: EXHAUSTED_FINALIZATION_RETRY_KIND }])}::jsonb
+      and (${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} = 'failed'
+        and ${nrf.recoveryHistory} @> ${rearmedForSecretsUnavailable}::jsonb)), false)
     else false end`;
 }
 

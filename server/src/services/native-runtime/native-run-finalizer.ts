@@ -493,12 +493,16 @@ const NATIVE_RUN_SECRET_PROTECTION_FAILED = "native_run_secret_protection_failed
 const NATIVE_RUN_SECRETS_UNAVAILABLE = "native_run_secrets_unavailable";
 /** Set on a stored result whose free text was replaced because the run's secrets could not be read. */
 export const NATIVE_RESULT_WITHHELD_MARKER = "outputWithheldAt";
+/** Shown on a run whose accepted answer is kept but could not be published because its secrets stayed unreadable. */
+export const NATIVE_RUN_SECRETS_UNAVAILABLE_MESSAGE =
+  "The run's accepted answer is kept and not published: the secrets it was handed could not be read. Fix the secret store, then use Retry; the saved answer is applied again without another provider turn.";
+export { NATIVE_RUN_SECRETS_UNAVAILABLE };
 
 /**
  * Read the run's registered secret values. The read is idempotent: a transient database fault (a dropped connection, SQLSTATE
  * 08xxx, 53xxx, 57P01-57P03, 55P03, 40001, 40P01, 57014) is repeated, up to three attempts. Any other failure is thrown as it is.
  */
-async function readRegisteredSecrets(db: Db, run: { companyId: string; id: string }) {
+export async function readRegisteredSecrets(db: Db, run: { companyId: string; id: string }) {
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id);
@@ -532,7 +536,7 @@ async function withholdStoredNativeResult(tx: Db, run: { id: string; companyId: 
  * it hands the task to the board with a Retry. Bounded: one entry per delay.
  */
 export const NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS = [2 * 60_000, 10 * 60_000] as const;
-const TRANSIENT_FINALIZATION_FAILURE_CODES = new Set(["status_cas_exhausted", "side_effect_planning_failed"]);
+const TRANSIENT_FINALIZATION_FAILURE_CODES = new Set(["status_cas_exhausted", "side_effect_planning_failed", NATIVE_RUN_SECRETS_UNAVAILABLE]);
 export const AUTOMATIC_FINALIZATION_BACKOFF_KIND = "automatic_finalization_backoff";
 
 /** Failed finalizations of this run's saved result. Rows saved before the count existed start at zero. */
@@ -770,15 +774,20 @@ async function recordRetryableFailure(input: {
     }
     // A withheld result never reads as done: the run fails and the task stays blocked for a person.
     const withheld = failureCode === NATIVE_RUN_SECRET_PROTECTION_FAILED;
-    const terminalRunStatus = input.failureScope === "workspace" || withheld ? "failed" : exhaustedRunStatus;
+    // The answer is kept but the run's secrets stayed unreadable through every retry: it is not published, so the run
+    // never reads as done. It fails with a fixed message, and Retry re-applies the saved result once the fault is fixed.
+    const secretsUnavailableExhausted = exhausted && !supersededByNewerRun && input.failureCode === NATIVE_RUN_SECRETS_UNAVAILABLE;
+    const terminalRunStatus = input.failureScope === "workspace" || withheld || secretsUnavailableExhausted ? "failed" : exhaustedRunStatus;
     const [updatedRun] = await tx
       .update(heartbeatRuns)
       .set({
         executionStatusDeliveryId: randomUUID(),
         ...(projectsTerminalStatus
-          ? terminalFinalizationRunPatch({ status: terminalRunStatus, failureCode, now,
-              error: terminalFinalizationFailureMessage(failureCode, input.failureScope, failureCause,
-                record(input.run.resultJson).sandboxDiskFull !== undefined) })
+          ? terminalFinalizationRunPatch({ status: terminalRunStatus, now,
+              failureCode: secretsUnavailableExhausted ? NATIVE_RUN_SECRETS_UNAVAILABLE : failureCode,
+              error: secretsUnavailableExhausted ? NATIVE_RUN_SECRETS_UNAVAILABLE_MESSAGE
+                : terminalFinalizationFailureMessage(failureCode, input.failureScope, failureCause,
+                  record(input.run.resultJson).sandboxDiskFull !== undefined) })
           : {}),
         nativePhase: phase,
         nativePhaseUpdatedAt: now,
