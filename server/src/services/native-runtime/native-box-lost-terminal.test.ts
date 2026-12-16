@@ -12,7 +12,7 @@ const closed = (cause: string) => new NativeProviderTerminalFailure("notificatio
 
 describe("a box lost mid-turn behind the notification terminal", () => {
   it("is runner loss, recoverable, when supervision's inspection found the box deleted", () => {
-    const lost = closed("runner_process_termination_unconfirmed: runnerd process supervision failed: runner_sandbox_lost: the box running this conversation was deleted (provider inspection of its lease).");
+    const lost = closed("runner_process_termination_unconfirmed: runnerd process supervision failed: runner_sandbox_lost: the box running this conversation was deleted or stopped (provider inspection of its lease).");
     const code = nativeSessionFailureSourceCode(lost);
     expect(code).toBe("runner_sandbox_lost");
     expect(nativeSessionFailureDisposition(1, new Date(), code)).toMatchObject({ phase: "retryable_failure" });

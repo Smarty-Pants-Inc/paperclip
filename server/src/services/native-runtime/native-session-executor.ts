@@ -10635,7 +10635,7 @@ function classifyNativeSessionFailure(
       && /^Notification transport failed closed: native_runner_process_exited: /.test(error.message))
       return "native_runner_process_exited";
     // The stream closed because the box running the turn is gone, as typed by the transport or by runner supervision
-    // after the provider's exact inspection said the lease's box was deleted (RunnerSandboxLostError). Box loss, not a
+    // after the provider's exact inspection said the lease's box was deleted or stopped (RunnerSandboxLostError). Box loss, not a
     // provider verdict: recoverable, so the same run resumes from the last saved turn on a new box instead of the task
     // sitting until a person acts. A bare failed command call (a 404 too for a missing command) is not box loss.
     if (error.providerCode === "notification_transport_failed"
@@ -18839,19 +18839,19 @@ async function injectRunnerBindConflictForTest(runner: CommandManagedRuntimeRunn
   await onLog?.("stderr", `[paperclip-runner] test bind fault ${armed ? "armed" : "failed"} on port ${port}\n`).catch(() => undefined);
 }
 
-/** The box running a remote runner was deleted, as the provider's exact inspection of the lease's box reported. */
+/** The box running a remote runner was deleted or stopped, as the provider's exact inspection of the lease's box reported. */
 export class RunnerSandboxLostError extends Error {
   readonly code = "runner_sandbox_lost";
   constructor() {
-    super("runner_sandbox_lost: the box running this conversation was deleted (provider inspection of its lease).");
+    super("runner_sandbox_lost: the box running this conversation was deleted or stopped (provider inspection of its lease).");
     this.name = "RunnerSandboxLostError";
   }
 }
 
 const REMOTE_RUNNER_SANDBOX_INSPECT_BUDGET_MS = 15_000;
 
-/** True only when the provider's inspection of the lease's box answers "destroyed" within its budget. */
-async function remoteRunnerSandboxDestroyed(target: Extract<AdapterExecutionTarget, { kind: "remote" }>): Promise<boolean> {
+/** True only when the provider's inspection of the lease's box answers "destroyed" or "stopped" within its budget. */
+async function remoteRunnerSandboxLost(target: Extract<AdapterExecutionTarget, { kind: "remote" }>): Promise<boolean> {
   const inspect = (target as { inspectRunnerSandbox?: () => Promise<string | undefined> }).inspectRunnerSandbox;
   if (typeof inspect !== "function") return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -18860,7 +18860,7 @@ async function remoteRunnerSandboxDestroyed(target: Extract<AdapterExecutionTarg
       inspect.call(target),
       new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), REMOTE_RUNNER_SANDBOX_INSPECT_BUDGET_MS); }),
     ]);
-    return state === "destroyed";
+    return state === "destroyed" || state === "stopped";
   } catch {
     return false;
   } finally {
@@ -19169,9 +19169,9 @@ export function createRemoteRunnerProcessLauncher(input: {
             Date.now() - supervisionUnknownSince >= REMOTE_RUNNER_RECONNECT_GRACE_MS
           ) {
             // A failed command call is not proof the box is gone (Boat answers a missing command with the same 404).
-            // Only the provider's exact inspection of this lease's box may name it deleted; otherwise the original,
-            // unconfirmed supervision failure stands, with its restart fences.
-            if (await remoteRunnerSandboxDestroyed(input.target)) throw new RunnerSandboxLostError();
+            // Only the provider's exact inspection of this lease's box may name it lost (deleted, or stopped: a stopped
+            // box runs nothing); otherwise the original, unconfirmed supervision failure stands, with its restart fences.
+            if (await remoteRunnerSandboxLost(input.target)) throw new RunnerSandboxLostError();
             throw error;
           }
           await new Promise<void>((resolve) =>

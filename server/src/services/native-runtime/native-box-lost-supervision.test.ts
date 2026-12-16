@@ -3,7 +3,8 @@ import { createRemoteRunnerProcessLauncher } from "./native-session-executor.js"
 
 // R0d RED4 stall, at the source: with the connection gone, the supervision probe's Boat call failed (404). A 404 from
 // a command call is NOT proof the box is gone (a missing command answers the same), so only the provider's exact
-// inspection of the lease's box may make it a box loss; anything else keeps the original supervision failure.
+// inspection of the lease's box (deleted, or stopped: it runs nothing) may make it a box loss; anything else keeps the
+// original supervision failure.
 function launch(sandboxState: (() => Promise<string | undefined>) | undefined) {
   let nonce = "";
   const ok = { exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "" };
@@ -28,8 +29,8 @@ describe("supervision of a runner whose connection is gone", () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
-  it("names the box lost when the provider's inspection says its box was deleted", async () => {
-    const inspect = vi.fn(async () => "destroyed");
+  it.each([["destroyed"], ["stopped"]])("names the box lost when the provider's inspection says its box is %s", async state => {
+    const inspect = vi.fn(async () => state);
     const { handle, failure } = launch(inspect);
     const error = await failure;
     expect(error?.message).toMatch(/^runner_sandbox_lost: /);
@@ -38,7 +39,7 @@ describe("supervision of a runner whose connection is gone", () => {
     expect(handle.isExitConfirmed?.()).toBe(false);
   });
 
-  it.each([["active"], ["stopped"], ["unknown"], [undefined]])("keeps the supervision failure when the box is %s", async state => {
+  it.each([["active"], ["unknown"], [undefined]])("keeps the supervision failure when the box is %s", async state => {
     const { failure } = launch(async () => state);
     expect((await failure)?.message).not.toMatch(/runner_sandbox_lost/);
   });
