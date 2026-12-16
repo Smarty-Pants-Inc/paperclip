@@ -3300,13 +3300,20 @@ export async function executeNativeSession(
       return snapshot;
     };
     const recoveredSnapshot = await session.snapshot();
+    // Ours: the Pi driver prompts only the continuation's `events` text, so a
+    // Pi continuation carries the unread steered messages inside it (in order,
+    // once) instead of in a separate field that Pi would never see.
+    const steersInEvents = input.provider.kind === "pi_rpc";
     const restartContinuation = (steeredMessages: Array<{ id: string; text: string }>, attachmentPrompt?: string) => ({
       message: { role: "user" as const, text: JSON.stringify({
         schema: "paperclip.native-continuation.v1",
         events: [
           "This is a resumed session. The process running the previous turn was lost, for example in a Paperclip restart. Paperclip restored this same conversation and workspace; that loss interrupted the previous turn.",
           "Continue the current user request from the recorded progress and preserved workspace.",
-          ...(steeredMessages.length > 0 ? [
+          ...(steeredMessages.length > 0 && steersInEvents ? [
+            "During the interrupted turn the user sent the messages below. The interruption happened before you read them. Handle each one in this turn, oldest first, together with the current request.",
+            ...steeredMessages.map((message, index) => `Steered message ${index + 1}:\n${message.text}`),
+          ] : steeredMessages.length > 0 ? [
             "During the interrupted turn the user sent the messages in steeredMessages. The interruption happened before you read them. Handle each one in this turn, oldest first, together with the current request.",
           ] : []),
           "Shell commands and background processes started in earlier turns may no longer be running, and their tool sessions may be gone. Do not block only because such a process or its tool session cannot be found or inspected.",
@@ -3316,7 +3323,7 @@ export async function executeNativeSession(
           isNativePiConversation(input) ? PAPERCLIP_CONVERSATION_REPLY_INSTRUCTION : "Then invoke exactly one paperclip_finish or paperclip_block with the accurate disposition.",
           ...(attachmentPrompt ? ["", attachmentPrompt] : []),
         ].join("\n"),
-        ...(steeredMessages.length > 0 ? { steeredMessages: steeredMessages.map(message => message.text) } : {}),
+        ...(steeredMessages.length > 0 && !steersInEvents ? { steeredMessages: steeredMessages.map(message => message.text) } : {}),
         completion: {
           revision: input.completionContract.contract.revision,
           criterionIds: input.completionContract.contract.criteria.map(criterion => criterion.id),
