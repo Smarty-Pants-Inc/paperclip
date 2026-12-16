@@ -31,6 +31,7 @@ import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_S
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
+import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 
 /**
@@ -452,8 +453,11 @@ export async function settleExhaustedRetainedHold(input: Source & { db: Db; envi
   let reason: string;
   try {
     // Like the retained repair (workspace-recovery.ts), a remote save's dead owner is proved gone by its boot lease.
+    // A run a person stopped does not take that proof: settling it asks for an automatic continuation, which would
+    // undo the Stop. It waits on a foreign owner as it always did, and the person's next message resumes the task.
+    const [source] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
     const owned = await withNativeWorkspaceFinalizationOwnership({ db, companyId: input.companyId, runId: input.runId,
-      retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: true },
+      retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: !(source && isStoppedOnRequest(source)) },
     ownership => continueFromLastSavedWorkspace({ ...input, ownership }));
     if (owned.acquired && owned.value.kind !== "ineligible") return true;
     reason = !owned.acquired ? "ownership_busy" : owned.value.kind === "ineligible" ? owned.value.reason : "fallback_failed";

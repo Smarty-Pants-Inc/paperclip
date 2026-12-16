@@ -31,7 +31,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     await database?.cleanup();
   });
 
-  async function seed(ownerBoot: "fenced" | "live") {
+  async function seed(ownerBoot: "fenced" | "live", source: "failed" | "user_stop" | "superseded_review" = "failed") {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), earlierRunId = randomUUID();
     const workspaceId = randomUUID(), leaseId = randomUUID(), snapshotId = randomUUID(), actionId = randomUUID();
     const providerLeaseId = `bx_${runId.slice(0, 8)}`, bootId = `boot-${randomUUID()}`;
@@ -61,7 +61,17 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
       key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
     // The source run: native, failed, its remote workspace still `prepared`. Its finalization owner was a
     // controller boot in a container that is gone.
-    const sourceStatus = { status: "failed" as const, errorCode: "native_provider_overloaded" };
+    // A person's Stop is recorded as the board's Stop route records it: the run is cancelled with no error code, by
+    // a user, with the native stop acknowledged. A superseded GitHub review is cancelled by the system with its code.
+    const sourceStatus = source === "user_stop"
+      ? { status: "cancelled" as const, errorCode: null,
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user",
+          cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board-user" },
+            reason: "Cancelled by a user", recordedAt: finishedAt.toISOString() },
+          executionCancellation: { state: "acknowledged" }, nativeCancellation: { dispatchState: "acknowledged" } } }
+      : source === "superseded_review"
+        ? { status: "cancelled" as const, errorCode: "github_review_superseded" }
+        : { status: "failed" as const, errorCode: "native_provider_overloaded" };
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, ...sourceStatus,
       runtimeMode: "native", contextSnapshot: { issueId },
       createdAt: new Date(finishedAt.getTime() - 600_000), startedAt: new Date(finishedAt.getTime() - 590_000), finishedAt,
@@ -86,7 +96,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     await db.insert(issueRecoveryActions).values({ id: actionId, companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${runId}`, status: "resolved", outcome: "blocked",
       ownerType: "system", nextAction: "Recovering saved work…", resolvedAt: finishedAt, createdAt: finishedAt,
-      evidence: { runId, originalFailureCode: sourceStatus.errorCode, workspaceRestoreFailure: "restore_failed",
+      evidence: { runId, originalFailureCode: sourceStatus.errorCode ?? undefined, workspaceRestoreFailure: "restore_failed",
         workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] },
         automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown",
           recordedAt: finishedAt.toISOString() },
@@ -114,6 +124,39 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect(settled, "the hold is settled").toBe(true);
     expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
     expect(task!.status, "the task continues from the last save").toBe("todo");
+  }, 60_000);
+
+  it("control: a failed run's dead-owner hold still asks for an automatic continuation", async () => {
+    const f = await seed("fenced");
+    expect(await settle(f)).toBe(true);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    expect(hold!.evidence.continuationDelivery).toBe("pending");
+  }, 60_000);
+
+  it("control: a superseded review's fenced owner boot is still proved gone, and the task names the person's route", async () => {
+    const f = await seed("fenced", "superseded_review");
+    expect(await settle(f)).toBe(true);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(hold).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(hold!.evidence.continuationDelivery).toBe("not_requested");
+    expect(task!.status).toBe("blocked");
+    expect(task!.unblockDescriptor).toMatchObject({ owner: "board" });
+  }, 60_000);
+
+  it("a person's Stop does not take the fenced-owner proof: it waits as ownership_busy, nothing is settled", async () => {
+    const f = await seed("fenced", "user_stop");
+    const settled = await settle(f);
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    console.info("user stop", JSON.stringify({ settled, status: hold!.status, outcome: hold!.outcome,
+      check: hold!.evidence.retainedSourceFallbackCheck, continuationDelivery: hold!.evidence.continuationDelivery, task: task!.status }));
+    expect(settled, "the hold is not settled").toBe(false);
+    expect(hold).toMatchObject({ status: "resolved", outcome: "blocked" });
+    expect(hold!.evidence.retainedSourceFallback, "no fallback is recorded").toBeUndefined();
+    expect(hold!.evidence.continuationDelivery, "no continuation is requested").toBeUndefined();
+    expect((hold!.evidence.retainedSourceFallbackCheck as { reason?: string } | undefined)?.reason).toBe("ownership_busy");
+    expect(task!.status, "the task is left as it was").toBe("blocked");
   }, 60_000);
 
   it("guard: an owner boot whose lease is still live keeps the hold waiting", async () => {
