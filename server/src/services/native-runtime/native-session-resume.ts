@@ -146,7 +146,9 @@ export const SESSION_CANNOT_CONTINUE_CODES: ReadonlySet<string> = new Set(["nati
   // A typed session.open rejection that requires action (authentication, permission, invalid request): the provider refused to start a session; it needs a fresh one.
   "native_provider_startup_rejected",
   // The provider closed the session: the executor classifies it as needing a fresh one (native-session-executor.ts NATIVE_PROVIDER_SESSION_CLOSED).
-  "native_provider_session_closed"]);
+  "native_provider_session_closed",
+  // The provider process exited (its own code, recorded as the run's failure when nothing else classified it).
+  "provider_process_exited", "provider_exited"]);
 
 /** POSITIVE evidence that a provider-terminal run lost its box, not its session. All TYPED, none read from text:
  *  - the failure's own provider code (failureDetail.originalFailureCode, saved by the executor from the error) is `notification_transport_failed`: the notification stream
@@ -172,10 +174,14 @@ export function nativeRunLostItsBox(run: { errorCode?: string | null; lostBoxEvi
  * when the stream breaks, and it is the lost box's own event, not the provider's). A run with this evidence is not kept, however the failure later surfaced
  * (a transport loss, a runner exit) and whatever stop receipt teardown wrote. */
 export async function nativeRunProviderEnded(db: Pick<Db, "select">, run: { id: string; companyId: string }): Promise<boolean> {
+  // The TYPED code of the event (never the serialized text: a provider's message may mention another code): a session.failed carries it under error.code or at the top
+  // level, a diagnostic at the top level or under the wrapped runner event.
+  const failedCode = sql`coalesce(${heartbeatRunEvents.payload}#>>'{error,code}', ${heartbeatRunEvents.payload}->>'code', ${heartbeatRunEvents.payload}#>>'{prpEvent,payload,error,code}', ${heartbeatRunEvents.payload}#>>'{prpEvent,payload,code}', '')`;
+  const diagnosticCode = sql`coalesce(${heartbeatRunEvents.payload}->>'code', ${heartbeatRunEvents.payload}#>>'{prpEvent,payload,code}', '')`;
   const [ended] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId),
     eq(heartbeatRunEvents.runId, run.id), or(
-      and(eq(heartbeatRunEvents.eventType, "session.failed"), sql`${heartbeatRunEvents.payload}::text !~ 'notification_transport_failed'`),
-      and(eq(heartbeatRunEvents.eventType, "harness.diagnostic"), sql`${heartbeatRunEvents.payload}::text ~ 'provider_(process_)?exited'`)))).limit(1);
+      and(eq(heartbeatRunEvents.eventType, "session.failed"), sql`${failedCode} <> ${NATIVE_TRANSPORT_LOSS_CODE}`),
+      and(eq(heartbeatRunEvents.eventType, "harness.diagnostic"), sql`${diagnosticCode} in ('provider_process_exited', 'provider_exited')`)))).limit(1);
   return Boolean(ended);
 }
 
@@ -426,7 +432,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
 
 export async function findNativeSessionResumeRunForKeep(db: Db, input: NativeSessionResumeSelection) {
   if (!isNativeSessionId(input.normalizedSessionId)) {
-    // TEST build only (tracker 4605).
+    // TEST build only.
     try {
       warnNativeCheckpointNotAccepted("resume_session_id_valid", input.currentRunId, input.normalizedSessionId, true, false);
     } catch { /* measuring only */ }
@@ -690,7 +696,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       sql`${heartbeatRuns.nativeIssueId}::text = ${input.issueId}`,
       sql`${heartbeatRuns.nativeSessionId}::text = ${input.normalizedSessionId}`,
     ));
-  // TEST build only (tracker 4605): the unchanged query cannot distinguish a
+  // TEST build only: the unchanged query cannot distinguish a
   // refused newest-progress barrier from an empty search; found stays unknown.
   try {
     if (!run) {

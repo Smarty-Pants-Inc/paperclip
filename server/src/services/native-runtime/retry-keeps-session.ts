@@ -35,14 +35,14 @@ async function sessionVetoed(tx: Db, run: typeof heartbeatRuns.$inferSelect, asO
     || currentRunFailureText(run)?.trim() === RETAINED_BINDING_MISSING
     // A controller restore that failed (a missing journal, an invalid recovery digest) left the owner unusable: a follower that failed on it did no provider work, but a
     // continuation of it would select the same unusable owner again.
-    || currentRunFailureText(run)?.trim().startsWith(CONTROLLER_RECOVERY_MISSING_EVIDENCE) === true
+    || currentRunFailureText(run)?.trim().startsWith(CONTROLLER_RECOVERY_FAILURE_PREFIX) === true
     // The provider ended (exited, or reported its session failed with its own cause) under ANY outer failure code: a provider exit followed by a runner exit or a stream loss
     // surfaces as another code, and teardown writes the same receipts.
     || judged.providerEnded === true
     || isPiChatStartupModelRejection(run, run.driverKind, await readPiChatTerminalAttempt(tx, run));
 }
 
-const CONTROLLER_RECOVERY_MISSING_EVIDENCE = "native_controller_recovery_missing_evidence";
+const CONTROLLER_RECOVERY_FAILURE_PREFIX = "native_controller_recovery_";
 const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
 
 /** The kept-session stamp counts only on a context that did not also ask for a fresh session: a run that starts fresh did not resume, so it spent nothing. One
@@ -169,7 +169,7 @@ async function keepsSessionAfterStoppedRun(tx: Db, input: {
   // takes a refused attach back. Its model Retry starts a fresh session, as the next message and recovery do.
   // One resume per failed chain: stock's own continuation, or an earlier Retry that kept the session (or a bounded
   // retry that copied that Retry's context), already tried it. Stock's own Retry context always asks for fresh.
-  // One exception (tracker 23133): this person's Retry may resume after the automatic continuation when that
+  // One exception: this person's Retry may resume after the automatic continuation when that
   // continuation ended by process loss with its session backup current; a lost process does not show the session
   // is unusable. Only a person's Retry reaches this check; automatic retries stay fresh.
   // A kept-session stamp is spent only by a run that took the session up: a stamped continuation that failed before any provider work (noWork: the resume was
@@ -266,7 +266,7 @@ export async function retryKeepsSession(tx: Db, input: {
   if (isPiChatStartupModelRejection(source, source.driverKind, await readPiChatTerminalAttempt(tx, source))) return false;
   // One resume per failed chain: stock's own continuation, or an earlier Retry that kept the session (or a bounded
   // retry that copied that Retry's context), already tried it. Stock's own Retry context always asks for fresh.
-  // One exception (tracker 23133): this person's Retry may resume after the automatic continuation when that
+  // One exception: this person's Retry may resume after the automatic continuation when that
   // continuation ended by process loss with its session backup current; a lost process does not show the session
   // is unusable. Only a person's Retry reaches this check; automatic retries stay fresh.
   if (keptSessionOnRetry(source.contextSnapshot)) return false;

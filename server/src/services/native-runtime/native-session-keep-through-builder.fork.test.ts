@@ -240,7 +240,7 @@ describe("a lagging saved pointer keeps through the second hop", () => {
 
 describe("one refusal list: the selector stops at it and the builder refuses it", () => {
   it.each(["native_checkpoint_resume_refused", "native_event_replay_conflict", "runner_task_admission_rejected", "native_provider_startup_rejected", "native_session_cleanup_quarantined",
-    "native_provider_session_closed", "native_provider_state_incompatible", "native_provider_side_effect_pending"])("%s: a newest follow-up that carries it is never resumed", async errorCode => {
+    "native_provider_session_closed", "native_provider_state_incompatible", "native_provider_side_effect_pending", "provider_process_exited", "provider_exited"])("%s: a newest follow-up that carries it is never resumed", async errorCode => {
     const f = world(); await f.setup();
     const owner = await f.ownRun(0);
     await f.pointer(owner);
@@ -285,12 +285,29 @@ describe("the findings of the last reads, each with its own case", () => {
       expect((await f.rebuilt({ stamped: true })).reused).toBe(false);
     }, 60_000);
 
-  it("a follow-up that failed because the controller restore failed does not look like no work: the continuation after it starts new", async () => {
-    const f = world(); await f.setup();
-    const owner = await f.ownRun(0, { status: "failed", errorCode: "native_session_interrupted", completed: true });
-    await f.pointer(owner);
-    const restoreFailed = await f.unstarted(5, owner, { errorCode: "adapter_failed", stamp: true, error: "native_controller_recovery_missing_evidence:snapshot_digest_or_checkpoint_binding" });
-    expect(await f.keeps(restoreFailed)).toBe(false);
+  it.each(["native_controller_recovery_missing_evidence:snapshot_digest_or_checkpoint_binding", "native_controller_recovery_unsupported:metadata_format",
+    "native_controller_recovery_dependency_unavailable:checkpoint_authority_unreadable", "native_controller_recovery_wait_authority_changed"])(
+    "a follow-up that failed because the controller restore failed (%s) does not look like no work: the continuation after it starts new", async error => {
+      const f = world(); await f.setup();
+      const owner = await f.ownRun(0, { status: "failed", errorCode: "native_session_interrupted", completed: true });
+      await f.pointer(owner);
+      const restoreFailed = await f.unstarted(5, owner, { errorCode: "adapter_failed", stamp: true, error });
+      expect(await f.keeps(restoreFailed)).toBe(false);
+    }, 60_000);
+
+  // Provider-ended evidence is read by its TYPED code, never by the serialized text: a provider's message that merely names another code is not that code.
+  it("a session.failed with the provider's own code is not kept even when its message names the transport code; a diagnostic that only mentions a provider exit is not a veto", async () => {
+    const f = await (async () => { const w = world(); await w.setup(); return w; })();
+    const ended = await f.ownRun(0, { status: "failed", errorCode: "native_session_interrupted", completed: true,
+      events: [{ eventType: "session.failed", payload: { error: { code: "provider_exited", message: "the stream failed earlier: notification_transport_failed" } } }] });
+    await f.pointer(ended);
+    expect(await f.keeps(ended)).toBe(false);
+    expect((await f.rebuilt({ stamped: true })).reused).toBe(false);
+    const g = world(); await g.setup();
+    const mention = await g.ownRun(0, { status: "failed", errorCode: "native_session_interrupted", completed: true,
+      events: [{ eventType: "harness.diagnostic", payload: { code: "notification_transport_failed", message: "no provider_exited was seen here" } }] });
+    await g.pointer(mention);
+    expect(await g.keeps(mention)).toBe(true);
   }, 60_000);
 
   it("a follow-up that failed before any provider work and carries NO stamp starts a new session at once, as before the keep rule", async () => {
