@@ -492,6 +492,10 @@ function isolatedTestEnv() {
   // Tests may launch independent runner fixtures with a different root/inventory.
   delete env.PAPERCLIP_CI_TEST_SELECTION;
   delete env.PAPERCLIP_CI_SELECTION_HASH;
+  // The trusted workflow's PR file list (upstream #25407) is CI planning input,
+  // not server configuration. Under test it becomes a host env value that run
+  // failure redaction folds into one RegExp, which V8 rejects once it is large.
+  delete env.PAPERCLIP_CI_CHANGED_FILES_JSON;
   mkdirSync(env.PAPERCLIP_HOME, { recursive: true });
   mkdirSync(env.TMPDIR, { recursive: true });
   return { testRoot, env };
