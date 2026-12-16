@@ -2172,7 +2172,10 @@ export function TaskChatComposer({
                   <DropdownMenuItem onSelect={() => void submit(undefined, true)}>Reopen and send</DropdownMenuItem>
                 ) : null}
                 {offerDelivery ? [
-                  ...(offerDelivery.canSteer ? [["steer", "Steer", "After the current tool calls", defaultKey]] : []),
+                  // Steer is offered whenever the live reply can take it, now or at its next boundary (not "unsupported").
+                  // The send key shows beside it only when a plain Send steers (no Queue or Interrupt default).
+                  ...(offerDelivery.canSteer || !offerDelivery.waitsForReply
+                    ? [["steer", "Steer", "After the current tool calls", offerDelivery.defaultMode ? "" : defaultKey]] : []),
                   ["queue", "Queue", "After this reply finishes", queueKey],
                   ["interrupt", offerDelivery.hasBacklog ? "Interrupt and send waiting messages in order" : "Interrupt", "Stop this reply and send now", interruptKey],
                 ]
