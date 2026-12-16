@@ -13,6 +13,7 @@ import { heartbeatService } from "./heartbeat.js";
 import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
 import { continuationKeepsSession, retryKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { requestTaskRetry } from "./task-retry.js";
+import { mergeCoalescedContextSnapshot } from "./heartbeat/run-preparation.js";
 // The context key a kept-session continuation carries (one resume per failed chain).
 const KEPT_SESSION_CONTINUATION_KEY = "keptSessionContinuation";
 
@@ -133,6 +134,29 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
     expect(context.forceFreshSession).not.toBe(true);
   }, 60_000);
+
+  // A Board wake that asks for a fresh session itself is honoured on a kept continuation: only the stock Retry reset is withdrawn.
+  it("a Board wake that asks for a fresh session on a pending continuation stays fresh", async () => {
+    const f = await failedPiRun();
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" })).toMatchObject({ kind: "continued", delivery: "recorded" });
+    await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", requestedByActorType: "user", requestedByActorId: userId,
+      payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, taskId: f.issueId, forceFreshSession: true, triggeredBy: "board", actorId: userId } });
+    await heartbeatService(db).drainActiveRunExecutions();
+    const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+      .filter(run => run.id !== f.runId && (run.contextSnapshot as { issueId?: string } | null)?.issueId === f.issueId);
+    expect(runs).toHaveLength(1);
+    expect((runs[0]!.contextSnapshot as Record<string, unknown>).forceFreshSession).toBe(true);
+  }, 60_000);
+
+  // The merge of a coalesced wake into a kept continuation (a Board retry of the original failure while the successor is queued): the stock Retry reset is
+  // removed from the merged context, a caller-requested fresh session is not.
+  it("a coalesced stock Retry never takes the session from a kept continuation; a caller-requested fresh session still does", () => {
+    const kept = { issueId: "i", keptSessionContinuation: true };
+    expect(mergeCoalescedContextSnapshot(kept, { issueId: "i", forceFreshSession: true, taskRetryRequestId: "r" }).forceFreshSession).toBeUndefined();
+    expect(mergeCoalescedContextSnapshot(kept, { issueId: "i", forceFreshSession: true, wakeReason: "retry_failed_run" }).forceFreshSession).toBeUndefined();
+    expect(mergeCoalescedContextSnapshot(kept, { issueId: "i", forceFreshSession: true, wakeReason: "manual" }).forceFreshSession).toBe(true);
+    expect(mergeCoalescedContextSnapshot({ issueId: "i" }, { issueId: "i", forceFreshSession: true, taskRetryRequestId: "r" }).forceFreshSession).toBe(true);
+  });
 
   // A typed stale-backup refusal is recorded as a replay conflict; board reconciliation can still deliver such a run, but its session must not be kept.
   it("a session refused as a stale backup (replay conflict) is not nominated for keeping", async () => {

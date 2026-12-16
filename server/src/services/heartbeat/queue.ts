@@ -4794,9 +4794,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const keepsSession = await (await import("../native-runtime/retry-keeps-session.js")).continuationKeepsSession(tx as unknown as Db,
               { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: continuationToDeliver.sourceRunId });
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot, keepsSession));
-            // The keep wins over the stock fresh request a person's move-forward Retry carries (task Retry always asks fresh), unless the person asked for a
-            // fresh start themselves.
-            if (keepsSession && !enrichedContextSnapshot.explicitStartFresh) delete enrichedContextSnapshot.forceFreshSession;
+            // The keep wins over the stock fresh request a person's move-forward Retry carries (task Retry always asks fresh). A fresh session the CALLER asked
+            // for (a Board wake or Retry that sets it itself, as the Retry cleanup below also honours) is not withdrawn.
+            if (keepsSession && !enrichedContextSnapshot.explicitStartFresh && opts.contextSnapshot?.forceFreshSession !== true)
+              delete enrichedContextSnapshot.forceFreshSession;
           }
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
