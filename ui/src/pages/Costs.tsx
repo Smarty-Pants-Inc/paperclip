@@ -50,15 +50,6 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const NO_COMPANY = "__none__";
-const SUBSCRIPTION_REFRESH_COOLDOWN_MS = 5 * 60_000;
-const SUBSCRIPTION_STALE_WINDOW_MS = 6 * 60 * 60 * 1000;
-const SUBSCRIPTION_RECHECK_DELAY_MS = 1_500;
-const subscriptionRefreshCooldownByCompany = new Map<string, number>();
-
-export function resetSubscriptionRefreshCooldownForTests(): void {
-  subscriptionRefreshCooldownByCompany.clear();
-}
-
 export type CostsMainTab = "overview" | "budgets" | "providers" | "billers" | "finance" | "decisions" | "fast-responses";
 
 export function resolveCostsMainTab(input: {
@@ -206,7 +197,7 @@ export function Costs({
   lockTab = false,
   hideBudgetsTab = false,
 }: CostsProps = {}) {
-  const { selectedCompanyId, selectedCompany } = useCompany();
+  const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const cloudInstance = useCloudInstance();
@@ -233,14 +224,6 @@ export function Costs({
   );
   const [activeProvider, setActiveProvider] = useState("all");
   const [activeBiller, setActiveBiller] = useState("all");
-  const activeMainTab = lockTab
-    ? resolveCostsMainTab({
-        tab: null,
-        initialTab,
-        lockTab: true,
-        hideFastResponsesTab,
-      })
-    : mainTab;
   const showSummaryChrome = !(embedded && lockTab && initialTab === "budgets");
 
   const {
@@ -303,48 +286,21 @@ export function Costs({
     queryFn: () => subscriptionsApi.report(companyId, from || undefined, to || undefined),
     enabled: !!selectedCompanyId && customReady && showSummaryChrome,
     refetchInterval: 30_000,
-    staleTime: 10_000,
   });
   const invalidateSubscriptions = () => { void queryClient.invalidateQueries({ queryKey: ["cost-subscriptions", companyId] }); };
-  const subscriptionRecheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const discoveryCompany = useRef<string | null>(null);
+  const discoverSubscriptions = useMutation({ mutationFn: (id: string) => subscriptionsApi.refresh(id),
+    onSuccess: (_data, id) => { void queryClient.invalidateQueries({ queryKey: ["cost-subscriptions", id] }); } });
   useEffect(() => {
-    return () => {
-      if (subscriptionRecheckTimerRef.current != null) {
-        clearTimeout(subscriptionRecheckTimerRef.current);
-      }
-    };
-  }, []);
-  const discoverSubscriptions = useMutation({
-    mutationFn: ({ id }: { id: string; manual?: boolean; hasStaleAccount?: boolean }) =>
-      subscriptionsApi.refresh(id),
-    onSuccess: (_data, { id, manual, hasStaleAccount }) => {
-      if (!manual && !hasStaleAccount) return;
-      if (subscriptionRecheckTimerRef.current != null) {
-        clearTimeout(subscriptionRecheckTimerRef.current);
-      }
-      subscriptionRecheckTimerRef.current = setTimeout(() => {
-        subscriptionRecheckTimerRef.current = null;
-        void queryClient.invalidateQueries({ queryKey: ["cost-subscriptions", id] });
-      }, SUBSCRIPTION_RECHECK_DELAY_MS);
-    },
-  });
-  useEffect(() => {
-    if (!selectedCompanyId || !showSummaryChrome || !subscriptions?.canRefresh) return;
-    const now = Date.now();
-    const lastAttemptAt = subscriptionRefreshCooldownByCompany.get(selectedCompanyId);
-    if (lastAttemptAt !== undefined && now - lastAttemptAt < SUBSCRIPTION_REFRESH_COOLDOWN_MS) return;
-    subscriptionRefreshCooldownByCompany.set(selectedCompanyId, now);
-    const hasStaleAccount = subscriptions.accounts.some(
-      (account) =>
-        !account.lastCheckedAt || now - Date.parse(account.lastCheckedAt) >= SUBSCRIPTION_STALE_WINDOW_MS,
-    );
-    discoverSubscriptions.mutate({ id: selectedCompanyId, hasStaleAccount });
-  }, [selectedCompanyId, showSummaryChrome, subscriptions, discoverSubscriptions.mutate]);
+    if (!selectedCompanyId || !showSummaryChrome || !subscriptions?.canRefresh || discoveryCompany.current === selectedCompanyId) return;
+    discoveryCompany.current = selectedCompanyId;
+    discoverSubscriptions.mutate(selectedCompanyId);
+  }, [selectedCompanyId, showSummaryChrome, subscriptions?.canRefresh, discoverSubscriptions.mutate]);
 
   const { data: budgetData, isLoading: budgetLoading, error: budgetError } = useQuery({
     queryKey: queryKeys.budgets.overview(companyId),
-    queryFn: ({ signal }) => budgetsApi.overview(companyId, { signal }),
-    enabled: !!selectedCompanyId,
+    queryFn: () => budgetsApi.overview(companyId),
+    enabled: !!selectedCompanyId && customReady,
     refetchInterval: 30_000,
     staleTime: 5_000,
   });
@@ -360,7 +316,7 @@ export function Costs({
   const policyMutation = useMutation({
     mutationFn: ({ summary, changes }: {
       summary: BudgetPolicySummary;
-      changes: Partial<Pick<BudgetPolicySummary, "amount" | "windowKind" | "reservationCents" | "unpricedUsagePolicy">>;
+      changes: Partial<Pick<BudgetPolicySummary, "amount" | "reservationCents" | "unpricedUsagePolicy">>;
     }) => budgetsApi.upsertPolicy(companyId, {
       scopeType: summary.scopeType,
       scopeId: summary.scopeId,
@@ -377,6 +333,48 @@ export function Costs({
     onSuccess: invalidateBudgetViews,
   });
 
+  const { data: spendData, isLoading: spendLoading, error: spendError } = useQuery({
+    queryKey: queryKeys.costs(companyId, reportQueryFrom, reportQueryTo),
+    queryFn: async () => {
+      const [summary, byAgent, byProject, byAgentModel] = await Promise.all([
+        costsApi.summary(companyId, from || undefined, to || undefined),
+        costsApi.byAgent(companyId, from || undefined, to || undefined),
+        costsApi.byProject(companyId, from || undefined, to || undefined),
+        costsApi.byAgentModel(companyId, from || undefined, to || undefined),
+      ]);
+      return { summary, byAgent, byProject, byAgentModel };
+    },
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome,
+    refetchInterval: 30_000,
+  });
+
+  const { data: userSpendData, error: userSpendError } = useQuery({
+    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-user"],
+    queryFn: () => costsApi.byUser(companyId, from || undefined, to || undefined),
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome && mainTab === "overview",
+    refetchInterval: 30_000,
+  });
+
+  const { data: financeData, isLoading: financeLoading, error: financeError } = useQuery({
+    queryKey: [
+      queryKeys.financeSummary(companyId, reportQueryFrom, reportQueryTo),
+      queryKeys.financeByBiller(companyId, reportQueryFrom, reportQueryTo),
+      queryKeys.financeByKind(companyId, reportQueryFrom, reportQueryTo),
+      queryKeys.financeEvents(companyId, reportQueryFrom, reportQueryTo, 18),
+    ],
+    queryFn: async () => {
+      const [summary, byBiller, byKind, events] = await Promise.all([
+        costsApi.financeSummary(companyId, from || undefined, to || undefined),
+        costsApi.financeByBiller(companyId, from || undefined, to || undefined),
+        costsApi.financeByKind(companyId, from || undefined, to || undefined),
+        costsApi.financeEvents(companyId, from || undefined, to || undefined, 18),
+      ]);
+      return { summary, byBiller, byKind, events };
+    },
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome,
+    refetchInterval: 30_000,
+  });
+
   const [expandedAgents, setExpandedAgents] = useState<Set<string | null>>(new Set());
   useEffect(() => {
     setExpandedAgents(new Set());
@@ -391,131 +389,9 @@ export function Costs({
     });
   }
 
-  const { data: costSummary, isLoading: costSummaryLoading, error: costSummaryError } = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "summary"],
-    queryFn: ({ signal }) => costsApi.summary(companyId, from || undefined, to || undefined, { signal }),
-    enabled: !!selectedCompanyId && customReady && showSummaryChrome,
-    refetchInterval: 30_000,
-    staleTime: 10_000,
-  });
-
-  const { data: costOverview, isLoading: costOverviewLoading, error: costOverviewError } = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "overview"],
-    queryFn: async ({ signal }) => {
-      const [byAgent, byProject] = await Promise.all([
-        costsApi.byAgent(companyId, from || undefined, to || undefined, { signal }),
-        costsApi.byProject(companyId, from || undefined, to || undefined, { signal }),
-      ]);
-      return { byAgent, byProject };
-    },
-    enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview",
-    refetchInterval: 30_000,
-    staleTime: 10_000,
-  });
-
-  const overviewEventTotal = useMemo(
-    () => (costOverview?.byAgent ?? []).reduce((sum, row) => sum + row.eventCount, 0),
-    [costOverview?.byAgent],
-  );
-
-  const {
-    data: agentModelList,
-    isLoading: agentModelLoading,
-    isFetching: agentModelFetching,
-    error: agentModelError,
-    refetch: refetchAgentModels,
-  } = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-agent-model"],
-    queryFn: ({ signal }) => costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
-    enabled:
-      !!selectedCompanyId &&
-      customReady &&
-      showSummaryChrome &&
-      activeMainTab === "overview" &&
-      expandedAgents.size > 0,
-    refetchInterval: 30_000,
-    staleTime: 10_000,
-  });
-
-  const modelEventTotal = useMemo(
-    () => (agentModelList ?? []).reduce((sum, row) => sum + row.eventCount, 0),
-    [agentModelList],
-  );
-  const lastRefetchedOverviewTotalRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (
-      !selectedCompanyId ||
-      !customReady ||
-      !showSummaryChrome ||
-      activeMainTab !== "overview" ||
-      expandedAgents.size === 0 ||
-      !agentModelList ||
-      agentModelFetching
-    ) {
-      return;
-    }
-    if (overviewEventTotal === modelEventTotal) {
-      lastRefetchedOverviewTotalRef.current = `${companyId}:${reportQueryFrom ?? ""}:${reportQueryTo ?? ""}:${overviewEventTotal}`;
-      return;
-    }
-    const token = `${companyId}:${reportQueryFrom ?? ""}:${reportQueryTo ?? ""}:${overviewEventTotal}`;
-    if (lastRefetchedOverviewTotalRef.current === token) return;
-    lastRefetchedOverviewTotalRef.current = token;
-    void refetchAgentModels();
-  }, [
-    activeMainTab,
-    agentModelFetching,
-    agentModelList,
-    companyId,
-    customReady,
-    expandedAgents.size,
-    modelEventTotal,
-    overviewEventTotal,
-    refetchAgentModels,
-    reportQueryFrom,
-    reportQueryTo,
-    selectedCompanyId,
-    showSummaryChrome,
-  ]);
-
-  const { data: userSpendData, error: userSpendError } = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-user"],
-    queryFn: ({ signal }) => costsApi.byUser(companyId, from || undefined, to || undefined, { signal }),
-    enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview",
-    refetchInterval: 30_000,
-    staleTime: 10_000,
-  });
-
-  const { data: financeSummary, isLoading: financeSummaryLoading, error: financeSummaryError } = useQuery({
-    queryKey: queryKeys.financeSummary(companyId, reportQueryFrom, reportQueryTo),
-    queryFn: ({ signal }) => costsApi.financeSummary(companyId, from || undefined, to || undefined, { signal }),
-    enabled: !!selectedCompanyId && customReady && showSummaryChrome,
-    refetchInterval: 30_000,
-    staleTime: 10_000,
-  });
-
-  const { data: financeBreakdown, isLoading: financeBreakdownLoading, error: financeBreakdownError } = useQuery({
-    queryKey: [
-      queryKeys.financeByBiller(companyId, reportQueryFrom, reportQueryTo),
-      queryKeys.financeByKind(companyId, reportQueryFrom, reportQueryTo),
-      queryKeys.financeEvents(companyId, reportQueryFrom, reportQueryTo, 18),
-    ],
-    queryFn: async ({ signal }) => {
-      const [byBiller, byKind, events] = await Promise.all([
-        costsApi.financeByBiller(companyId, from || undefined, to || undefined, { signal }),
-        costsApi.financeByKind(companyId, from || undefined, to || undefined, { signal }),
-        costsApi.financeEvents(companyId, from || undefined, to || undefined, 18, { signal }),
-      ]);
-      return { byBiller, byKind, events };
-    },
-    enabled: !!selectedCompanyId && customReady && activeMainTab === "finance",
-    refetchInterval: 30_000,
-    staleTime: 10_000,
-  });
-
   const agentModelRows = useMemo(() => {
     const map = new Map<string | null, CostByAgentModel[]>();
-    for (const row of agentModelList ?? []) {
+    for (const row of spendData?.byAgentModel ?? []) {
       const rows = map.get(row.agentId) ?? [];
       rows.push(row);
       map.set(row.agentId, rows);
@@ -524,56 +400,56 @@ export function Costs({
       map.set(agentId, rows.slice().sort((a, b) => b.costCents - a.costCents));
     }
     return map;
-  }, [agentModelList]);
+  }, [spendData?.byAgentModel]);
 
   const { data: providerData, error: providerError } = useQuery({
     queryKey: queryKeys.usageByProvider(companyId, reportQueryFrom, reportQueryTo),
-    queryFn: ({ signal }) => costsApi.byProvider(companyId, from || undefined, to || undefined, { signal }),
-    enabled: !!selectedCompanyId && customReady && (activeMainTab === "providers" || activeMainTab === "billers"),
+    queryFn: () => costsApi.byProvider(companyId, from || undefined, to || undefined),
+    enabled: !!selectedCompanyId && customReady && (mainTab === "providers" || mainTab === "billers"),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
   const { data: billerData, error: billerError } = useQuery({
     queryKey: queryKeys.usageByBiller(companyId, reportQueryFrom, reportQueryTo),
-    queryFn: ({ signal }) => costsApi.byBiller(companyId, from || undefined, to || undefined, { signal }),
-    enabled: !!selectedCompanyId && customReady && activeMainTab === "billers",
+    queryFn: () => costsApi.byBiller(companyId, from || undefined, to || undefined),
+    enabled: !!selectedCompanyId && customReady && mainTab === "billers",
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
   const { data: weekData, error: weekError } = useQuery({
     queryKey: queryKeys.usageByProvider(companyId, weekRange.from, weekRange.to),
-    queryFn: ({ signal }) => costsApi.byProvider(companyId, weekRange.from, weekRange.to, { signal }),
-    enabled: !!selectedCompanyId && (activeMainTab === "providers" || activeMainTab === "billers"),
+    queryFn: () => costsApi.byProvider(companyId, weekRange.from, weekRange.to),
+    enabled: !!selectedCompanyId && (mainTab === "providers" || mainTab === "billers"),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
   const { data: weekBillerData, error: weekBillerError } = useQuery({
     queryKey: queryKeys.usageByBiller(companyId, weekRange.from, weekRange.to),
-    queryFn: ({ signal }) => costsApi.byBiller(companyId, weekRange.from, weekRange.to, { signal }),
-    enabled: !!selectedCompanyId && activeMainTab === "billers",
+    queryFn: () => costsApi.byBiller(companyId, weekRange.from, weekRange.to),
+    enabled: !!selectedCompanyId && mainTab === "billers",
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
   const { data: windowData, error: windowError } = useQuery({
     queryKey: queryKeys.usageWindowSpend(companyId),
-    queryFn: ({ signal }) => costsApi.windowSpend(companyId, { signal }),
-    enabled: !!selectedCompanyId && activeMainTab === "providers",
+    queryFn: () => costsApi.windowSpend(companyId),
+    enabled: !!selectedCompanyId && mainTab === "providers",
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
   const { data: quotaData, isLoading: quotaLoading, error: quotaFetchError } = useQuery({
     queryKey: queryKeys.usageQuotaWindows(companyId),
-    queryFn: ({ signal }) => costsApi.quotaWindows(companyId, { signal }),
+    queryFn: () => costsApi.quotaWindows(companyId),
     structuralSharing: (previous, incoming) => retainQuotaWindows(
       previous as ProviderQuotaResult[] | undefined,
       incoming as ProviderQuotaResult[],
     ),
-    enabled: !!selectedCompanyId && activeMainTab === "providers",
+    enabled: !!selectedCompanyId && mainTab === "providers",
     refetchInterval: 300_000,
     staleTime: 60_000,
   });
@@ -659,7 +535,7 @@ export function Costs({
   const deficitNotchByProvider = useMemo(() => {
     const map = new Map<string, boolean>();
     if (preset !== "mtd") return map;
-    const budget = costSummary?.budgetCents ?? 0;
+    const budget = spendData?.summary.budgetCents ?? 0;
     if (budget <= 0) return map;
     const now = new Date();
     const daysElapsed = now.getUTCDate();
@@ -670,7 +546,7 @@ export function Costs({
       map.set(providerKey, providerCostCents + burnRate * (daysInMonth - daysElapsed) > budget);
     }
     return map;
-  }, [preset, costSummary?.budgetCents, byProvider]);
+  }, [preset, spendData, byProvider]);
 
   const providers = useMemo(() => Array.from(byProvider.keys()), [byProvider]);
   const billers = useMemo(() => Array.from(byBiller.keys()), [byBiller]);
@@ -751,7 +627,7 @@ export function Costs({
     ];
   }, [byBiller]);
 
-  const topFinanceEvents = (financeBreakdown?.events ?? []) as FinanceEvent[];
+  const topFinanceEvents = (financeData?.events ?? []) as FinanceEvent[];
   const budgetPolicies = budgetData?.policies ?? [];
   const activeBudgetIncidents = budgetData?.activeIncidents ?? [];
   const budgetPoliciesByScope = useMemo(() => ({
@@ -769,17 +645,8 @@ export function Costs({
   }
 
   const showCustomPrompt = preset === "custom" && !customReady;
-  const showOverviewLoading = (costSummaryLoading || costOverviewLoading) && customReady;
-  const overviewError = Boolean((!costSummary && costSummaryError) || (!costOverview && costOverviewError));
-  const hasStaleSpendError = Boolean(
-    (costSummary && costSummaryError) ||
-    (activeMainTab === "overview" && costOverview && costOverviewError) ||
-    (activeMainTab === "overview" && expandedAgents.size > 0 && agentModelList && agentModelError),
-  );
-  const hasStaleFinanceError = Boolean(
-    (financeSummary && financeSummaryError) ||
-    (activeMainTab === "finance" && financeBreakdown && financeBreakdownError),
-  );
+  const showOverviewLoading = spendLoading && customReady;
+  const overviewError = !spendData && spendError;
   return (
     <div className="min-w-0 max-w-full space-y-6">
       {scopedAgentError && (
@@ -834,7 +701,7 @@ export function Costs({
             </div>
           ) : null}
 
-          {financeSummary?.currencies?.some((row) => row.currency !== "USD") && (
+          {financeData?.summary.currencies?.some((row) => row.currency !== "USD") && (
             <p role="status" className="text-sm text-muted-foreground">
               Finance headline totals are USD only. Other currencies are listed separately; no exchange-rate conversion is applied.
             </p>
@@ -853,34 +720,34 @@ export function Costs({
             <MetricTile
               label="Budget"
               value={activeBudgetIncidents.length > 0 ? String(activeBudgetIncidents.length) : (
-                costSummary?.budgetCents && costSummary.budgetCents > 0
-                  ? preset === "mtd" ? `${costSummary.utilizationPercent}%` : formatCents(costSummary.budgetCents)
+                spendData?.summary.budgetCents && spendData.summary.budgetCents > 0
+                  ? preset === "mtd" ? `${spendData.summary.utilizationPercent}%` : formatCents(spendData.summary.budgetCents)
                   : "Open"
               )}
               subtitle={
                 activeBudgetIncidents.length > 0
                   ? `${budgetData?.pausedAgentCount ?? 0} agents paused · ${budgetData?.pausedProjectCount ?? 0} projects paused`
-                  : costSummary?.budgetCents && costSummary.budgetCents > 0
-                    ? preset === "mtd" ? `${formatCents(costSummary.spendCents)} of ${formatCents(costSummary.budgetCents)} this month` : "Monthly limit"
+                  : spendData?.summary.budgetCents && spendData.summary.budgetCents > 0
+                    ? preset === "mtd" ? `${formatCents(spendData.summary.spendCents)} of ${formatCents(spendData.summary.budgetCents)} this month` : "Monthly limit"
                     : "No monthly cap configured"
               }
               icon={Coins}
             />
             <MetricTile
               label="Recorded charges"
-              value={financeSummary ? formatCents(financeSummary.netCents) : "—"}
-              subtitle={financeSummary ? (
+              value={financeData ? formatCents(financeData.summary.netCents) : "—"}
+              subtitle={financeData ? (
                 <>
-                  <span className="block whitespace-nowrap">{formatCents(financeSummary.debitCents)} debits</span>
-                  <span className="block whitespace-nowrap">{formatCents(financeSummary.creditCents)} credits</span>
+                  <span className="block whitespace-nowrap">{formatCents(financeData.summary.debitCents)} debits</span>
+                  <span className="block whitespace-nowrap">{formatCents(financeData.summary.creditCents)} credits</span>
                 </>
               ) : "Financial data unavailable"}
               icon={ReceiptText}
             />
             <MetricTile
               label="Finance events"
-              value={financeSummary ? String(financeSummary.eventCount) : "—"}
-              subtitle={financeSummary ? `${formatCents(financeSummary.estimatedDebitCents)} estimated in range` : "Financial data unavailable"}
+              value={financeData ? String(financeData.summary.eventCount) : "—"}
+              subtitle={financeData ? `${formatCents(financeData.summary.estimatedDebitCents)} estimated in range` : "Financial data unavailable"}
               icon={ArrowUpRight}
             />
           </div>
@@ -890,16 +757,13 @@ export function Costs({
           {discoverSubscriptions.error && <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
             <p>Connected accounts could not be checked. Existing subscription estimates are still shown.</p>
             {subscriptions?.canRefresh && <Button variant="outline" size="sm" disabled={discoverSubscriptions.isPending}
-              onClick={() => {
-                subscriptionRefreshCooldownByCompany.set(companyId, Date.now());
-                discoverSubscriptions.mutate({ id: companyId, manual: true });
-              }}>Retry account check</Button>}
+              onClick={() => discoverSubscriptions.mutate(companyId)}>Retry account check</Button>}
           </div>}
-          {activeMainTab === "overview" && costSummary && (costSummary.unpricedEventCount > 0 || costSummary.pendingRunCount > 0 || (costSummary.unknownBillingEventCount ?? 0) > 0) && (
+          {mainTab === "overview" && spendData && (spendData.summary.unpricedEventCount > 0 || spendData.summary.pendingRunCount > 0 || (spendData.summary.unknownBillingEventCount ?? 0) > 0) && (
             <CostDataQualityNotice key={`${companyId}:${reportQueryFrom}:${reportQueryTo}`} companyId={companyId}
               from={from || undefined} to={to || undefined} reportKey={queryKeys.costs(companyId, reportQueryFrom, reportQueryTo)}
-              unpricedCount={costSummary.unpricedEventCount} pendingCount={costSummary.pendingRunCount}
-              unknownBillingCount={costSummary.unknownBillingEventCount ?? 0} />
+              unpricedCount={spendData.summary.unpricedEventCount} pendingCount={spendData.summary.pendingRunCount}
+              unknownBillingCount={spendData.summary.unknownBillingEventCount ?? 0} />
           )}
         </div>
       ) : null}
@@ -909,14 +773,14 @@ export function Costs({
           Budget data could not be loaded. Please try again shortly.
         </p>
       ) : null}
-      {(hasStaleSpendError || hasStaleFinanceError || (budgetData && budgetError) || providerError || billerError || weekError || weekBillerError || windowError) ? (
+      {((spendData && spendError) || (financeData && financeError) || (budgetData && budgetError) || providerError || billerError || weekError || weekBillerError || windowError) ? (
         <p role="status" className="text-sm text-muted-foreground">
           Showing the last loaded data. Updates will resume automatically.
         </p>
       ) : null}
 
       {incidentMutation.error && <p role="alert" className="text-sm text-destructive">Could not update the budget. Check any pending runs or unpriced usage shown on this page, then try again.</p>}
-      <Tabs className="min-w-0 max-w-full" value={activeMainTab} onValueChange={(value) => { setMainTab(value as typeof mainTab); setSearchParams(current => { const next = new URLSearchParams(current); next.set("tab", value); return next; }, { replace: true }); }}>
+      <Tabs className="min-w-0 max-w-full" value={mainTab} onValueChange={(value) => { setMainTab(value as typeof mainTab); setSearchParams(current => { const next = new URLSearchParams(current); next.set("tab", value); return next; }, { replace: true }); }}>
         {!lockTab ? (
           <div className="max-w-full overflow-x-auto pb-2">
             <TabsList variant="line" className="justify-start">
@@ -949,13 +813,13 @@ export function Costs({
                       <CardTitle className="text-base">By agent</CardTitle>
                     </CardHeader>
                     <CardContent className="space-y-2 px-5">
-                      {(costOverview?.byAgent.length ?? 0) === 0 ? (
+                      {(spendData?.byAgent.length ?? 0) === 0 ? (
                         <p className="text-sm text-muted-foreground">No cost events yet.</p>
                       ) : (
-                        costOverview?.byAgent.map((row) => {
+                        spendData?.byAgent.map((row) => {
                           const modelRows = agentModelRows.get(row.agentId) ?? [];
                           const isExpanded = expandedAgents.has(row.agentId);
-                          const hasBreakdown = row.eventCount > 0 || modelRows.length > 0;
+                          const hasBreakdown = modelRows.length > 0;
                           return (
                             <div key={row.agentId ?? "services"} role="group" aria-label={`${row.agentName ?? row.agentId ?? "Paperclip services"} costs`} className="border border-border px-4 py-3">
                               <div
@@ -993,11 +857,6 @@ export function Costs({
 
                               {isExpanded && modelRows.length > 0 ? (
                                 <div className="mt-3 space-y-2 border-l border-border pl-4">
-                                  {agentModelError ? (
-                                    <p role="status" className="text-xs text-muted-foreground">
-                                      Model breakdown could not be refreshed. Showing the last loaded data.
-                                    </p>
-                                  ) : null}
                                   {modelRows.map((modelRow) => {
                                     const sharePct = row.costCents > 0 ? Math.round((modelRow.costCents / row.costCents) * 100) : 0;
                                     return (
@@ -1030,14 +889,6 @@ export function Costs({
                                     );
                                   })}
                                 </div>
-                              ) : isExpanded && (agentModelLoading || agentModelFetching) ? (
-                                <div className="mt-3 border-l border-border pl-4 text-xs text-muted-foreground">
-                                  Loading model breakdown…
-                                </div>
-                              ) : isExpanded && agentModelError ? (
-                                <p role="alert" className="mt-3 border-l border-border pl-4 text-xs text-destructive">
-                                  Model breakdown could not be loaded. Please try again shortly.
-                                </p>
                               ) : null}
                             </div>
                           );
@@ -1059,10 +910,10 @@ export function Costs({
                       <CardTitle className="text-base">By project</CardTitle>
                     </CardHeader>
                     <CardContent className="space-y-2 px-5">
-                      {(costOverview?.byProject.length ?? 0) === 0 ? (
+                      {(spendData?.byProject.length ?? 0) === 0 ? (
                         <p className="text-sm text-muted-foreground">No project-attributed run costs yet.</p>
                       ) : (
-                        costOverview?.byProject.map((row, index) => (
+                        spendData?.byProject.map((row, index) => (
                           <div
                             key={row.projectId ?? `unattributed-${index}`}
                             className="flex items-center justify-between gap-3 border border-border px-3 py-2 text-sm"
@@ -1113,17 +964,17 @@ export function Costs({
                 </div>
               ) : null}
 
-              {financeSummary ? (
+              {financeData ? (
                 <FinanceSummaryCard
-                  debitCents={financeSummary.debitCents}
-                  creditCents={financeSummary.creditCents}
-                  netCents={financeSummary.netCents}
-                  estimatedDebitCents={financeSummary.estimatedDebitCents}
-                  eventCount={financeSummary.eventCount}
+                  debitCents={financeData.summary.debitCents}
+                  creditCents={financeData.summary.creditCents}
+                  netCents={financeData.summary.netCents}
+                  estimatedDebitCents={financeData.summary.estimatedDebitCents}
+                  eventCount={financeData.summary.eventCount}
                 />
               ) : (
                 <p role="status" className="text-sm text-muted-foreground">
-                  {financeSummaryLoading ? "Loading financial events…" : "Financial events could not be loaded. Please try again shortly."}
+                  {financeLoading ? "Loading financial events…" : "Financial events could not be loaded. Please try again shortly."}
                 </p>
               )}
             </>
@@ -1209,41 +1060,7 @@ export function Costs({
 
               <div className="space-y-5">
                 {(["company", "agent", "project"] as const).map((scopeType) => {
-                  const savedRows = budgetPoliciesByScope[scopeType];
-                  const hasCompanyRunCap =
-                    scopeType === "company" && savedRows.some((p) => p.metric === "attempted_runs");
-                  const unsavedCompanyRunCap: BudgetPolicySummary[] =
-                    scopeType === "company" && !hasCompanyRunCap && companyId
-                      ? [
-                          {
-                            policyId: `unsaved-attempted-runs-${companyId}`,
-                            companyId,
-                            scopeType: "company",
-                            scopeId: companyId,
-                            scopeName: selectedCompany?.name ?? "Organization",
-                            metric: "attempted_runs",
-                            windowKind: "rolling_72h",
-                            amount: 0,
-                            observedAmount: 0,
-                            observedAmountExact: "0.0000000",
-                            unpricedEventCount: 0,
-                            pendingRunCount: 0,
-                            remainingAmount: 0,
-                            utilizationPercent: 0,
-                            warnPercent: 80,
-                            hardStopEnabled: true,
-                            unpricedUsagePolicy: "block",
-                            notifyEnabled: true,
-                            isActive: false,
-                            status: "ok",
-                            paused: selectedCompany?.status === "paused",
-                            pauseReason: selectedCompany?.pauseReason ?? null,
-                            windowStart: new Date(Date.now() - 72 * 60 * 60 * 1000),
-                            windowEnd: new Date(),
-                          },
-                        ]
-                      : [];
-                  const rows = [...savedRows, ...unsavedCompanyRunCap];
+                  const rows = budgetPoliciesByScope[scopeType];
                   if (rows.length === 0) return null;
                   return (
                     <section key={scopeType} className="space-y-3">
@@ -1251,7 +1068,7 @@ export function Costs({
                         <h2 className="text-lg font-semibold capitalize">{scopeType === "company" ? "organization" : scopeType} budgets</h2>
                         <p className="text-sm text-muted-foreground">
                           {scopeType === "company"
-                            ? "Organization-wide spend and pre-lease attempted-run cap policies."
+                            ? "Organization-wide monthly policy."
                             : scopeType === "agent"
                               ? "Recurring monthly spend policies for individual agents."
                               : "Lifetime spend policies for execution-bound projects."}
@@ -1262,11 +1079,6 @@ export function Costs({
                           <BudgetPolicyCard
                             key={summary.policyId}
                             summary={summary}
-                            onWindowKindChange={
-                              summary.metric === "attempted_runs"
-                                ? (windowKind) => policyMutation.mutate({ summary, changes: { amount: summary.amount, windowKind } })
-                                : undefined
-                            }
                             onReservationChange={(reservationCents) => policyMutation.mutate({ summary, changes: { reservationCents } })}
                             onUnpricedUsagePolicyChange={(unpricedUsagePolicy) => policyMutation.mutate({ summary, changes: { unpricedUsagePolicy } })}
                             isSaving={policyMutation.isPending}
@@ -1309,9 +1121,9 @@ export function Costs({
                           key={provider}
                           provider={provider}
                           rows={byProvider.get(provider) ?? []}
-                          budgetMonthlyCents={costSummary?.budgetCents ?? 0}
+                          budgetMonthlyCents={spendData?.summary.budgetCents ?? 0}
                           showBudgetUtilization={preset === "mtd"}
-                          totalCompanySpendCents={costSummary?.spendCents ?? 0}
+                          totalCompanySpendCents={spendData?.summary.spendCents ?? 0}
                           weekSpendCents={weekSpendByProvider.get(provider) ?? 0}
                           windowRows={windowSpendByProvider.get(provider) ?? []}
                           showDeficitNotch={deficitNotchByProvider.get(provider) ?? false}
@@ -1332,9 +1144,9 @@ export function Costs({
                     <ProviderQuotaCard
                       provider={provider}
                       rows={byProvider.get(provider) ?? []}
-                      budgetMonthlyCents={costSummary?.budgetCents ?? 0}
+                      budgetMonthlyCents={spendData?.summary.budgetCents ?? 0}
                           showBudgetUtilization={preset === "mtd"}
-                      totalCompanySpendCents={costSummary?.spendCents ?? 0}
+                      totalCompanySpendCents={spendData?.summary.spendCents ?? 0}
                       weekSpendCents={weekSpendByProvider.get(provider) ?? 0}
                       windowRows={windowSpendByProvider.get(provider) ?? []}
                       showDeficitNotch={deficitNotchByProvider.get(provider) ?? false}
@@ -1374,9 +1186,9 @@ export function Costs({
                             key={biller}
                             row={row}
                             weekSpendCents={weekSpendByBiller.get(biller) ?? 0}
-                            budgetMonthlyCents={costSummary?.budgetCents ?? 0}
+                            budgetMonthlyCents={spendData?.summary.budgetCents ?? 0}
                           showBudgetUtilization={preset === "mtd"}
-                            totalCompanySpendCents={costSummary?.spendCents ?? 0}
+                            totalCompanySpendCents={spendData?.summary.spendCents ?? 0}
                             providerRows={providerRows}
                           />
                         );
@@ -1394,9 +1206,9 @@ export function Costs({
                       <BillerSpendCard
                         row={row}
                         weekSpendCents={weekSpendByBiller.get(biller) ?? 0}
-                        budgetMonthlyCents={costSummary?.budgetCents ?? 0}
+                        budgetMonthlyCents={spendData?.summary.budgetCents ?? 0}
                           showBudgetUtilization={preset === "mtd"}
-                        totalCompanySpendCents={costSummary?.spendCents ?? 0}
+                        totalCompanySpendCents={spendData?.summary.spendCents ?? 0}
                         providerRows={providerRows}
                       />
                     </TabsContent>
@@ -1408,22 +1220,22 @@ export function Costs({
         </TabsContent>
 
         <TabsContent value="finance" className="mt-4 min-w-0 max-w-full space-y-4">
-          {financeSummary?.providerReportedCentsExact !== undefined && <p className="text-sm text-muted-foreground">Provider API cost reports: {formatCents(financeSummary.providerReportedCents ?? 0)}. Report totals overlap invoices and run estimates and are shown separately from recorded charges.</p>}
+          {financeData?.summary.providerReportedCentsExact !== undefined && <p className="text-sm text-muted-foreground">Provider API cost reports: {formatCents(financeData.summary.providerReportedCents ?? 0)}. Report totals overlap invoices and run estimates and are shown separately from recorded charges.</p>}
 
           {showCustomPrompt ? (
             <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>
-          ) : (financeSummaryLoading || financeBreakdownLoading) && (!financeSummary || !financeBreakdown) ? (
+          ) : financeLoading ? (
             <PageSkeleton variant="costs" />
-          ) : (!financeSummary && financeSummaryError) || (!financeBreakdown && financeBreakdownError) ? (
+          ) : financeError && !financeData ? (
             <p className="text-sm text-destructive">Financial events could not be loaded. Please try again shortly.</p>
           ) : (
             <>
               <FinanceSummaryCard
-                debitCents={financeSummary?.debitCents ?? 0}
-                creditCents={financeSummary?.creditCents ?? 0}
-                netCents={financeSummary?.netCents ?? 0}
-                estimatedDebitCents={financeSummary?.estimatedDebitCents ?? 0}
-                eventCount={financeSummary?.eventCount ?? 0}
+                debitCents={financeData?.summary.debitCents ?? 0}
+                creditCents={financeData?.summary.creditCents ?? 0}
+                netCents={financeData?.summary.netCents ?? 0}
+                estimatedDebitCents={financeData?.summary.estimatedDebitCents ?? 0}
+                eventCount={financeData?.summary.eventCount ?? 0}
               />
 
               <div className="grid min-w-0 gap-4 xl:grid-cols-(--gtc-33)">
@@ -1434,17 +1246,17 @@ export function Costs({
                       <CardDescription>Account-level financial events grouped by who charged or credited them.</CardDescription>
                     </CardHeader>
                     <CardContent className="grid gap-4 px-5 pb-5 pt-2 md:grid-cols-2">
-                      {(financeBreakdown?.byBiller.length ?? 0) === 0 ? (
+                      {(financeData?.byBiller.length ?? 0) === 0 ? (
                         <p className="text-sm text-muted-foreground">No finance events yet.</p>
                       ) : (
-                        financeBreakdown?.byBiller.map((row) => <FinanceBillerCard key={`${row.biller}:${row.currency}`} row={row} />)
+                        financeData?.byBiller.map((row) => <FinanceBillerCard key={`${row.biller}:${row.currency}`} row={row} />)
                       )}
                     </CardContent>
                   </Card>
                   <FinanceTimelineCard rows={topFinanceEvents} />
                 </div>
 
-                <FinanceKindCard rows={financeBreakdown?.byKind ?? []} />
+                <FinanceKindCard rows={financeData?.byKind ?? []} />
               </div>
             </>
           )}

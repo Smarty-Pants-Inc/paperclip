@@ -18,10 +18,9 @@ import {
 } from "../../chat-publication-stream.js";
 type PublicationPreparationOptions = {
   runPublicationToReplace: ReturnType<typeof createChatPublicationReplacement>["runPublicationToReplace"];
-  inboundWakePublicationToReplace?: ReturnType<typeof createChatPublicationReplacement>["inboundWakePublicationToReplace"];
 };
 export function createTelegramPublicationPreparation(db: Db, options: PublicationPreparationOptions) {
-  const { runPublicationToReplace, inboundWakePublicationToReplace } = options;
+  const { runPublicationToReplace } = options;
   async function prepareTelegramPublication(publication: typeof chatPublications.$inferSelect, persisted: SafeChatPublicationPayload): Promise<typeof chatPublications.$inferSelect> {if (
       persisted.transportPart ||
       persisted.card ||
@@ -39,8 +38,7 @@ export function createTelegramPublicationPreparation(db: Db, options: Publicatio
       // file through a separate ordered outbox row because Telegram cannot add
       // an attachment while editing that placeholder.
       const replacesProgressMessage = Boolean(
-        (await runPublicationToReplace(publication, persisted)) ??
-          (await inboundWakePublicationToReplace?.(publication, persisted)),
+        await runPublicationToReplace(publication, persisted),
       );
       return db.transaction(async (tx) => {
         const current = await tx

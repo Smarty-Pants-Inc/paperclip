@@ -32,69 +32,36 @@ export type BuildRunOutputSilenceRunInput = Pick<
   "id" | "companyId" | "status" | "lastOutputAt" | "lastOutputSeq" | "lastOutputStream" | "processStartedAt" | "startedAt" | "createdAt"
 >;
 
-export type PreloadedRunOutputSilenceState = {
-  dismissedFalsePositive: boolean;
-  snoozedUntil: Date | null;
-  evaluation: {
-    id: string;
-    identifier: string | null;
-    assigneeAgentId: string | null;
-  } | null;
-};
-
-export type BuildRunOutputSilencesOptions = {
-  preloadedState?: ReadonlyMap<string, PreloadedRunOutputSilenceState>;
-};
-
 export function createBuildRunOutputSilences(deps: BuildRunOutputSilenceDeps) {
   return async function buildRunOutputSilences(
     runs: readonly BuildRunOutputSilenceRunInput[],
     now: Date,
-    options?: BuildRunOutputSilencesOptions,
   ): Promise<RunOutputSilenceSummary[]> {
-    const preloaded = options?.preloadedState;
-    const uncachedRuns = preloaded
-      ? runs.filter((run) => !preloaded.has(run.id))
-      : runs;
     const runIdsByCompany = new Map<string, string[]>();
-    for (const run of uncachedRuns) {
+    for (const run of runs) {
       const runIds = runIdsByCompany.get(run.companyId) ?? [];
       runIds.push(run.id);
       runIdsByCompany.set(run.companyId, runIds);
     }
-    const stateByCompany = runIdsByCompany.size > 0
-      ? new Map(await Promise.all([...runIdsByCompany].map(async ([companyId, runIds]) => {
-          const [decisions, evaluations] = await Promise.all([
-            deps.reader.findLatestDecisions(companyId, runIds, now),
-            deps.reader.findOpenStaleRunEvaluations(companyId, runIds),
-          ]);
-          return [companyId, { decisions, evaluations }] as const;
-        })))
-      : null;
+    const stateByCompany = new Map(await Promise.all([...runIdsByCompany].map(async ([companyId, runIds]) => {
+      const [decisions, evaluations] = await Promise.all([
+        deps.reader.findLatestDecisions(companyId, runIds, now),
+        deps.reader.findOpenStaleRunEvaluations(companyId, runIds),
+      ]);
+      return [companyId, { decisions, evaluations }] as const;
+    })));
     return runs.map((run) => {
-      const preloadedRow = preloaded?.get(run.id);
-      let dismissedFalsePositive: boolean;
-      let snoozedUntil: Date | null;
-      let evaluation: { id: string; identifier: string | null; assigneeAgentId: string | null } | null;
-      if (preloadedRow) {
-        dismissedFalsePositive = preloadedRow.dismissedFalsePositive;
-        snoozedUntil = preloadedRow.snoozedUntil;
-        evaluation = preloadedRow.evaluation;
-      } else {
-        const state = stateByCompany?.get(run.companyId);
-        const decisionState = state?.decisions.get(run.id)
-          ?? { dismissedFalsePositive: false, quietUntilDecision: null };
-        dismissedFalsePositive = decisionState.dismissedFalsePositive;
-        snoozedUntil = decisionState.quietUntilDecision?.snoozedUntil ?? null;
-        evaluation = state?.evaluations.get(run.id) ?? null;
-      }
+      const state = stateByCompany.get(run.companyId);
+      const { dismissedFalsePositive, quietUntilDecision } = state?.decisions.get(run.id)
+        ?? { dismissedFalsePositive: false, quietUntilDecision: null };
+      const evaluation = state?.evaluations.get(run.id) ?? null;
       const isRunningRun = run.status === "running";
       const silenceAgeMsValue = isRunningRun ? silenceAgeMs(run, now) : null;
       const level = classifySilenceLevel({
         isRunningRun,
         silenceAgeMs: silenceAgeMsValue,
         dismissedFalsePositive,
-        snoozed: Boolean(snoozedUntil),
+        snoozed: Boolean(quietUntilDecision),
         suspicionThresholdMs: deps.suspicionThresholdMs,
         criticalThresholdMs: deps.criticalThresholdMs,
       });
@@ -110,7 +77,7 @@ export function createBuildRunOutputSilences(deps: BuildRunOutputSilenceDeps) {
         level,
         suspicionThresholdMs: deps.suspicionThresholdMs,
         criticalThresholdMs: deps.criticalThresholdMs,
-        snoozedUntil: dismissedFalsePositive ? null : snoozedUntil,
+        snoozedUntil: dismissedFalsePositive ? null : quietUntilDecision?.snoozedUntil ?? null,
         evaluationIssueId: evaluation?.id ?? null,
         evaluationIssueIdentifier: evaluation?.identifier ?? null,
         evaluationIssueAssigneeAgentId: evaluation?.assigneeAgentId ?? null,

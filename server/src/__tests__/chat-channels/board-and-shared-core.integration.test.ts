@@ -112,13 +112,12 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
       endpoint.id,
       principal.id,
       1_800,
-      null,
     );
     const linkToken = new URL(linkIntent.confirmationUrl).searchParams.get(
       "token",
     );
     if (!linkToken) throw new Error("Telegram identity token was absent");
-    await service.confirmIdentityLink(linkToken, linkedUserId, null);
+    await service.confirmIdentityLink(linkToken, linkedUserId);
 
     const interaction = await issueThreadInteractionService(db).create(
       {

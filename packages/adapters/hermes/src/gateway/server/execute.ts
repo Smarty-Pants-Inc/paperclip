@@ -27,7 +27,6 @@ import {
   isRemotePlainHttp,
   remotePlainHttpDeniedMessage,
 } from "./transport-security.js";
-import { GatewayAddressRefusedError, gatewayFetch, type GatewayFetch, type HermesGatewayNetwork } from "./network.js";
 import { classifyTerminalFailure } from "./terminal-failure.js";
 
 type SessionKeyStrategy = "issue" | "agent" | "run" | "none";
@@ -447,21 +446,11 @@ function fetchFailureMessage(err: unknown): string {
   return causeCode ? `${message} (${causeCode}: ${causeMessage})` : `${message} (${causeMessage})`;
 }
 
-async function fetchJson(
-  request: GatewayFetch,
-  url: string,
-  init: RequestInit,
-  options?: Parameters<GatewayFetch>[2],
-): Promise<unknown> {
+async function fetchJson(input: RequestInfo | URL, init: RequestInit): Promise<unknown> {
   let response: Response;
   try {
-    response = await request(url, init, options);
+    response = await fetch(input, init);
   } catch (err) {
-    if (err instanceof GatewayAddressRefusedError) {
-      const refusal = new Error(`Hermes gateway request refused: ${err.message}`) as HermesHttpError;
-      refusal.code = "hermes_gateway_api_base_url_invalid";
-      throw refusal;
-    }
     const fetchErr = new Error(`Hermes gateway request failed: ${fetchFailureMessage(err)}`) as HermesHttpError;
     fetchErr.code = "hermes_gateway_connect_failed";
     fetchErr.transportCause = err instanceof Error ? err.cause : undefined;
@@ -628,7 +617,6 @@ async function delay(ms: number, signal: AbortSignal): Promise<void> {
 
 async function pollStatus(input: {
   ctx: AdapterExecutionContext;
-  request: GatewayFetch;
   baseUrl: URL;
   headers: Record<string, string>;
   state: ExecutionState;
@@ -640,11 +628,11 @@ async function pollStatus(input: {
     await delay(input.intervalMs, input.signal);
     if (input.signal.aborted || input.state.terminal) break;
     try {
-      const status = await fetchJson(input.request, apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.state.runId)}`), {
+      const status = await fetchJson(apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.state.runId)}`), {
         method: "GET",
         headers: input.headers,
         signal: input.signal,
-      }, { reuseConnection: true });
+      });
       const normalized = extractStatus(status);
       if (normalized && TERMINAL_STATUSES.has(normalized)) {
         markTerminal(input.state, {
@@ -663,7 +651,6 @@ async function pollStatus(input: {
 
 async function consumeEvents(input: {
   ctx: AdapterExecutionContext;
-  request: GatewayFetch;
   baseUrl: URL;
   headers: Record<string, string>;
   state: ExecutionState;
@@ -673,7 +660,7 @@ async function consumeEvents(input: {
 }): Promise<void> {
   while (!input.signal.aborted && !input.state.terminal) {
     try {
-      const response = await input.request(apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.state.runId)}/events`), {
+      const response = await fetch(apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.state.runId)}/events`), {
         method: "GET",
         headers: input.headers,
         signal: input.signal,
@@ -832,14 +819,13 @@ export function mapFinalResultForTest(input: {
 
 async function stopRun(input: {
   ctx: AdapterExecutionContext;
-  request: GatewayFetch;
   baseUrl: URL;
   headers: Record<string, string>;
   runId: string;
   redactText?: TextRedactor;
 }): Promise<Record<string, unknown> | null> {
   try {
-    const stopped = await fetchJson(input.request, apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.runId)}/stop`), {
+    const stopped = await fetchJson(apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.runId)}/stop`), {
       method: "POST",
       headers: input.headers,
     });
@@ -852,7 +838,6 @@ async function stopRun(input: {
 }
 
 async function fetchFinalStatus(input: {
-  request: GatewayFetch;
   baseUrl: URL;
   headers: Record<string, string>;
   runId: string;
@@ -861,7 +846,7 @@ async function fetchFinalStatus(input: {
   const deadline = Date.now() + input.deadlineMs;
   while (Date.now() < deadline) {
     try {
-      const status = await fetchJson(input.request, apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.runId)}`), {
+      const status = await fetchJson(apiUrl(input.baseUrl, `/v1/runs/${encodeURIComponent(input.runId)}`), {
         method: "GET",
         headers: input.headers,
       });
@@ -903,9 +888,7 @@ function errorResult(err: unknown, baseUrl: URL, redactText: TextRedactor = sani
   const code = hermesError.code ?? "hermes_gateway_protocol_error";
   const classified = hermesError.status ? classifyHttpError(hermesError.status) : null;
   const loopbackRefused = isConfiguredLoopbackRefusal(hermesError, baseUrl);
-  const connectionFailure = code === "hermes_gateway_api_base_url_invalid"
-    ? gatewayConfigurationFailure("endpoint_invalid")
-    : err instanceof Error ? requestConnectionFailures.get(err) : undefined;
+  const connectionFailure = err instanceof Error ? requestConnectionFailures.get(err) : undefined;
   const errorMessage = code === "hermes_gateway_auth_failed"
     ? `${redactErrorMessage(err, redactText)}. Check adapterConfig.apiKey matches the Hermes API_SERVER_KEY for the running gateway.`
     : loopbackRefused
@@ -933,8 +916,7 @@ function errorResult(err: unknown, baseUrl: URL, redactText: TextRedactor = sani
   };
 }
 
-export async function execute(ctx: AdapterExecutionContext, network?: HermesGatewayNetwork): Promise<AdapterExecutionResult> {
-  const request = gatewayFetch(network);
+export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const apiBaseUrlValue = asString(ctx.config.apiBaseUrl ?? ctx.config.url, "").trim();
   if (!apiBaseUrlValue) {
     return {
@@ -1039,7 +1021,7 @@ export async function execute(ctx: AdapterExecutionContext, network?: HermesGate
     // remote create request is its dispatch boundary. Report it before the
     // request can block so continuation gates may release their issue lock.
     ctx.onDispatch?.();
-    const created = await fetchJson(request, createRunUrl, {
+    const created = await fetchJson(createRunUrl, {
       method: "POST",
       headers: runHeaders,
       body: JSON.stringify(body),
@@ -1065,7 +1047,6 @@ export async function execute(ctx: AdapterExecutionContext, network?: HermesGate
   const controller = new AbortController();
   void consumeEvents({
     ctx,
-    request,
     baseUrl,
     headers: eventHeaders,
     state,
@@ -1075,7 +1056,6 @@ export async function execute(ctx: AdapterExecutionContext, network?: HermesGate
   }).catch(() => undefined);
   void pollStatus({
     ctx,
-    request,
     baseUrl,
     headers: eventHeaders,
     state,
@@ -1095,8 +1075,8 @@ export async function execute(ctx: AdapterExecutionContext, network?: HermesGate
   controller.abort();
 
   if (outcome === "timeout") {
-    await stopRun({ ctx, request, baseUrl, headers: eventHeaders, runId, redactText });
-    const finalStatus = await fetchFinalStatus({ request, baseUrl, headers: eventHeaders, runId, deadlineMs: STOP_GRACE_MS });
+    await stopRun({ ctx, baseUrl, headers: eventHeaders, runId, redactText });
+    const finalStatus = await fetchFinalStatus({ baseUrl, headers: eventHeaders, runId, deadlineMs: STOP_GRACE_MS });
     return {
       exitCode: 1,
       signal: null,

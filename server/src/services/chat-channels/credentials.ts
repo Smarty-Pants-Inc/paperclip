@@ -1,4 +1,3 @@
-import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "../cloud-support-session.js";
 import { notifyChatEndpointConfiguration } from "./configuration-work-notifications.js";
 import { prepareSlackInventory } from "./slack/inventory.js";
 import { prepareGitHubInventory } from "./github/inventory.js";
@@ -270,12 +269,9 @@ export function createChatCredentials(db: Db, options: ChatCredentialsOptions) {
     endpoint: EndpointRow,
     credentials: Record<string, string>,
     credentialLease: CredentialMutationLeaseGuard,
-    actorUserId: string | null | undefined,
-    /** Who asked. `null` when the provider or the server itself did. */
-    requester: SupportSessionActor | null,
+    actorUserId?: string | null,
     onCommitted?: (tx: Db) => Promise<void>,
   ) {
-    assertSupportSessionMayMintCredentials(requester);
     await credentialLease.assertOwned();
     const previousRefs = await db
       .select({ refs: toolConnections.credentialSecretRefs })

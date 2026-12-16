@@ -42,7 +42,6 @@ import { safeChatTaskUrl } from "../../chat-task-url.js";
 import { classifyChatPublicationError } from "../../chat-publication-errors.js";
 
 import { ATTACHMENT_FAILURE_NOTICE_PREFIX, definiteAttachmentProviderRejection, attachmentFailureKind } from "./policy.js";
-import { abortTelegramPublicationDraftAttempt } from "../telegram/publication-drafts.js";
 type PublicationFailuresOptions = {
   FailedChatRetryPublicationReadError: ReturnType<typeof createChatFailedRunRetry>["FailedChatRetryPublicationReadError"];
   MAX_ERROR_TEXT: number;
@@ -216,15 +215,6 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
               sql`(${chatActions.result}->>'attempts')::int = ${attempts}`,
             ),
           );
-      }
-      if (state !== "delivery_unknown") {
-        await abortTelegramPublicationDraftAttempt(tx, {
-          companyId: publication.companyId,
-          endpointId: publication.endpointId,
-          publicationId: publication.id,
-          attempts,
-          publicationState: state,
-        });
       }
 
       const currentEndpoint =

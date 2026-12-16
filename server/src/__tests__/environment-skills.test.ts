@@ -192,9 +192,9 @@ describeDatabase("environment managed skills", () => {
       const readsPerCheck = bundledChecks();
       expect(readsPerCheck).toBeGreaterThan(0);
       expect((await environmentSkillConfig(db, companyId, environment, {})).skillKeys).toHaveLength(3);
-      expect(bundledChecks()).toBe(readsPerCheck);
+      expect(bundledChecks()).toBe(readsPerCheck * 2);
       await environmentSkillConfig(db, companyId, environment, {});
-      expect(bundledChecks()).toBe(readsPerCheck);
+      expect(bundledChecks()).toBe(readsPerCheck * 2);
     } finally { readFile.mockRestore(); }
   });
   it("imports the skills in the background when a setup draft is created", async () => {

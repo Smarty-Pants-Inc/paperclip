@@ -200,11 +200,9 @@ describe("reviewed tool risk", () => {
   it("classifies Circleback's reviewed tools from its definition", () => {
     expect(reviewedToolRisk(review, { name: "SearchMeetings" })).toBe("read");
     expect(reviewedToolRisk(review, { name: "DisplayMeetings" })).toBe("read");
-    expect(reviewedToolRisk(review, { name: "GetMeetingTranscript" })).toBe("read");
     // The generic classifier reads share and submit verbs as reads.
-    expect(reviewedToolRisk(review, { name: "ShareMeeting" })).toBe("destructive");
+    expect(reviewedToolRisk(review, { name: "ShareMeeting" })).toBe("write");
     expect(reviewedToolRisk(review, { name: "SubmitFeedback" })).toBe("write");
-    expect(reviewedToolRisk(review, { name: "SetCalendarEventRecording" })).toBe("write");
     expect(reviewedToolRisk(review, { name: "DeleteFolder" })).toBe("destructive");
     expect(reviewedToolRisk(review, { name: "BrandNewTool" })).toBe("write");
   });
@@ -213,8 +211,7 @@ describe("reviewed tool risk", () => {
     expect(reviewedToolRisk(review, { name: "SearchMeetings", annotations: { readOnlyHint: false } })).toBe("write");
     expect(reviewedToolRisk(review, { name: "SearchMeetings", annotations: { destructiveHint: true } })).toBe("destructive");
     expect(reviewedToolRisk(review, { name: "DeleteTag", annotations: { readOnlyHint: true } })).toBe("destructive");
-    expect(reviewedToolRisk(review, { name: "ShareFolder", annotations: { readOnlyHint: true } })).toBe("destructive");
-    expect(reviewedToolRisk(review, { name: "SubmitFeedback", annotations: { readOnlyHint: true } })).toBe("write");
+    expect(reviewedToolRisk(review, { name: "ShareFolder", annotations: { readOnlyHint: true } })).toBe("write");
   });
 
   it("never lowers a destructive review because of a write hint", () => {

@@ -3,7 +3,6 @@ import { companies, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { agentCommentaryQuerySchema, isUuidLike } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
-import { assertNotSupportSession, withoutGoogleCommentaryForSupportSession } from "../services/cloud-support-session.js";
 import { submitAgentCommentary } from "../services/agent-commentary.js";
 import { agentCommentaryReader } from "../services/agent-commentary-reader.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
@@ -51,11 +50,7 @@ export function agentCommentaryRoutes(db: Db) {
       return;
     }
     if (req.actor.type !== "board") await denyAgentRead(companyId);
-    const readCondition = await authorizeBoardRead(req, companyId);
-    // A search would tell what a hidden entry says.
-    if (query.data.q) assertNotSupportSession(req.actor);
-    const page = await reader.list(companyId, query.data, readCondition);
-    res.json({ ...page, items: await withoutGoogleCommentaryForSupportSession(db, req.actor, companyId, page.items) });
+    res.json(await reader.list(companyId, query.data, await authorizeBoardRead(req, companyId)));
   });
 
   router.get("/companies/:companyId/agent-commentary/:id", async (req, res) => {
@@ -74,7 +69,7 @@ export function agentCommentaryRoutes(db: Db) {
     if (!isUuidLike(id)) throw notFound("Commentary not found");
     const entry = await reader.get(companyId, id, readCondition);
     if (!entry) throw notFound("Commentary not found");
-    res.json((await withoutGoogleCommentaryForSupportSession(db, req.actor, companyId, [entry]))[0]);
+    res.json(entry);
   });
   router.post("/companies/:companyId/agent-commentary", async (req, res) => {
     const companyId = req.params.companyId as string;

@@ -54,8 +54,6 @@ import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
 import {
-  acknowledgedNativeGitHubSupersessionStopSql,
-  hasAcknowledgedNativeGitHubSupersessionStopIntent,
   hasAcknowledgedNativeReassignmentStopIntent,
   hasAcknowledgedNativeLifecycleStopIntent,
   hasAcknowledgedNativeStopIntent,
@@ -298,6 +296,8 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "lifecycle",
   "adapter.invoke",
   "error",
+  "legacy.case_handoff_cleanup_intent",
+  "legacy.case_handoff_cleanup_verified",
 ];
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
@@ -1267,7 +1267,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true },
+    options?: { setupFailure?: true; writeCondition?: SQL },
     terminalStderrExcerpt?: string,
   ) {
     return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined,
@@ -1290,7 +1290,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       setupFailure?: true;
       writeCondition?: SQL;
       terminalStderrExcerpt?: string;
-      deferLiveStatusBroadcast?: true;
       /**
        * Write only while no native executor lease on the run is live. Locks the
        * coordinator row first, the order the owner takes back a lapsed lease in
@@ -1331,60 +1330,21 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
     // Cancelling a queued run that never acquired provider execution is
     // positive bootstrap evidence. It must not hold unrelated queued messages.
-    const unstartedWaitingCancel =
+    if (
       status === "cancelled" &&
-      (previousStatus?.status === "queued" || previousStatus?.status === "scheduled_retry") &&
+      previousStatus?.status === "queued" &&
       previousStatus.runtimeMode !== "native" &&
       !previousStatus.startedAt &&
-      !previousStatus.processPid &&
-      !previousStatus.processGroupId;
-    let unstartedCancelCondition: ReturnType<typeof and> | undefined;
-    if (unstartedWaitingCancel) {
-      const mergedResult = {
-        ...previousStatus.resultJson,
-        ...patch?.resultJson,
-      };
-      const executionCancellation = parseObject(mergedResult.executionCancellation);
-      const acknowledgeBeforeStart = executionCancellation.state === "requested";
-      const acknowledgedAt = patch?.finishedAt instanceof Date ? patch.finishedAt : new Date();
-      // Every requested receipt, a person's Stop included, is acknowledged with upstream's
-      // cancelled-before-start proof; Stop presentation accepts it alongside preparation_settled.
-      if (acknowledgeBeforeStart) {
-        unstartedCancelCondition = and(
-          inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
-          isNull(heartbeatRuns.startedAt),
-          isNull(heartbeatRuns.processPid),
-          isNull(heartbeatRuns.processGroupId),
-          eq(heartbeatRuns.runtimeMode, "legacy"),
-        );
-      }
+      !previousStatus.processPid
+    ) {
       patch = {
         ...patch,
-        resultJson: {
-          ...mergedResult,
+        // The same evidence confirms a person's Stop: no executor will ever acknowledge it.
+        resultJson: confirmNeverStartedUserStop({
+          ...previousStatus.resultJson,
+          ...patch?.resultJson,
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-          ...(acknowledgeBeforeStart
-            ? {
-                executionCancellation: {
-                  ...executionCancellation,
-                  state: "acknowledged",
-                  acknowledgedAt: acknowledgedAt.toISOString(),
-                  proof: "cancelled_before_start",
-                },
-              }
-            : {}),
-        },
-      };
-    }
-    if (options?.deferLiveStatusBroadcast) {
-      patch = {
-        ...patch,
-        resultJson: {
-          ...(patch?.resultJson !== undefined
-            ? patch.resultJson
-            : previousStatus?.resultJson),
-          autoRetryDecisionPending: true,
-        },
+        }, new Date()),
       };
     }
     const legacyTerminalization = previousStatus?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status);
@@ -1411,12 +1371,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             patch,
             fromStatuses,
             reconcileIfNeeded: true,
-            writeConditions: [
-              nativeRunnerOwnershipNotHeldCondition(),
+            writeConditions: [nativeRunnerOwnershipNotHeldCondition(),
               ...(cancellationCondition ? [cancellationCondition] : []),
               ...(options?.writeCondition ? [options.writeCondition] : []),
               ...(rowFence ? [rowFence] : []),
-              ...(unstartedCancelCondition ? [unstartedCancelCondition] : []),
             ],
           })
         : writer
@@ -1449,7 +1407,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                 cancellationCondition,
                 options?.writeCondition,
                 rowFence,
-                unstartedCancelCondition,
                 ...(isHeartbeatRunTerminalStatus(status)
                   ? [nativeRunnerOwnershipNotHeldCondition()]
                   : []),
@@ -1475,13 +1432,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       : await write();
 
     if (updated) {
-      if (!options?.deferLiveStatusBroadcast) {
-        publishLiveEvent({
-          companyId: updated.companyId,
-          type: "heartbeat.run.status",
-          payload: buildHeartbeatRunStatusLiveEventPayload(updated),
-        });
-      }
+      publishLiveEvent({
+        companyId: updated.companyId,
+        type: "heartbeat.run.status",
+        payload: buildHeartbeatRunStatusLiveEventPayload(updated),
+      });
       publishRunLifecyclePluginEvent(updated);
       const expected = patch?.logExcerptRef;
       const committed = updated.logExcerptRef;
@@ -1562,10 +1517,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
       // Teardown can beat the cancellation finalizer. Preserve the acknowledged
       // user intent instead of reporting an infrastructure interruption.
-      const acknowledgedGitHubSupersession = hasAcknowledgedNativeGitHubSupersessionStopIntent(run);
       const stopRequested = hasRecordedUserStopRequest(run) || hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)
         || hasAcknowledgedNativeLifecycleStopIntent(run);
-      if (stopRequested || acknowledgedGitHubSupersession) terminalStatus = "cancelled";
+      if (stopRequested) terminalStatus = "cancelled";
 
       // Match both "running" and "queued". A queued run has released its lease but
       // never reached "running", so a running-only update would miss it and leave
@@ -1580,17 +1534,13 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             ? `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown` : null),
           errorCode:
             run.errorCode ??
-            (acknowledgedGitHubSupersession
-              ? "github_review_superseded"
-              : terminalStatus === "interrupted"
-                ? "lease_released_before_terminal"
-                : !stopRequested || run.runtimeMode !== "native" ? null
-                  : hasAcknowledgedNativeReassignmentStopIntent(run) ? "issue_reassigned" : "cancelled"),
+            (terminalStatus === "interrupted"
+              ? "lease_released_before_terminal"
+              : !stopRequested || run.runtimeMode !== "native" ? null
+                : hasAcknowledgedNativeReassignmentStopIntent(run) ? "issue_reassigned" : "cancelled"),
         },
         undefined,
-        terminalStatus === "cancelled"
-          ? undefined
-          : and(not(recordedUserStopRequestSql()), not(acknowledgedNativeGitHubSupersessionStopSql())),
+        terminalStatus === "cancelled" ? undefined : not(recordedUserStopRequestSql()),
       );
       if (write.updated) break;
       if (!write.run || isHeartbeatRunTerminalStatus(write.run.status)) break;
@@ -2504,44 +2454,26 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     publishRunEvent(run, prepared, receipt);
   }
 
-  // Deferred diagnostics (non-milestone spans) arrive here; awaited events stay on the single path.
-  async function appendRunEventBatch(run: HeartbeatRun, events: readonly RunEvent[]) {
+  // The caller already deferred these diagnostics; awaited events stay on the single path.
+  async function appendRunEventBatch(run: HeartbeatRun, events: readonly AdapterRuntimeEvent[]) {
     if (events.length === 0) return;
-    if (events.length === 1) {
-      await appendRunEvent(run, events[0]!);
-      return;
+    if (events.some((event) => event.eventType !== "run.performance.span")) {
+      throw new Error("heartbeat_run_event_batch_unsupported");
     }
     const eventAt = new Date();
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const prepared = events.map((event) => prepareRunEvent(run, event, eventAt, currentUserRedactionOptions));
+    const receipts = await appendHeartbeatRunEventBatch(db, prepared.map(({ input }) => input));
     // Publish every committed row, as single appends would: a listener that throws on one
     // receipt must not keep the later receipts of the same batch from live clients.
     let publishFailed = false;
     let publishError: unknown;
-    const publish = (item: (typeof prepared)[number], receipt: AppendHeartbeatRunEventResult) => {
+    for (const [index, receipt] of receipts.entries()) {
       try {
-        publishRunEvent(run, item, receipt);
+        publishRunEvent(run, prepared[index]!, receipt);
       } catch (error) {
         if (!publishFailed) publishError = error;
         publishFailed = true;
-      }
-    };
-    const MAX_RUN_EVENT_BATCH_SIZE = 500;
-    for (let offset = 0; offset < prepared.length; offset += MAX_RUN_EVENT_BATCH_SIZE) {
-      const chunk = prepared.slice(offset, offset + MAX_RUN_EVENT_BATCH_SIZE);
-      let receipts: AppendHeartbeatRunEventResult[] | null;
-      try {
-        receipts = await appendHeartbeatRunEventBatch(db, chunk.map(({ input }) => input));
-      } catch (error) {
-        if (!(error instanceof Error && error.message === "heartbeat_run_event_batch_unsupported")) {
-          throw error;
-        }
-        receipts = null;
-      }
-      if (receipts) {
-        for (const [index, receipt] of receipts.entries()) publish(chunk[index]!, receipt);
-      } else {
-        for (const item of chunk) publish(item, await appendHeartbeatRunEvent(db, item.input));
       }
     }
     if (publishFailed) throw publishError;

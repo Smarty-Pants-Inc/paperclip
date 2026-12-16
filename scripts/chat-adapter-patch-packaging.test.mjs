@@ -35,8 +35,6 @@ const required = [
   ["@chat-adapter/teams", "4.39.0"],
   ["@chat-adapter/telegram", "4.39.0"],
   ["@discordjs/ws", "1.2.3"],
-  ["@grpc/grpc-js", "1.14.5"],
-  ["@photon-ai/advanced-imessage", "2.2.0"],
 ];
 
 for (const [name, version] of required) {
@@ -85,12 +83,7 @@ test("release selection includes every chat runtime patch and the existing ACPX 
     join(tmpdir(), "paperclip-chat-release-contract-"),
   );
   t.after(() => rmSync(destination, { recursive: true, force: true }));
-  for (const [name, version] of [
-    ...required,
-    ["acpx", "0.13.1"],
-    ["@agentclientprotocol/claude-agent-acp", "0.73.0"],
-    ["@agentclientprotocol/codex-acp", "1.6.2"],
-  ]) {
+  for (const [name, version] of [...required, ["acpx", "0.13.1"]]) {
     const directory = join(destination, "node_modules", name);
     mkdirSync(directory, { recursive: true });
     writeFileSync(
@@ -108,8 +101,6 @@ test("release selection includes every chat runtime patch and the existing ACPX 
     [
       ...required.map(([name, version]) => `${name}@${version}`),
       "acpx@0.13.1",
-      "@agentclientprotocol/claude-agent-acp@0.73.0",
-      "@agentclientprotocol/codex-acp@1.6.2",
     ].sort(),
   );
   writeFileSync(

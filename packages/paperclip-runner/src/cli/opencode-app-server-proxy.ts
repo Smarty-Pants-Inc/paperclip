@@ -436,7 +436,6 @@ async function handle(message: RpcMessage): Promise<void> {
         thread: {
           id: session.ids().driverSessionId,
           cwd,
-          status: { type: activeTurnId ? "active" : "idle" },
           turns: activeTurnId
             ? [{ id: activeTurnId, status: "inProgress" }]
             : [],

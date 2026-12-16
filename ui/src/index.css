@@ -396,11 +396,6 @@
   --gtc-folder-row-actions: 1rem minmax(0, 1fr) auto auto;
   --sz-folder-rail: 13.25rem;
   --sz-folder-sheet-max: 80dvh;
-  --sz-record-drawer-default: 672px;
-  --sz-record-drawer-min: 400px;
-  --sz-record-drawer-viewport-margin: 48px;
-  --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
-  --sz-record-popover-max-h: 80dvh;
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
 
   /* New-task dialog geometry inputs and gap tokens. The derived top/height
@@ -557,10 +552,6 @@
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 50dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
-  --tc-takeover-pad-expanded: var(--sz-18px);
-  --tc-takeover-pad-y-compact: calc(var(--spacing) * 2.5);
-  --tc-takeover-pad-x-compact: calc(var(--spacing) * 3.5);
-  --tc-takeover-header-mb-expanded: calc(var(--spacing) * 3);
   /* About 3.5 queued rows, and less on short windows so the conversation stays visible. */
   --tc-queued-list-max-h: min(calc(var(--spacing) * 56), 28dvh);
   --shadow-task-composer: 0 2px 8px -2px color-mix(in oklab, var(--foreground) 7%, transparent),
@@ -608,13 +599,9 @@
      this is what keeps the composer pinned near the viewport bottom. */
   --tc-thread-max-h: calc(100dvh - 8rem);
 
-  /* Shared page-shell column cap: keeps primary detail surfaces (task-chat
-     shell and record detail pages) aligned to the same centered column. */
-  --page-shell-max-w: 60rem;
-
   /* Redesigned chat-shell column cap (phase 2c): one token caps the page
      wrapper, thread body, and pinned composer so they widen in lockstep. */
-  --tc-shell-max-w: var(--page-shell-max-w);
+  --tc-shell-max-w: 60rem;
   --sz-66px: 66px;
 
   /* Active-turn status island and its docked plan checklist. */
@@ -1186,47 +1173,6 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   bottom: calc(var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
-/* Scroll-scrubbed takeover dock overlays the bottom of the full-height scroller
-   over an invariant resting-height spacer so shrinking the card never resizes
-   the scroller or triggers scroll-bounce feedback loops on desktop or mobile. */
-[data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] {
-  position: relative;
-}
-
-[data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] {
-  position: absolute;
-  inset-inline: 0;
-  bottom: 0;
-  z-index: 20;
-  pointer-events: none;
-}
-
-[data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] > * {
-  pointer-events: auto;
-}
-
-[data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
-  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--spacing) * 4);
-}
-
-[data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] ~ button {
-  bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
-}
-
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-takeover-scroll-scrub="true"]) #main-content[data-mobile-nav="hidden"] {
-  padding-bottom: var(--tc-composer-visible-nav-offset);
-}
-
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] {
-  margin-bottom: 0;
-  visibility: visible;
-  pointer-events: none;
-}
-
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] > * {
-  pointer-events: auto;
-}
-
 @media (prefers-reduced-motion: reduce) {
   :root {
     --motion-mobile-nav-enter: 0ms;
@@ -1358,10 +1304,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   background: transparent;
 }
 .scrollbar-while-scrolling::-webkit-scrollbar-track,
-.scrollbar-while-scrolling::-webkit-scrollbar-thumb,
-.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-track,
-.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-thumb,
-.dark .scrollbar-while-scrolling:not([data-scroll-active="true"])::-webkit-scrollbar-thumb:hover {
+.scrollbar-while-scrolling::-webkit-scrollbar-thumb {
   background: transparent;
 }
 .scrollbar-while-scrolling[data-scroll-active="true"] {
@@ -1373,37 +1316,6 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 .scrollbar-while-scrolling[data-scroll-active="true"]::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
-}
-
-#main-content {
-  --main-content-gutter: calc(var(--spacing) * 4);
-  @variant md {
-    --main-content-gutter: calc(var(--spacing) * 6);
-  }
-}
-
-.record-page-layout {
-  --record-page-max-w: var(--page-shell-max-w);
-}
-
-.record-page-layout .record-page-column {
-  width: 100%;
-  max-width: var(--record-page-max-w);
-  margin-inline: auto;
-}
-
-.record-page-layout .record-page-bleed {
-  margin-inline: calc(var(--main-content-gutter, calc(var(--spacing) * 4)) * -1);
-}
-
-.record-page-layout .record-page-bleed-track {
-  box-sizing: border-box;
-  width: max-content;
-  min-width: 100%;
-  padding-inline: max(
-    var(--main-content-gutter, calc(var(--spacing) * 4)),
-    calc((100% - var(--record-page-max-w)) / 2)
-  );
 }
 
 /* The task-chat shell owns its desktop scroll viewport. Release Layout's
@@ -3291,60 +3203,6 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   overflow-x: auto;
 }
 
-.paperclip-mermaid-interactive {
-  transition: border-color 150ms ease, background-color 150ms ease;
-}
-
-.paperclip-mermaid-interactive:hover,
-.paperclip-mermaid-interactive:focus-visible {
-  border-color: color-mix(in oklab, var(--foreground) 25%, var(--border));
-}
-
-.paperclip-mermaid-expand-hint {
-  position: absolute;
-  top: 0.4rem;
-  right: 0.4rem;
-  z-index: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0.3rem;
-  border: 1px solid var(--border);
-  border-radius: calc(var(--radius) - 4px);
-  background-color: color-mix(in oklab, var(--background) 85%, transparent);
-  color: var(--muted-foreground);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 150ms ease, color 150ms ease;
-}
-
-.paperclip-mermaid-interactive:hover .paperclip-mermaid-expand-hint,
-.paperclip-mermaid-interactive:focus-visible .paperclip-mermaid-expand-hint {
-  opacity: 1;
-  color: var(--foreground);
-}
-
-.paperclip-mermaid-gallery {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1.5rem;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background-color: var(--card);
-  color: var(--card-foreground);
-  max-width: 90vw;
-  max-height: 82vh;
-}
-
-.paperclip-mermaid-gallery svg {
-  display: block;
-  width: min(82vw, 68rem);
-  max-width: 82vw !important;
-  max-height: 76vh;
-  height: auto;
-}
-
 .paperclip-mermaid svg {
   display: block;
   width: max-content;
@@ -3751,6 +3609,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --pct-80: 80%; /* TaskChatThread composer width (PAP-498 follow-up). */
   --pct-50: 50%; /* Extracted from ui/src/components/ImageGalleryModal.tsx (max-w-[50%]). */
   --pct-85: 85%; /* Extracted from ui/src/components/IssueChatThread.test.tsx (max-w-[85%]). */
+  --pct-70: 70%; /* Extracted from ui/src/components/CaseFieldsPanel.tsx (max-w-[70%]). */
   --pct-neg-50: -50%; /* Extracted from ui/src/components/ui/alert-dialog.tsx (translate-x-[-50%]). */
   --pct-72: 72%; /* Extracted from ui/src/pages/IssueDetail.tsx (w-[72%]). */
   --shadow-extract-1: 0 16px 40px rgba(37,99,235,0.08); /* ActiveAgentsPanel.tsx live-box glow. Gallery feedback r2: liveness glow recolored cyan->status blue (value edit, site unchanged; originally extracted as rgba(6,182,212,0.08)). */
@@ -3809,6 +3668,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
 */
 :root {
   --gtc-1: 56px 56px 24px minmax(0,1fr); /* Extracted from ui/src/components/DocumentDiffModal.tsx (grid-cols-[56px_56px_24px_minmax(0,1fr)]). */
+  --gtc-case-revisions: 16rem 1fr; /* Extracted from ui/src/components/CaseRevisionRail.tsx (grid-cols-[16rem_1fr]). */
   --gtc-task-chat-details: 6rem minmax(0,1fr);
   --gtc-2: auto minmax(0,1fr) 2.25rem; /* Extracted from ui/src/components/FileTree.tsx (grid-cols-[auto_minmax(0,1fr)_2.25rem]). */
   --gtc-3: minmax(0,1fr) 2.25rem; /* Extracted from ui/src/components/FileTree.tsx (grid-cols-[minmax(0,1fr)_2.25rem]). */
@@ -3895,7 +3755,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --z-9999: 9999; /* Extracted from ui/src/components/MarkdownEditor.tsx (z-[9999]). */
   --z-120: 120; /* Extracted from ui/src/components/ToastViewport.tsx (z-[120]). */
   --s-0_98: 0.98; /* Extracted from ui/src/pages/Inbox.tsx (scale-[0.98]). */
-  --s-1_02: 1.02; /* Hover scale for attachment thumbnails (scale-[1.02]). */
+  --s-1_02: 1.02; /* Extracted from ui/src/components/CaseAttachmentsGallery.tsx (scale-[1.02]). */
   --e-cubic-bezier-0_16-1-0_3-1: cubic-bezier(0.16,1,0.3,1); /* Extracted from ui/src/components/ui/alert-dialog.tsx (ease-[cubic-bezier(0.16,1,0.3,1)]). */
   --va-0_125em: -0.125em; /* Extracted from ui/src/components/ExternalObjectStatusIcon.tsx (align-[-0.125em]). */
   --sw-2_3: 2.3; /* Extracted from ui/src/components/MobileBottomNav.tsx (stroke-[2.3]). */
@@ -5475,7 +5335,6 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 .task-filter-option [data-slot="checkbox"][data-state="checked"] { background: var(--flyout-highlight); }
 .task-filter-icon { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: var(--task-filter-icon-size); height: var(--task-filter-icon-size); }
 .task-filter-icon > svg { width: var(--task-filter-icon-size); height: var(--task-filter-icon-size); }
-.task-filter-icon:has([data-slot="avatar"]) { width: calc(var(--spacing) * 5); height: calc(var(--spacing) * 5); }
 .task-filter-label-dot { flex-shrink: 0; width: var(--task-filter-label-dot-size); height: var(--task-filter-label-dot-size); border-radius: calc(var(--task-filter-label-dot-size) / 2); background: var(--task-filter-label-color); }
 .task-filter-search { position: relative; }
 .task-filter-search > svg { position: absolute; left: var(--task-filter-row-padding-inline); top: 50%; transform: translateY(-50%); width: var(--task-filter-search-icon-size); height: var(--task-filter-search-icon-size); color: var(--flyout-item-foreground); pointer-events: none; }
@@ -5738,8 +5597,7 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   --streamlined-task-detail-bg: var(--background);
   --side-panel-bg: var(--card);
   --side-panel-streamlined-tab-active-bg: var(--sidebar-accent);
-  --page-shell-max-w: 58rem;
-  --tc-shell-max-w: var(--page-shell-max-w);
+  --tc-shell-max-w: 58rem;
   font-family: var(--font-sans);
 }
 .dark .coordinator-workspace {
@@ -5794,24 +5652,6 @@ html:not(.dark) .coordinator-sidebar {
 @media (min-width: 768px) {
   .coordinator-workspace [data-testid="task-chat-thread"] { position: relative; }
   .coordinator-workspace .task-chat-composer-dock { position: absolute; inset-inline: 0; bottom: 0; }
-  /* The thread scrolls behind the overlaid dock. A square backing would cut it
-     off around the composer's rounded top corners, so while the dock holds only
-     surfaces of their own it backs just its bottom band: the composer's bottom
-     corners and the dock's bottom padding (none when streamlined, spacing 2
-     otherwise). The thread then shows past the top corners and is clipped round
-     at the bottom ones. Bare text (errors, footers, accessories) keeps the full
-     backing so it stays legible over the thread. */
-  .coordinator-workspace .task-chat-composer-dock:not(:has(> :not(
-    [data-testid="task-chat-composer-stack"],
-    [data-testid="task-chat-turn-status-island"],
-    [data-testid="runner-goal-widget"]
-  ))) {
-    background: linear-gradient(
-      to top,
-      var(--background) calc(var(--radius-task-composer) + var(--spacing) * 2),
-      transparent 0
-    );
-  }
   .coordinator-workspace [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
     padding-bottom: calc(var(--task-composer-dock-height, 0px) + var(--task-chat-status-space, 0px) + var(--spacing) * 4);
   }

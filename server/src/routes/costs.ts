@@ -70,19 +70,6 @@ export function parseCostLimit(query: Record<string, unknown>) {
   return limit;
 }
 
-const budgetOverviewScopeTypeSchema = z.enum(["company", "agent", "project"]);
-const budgetOverviewScopeIdSchema = z.string().uuid();
-
-function parseBudgetOverviewScope(query: Record<string, unknown>) {
-  if (query.scopeType === undefined && query.scopeId === undefined) return undefined;
-  const parsedType = budgetOverviewScopeTypeSchema.safeParse(query.scopeType);
-  const parsedId = budgetOverviewScopeIdSchema.safeParse(query.scopeId);
-  if (!parsedType.success || !parsedId.success) {
-    throw badRequest("invalid budget overview scope filter");
-  }
-  return { scopeType: parsedType.data, scopeId: parsedId.data };
-}
-
 export function costRoutes(
   db: Db,
   options: { pluginWorkerManager?: PluginWorkerManager } = {},
@@ -129,23 +116,14 @@ export function costRoutes(
 
   router.get("/companies/:companyId/costs/subscriptions", async (req, res) => {
     const companyId = req.params.companyId as string;
-    const reader = costReaderActor(req, companyId);
-    const [canManage, allowed] = await Promise.all([
-      canManageAiConnections(db, req, companyId),
-      assertCompanyCostReadAllowed(req, res, companyId),
-    ]);
-    if (!allowed) return;
-    res.json(await subscriptionCostReport(db, companyId, { ...reader, canManage }, parseCostDateRange(req.query)));
+    const actor = await subscriptionActor(req, companyId);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
+    res.json(await subscriptionCostReport(db, companyId, actor, parseCostDateRange(req.query)));
   });
   router.post("/companies/:companyId/costs/subscriptions/refresh", async (req, res) => {
     const companyId = req.params.companyId as string;
-    const reader = costReaderActor(req, companyId);
-    const [canManage, allowed] = await Promise.all([
-      canManageAiConnections(db, req, companyId),
-      assertCompanyCostReadAllowed(req, res, companyId),
-    ]);
-    if (!allowed) return;
-    const actor = { ...reader, canManage };
+    const actor = await subscriptionActor(req, companyId);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     if (actor.readOnly) throw forbidden("Viewers cannot refresh subscription accounts");
     void refreshCompanySubscriptions(db, companyId, actor.userId);
     res.status(202).json({ status: "accepted" });
@@ -373,8 +351,7 @@ export function costRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
-    const scope = parseBudgetOverviewScope(req.query);
-    const overview = await budgets.overview(companyId, scope);
+    const overview = await budgets.overview(companyId);
     res.json(overview);
   });
 

@@ -696,17 +696,13 @@ export function issueTreeControlService(db: Db) {
     return new Set(rows.map(row => row.issueId));
   }
 
-  /** The nearest active pause hold on each task or any ancestor (the same hold getActivePauseHoldGate finds), in one query.
-   * A caller that already read whether the company has any active pause hold passes it as `anyActivePauseHold`
-   * to skip the probe. */
-  async function listActivePauseHoldGates(companyId: string, issueIds: string[], options?: { anyActivePauseHold?: boolean }): Promise<Map<string, {
+  /** The nearest active pause hold on each task or any ancestor (the same hold getActivePauseHoldGate finds), in one query. */
+  async function listActivePauseHoldGates(companyId: string, issueIds: string[]): Promise<Map<string, {
     holdId: string; rootIssueId: string; reason: string | null }>> {
-    if (issueIds.length === 0 || options?.anyActivePauseHold === false) return new Map();
-    if (options?.anyActivePauseHold === undefined) {
-      const [anyHold] = await db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
-        eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"))).limit(1);
-      if (!anyHold) return new Map();
-    }
+    if (issueIds.length === 0) return new Map();
+    const [anyHold] = await db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
+      eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"))).limit(1);
+    if (!anyHold) return new Map();
     const result = await db.execute<{ issueId: string; holdId: string; rootIssueId: string; reason: string | null }>(sql`
       with recursive chain(start_id, id, depth, path) as (
         select requested.id, requested.id, 1, array[requested.id]

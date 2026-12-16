@@ -70,11 +70,6 @@ export async function createTestSelection(plan, head, { runnerProfile = process.
   return { ...refineTestPlan({ plan, head, owners, graphs, durations: selectionDurations(), excludedSuites, runnerProfile }), graphs };
 }
 
-// An unavailable graph cannot remove any lane or shard from the coarse task plan.
-export function completeTestSelectionFallback(plan, error) {
-  return { plan: { ...plan, testSelectionFallback: error.message } };
-}
-
 async function main() {
   const plan = JSON.parse(process.env.CI_PLAN || "null");
   const output = (key, value) => {
@@ -117,7 +112,7 @@ async function main() {
     output("selected", "true");
   } catch (error) {
     console.warn(`Using the complete task plan: ${error.message}`);
-    result = completeTestSelectionFallback(plan, error);
+    result = { plan: { ...plan, testSelectionFallback: error.message } };
     output("selected", "false");
   }
   writeFileSync(`${directory}/plan.json`, JSON.stringify(result.plan));

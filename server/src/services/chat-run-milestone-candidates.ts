@@ -1,13 +1,14 @@
 import { sql, Subquery } from "drizzle-orm";
 import { chatConversations, chatEndpoints, heartbeatRuns } from "@paperclipai/db";
-import type { ChatRunMilestoneScope } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 
-export const chatRunMilestoneBoundIssueId = sql<string>`"heartbeat_runs"."bound_issue_id"`;
-
-const hrBoundIssueIdExpr = sql`coalesce(hr.native_issue_id::text, hr.issue_id::text, case when jsonb_typeof(hr.context_snapshot->'issueId') = 'string' then nullif(btrim(hr.context_snapshot->>'issueId'), '') end, case when jsonb_typeof(hr.context_snapshot->'taskId') = 'string' then nullif(btrim(hr.context_snapshot->>'taskId'), '') end)`;
-
-export function chatRunMilestoneSource(since: Date, scope?: ChatRunMilestoneScope) {
+/**
+ * Match the cheap chat binding before evaluating publication lineage. Without
+ * this fence PostgreSQL can read/decompress a run's context many times for the
+ * origin predicates even when the run has no matching conversation at all.
+ * This is a prefilter only: the caller still owns every publication check.
+ */
+export function chatRunMilestoneSource(since: Date) {
   const selectedFields = {
     id: heartbeatRuns.id,
     companyId: heartbeatRuns.companyId,
@@ -20,33 +21,21 @@ export function chatRunMilestoneSource(since: Date, scope?: ChatRunMilestoneScop
     contextSnapshot: heartbeatRuns.contextSnapshot,
     resultJson: heartbeatRuns.resultJson,
   };
-  const sinceIso = since.toISOString();
-  const scopeCompanyFilter = scope
-    ? sql`and ${chatConversations.companyId} = ${scope.companyId}::uuid`
-    : sql``;
-  const scopeIssueFilter = scope?.issueId
-    ? sql`and ${chatConversations.issueId} = ${scope.issueId}::uuid`
-    : sql``;
   return new Subquery(sql`
-    with active_issues as materialized (
-      select distinct ${chatConversations.companyId} as company_id,
-        ${chatConversations.issueId} as issue_id
-      from ${chatConversations}
-      where ${chatConversations.state} in ('active', 'waiting')
-        ${scopeCompanyFilter}
-        ${scopeIssueFilter}
-    ),
-    chat_milestone_runs as materialized (
-      select hr.id, hr.company_id, hr.agent_id, hr.status,
-        hr.error_code, hr.updated_at, hr.native_issue_id,
-        hr.issue_id, hr.context_snapshot, hr.result_json,
-        ai.issue_id as bound_issue_id
-      from active_issues ai
-      inner join ${heartbeatRuns} hr
-        on hr.company_id = ai.company_id
-        and ${hrBoundIssueIdExpr} = ai.issue_id::text
-        and ${hrBoundIssueIdExpr} is not null
-        and hr.updated_at >= ${sinceIso}::timestamptz
+    with chat_milestone_runs as materialized (
+      select ${heartbeatRuns.id}, ${heartbeatRuns.companyId},
+        ${heartbeatRuns.agentId}, ${heartbeatRuns.status},
+        ${heartbeatRuns.errorCode}, ${heartbeatRuns.updatedAt},
+        ${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId},
+        ${heartbeatRuns.contextSnapshot}, ${heartbeatRuns.resultJson}
+      from ${heartbeatRuns}
+      where ${heartbeatRuns.updatedAt} >= ${since.toISOString()}
+        and exists (
+          select 1 from ${chatConversations}
+          where ${chatConversations.companyId} = ${heartbeatRuns.companyId}
+            and ${chatConversations.issueId}::text = ${boundRunIssueIdSql()}
+            and ${chatConversations.state} in ('active', 'waiting')
+        )
     )
     select * from chat_milestone_runs
   `, selectedFields, "heartbeat_runs");
@@ -125,10 +114,6 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
   };
   // OFFSET 0 keeps each level from being flattened into the next, so the
   // binding and the context copy are computed once per run, not per reference.
-  // The open automatic conversations drive the read and runs join them on
-  // upstream's (company, bound task, updated_at) expression index, as
-  // chatRunMilestoneSource does; one conversation row per (company, task, agent)
-  // keeps one row per run, as the former EXISTS fence did.
   return new Subquery(sql`
     with chat_milestone_runs as materialized (
       select matched.id, matched.company_id, matched.agent_id, matched.status,
@@ -145,29 +130,25 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
             ${heartbeatRuns.agentId}, ${heartbeatRuns.status},
             ${heartbeatRuns.errorCode}, ${heartbeatRuns.updatedAt},
             ${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId},
-            ${heartbeatRuns.contextSnapshot}, open_chat.issue_id::text as bound_issue_id
-          from (
-            select distinct ${chatConversations.companyId} as company_id,
-              ${chatConversations.issueId} as issue_id, ${chatEndpoints.assignedAgentId} as agent_id
-            from ${chatConversations}
-            inner join ${chatEndpoints}
-              on ${chatEndpoints.companyId} = ${chatConversations.companyId}
-              and ${chatEndpoints.id} = ${chatConversations.endpointId}
-            where ${chatConversations.state} in ('active', 'waiting')
-              and ${chatEndpoints.publicationMode} = 'automatic'
-              and ${chatEndpoints.assignedAgentId} is not null
-              ${scope ? sql`and ${chatConversations.companyId} = ${scope.companyId}::uuid` : sql``}
-              ${scope?.issueId ? sql`and ${chatConversations.issueId} = ${scope.issueId}::uuid` : sql``}
-          ) open_chat
-          inner join ${heartbeatRuns}
-            on ${heartbeatRuns.companyId} = open_chat.company_id
-            and ${boundRunIssueIdSql()} = open_chat.issue_id::text
-            and ${boundRunIssueIdSql()} is not null
-            and ${heartbeatRuns.agentId} = open_chat.agent_id
-          where ${heartbeatRuns.updatedAt} >= ${since.toISOString()}::timestamptz
+            ${heartbeatRuns.contextSnapshot}, ${boundRunIssueIdSql()} as bound_issue_id
+          from ${heartbeatRuns}
+          where ${heartbeatRuns.updatedAt} >= ${since.toISOString()}
             and ${heartbeatRuns.status} in (${sql.join(CHAT_MILESTONE_RUN_STATUSES.map((status) => sql`${status}`), sql`, `)})
+            ${scope ? sql`and ${heartbeatRuns.companyId} = ${scope.companyId}` : sql``}
           offset 0
         ) bound
+        where exists (
+          select 1 from ${chatConversations}
+          inner join ${chatEndpoints}
+            on ${chatEndpoints.companyId} = ${chatConversations.companyId}
+            and ${chatEndpoints.id} = ${chatConversations.endpointId}
+          where ${chatConversations.companyId} = bound.company_id
+            and ${chatConversations.issueId}::text = bound.bound_issue_id
+            and ${chatConversations.state} in ('active', 'waiting')
+            and ${chatEndpoints.publicationMode} = 'automatic'
+            and ${chatEndpoints.assignedAgentId} = bound.agent_id
+        )
+          ${scope?.issueId ? sql`and bound.bound_issue_id = ${scope.issueId}::uuid::text` : sql``}
         offset 0
       ) matched
     )

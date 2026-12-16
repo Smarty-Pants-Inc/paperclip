@@ -473,7 +473,7 @@ export async function deliverReconciledExecutions(
       ))
       .where(
         and(
-          sql`${issueRecoveryActions.status} = 'resolved'`,
+          eq(issueRecoveryActions.status, "resolved"),
           sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
           continuationDeliveryDue(new Date()),
           seenActionIds.size ? not(inArray(issueRecoveryActions.id, [...seenActionIds])) : undefined,
@@ -769,7 +769,7 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
                   and (held_task.execution_run_id is null or held_task.execution_run_id = ${heartbeatRuns.id})
                   and (held_task.checkout_run_id is null or held_task.checkout_run_id = ${heartbeatRuns.id}))
                 and not ${laterTaskRunFollowsSql()}))))`,
-        sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+        inArray(issueRecoveryActions.status, ["active", "escalated"]),
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
         // A fresh continuation that backed off is checked again when due.
         freshContinuationCheckDue(new Date()),
@@ -806,7 +806,7 @@ export function obsoleteExecutionConversationHold() {
     conversationRecoveryActionPredicate(),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
     or(
-      sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
       sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
     ),
   );

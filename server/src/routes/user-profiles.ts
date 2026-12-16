@@ -1,4 +1,3 @@
-import { withoutGoogleActivityDetailsForSupportSession } from "../services/cloud-support-session.js";
 import { issueDisplayStatusSql } from "../services/issue-display-status.js";
 import { Router } from "express";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
@@ -373,8 +372,6 @@ export function userProfileRoutes(db: Db) {
           entityType: activityLog.entityType,
           entityId: activityLog.entityId,
           details: activityLog.details,
-          actorType: activityLog.actorType,
-          runId: activityLog.runId,
           createdAt: activityLog.createdAt,
         })
         .from(activityLog)
@@ -441,8 +438,7 @@ export function userProfileRoutes(db: Db) {
         status: issue.status as UserProfileResponse["recentIssues"][number]["status"],
         priority: issue.priority as UserProfileResponse["recentIssues"][number]["priority"],
       })),
-      recentActivity: (await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, recentActivity))
-        .map(({ runId: _runId, actorType: _actorType, ...entry }) => entry),
+      recentActivity,
       topAgents: topAgents.map((entry) => ({
         ...entry,
         costCents: Number(entry.costCents),

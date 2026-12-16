@@ -805,7 +805,6 @@ function RuntimeRequestCard({
       if (draftKey) clearDraft(draftKey);
     } catch (cause) {
       setSubmitting(false);
-      if ("response" in decision && decision.response) throw cause;
       setError(
         cause instanceof Error
           ? cause.message

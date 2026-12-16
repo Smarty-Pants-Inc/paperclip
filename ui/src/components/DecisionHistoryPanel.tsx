@@ -1,5 +1,5 @@
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { Agent, DecisionHistoryScope } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
@@ -30,13 +30,11 @@ export function DecisionHistoryPanel({
   agents,
   userLabelMap,
   afterControls,
-  onReadyChange,
 }: {
   companyId: string;
   agents: Agent[];
   userLabelMap?: ReadonlyMap<string, string>;
   afterControls?: ReactNode;
-  onReadyChange?: (ready: boolean) => void;
 }) {
   const navigate = useNavigate();
   const [search, setSearch] = useState("");
@@ -58,9 +56,6 @@ export function DecisionHistoryPanel({
   });
   const historyView = useQueryView(history);
   const waiting = historyView.kind === "loading" || historyView.kind === "reconnecting";
-  useEffect(() => {
-    onReadyChange?.(!waiting);
-  }, [onReadyChange, waiting]);
   const items = history.data?.pages.flatMap((page) => page.items) ?? [];
   const groups = new Map<string, typeof items>();
   for (const item of items) {

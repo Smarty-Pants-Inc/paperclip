@@ -33,23 +33,15 @@ function subscribeToChanges(db: object) {
   }
 }
 
-export async function readThroughInstanceSettings<T>(
-  db: object,
-  load: () => Promise<T>,
-  options?: { clone?: boolean },
-): Promise<T> {
-  const shouldClone = options?.clone !== false;
+export async function readThroughInstanceSettings<T>(db: object, load: () => Promise<T>): Promise<T> {
   if (is(db, PgTransaction)) return load();
   subscribeToChanges(db);
   const current = entries.get(db);
   if (current && current.generation === generation) {
     if ("value" in current && Date.now() - current.at < INSTANCE_SETTINGS_CACHE_TTL_MS) {
-      return shouldClone ? structuredClone(current.value as T) : (current.value as T);
+      return structuredClone(current.value as T);
     }
-    if (current.pending) {
-      const resolved = await (current.pending as Promise<T>);
-      return shouldClone ? structuredClone(resolved) : resolved;
-    }
+    if (current.pending) return structuredClone(await (current.pending as Promise<T>));
   }
   const startedAt = Date.now();
   const startedGeneration = generation;
@@ -63,7 +55,7 @@ export async function readThroughInstanceSettings<T>(
       if (generation === startedGeneration) entries.set(db, { generation: startedGeneration, at: startedAt, value });
       else entries.delete(db);
     }
-    return shouldClone ? structuredClone(value) : value;
+    return structuredClone(value);
   } catch (error) {
     if (entries.get(db) === entry) entries.delete(db);
     throw error;

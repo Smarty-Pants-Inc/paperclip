@@ -4,9 +4,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
-import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
 import { companiesApi } from "../api/companies";
-import { describeError } from "@/api/errors";
 import { queryKeys } from "../lib/queryKeys";
 import { QueryErrorState } from "../components/QueryView";
 import { formatCents, relativeTime } from "../lib/utils";
@@ -50,7 +48,6 @@ export function Companies() {
   // A cloud stack holds exactly one company; creating another is a 403 floor
   // server-side, so the wizard entry point is hidden rather than dead-ending.
   const isCloud = Boolean(useCloudInstance());
-  const lifecycleAccess = useCompanyLifecycleAccess();
 
   const { data: stats } = useQuery({
     queryKey: queryKeys.companies.stats,
@@ -135,10 +132,6 @@ export function Companies() {
           const selected = company.id === selectedCompanyId;
           const isEditing = editingId === company.id;
           const isConfirmingDelete = confirmDeleteId === company.id;
-          const { canArchive, canDelete } = lifecycleAccess.accessFor(company.id);
-          const actionError = deleteMutation.variables === company.id && deleteMutation.error
-            ? deleteMutation.error
-            : unarchiveMutation.variables === company.id ? unarchiveMutation.error : null;
           const companyStats = stats?.[company.id];
           const agentCount = companyStats?.agentCount ?? 0;
           const issueCount = companyStats?.issueCount ?? 0;
@@ -249,7 +242,7 @@ export function Companies() {
                         <Pencil className="h-3.5 w-3.5" />
                         Rename
                       </DropdownMenuItem>
-                      {company.status === "archived" && canArchive && (
+                      {company.status === "archived" && (
                         <DropdownMenuItem
                           disabled={unarchiveMutation.isPending}
                           onClick={() => unarchiveMutation.mutate(company.id)}
@@ -258,18 +251,14 @@ export function Companies() {
                           Unarchive
                         </DropdownMenuItem>
                       )}
-                      {canDelete && (
-                        <>
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem
-                            variant="destructive"
-                            onClick={() => setConfirmDeleteId(company.id)}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            Delete Organization
-                          </DropdownMenuItem>
-                        </>
-                      )}
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onClick={() => setConfirmDeleteId(company.id)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Delete Organization
+                      </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </div>
@@ -332,11 +321,6 @@ export function Companies() {
                     </Button>
                   </div>
                 </div>
-              )}
-              {actionError && (
-                <p role="alert" className="mt-3 text-sm text-destructive">
-                  {describeError(actionError).body}
-                </p>
               )}
             </Card>
           );

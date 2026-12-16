@@ -1,8 +1,4 @@
 import { notifyChatContinuationWork } from "../../chat-continuation-notifications.js";
-import {
-  CHAT_NO_TASKS_SELECTED_NOTICE,
-  chatCheckboxSelectionCountNotice,
-} from "./notices.js";
 import { connectionIntentService } from "../../connection-intents.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../../issue-assignment-wakeup.js";
 import { chatInteractionPresentation } from "../../chat-interaction-presentation.js";
@@ -171,7 +167,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       const maximum = interaction.payload.maxSelected ?? interaction.payload.options.length;
       if (values.length < minimum || values.length > maximum) {
         await sendSelectionValidationNotice(
-          chatCheckboxSelectionCountNotice(minimum, maximum),
+          `That selection was not saved. ${minimum === maximum ? `Select exactly ${minimum}` : `Select between ${minimum} and ${maximum}`} checks, then save.`,
         );
         return;
       }
@@ -183,7 +179,9 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       const values = mappings.length === 1 ? [mappings[0].value] : event.selectionValues;
       if (!values || new Set(values).size !== values.length || values.some(value => !mappings.some(item => item.value === value))) return deny(safelyKnown);
       if (!values.length) {
-        await sendSelectionValidationNotice(CHAT_NO_TASKS_SELECTED_NOTICE);
+        await sendSelectionValidationNotice(
+          "No tasks were created. Select at least one task, then choose Create selected.",
+        );
         return;
       }
       selectedClientKeys = values.map(value => mappings.find(item => item.value === value)!.optionId);

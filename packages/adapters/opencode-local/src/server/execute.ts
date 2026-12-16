@@ -15,7 +15,6 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
-  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
@@ -362,19 +361,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (localRuntimeConfigHome) delete commandPrepEnv.XDG_CONFIG_HOME;
       if (!hasConfiguredAgentHome) delete commandPrepEnv.AGENT_HOME;
     }
-    const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, commandPrepEnv, runtimeEnv);
     await ensureAdapterExecutionTargetRuntimeCommandInstalled({
       runId,
       target: executionTarget,
       installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
       cwd,
-      env: setupEnv,
+      env: commandPrepEnv,
       timeoutSec,
       graceSec,
       onLog,
     });
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
+    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandPrepEnv, {
+      localEnv: runtimeEnv,
       installCommand: SANDBOX_INSTALL_COMMAND,
       timeoutSec,
     });

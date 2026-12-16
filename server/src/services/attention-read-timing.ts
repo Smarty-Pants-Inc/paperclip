@@ -43,7 +43,6 @@ export type AttentionHistoryPhase =
 
 export type AttentionReviewLivenessSubPhase =
   | "load_issues"
-  | "consolidated_facts"
   | "agents"
   | "active_runs"
   | "wakes"
@@ -291,10 +290,9 @@ function createAttentionTiming<
       );
     },
     header() {
-      const sortedPhases = [...durations].sort((a, b) => b[1] - a[1]);
       return [
         `${config.rootMetricName};dur=${(performance.now() - start).toFixed(1)}`,
-        ...sortedPhases.map(([phase, duration]) => `${config.phaseMetricPrefix}_${phase};dur=${duration.toFixed(1)}`),
+        ...[...durations].map(([phase, duration]) => `${config.phaseMetricPrefix}_${phase};dur=${duration.toFixed(1)}`),
       ].join(", ");
     },
   };

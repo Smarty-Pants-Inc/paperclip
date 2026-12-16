@@ -1,4 +1,3 @@
-import { withoutLeaseErrorForSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { assertEnvironmentVariablesNotProtected } from "../services/protected-environment-keys.js";
 import type { Db } from "@paperclipai/db";
@@ -1274,8 +1273,7 @@ export function environmentRoutes(
       status: req.query.status as string | undefined,
     });
     // Environments are instance-scoped, leases are company-scoped: a member sees only the leases of their own companies, and never a credential.
-    res.json(leases.filter((lease) => actorCanAccessCompany(req, lease.companyId))
-      .map((lease) => withoutLeaseErrorForSupportSession(req.actor, presentLeaseForRead(req, lease))));
+    res.json(leases.filter((lease) => actorCanAccessCompany(req, lease.companyId)).map((lease) => presentLeaseForRead(req, lease)));
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {
@@ -1286,7 +1284,7 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment lease not found" });
       return;
     }
-    res.json(withoutLeaseErrorForSupportSession(req.actor, presentLeaseForRead(req, lease)));
+    res.json(presentLeaseForRead(req, lease));
   });
 
   router.patch("/environments/:id", validate(updateEnvironmentSchema), async (req, res) => {

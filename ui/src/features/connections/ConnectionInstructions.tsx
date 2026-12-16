@@ -80,12 +80,7 @@ export function ConnectionInstructionsSettings({ connection, provider, template,
 }
 
 export function AgentConnectionInstructions({ companyId, agentId }: { companyId: string; agentId: string }) {
-  const query = useQuery({
-    queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, agentId),
-    queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agentId),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const query = useQuery({ queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, agentId), queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agentId) });
   const view = useQueryView(query);
   const sources = query.data?.installedConnections.filter((connection) => connection.agentInstructions && connection.enabled && connection.status === "active") ?? [];
   if (query.isLoading || view.kind === "reconnecting") return <p className="text-sm text-muted-foreground">Loading connection instructions…</p>;

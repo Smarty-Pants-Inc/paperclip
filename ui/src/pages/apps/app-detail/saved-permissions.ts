@@ -612,18 +612,6 @@ export function formattedExtraApprovalsByCatalogId(input: {
   return formatted;
 }
 
-export function connectionRequiresInstall(
-  connection: { transport?: string | null; config?: Record<string, unknown> | null } | undefined,
-  install: InstallState,
-): boolean {
-  const config = asRecord(connection?.config);
-  return connection?.transport === "plugin"
-    || install.onAll
-    || install.agentIds.size > 0
-    || config?.agentAccessConfigured === true
-    || config?.mcpAgentAccessConfigured === true;
-}
-
 /**
  * Who may use this connection, read back from the app profile's bindings.
  *
@@ -633,34 +621,22 @@ export function connectionRequiresInstall(
  * a separate "always loaded" choice. If the profile has no bindings yet, the
  * install state remains the safest legacy fallback.
  *
- * When `requiresInstall` is true (mirroring the server's connection access
- * boundary), runtime denies any agent that is not installed even if a stale
- * profile binding still exists. Intersecting with the install state keeps the
- * displayed access — and any subsequent action save — truthful to runtime.
+ * That fallback is the important part. It used to return "all agents" for an
+ * unbound profile, which turned any unrelated save into a silent company-wide
+ * grant from a control the reader could not see. Installs authorize their
+ * targets, so mirroring the install state is both the truthful reading and the
+ * one that agrees with what the tab displays.
  */
 export function accessFrom(
   profile: ToolProfileConfiguration | undefined,
   install: InstallState,
-  options?: { requiresInstall?: boolean },
 ): AccessDraft {
   const bindings = profile?.bindings ?? [];
-  const requiresInstall = options?.requiresInstall === true;
   if (bindings.some((b) => b.targetType === "company")) {
-    if (!requiresInstall || install.onAll) {
-      return { mode: "all", agentIds: new Set() };
-    }
-    return { mode: "specific", agentIds: new Set(install.agentIds) };
+    return { mode: "all", agentIds: new Set() };
   }
   const agentIds = new Set(bindings.filter((b) => b.targetType === "agent").map((b) => b.targetId));
-  if (agentIds.size > 0) {
-    if (!requiresInstall || install.onAll) {
-      return { mode: "specific", agentIds };
-    }
-    return {
-      mode: "specific",
-      agentIds: new Set([...agentIds].filter((agentId) => install.agentIds.has(agentId))),
-    };
-  }
+  if (agentIds.size > 0) return { mode: "specific", agentIds };
   return install.onAll
     ? { mode: "all", agentIds: new Set() }
     : { mode: "specific", agentIds: new Set(install.agentIds) };

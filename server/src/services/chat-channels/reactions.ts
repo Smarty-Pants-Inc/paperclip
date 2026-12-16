@@ -56,7 +56,6 @@ import type {
 
 import type { EndpointRecord } from "./runtime-types.js";
 import { slackThreadChannelId } from "./slack/messages.js";
-import { CAPABILITIES } from "./provider-catalog.js";
 
 // Reactions can beat the transaction that persists a just-sent provider
 // message link. Keep that narrow gap durable, but never retain an unbound
@@ -327,8 +326,7 @@ export function createInboundReactions(db: Db, options: InboundReactionsOptions)
       !record ||
       record.endpoint.status !== "active" ||
       record.endpoint.provider !== event.provider ||
-      (record.endpoint.capabilities.reactions !== true &&
-        CAPABILITIES[record.endpoint.provider]?.reactions !== true) ||
+      record.endpoint.capabilities.reactions !== true ||
       event.event.user.isMe ||
       event.event.user.isBot === true ||
       event.event.user.isSystem

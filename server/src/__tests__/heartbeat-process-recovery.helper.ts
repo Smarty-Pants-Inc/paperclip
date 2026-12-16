@@ -8020,18 +8020,13 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       ownerAgentId: null,
       recoveryIssueId: null,
     });
-    expect(recoveryAction?.nextAction).toContain(
-      "UNBOUND_API_KEY (agent environment variables)",
-    );
-    expect(recoveryAction?.nextAction).toContain("replace its secret");
+    expect(recoveryAction?.nextAction).toContain("A secret this agent needs is not set");
 
     const configurationComment = await waitForValue(async () => {
       const rows = await selectRecoveryCommentsForIssue(issueId);
       return (
-        rows.find(
-          (comment) =>
-            comment.body.includes("unavailable secret") &&
-            comment.body.includes("UNBOUND_API_KEY (agent environment variables)"),
+        rows.find((comment) =>
+          comment.body.includes("a secret it needs is not set"),
         ) ?? null
       );
     });
@@ -12902,9 +12897,10 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(failureSummary).toMatchObject({
       type: "key_value",
       label: "Failure summary",
-      value: "The failure details are kept with the run.",
     });
-    expect(JSON.stringify(comments[0]?.metadata)).not.toContain("Authorization");
+    expect(
+      failureSummary?.type === "key_value" ? failureSummary.value : "",
+    ).toContain("Authorization");
     expect(comments[0]?.presentation).toMatchObject({
       kind: "system_notice",
       tone: "danger",

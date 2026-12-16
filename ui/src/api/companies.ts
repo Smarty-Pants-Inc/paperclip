@@ -1,6 +1,5 @@
 import type {
   Company,
-  CompanyStopStatus,
   CompanyPortabilityExportRequest,
   CompanyPortabilityExportPreviewResult,
   CompanyPortabilityExportResult,
@@ -113,19 +112,12 @@ export const companiesApi = {
         | "instructionsPrefix"
         | "interactionResolverGovernance"
         | "feedbackDataSharingEnabled"
-        | "aiBillingPolicy"
         | "logoAssetId"
       >
     >,
   ) => api.patch<Company>(`/companies/${companyId}`, data),
   updateBranding: (companyId: string, data: UpdateCompanyBranding) =>
     api.patch<Company>(`/companies/${companyId}/branding`, data),
-  stopStatus: (companyId: string) =>
-    api.get<CompanyStopStatus>(`/companies/${companyId}/stop-status`),
-  emergencyStop: (companyId: string, reason?: string | null) =>
-    api.post<CompanyStopStatus>(`/companies/${companyId}/emergency-stop`, { reason: reason ?? null }),
-  emergencyResume: (companyId: string, reason?: string | null) =>
-    api.post<CompanyStopStatus>(`/companies/${companyId}/emergency-resume`, { reason: reason ?? null }),
   archive: (companyId: string) => api.post<Company>(`/companies/${companyId}/archive`, {}),
   remove: (companyId: string) => api.delete<{ ok: true }>(`/companies/${companyId}`),
   exportBundle: (

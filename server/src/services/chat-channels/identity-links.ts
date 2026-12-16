@@ -1,4 +1,3 @@
-import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "../cloud-support-session.js";
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
 import { githubIdentityFields } from "./github/identity-links.js";
 import { createSlackIdentityLinks, type SlackIdentityEffectStager } from "./slack/identity-links.js";
@@ -101,10 +100,7 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
     endpointId: string,
     principalId: string,
     expiresInSeconds: number,
-    /** Who asked. `null` when the provider or the server itself did. */
-    requester: SupportSessionActor | null,
   ) {
-    assertSupportSessionMayMintCredentials(requester);
     const record = await endpointRecord(endpointId);
     if (!record) throw notFound("Chat endpoint not found");
     const principal = await db
@@ -245,8 +241,7 @@ export function createChatIdentityLinks(db: Db, options: ChatIdentityLinkOptions
     };
   }
 
-  async function confirmIdentityLink(token: string, paperclipUserId: string, requester: SupportSessionActor | null) {
-    assertSupportSessionMayMintCredentials(requester);
+  async function confirmIdentityLink(token: string, paperclipUserId: string) {
     const tokenHash = createHash("sha256").update(token).digest("hex");
     const link = await db
       .select()

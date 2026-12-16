@@ -1173,7 +1173,7 @@ describe("provider-neutral events", () => {
     });
   });
 
-  it.each([true, false])("preserves explicit OpenCode interruption metadata (%s) and the provider message", (interrupted) => {
+  it("recovers an interrupted OpenCode function label and error from its structured call id", () => {
     const event = canonicalProviderEventsFromOpenCodePart({
       id: "prt_interrupted",
       type: "tool",
@@ -1183,14 +1183,14 @@ describe("provider-neutral events", () => {
         status: "error",
         input: {},
         error: "Tool execution aborted",
-        metadata: { interrupted },
+        metadata: { interrupted: true },
       },
     })[0]!;
     expect(event).toMatchObject({
       eventType: "tool.execution.completed",
       payload: {
         name: "todowrite",
-        status: interrupted ? "interrupted" : "failed",
+        status: "failed",
         output: "Tool execution aborted",
         outputBytes: 22,
       },

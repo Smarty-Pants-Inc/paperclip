@@ -1,4 +1,3 @@
-import { assertCredentialDestination } from "../connection-credential-destination.js";
 import { connectionActorUserId } from "./actor.js";
 import { isGitHubAppConnection, resolveGitHubAppCredential } from "../github-app-credentials.js";
 import { AwsMcpCredentialError, isAwsMcpConnection, resolveAwsMcpAuthorization, sharedAwsMcpCredentialMinter, type AwsMcpClients } from "../connectors/aws/mcp-credentials.js";
@@ -170,10 +169,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
         // A grant's keys may be user-owned (personal connections); read them the way other grant credentials are read.
         readRef: async (ref) => grant
           ? (await resolveOAuthGrantSecret(connection, grant, ref, actor, undefined)).value
-          : secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest", {
-            accessContext: { consumerType: "tool_connection", consumerId: connection.id, configPath: ref.configPath,
-              actorType: actor?.actorType ?? "system", actorId: actor?.actorId ?? null },
-          }),
+          : secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest"),
       });
     } catch (error) {
       if (!(error instanceof AwsMcpCredentialError)) throw error;
@@ -189,7 +185,6 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     actor?: ActorInfo,
     options: { forceRefresh?: boolean } = {},
   ): Promise<Record<string, string>> {
-    await assertCredentialDestination(db, connection);
     if (connection.credentialSource === "vercel_connect") {
       const grant = await vercelGrantForConnection(connection, actor);
       return resolveVercelCredentialHeaders(connection, grant, options);
@@ -344,7 +339,6 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       (candidate) => candidate.placement === "url",
     );
     if (!ref) return publicEndpoint;
-    await assertCredentialDestination(db, connection);
     let value: string;
     try {
       const grant = await vaultGrantForConnection(connection, actor);

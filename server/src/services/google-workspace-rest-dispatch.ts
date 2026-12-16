@@ -7,7 +7,6 @@ import {
   googleWorkspaceToolTitle,
   type GoogleWorkspaceService,
   type GoogleWorkspaceToolTransport,
-  isGoogleWorkspaceUnifiedSlug,
 } from "@paperclipai/shared";
 import {
   GOOGLE_WORKSPACE_REST_SHIPPED_SCHEMA_HASHES,
@@ -101,7 +100,7 @@ export function googleWorkspaceCatalogToolTitle(
   name: string,
   title: string | null | undefined,
 ): string | null {
-  if (!isGoogleWorkspaceUnifiedSlug(typeof sourceTemplateKey === "string" ? sourceTemplateKey : null)) return title ?? null;
+  if (sourceTemplateKey !== "google-workspace") return title ?? null;
   return googleWorkspacePaperclipToolTitle(name) ?? googleWorkspaceToolTitle(name, title);
 }
 

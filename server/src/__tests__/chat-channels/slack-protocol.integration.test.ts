@@ -168,13 +168,12 @@ describeEmbeddedPostgres("chat channels: slack protocol", () => {
         endpoint.id,
         principal.id,
         1_800,
-        null,
       );
       const identityToken = new URL(intent.confirmationUrl).searchParams.get(
         "token",
       );
       if (!identityToken) throw new Error("Expected modal identity token");
-      await service.confirmIdentityLink(identityToken, linkedUserId, null);
+      await service.confirmIdentityLink(identityToken, linkedUserId);
       const interaction = await issueThreadInteractionService(db).create(
         { id: conversation.issueId, companyId: fixture.companyId },
         {

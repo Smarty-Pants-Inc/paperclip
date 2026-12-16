@@ -4,10 +4,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { prefetchIssueDetailForNavigation } from "@/lib/issueDetailCache";
 
-/** How long a hover rests on a task link before warming core + recent comments. */
-export const ISSUE_HOVER_PREFETCH_DELAY_MS = 120;
 /** How long a hover rests on a task link before its full chat history is warmed. */
-export const ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS = 160;
+export const ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS = 120;
 
 export interface IssueNavigationPrefetchHandlers {
   onMouseEnter: (event: MouseEvent<HTMLAnchorElement>) => void;
@@ -22,53 +20,39 @@ export interface IssueNavigationPrefetchHandlers {
 /**
  * Link handlers that warm a task before it is opened.
  *
- * A brief cursor sweep across links makes no network requests. Once a hover or
- * keyboard focus rests on a link past the dwell threshold, it warms the issue
- * and its chat first frame so the open renders from cache. A mouse or pen
- * press or click warms immediately; a touch can start a scroll, so it warms
- * the light set on touchstart and the full set on click.
+ * A pointer, a touch or keyboard focus that passes over a link warms only the
+ * issue and its recent comments. A hover or focus that rests on the link, a
+ * mouse or pen press, or a click also warms the rest of the chat's first frame,
+ * so the open renders from cache. A touch can start a scroll, so it warms the
+ * full set only on the click.
  */
 export function useIssueNavigationPrefetch(
   issuePathId: string,
   issue: Issue | null = null,
 ): IssueNavigationPrefetchHandlers {
   const queryClient = useQueryClient();
-  const hoverPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const historyPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const cancelHoverPrefetch = useCallback(() => {
-    if (hoverPrefetchTimerRef.current) clearTimeout(hoverPrefetchTimerRef.current);
-    hoverPrefetchTimerRef.current = null;
+  const cancelHistoryPrefetch = useCallback(() => {
     if (historyPrefetchTimerRef.current) clearTimeout(historyPrefetchTimerRef.current);
     historyPrefetchTimerRef.current = null;
   }, []);
-  useEffect(() => cancelHoverPrefetch, [cancelHoverPrefetch]);
+  useEffect(() => cancelHistoryPrefetch, [cancelHistoryPrefetch]);
   const prefetch = useCallback((history = true) => {
-    if (history) {
-      cancelHoverPrefetch();
-    } else if (hoverPrefetchTimerRef.current) {
-      clearTimeout(hoverPrefetchTimerRef.current);
-      hoverPrefetchTimerRef.current = null;
-    }
+    if (history) cancelHistoryPrefetch();
     void prefetchIssueDetailForNavigation(queryClient, issuePathId, { issue, history });
-  }, [cancelHoverPrefetch, issuePathId, issue, queryClient]);
+  }, [cancelHistoryPrefetch, issuePathId, issue, queryClient]);
   const dwell = useCallback(() => {
-    cancelHoverPrefetch();
-    hoverPrefetchTimerRef.current = setTimeout(() => {
-      hoverPrefetchTimerRef.current = null;
-      prefetch(false);
-    }, ISSUE_HOVER_PREFETCH_DELAY_MS);
-    historyPrefetchTimerRef.current = setTimeout(() => {
-      historyPrefetchTimerRef.current = null;
-      prefetch(true);
-    }, ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS);
-  }, [cancelHoverPrefetch, prefetch]);
+    prefetch(false);
+    cancelHistoryPrefetch();
+    historyPrefetchTimerRef.current = setTimeout(() => prefetch(true), ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS);
+  }, [cancelHistoryPrefetch, prefetch]);
   return useMemo(() => ({
     onMouseEnter: () => dwell(),
-    onMouseLeave: () => cancelHoverPrefetch(),
+    onMouseLeave: () => cancelHistoryPrefetch(),
     onPointerDown: (event) => prefetch(event.pointerType !== "touch" && event.button === 0),
     onFocus: () => dwell(),
-    onBlur: () => cancelHoverPrefetch(),
+    onBlur: () => cancelHistoryPrefetch(),
     onTouchStart: () => prefetch(false),
     onClickCapture: () => prefetch(),
-  }), [cancelHoverPrefetch, dwell, prefetch]);
+  }), [cancelHistoryPrefetch, dwell, prefetch]);
 }

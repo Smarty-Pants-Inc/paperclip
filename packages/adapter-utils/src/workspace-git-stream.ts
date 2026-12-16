@@ -13,7 +13,6 @@ export interface WorkspaceGitProcessInput {
   onStdout?: (chunk: Buffer) => Promise<void> | void;
   gitBinary?: string;
   gitArgsPrefix?: readonly string[];
-  onSpawn?: (pid: number) => void;
 }
 
 function failure(code: string, message: string, details: Record<string, unknown> = {}): Error {
@@ -37,9 +36,6 @@ export async function runWorkspaceGitProcess(input: WorkspaceGitProcessInput): P
     cwd: input.cwd, env: { ...(input.env ?? process.env), GIT_OPTIONAL_LOCKS: "0" },
     stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true,
   });
-  if (child.pid) {
-    try { input.onSpawn?.(child.pid); } catch { /* observer error must not interrupt child tracking */ }
-  }
   let error: Error | null = null;
   let killTimer: NodeJS.Timeout | undefined;
   const terminate = (reason: Error) => {

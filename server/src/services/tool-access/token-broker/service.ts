@@ -1,5 +1,4 @@
 import { isGitHubAppConnection } from "../../github-app-credentials.js";
-import { assertCredentialDestination } from "../../connection-credential-destination.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
@@ -664,7 +663,6 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
             },
             tx,
           );
-          await assertCredentialDestination(tx as unknown as Db, connection);
           const minted = await mintExchangeConnectionToken(
             {
               connection: credentialConnection,

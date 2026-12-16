@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { buildMcpAppCsp, type McpAppCallToolResult, type McpAppModelContext, type McpAppResource } from "@paperclipai/shared";
+import type { McpAppCallToolResult, McpAppModelContext, McpAppResource } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 import {
   createMcpAppHost,
@@ -10,8 +10,6 @@ import {
   type McpAppHostContext,
 } from "./mcp-app-host";
 import { openSafeUrl } from "@/lib/safe-url";
-import { boardHasContentSecurityPolicy } from "@/lib/content-security-policy";
-import { isSandboxedFrameMessage, SandboxedDocumentFrame } from "../SandboxedDocumentFrame";
 
 const MAX_HEIGHT = 640;
 const INITIAL_HEIGHT = 120;
@@ -76,7 +74,6 @@ export function McpAppFrame({
   // frame left the view's document: that frame and its channel are discarded.
   const [generation, setGeneration] = useState(0);
   const srcDoc = useMemo(() => mcpAppDocument(resource.html, resource.csp), [resource.html, resource.csp]);
-  const policy = useMemo(() => buildMcpAppCsp(resource.csp), [resource.csp]);
   // A refetch of the same view hands over new object identities. The host reads
   // the latest values through refs, so it lives exactly as long as its document.
   const latest = useRef({ callTool, toolInput, toolResult, displayMode, onRequestDisplayMode, proposeMessage, updateModelContext });
@@ -136,12 +133,9 @@ export function McpAppFrame({
     hostRef.current = host;
     let loads = 0;
     let navigatedAway = false;
-    // An srcdoc frame loads once with the view's document. A frame host loads
-    // itself, then the view's document; any later load means the frame left it.
-    const expectedLoads = boardHasContentSecurityPolicy() ? 2 : 1;
     const onLoad = () => {
       loads += 1;
-      if (loads > expectedLoads && !navigatedAway) {
+      if (loads > 1 && !navigatedAway) {
         navigatedAway = true;
         host.teardown("The view left its document");
         setGeneration((value) => value + 1);
@@ -149,7 +143,7 @@ export function McpAppFrame({
     };
     iframe.addEventListener("load", onLoad);
     const onMessage = (event: MessageEvent) => {
-      if (navigatedAway || event.source !== iframe.contentWindow || isSandboxedFrameMessage(event.data)) return;
+      if (navigatedAway || event.source !== iframe.contentWindow) return;
       host.receive(event.data);
     };
     window.addEventListener("message", onMessage);
@@ -185,16 +179,15 @@ export function McpAppFrame({
   }, [displayMode]);
 
   return (
-    // Always sandbox="allow-scripts", never allow-same-origin: the opaque
-    // origin is the boundary between the provider's view and Paperclip's
-    // session. No popups either: links go through `ui/open-link`, which the
-    // host opens with noopener.
-    <SandboxedDocumentFrame
+    <iframe
       key={frameKey}
       ref={iframeRef}
       title={title}
-      html={srcDoc}
-      policy={policy}
+      srcDoc={srcDoc}
+      // Never add allow-same-origin: the opaque origin is the boundary between
+      // the provider's view and Paperclip's session. No popups either: links
+      // go through `ui/open-link`, which the host opens with noopener.
+      sandbox="allow-scripts"
       referrerPolicy="no-referrer"
       allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'; fullscreen 'none'"
       data-testid="mcp-app-frame"

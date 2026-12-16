@@ -4,6 +4,7 @@ import { Inbox, Boxes, CircleCheck, Compass, Folder, History, LayoutDashboard, M
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
+import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
@@ -11,6 +12,7 @@ import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
 import { projectPinKey, usePinnedNavigation } from "@/hooks/usePinnedNavigation";
 import { useDialogActions } from "@/context/DialogContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { queryKeys } from "@/lib/queryKeys";
 import {
   buildCoordinatorRecents,
   recordProjectRecentVisit,
@@ -32,7 +34,6 @@ import { StatusIcon } from "./StatusIcon";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { AgentAvatar } from "./AgentAvatar";
 import { agentChatPinKey } from "./AgentChatPin";
-import { taskPinKey } from "@/lib/navigation-pin-keys";
 import { PinnedNavigationList, type PinnedNavigationItem } from "./PinnedNavigationList";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
@@ -43,6 +44,7 @@ const NO_CHATS: readonly Issue[] = [];
 const NO_PROJECTS: readonly Project[] = [];
 const NO_RECENT_TASKS: never[] = [];
 const TASK_PIN_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const taskPinKey = (companyId: string, id: string) => `task:${companyId}:${id}`;
 
 const moreDestinations = [
   { label: "Search", to: "/search", icon: Search },
@@ -139,35 +141,27 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       return TASK_PIN_ID_PATTERN.test(id) ? [id] : [];
     });
   }, [companyId, pinnedNavigation.pins, session.isSuccess]);
+  const { data: experimental } = useQuery({
+    queryKey: queryKeys.instance.experimentalSettings,
+    queryFn: () => instanceSettingsApi.getExperimental(),
+  });
   // Responsibilities (experimental) is home, named Dashboard, and leads Chat,
   // Tasks and Inbox. The classic dashboard leaves More: one Dashboard at a time.
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
-  const destinations = useMemo(
-    () => (responsibilitiesHome ? moreDestinations.filter((item) => item.to !== "/dashboard") : moreDestinations),
-    [responsibilitiesHome],
-  );
+  const destinations = useMemo(() => {
+    const base = responsibilitiesHome
+      ? moreDestinations.filter((item) => item.to !== "/dashboard")
+      : moreDestinations;
+    return experimental?.enableCases ? [...base, { label: "Cases", to: "/cases", icon: Boxes }] : base;
+  }, [experimental?.enableCases, responsibilitiesHome]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(true);
   const moreContentRef = useRef<HTMLDivElement>(null);
-  // Fork: Recents waits until its rows have answered (`settled`); a source that does not report
-  // `settled` (upstream's sidebar test stubs the hook without it) is treated as settled.
-  const { entries: recentTasks, pinnedTasks, settled } = useRecentTasks({ companyId, userId, pinnedTaskIds });
-  const recentTasksSettled = settled !== false;
+  const { entries: recentTasks, pinnedTasks, settled: recentTasksSettled } = useRecentTasks({ companyId, userId, pinnedTaskIds });
   const { isMobile, setSidebarOpen } = useSidebar();
-  // Warm opens only while the Recents list is on screen. Switching between
-  // agent chat threads keeps a stable navigation key so it does not tear down
-  // and re-fire a background recent-task warmup.
+  // Warm opens only while the Recents list is on screen.
   const location = useLocation();
-  const recentWarmupNavigationKey = useMemo(() => {
-    const chatsMatch = location.pathname.match(/^(\/[^/]+)?\/chats(?:\/.*)?$/);
-    return chatsMatch ? `${chatsMatch[1] ?? ""}/chats` : location.pathname;
-  }, [location.pathname]);
-  useRecentTaskOpenWarmup({
-    companyId,
-    userId,
-    tasks: session.isSuccess ? recentTasks : NO_RECENT_TASKS,
-    navigationKey: recentWarmupNavigationKey,
-  });
+  useRecentTaskOpenWarmup({ companyId, userId, tasks: session.isSuccess ? recentTasks : NO_RECENT_TASKS, navigationKey: location.pathname });
   const { openNewIssue } = useDialogActions();
   const tasksPrefetchHandlers = useInboxMinePrefetchHandlers(companyId, { userId, target: "issues" });
   const attentionCount = useCoordinatorAttentionCount(companyId);
@@ -177,7 +171,6 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const projectList = projects ?? NO_PROJECTS;
   const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
     pinnedTasks, session.isSuccess ? projectList : undefined), [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess]);
-  const pinnedKeys = useMemo(() => new Set(orderedPins.map(item => item.key)), [orderedPins]);
   // Only project IDs and activity timestamps are kept in memory. Labels and task lists
   // always come from the authorized API, scoped to the current person/company.
   const scope = `${companyId}:${userId}`;
@@ -195,8 +188,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     projects: projectList,
     projectVisits,
     scope,
-    pinnedKeys,
-  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope, pinnedKeys]);
+  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope]);
   const newTaskButton = <Button type="button" variant="ghost" className="design-sidebar-new-task rounded-lg" aria-label="New task" onClick={() => openNewIssue()}>
     <SquarePen aria-hidden />
     <span className="truncate">New task</span>

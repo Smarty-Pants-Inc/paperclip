@@ -185,8 +185,6 @@ export interface HeartbeatRun {
   scopeKind: "company" | "issue";
   issueId: string | null;
   invocationSource: HeartbeatInvocationSource;
-  /** Run list provenance for an assignment dispatched by a routine. */
-  triggeredByRoutine?: true;
   triggerDetail: WakeupTriggerDetail | null;
   status: HeartbeatRunStatus;
   responsibleUserId: string | null;

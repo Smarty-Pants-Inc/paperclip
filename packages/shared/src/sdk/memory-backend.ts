@@ -51,7 +51,6 @@ import {
   type WhoAmIView,
 } from "../headless/index.js";
 import type { IssuePriority, IssueStatus } from "../constants.js";
-import { createInMemoryRecordsStore } from "./memory-records.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -285,17 +284,6 @@ export function createInMemoryPaperclipBackend(
     }
     return null;
   };
-
-  const recordsStore = createInMemoryRecordsStore({
-    companyId,
-    nextUuid: () => makeUuid(uuidSeq++),
-    nowIso,
-    findIssue: (idOrIdentifier) => {
-      const found = findIssue(idOrIdentifier);
-      return found ? publicIssueView(found) : null;
-    },
-    findAgentRole: (agentId) => agents.get(agentId)?.role ?? null,
-  });
 
   const authenticate = (
     headers: Headers,
@@ -786,9 +774,7 @@ export function createInMemoryPaperclipBackend(
     const pathname = url.pathname;
 
     let bodyJson: unknown = undefined;
-    if (typeof FormData !== "undefined" && init?.body instanceof FormData) {
-      bodyJson = init.body;
-    } else if (typeof init?.body === "string" && init.body.length > 0) {
+    if (typeof init?.body === "string" && init.body.length > 0) {
       try {
         bodyJson = JSON.parse(init.body);
       } catch {
@@ -2498,11 +2484,6 @@ export function createInMemoryPaperclipBackend(
           "cache-control": "no-cache",
         },
       });
-    }
-
-    const recordsResponse = recordsStore.handleRequest(method, url, bodyJson, actor);
-    if (recordsResponse) {
-      return recordsResponse;
     }
 
     return errorResponse(

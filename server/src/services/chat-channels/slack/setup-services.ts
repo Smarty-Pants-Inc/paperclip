@@ -1,4 +1,3 @@
-import { assertSupportSessionMayMintCredentials } from "../../cloud-support-session.js";
 import { notifyChatCompanyAuthorityChange } from "../../chat-run-milestone-notifications.js";
 import { chatIdentityLinks, chatExternalPrincipals, companyMemberships, toolConnections, type Db } from "@paperclipai/db";
 import { and, eq, ne, sql } from "drizzle-orm";
@@ -34,7 +33,6 @@ export function createSlackSetupServices(db: Db, options: SetupServicesOptions) 
     configureWithCredentialLease, createLinkIntent, getPublicBaseUrl, getWebhookPublicBaseUrl, fetchImpl,
     scheduleMessageProcessing, renderSlackAvatar, slackManaged } = options;
   const linkSlackAccount: SlackSetupOptions["linkInstaller"] = async (endpointId, user, actor, lease) => {
-    assertSupportSessionMayMintCredentials(actor.requester);
     const record = await endpointRecord(endpointId);
     if (!record || record.endpoint.provider !== "slack" || record.endpoint.providerAccountId !== user.team_id) throw conflict("Slack setup changed");
     const { principal } = await ensurePrincipal(record.endpoint, {
@@ -94,7 +92,7 @@ export function createSlackSetupServices(db: Db, options: SetupServicesOptions) 
       if (!record) throw notFound("Chat endpoint not found");
       return configureWithCredentialLease(endpointId, {
         action: record.endpoint.botExternalId ? "reconnect" : "configure", credentials,
-      }, lease, actor.userId, undefined, actor.requester);
+      }, lease, actor.userId);
     },
   });
   const { verifySlackRequestUrl } = createSlackCallbackVerification(db, { resolveCredentialRefs, getWebhookPublicBaseUrl, scheduleMessageProcessing, slackRegistration });
@@ -120,5 +118,5 @@ export function createSlackSetupServices(db: Db, options: SetupServicesOptions) 
     },
     createLinkIntent,
   });
-  return { slackRegistration, verifySlackRequestUrl, sendSlackTestMessage, linkSlackAccount };
+  return { slackRegistration, verifySlackRequestUrl, sendSlackTestMessage };
 }

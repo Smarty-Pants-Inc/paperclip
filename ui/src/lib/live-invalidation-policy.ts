@@ -62,14 +62,8 @@ export function isInboxMineLocation(pathname: string, search: string = ""): bool
 }
 
 /** Whether the route renders the shared `/decisions` attention feed query. */
-export function isAttentionFeedLocation(pathname: string, search: string = ""): boolean {
-  if (toCompanyRelativePath(pathname) !== "/decisions") return false;
-  if (!search) return true;
-  try {
-    return new URLSearchParams(search).get("folder") !== "history";
-  } catch {
-    return true;
-  }
+export function isAttentionFeedLocation(pathname: string): boolean {
+  return toCompanyRelativePath(pathname) === "/decisions";
 }
 
 /** Whether the route renders the shared `/issues?view=needs_attention` task index query. */
@@ -88,7 +82,7 @@ export function isAttentionTasksLocation(pathname: string, search: string = ""):
  * attention-affecting event.
  */
 export function isAttentionSurfaceLocation(pathname: string, search: string = ""): boolean {
-  if (isAttentionFeedLocation(pathname, search) || isAttentionTasksLocation(pathname, search)) {
+  if (isAttentionFeedLocation(pathname) || isAttentionTasksLocation(pathname, search)) {
     return true;
   }
   return toCompanyRelativePath(pathname).startsWith("/decisions/");
@@ -711,22 +705,15 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, ["approvals", companyId]) ||
     startsWithQueryKey(queryKey, queryKeys.access.joinRequests(companyId)) ||
     startsWithQueryKey(queryKey, queryKeys.inboxDismissals(companyId)) ||
-    startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId)) ||
-    startsWithQueryKey(queryKey, ["tools", companyId]) ||
-    startsWithQueryKey(queryKey, ["tools", "connection"]) ||
-    startsWithQueryKey(queryKey, ["tools", "gateways", companyId]) ||
-    startsWithQueryKey(queryKey, ["issues", "live-runs"]) ||
-    startsWithQueryKey(queryKey, ["issues", "active-run"]) ||
-    startsWithQueryKey(queryKey, ["agents", "detail"]) ||
-    startsWithQueryKey(queryKey, ["plugin-chat-embeds"])
+    startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId))
   );
 }
 
 /**
  * Predicate for the first healthy socket open right after mount (never for
  * reconnects or tab returns). Keeps per-entity and stale queries reconciled
- * across the read-before-subscribe gap while skipping static, derived,
- * in-flight, and freshly booted company-wide or attention reads.
+ * while skipping static, derived, in-flight, and freshly booted company-wide
+ * reads that just loaded during page boot.
  */
 export function shouldReconcileOnInitialHealthyOpen(
   companyId: string,

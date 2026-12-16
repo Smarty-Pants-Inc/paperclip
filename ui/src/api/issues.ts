@@ -202,10 +202,6 @@ async function resolveInteractionOnce(
   }
 }
 
-export type IssueCreateResponse = Issue & {
-  pluginAvailabilitySubscription?: "subscribed" | "unavailable";
-};
-
 export type IssueUpdateResponse = Issue & {
   comment?: IssueComment | null;
   changes: IssueChanges;
@@ -468,7 +464,7 @@ export const issuesApi = {
   setTitle: (id: string, data: SetIssueTitle) =>
     api.put<{ id: string; title: string; titleNeedsGeneration: boolean; changed: boolean }>(`/issues/${id}/title`, data),
   create: (companyId: string, data: Record<string, unknown>) =>
-    api.post<IssueCreateResponse>(`/companies/${companyId}/issues`, data),
+    api.post<Issue>(`/companies/${companyId}/issues`, data),
   update: (id: string, data: Record<string, unknown>) => {
     const response = api.patch<IssueUpdateResponse>(`/issues/${id}`, data);
     return typeof data.comment === "string"

@@ -1,7 +1,6 @@
 import { eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { instanceUserRoles } from "@paperclipai/db";
-import { invalidateInstanceAdminReadCache } from "./services/membership-read-cache.js";
 
 type FirstAdminTransaction = Pick<Db, "execute" | "select" | "insert" | "update">;
 
@@ -24,7 +23,7 @@ export async function claimFirstInstanceAdmin<T = unknown>(
     onClaim?: (tx: FirstAdminTransaction) => Promise<T>;
   },
 ): Promise<FirstAdminClaimResult<T>> {
-  const result = await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     await tx.execute(sql`lock table ${instanceUserRoles} in share row exclusive mode`);
 
     const existingAdmin = await tx
@@ -53,8 +52,4 @@ export async function claimFirstInstanceAdmin<T = unknown>(
       value,
     };
   });
-  if (result.status === "claimed") {
-    invalidateInstanceAdminReadCache(db, input.userId);
-  }
-  return result;
 }

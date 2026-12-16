@@ -4,7 +4,6 @@ import {
   describePriorSandboxLeaseStatuses,
   describeUnansweredToolInputs,
   isToolInputEvent,
-  toolInputCallId,
 } from "./native-unanswered-tool-inputs.js";
 
 function toolInput(sourceEventId: string, operationId: string, callId: string, eventType = "semantic_tool.input") {
@@ -33,14 +32,6 @@ function result(sourceEventId: string, callId: string, status: string) {
     payload: { sourceEventId, callId, operationId: "ignored", result: { body: "never reported" } },
   };
 }
-
-describe("toolInputCallId", () => {
-  it("reads the provider call ID of a saved tool input and rejects a missing or empty one", () => {
-    expect(toolInputCallId(toolInput("e1", "connections_search", "call-1"))).toBe("call-1");
-    expect(toolInputCallId(toolInput("e2", "connections_search", "", "mcp_app.tool_input"))).toBeNull();
-    expect(toolInputCallId({ sourceEventId: "e3", eventType: "semantic_tool.input", envelope: {} })).toBeNull();
-  });
-});
 
 describe("describeUnansweredToolInputs", () => {
   it("names the operation and the state of its journaled answer", () => {

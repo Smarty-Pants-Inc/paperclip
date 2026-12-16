@@ -11,10 +11,10 @@ export function orphanLoginLeases(db: Db, now = new Date()) {
     providerLeaseId: environmentLeases.providerLeaseId,
     sessionId: sql<string>`${environmentLeases.metadata}->>${LOGIN_LEASE_SESSION_TAG_KEY}`,
   }).from(environmentLeases).where(and(
-    sql`(${environmentLeases.status} = 'active' or ${environmentLeases.cleanupStatus} = 'failed')`,
+    or(eq(environmentLeases.status, "active"), eq(environmentLeases.cleanupStatus, "failed")),
     isNotNull(environmentLeases.environmentId),
     isNotNull(environmentLeases.providerLeaseId),
-    sql`jsonb_typeof(${environmentLeases.metadata}->'adapterLoginSessionId') = 'string'`,
+    sql`jsonb_typeof(${environmentLeases.metadata}->${LOGIN_LEASE_SESSION_TAG_KEY}) = 'string'`,
     notExists(db.select({ id: adapterAuthSessions.id }).from(adapterAuthSessions).where(and(
       eq(adapterAuthSessions.companyId, environmentLeases.companyId),
       eq(adapterAuthSessions.environmentId, environmentLeases.environmentId),

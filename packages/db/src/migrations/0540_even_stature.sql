@@ -1,1 +1,0 @@
-CREATE INDEX CONCURRENTLY IF NOT EXISTS "execution_workspaces_abandoned_epochs_idx" ON "execution_workspaces" USING btree ("company_id","id") WHERE "execution_workspaces"."metadata" ? 'remoteWorkspaceAbandonedEpochs';

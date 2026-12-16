@@ -15,7 +15,7 @@ import {
   Users,
 } from "lucide-react";
 import type { PluginRecord } from "@paperclipai/shared";
-import { sidebarBadgesApi, sidebarBadgesJoinsQueryKey } from "@/api/sidebarBadges";
+import { sidebarBadgesApi } from "@/api/sidebarBadges";
 import { pluginsApi } from "@/api/plugins";
 import { ApiError } from "@/api/client";
 import { NavLink } from "@/lib/router";
@@ -57,11 +57,11 @@ export function CompanySettingsSidebar() {
   });
   const { data: badges } = useQuery({
     queryKey: selectedCompanyId
-      ? sidebarBadgesJoinsQueryKey(selectedCompanyId)
-      : (["sidebar-badges", "__disabled__", "joins"] as const),
+      ? queryKeys.sidebarBadges(selectedCompanyId)
+      : ["sidebar-badges", "__disabled__"] as const,
     queryFn: async () => {
       try {
-        return await sidebarBadgesApi.get(selectedCompanyId!, { scope: "joins" });
+        return await sidebarBadgesApi.get(selectedCompanyId!);
       } catch (error) {
         if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
           return null;

@@ -5,7 +5,7 @@ import type {
 } from "@paperclipai/adapter-utils";
 import { asString, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { randomUUID } from "node:crypto";
-import { createGatewayWebSocket, GatewayAddressRefusedError, openGatewaySocket, type OpenClawGatewayNetwork } from "./network.js";
+import { WebSocket } from "ws";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -97,11 +97,9 @@ async function probeGateway(input: {
   role: string;
   scopes: string[];
   timeoutMs: number;
-  network?: OpenClawGatewayNetwork;
 }): Promise<"ok" | "challenge_only" | "failed"> {
-  const socket = await openGatewaySocket(input.network, input.url, input.timeoutMs);
   return await new Promise((resolve) => {
-    const ws = createGatewayWebSocket(input.url, { headers: input.headers, maxPayload: 2 * 1024 * 1024 }, socket);
+    const ws = new WebSocket(input.url, { headers: input.headers, maxPayload: 2 * 1024 * 1024 });
     const timeout = setTimeout(() => {
       try {
         ws.close();
@@ -191,7 +189,6 @@ async function probeGateway(input: {
 
 export async function testEnvironment(
   ctx: AdapterEnvironmentTestContext,
-  network?: OpenClawGatewayNetwork,
 ): Promise<AdapterEnvironmentTestResult> {
   const checks: AdapterEnvironmentCheck[] = [];
   const config = parseObject(ctx.config);
@@ -279,7 +276,6 @@ export async function testEnvironment(
         role,
         scopes: scopes.length > 0 ? scopes : ["operator.admin"],
         timeoutMs: 3_000,
-        network,
       });
 
       if (probeResult === "ok") {
@@ -304,12 +300,7 @@ export async function testEnvironment(
         });
       }
     } catch (err) {
-      checks.push(err instanceof GatewayAddressRefusedError ? {
-        code: "openclaw_gateway_address_not_allowed",
-        level: "error",
-        message: err.message,
-        hint: "Set the gateway URL to its public address.",
-      } : {
+      checks.push({
         code: "openclaw_gateway_probe_error",
         level: "warn",
         message: err instanceof Error ? err.message : "Gateway probe failed",

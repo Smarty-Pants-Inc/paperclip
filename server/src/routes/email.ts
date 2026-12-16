@@ -1,4 +1,3 @@
-import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { connectionManagementGuard, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
 import { Router, type ErrorRequestHandler, type Request } from "express";
 import { z } from "zod";
@@ -120,7 +119,6 @@ export function emailRoutes(db: Db, service: EmailChannelService) {
     "/companies/:companyId/email/connections", managementGuard("connections:configure", "POST /companies/:companyId/email/connections", { personal: true }),
     validate(emailConnectionSchema),
     async (req, res) => {
-      assertSupportSessionMayMintCredentials(req.actor);
       const companyId = req.params.companyId as string;
       await manager(req, companyId);
       res
@@ -129,7 +127,7 @@ export function emailRoutes(db: Db, service: EmailChannelService) {
           await emailConnectionService(db).connect(
             companyId,
             req.body,
-            { ...actor(req), requester: req.actor },
+            actor(req),
           ),
         );
     },
@@ -185,7 +183,6 @@ export function emailRoutes(db: Db, service: EmailChannelService) {
     "/companies/:companyId/email/inboxes", managementGuard("connections:configure", "POST /companies/:companyId/email/inboxes", { personal: true }),
     validate(emailEndpointSetupSchema),
     async (req, res) => {
-      assertSupportSessionMayMintCredentials(req.actor);
       await manager(req, req.params.companyId as string);
       res
         .status(201)
@@ -193,7 +190,7 @@ export function emailRoutes(db: Db, service: EmailChannelService) {
           await service.setup(
             req.params.companyId as string,
             req.body,
-            { ...actor(req), requester: req.actor },
+            actor(req),
           ),
         );
     },
@@ -222,7 +219,6 @@ export function emailRoutes(db: Db, service: EmailChannelService) {
         .strict(),
     ),
     async (req, res) => {
-      assertSupportSessionMayMintCredentials(req.actor);
       const endpoint = await service.getEndpoint(
         req.params.endpointId as string,
       );
@@ -232,7 +228,7 @@ export function emailRoutes(db: Db, service: EmailChannelService) {
           endpoint.id,
           req.body.apiKey,
           req.body.receiveMode,
-          { ...actor(req), requester: req.actor },
+          actor(req),
         ),
       );
     },

@@ -168,10 +168,10 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
       );
     if (!principal) throw new Error("Expected Telegram principal");
 
-    const linkIntent = await service.createLinkIntent(endpoint.id, principal.id, 1_800, null);
+    const linkIntent = await service.createLinkIntent(endpoint.id, principal.id, 1_800);
     const linkToken = new URL(linkIntent.confirmationUrl).searchParams.get("token");
     if (!linkToken) throw new Error("Expected identity link token");
-    await service.confirmIdentityLink(linkToken, linkedUserId, null);
+    await service.confirmIdentityLink(linkToken, linkedUserId);
 
     const sendAction = async (
       actionId: string,
@@ -366,10 +366,9 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
       created.id,
       ownerPrincipal!.id,
       1_800,
-      null,
     );
     const ownerToken = new URL(ownerIntent.confirmationUrl).searchParams.get("token")!;
-    await service.confirmIdentityLink(ownerToken, "owner-user", null);
+    await service.confirmIdentityLink(ownerToken, "owner-user");
 
     const finished = await service.finishSlackSetup(created.id, "owner-user");
     expect(finished.status).toBe("active");
@@ -520,7 +519,7 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
       canConfirm: true,
     });
 
-    const confirmed = await service.confirmIdentityLink(linkMatch![1]!, userId, null);
+    const confirmed = await service.confirmIdentityLink(linkMatch![1]!, userId);
     expect(confirmed).toMatchObject({
       ok: true,
       endpointId: endpoint.id,

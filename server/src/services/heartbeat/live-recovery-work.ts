@@ -64,10 +64,10 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
               scope?.leaseId ? eq(environmentLeases.id, scope.leaseId) : undefined,
               scope?.runId ? eq(environmentLeases.heartbeatRunId, scope.runId) : undefined,
               cursor ? gt(environmentLeases.id, cursor) : undefined,
-              kind === "orphanLease" ? and(sql`${environmentLeases.status} = 'active'`,
+              kind === "orphanLease" ? and(eq(environmentLeases.status, "active"),
                 or(isNull(environmentLeases.heartbeatRunId), inArray(heartbeatRuns.status, TERMINAL)))
-                : sql`${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'schema' = 'paperclip.legacy-shutdown-workspace-settlement.v1'
-                  and ${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'state' = 'pending'`,
+                : sql`${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,schema}' = 'paperclip.legacy-shutdown-workspace-settlement.v1'
+                  and ${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending'`,
             )).orderBy(asc(environmentLeases.id)).limit(100);
           rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, runId: row.runId,
             dueAt: kind === "orphanLease"
@@ -81,59 +81,36 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
           const page = await loadSettled(scope, cursor);
           if (page.complete) cursors.delete(key); else cursors.set(key, page.rows.at(-1)!.id);
           return { complete: page.complete, rows: applySettledOutcomes(key, scope, page.rows, page.complete) };
-        } else if (kind === "native") {
-          const columns = { id: nativeRunFinalizations.runId, companyId: nativeRunFinalizations.companyId,
+        } else {
+          const columns = { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
             nextAttemptAt: nativeRunFinalizations.nextAttemptAt, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt };
           // With cross-process work, a run a live peer holds keeps its entry until the
           // hold ends and is read again then; the expensive check waits for that.
-          const peerHold = scoped ? nativeRunHeldByLivePeerUntil() : undefined;
+          const peerHold = !scoped ? undefined : kind === "native" ? nativeRunHeldByLivePeerUntil()
+            : kind === "active" ? activeRunHeldByLivePeerUntil() : undefined;
           const candidates: Array<{ id: string; companyId: string; nextAttemptAt: Date | null;
             leaseExpiresAt: Date | null; heldUntil?: Date | null }> = await db.select(peerHold ? { ...columns, heldUntil: peerHold } : columns)
-            .from(nativeRunFinalizations)
-            .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
-              eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
-            .where(and(scope ? eq(nativeRunFinalizations.companyId, scope.companyId) : undefined,
-              scope?.runId ? eq(nativeRunFinalizations.runId, scope.runId) : undefined,
-              cursor ? gt(nativeRunFinalizations.runId, cursor) : undefined,
-              sql`${nativeRunFinalizations.phase} = 'retryable_failure'`,
-              isNull(nativeRunFinalizations.resultId),
-              eq(heartbeatRuns.runtimeMode, "native"),
-              inArray(heartbeatRuns.status, ["running", "failed"]),
-              legacyWorkspaceRecoveryNotMigrated(),
-              sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`,
-            )).orderBy(asc(nativeRunFinalizations.runId)).limit(100);
+            .from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+              eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+            .where(and(scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
+              scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
+              cursor ? gt(heartbeatRuns.id, cursor) : undefined,
+              kind === "native" ? and(eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, ["running", "failed"]),
+                legacyWorkspaceRecoveryNotMigrated(),
+                eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.resultId),
+                sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`)
+                : kind === "question" ? and(or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+                    pendingFailedNativeRetryCancellationCondition()),
+                  sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`)
+                  : and(eq(heartbeatRuns.status, "running"),
+                    sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`),
+            )).orderBy(asc(heartbeatRuns.id)).limit(100);
           rows = candidates.map(row => {
-            const dueAt = Math.max(Date.now(), row.nextAttemptAt?.getTime() ?? 0, row.leaseExpiresAt?.getTime() ?? 0);
+            const dueAt = kind === "native"
+              ? Math.max(Date.now(), row.nextAttemptAt?.getTime() ?? 0, row.leaseExpiresAt?.getTime() ?? 0) : Date.now();
             return row.heldUntil ? { id: row.id, companyId: row.companyId, dueAt: Math.max(dueAt, row.heldUntil.getTime()), heldByPeer: true }
               : { id: row.id, companyId: row.companyId, dueAt };
           });
-        } else if (kind === "question") {
-          const candidates = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
-            .from(heartbeatRuns)
-            .where(and(scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
-              scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
-              cursor ? gt(heartbeatRuns.id, cursor) : undefined,
-              sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`,
-              sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry', 'failed')`,
-              or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-                pendingFailedNativeRetryCancellationCondition()),
-            )).orderBy(asc(heartbeatRuns.id)).limit(100);
-          rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, dueAt: Date.now() }));
-        } else {
-          const columns = { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId };
-          const peerHold = scoped && kind === "active" ? activeRunHeldByLivePeerUntil() : undefined;
-          const candidates: Array<{ id: string; companyId: string; heldUntil?: Date | null }> =
-            await db.select(peerHold ? { ...columns, heldUntil: peerHold } : columns)
-            .from(heartbeatRuns)
-            .where(and(scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
-              scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
-              cursor ? gt(heartbeatRuns.id, cursor) : undefined,
-              sql`${heartbeatRuns.status} = 'running'`,
-              sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`,
-            )).orderBy(asc(heartbeatRuns.id)).limit(100);
-          rows = candidates.map(row => row.heldUntil
-            ? { id: row.id, companyId: row.companyId, dueAt: Math.max(Date.now(), row.heldUntil.getTime()), heldByPeer: true }
-            : { id: row.id, companyId: row.companyId, dueAt: Date.now() });
         }
         const complete = rows.length < 100;
         if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);

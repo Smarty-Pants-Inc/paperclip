@@ -6,7 +6,6 @@ import {
   type BoardEventView,
   type DeploymentMode,
 } from "@paperclipai/shared";
-import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { badRequest, forbidden, notFound, unauthorized } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -600,7 +599,6 @@ export function headlessQueuesEventsRoutes(
 
   router.get("/companies/:companyId/events/wait", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertNotSupportSession(req.actor);
     const actor = await resolveHeadlessActor(db, req, companyId, {
       deploymentMode,
       requiredAction: "events.read",
@@ -642,7 +640,6 @@ export function headlessQueuesEventsRoutes(
 
   router.get("/companies/:companyId/events/stream", async (req, res: Response) => {
     const companyId = req.params.companyId as string;
-    assertNotSupportSession(req.actor);
     const actor = await resolveHeadlessActor(db, req, companyId, {
       deploymentMode,
       requiredAction: "events.read",

@@ -2,10 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Flag, Loader2, Pause, Play, Pencil, Trash2 } from "lucide-react";
 import type {
-  Agent,
   RunnerGoalAction,
   RunnerGoalActionRequest,
-  RunnerGoalCapability,
   RunnerGoalProjection,
 } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
@@ -46,70 +44,7 @@ function formatTokens(tokens: number) {
   return tokens >= 1_000 ? `${(tokens / 1_000).toFixed(tokens >= 10_000 ? 0 : 1)}k` : String(tokens);
 }
 
-function unsupportedGoalProjection(
-  issueId: string,
-  agentId: string | null,
-  adapterType: string | null,
-  capability: RunnerGoalCapability,
-): RunnerGoalProjection {
-  return {
-    issueId,
-    agentId,
-    adapterType,
-    sessionId: null,
-    capability,
-    goal: null,
-    workingNow: false,
-    activeRunId: null,
-    pendingAction: null,
-    revision: 0,
-    observedAt: null,
-  };
-}
-
-function passiveUnsupportedGoalCapability(
-  agent: Pick<Agent, "adapterType"> | null | undefined,
-  agentId: string | null,
-): RunnerGoalCapability | null {
-  if (!agentId) {
-    return {
-      availability: "unsupported",
-      verified: true,
-      actions: [],
-      autonomousUpdates: false,
-      persistentAcrossResume: false,
-      maxObjectiveChars: 4_000,
-      tokenBudgetControl: false,
-      usageReporting: false,
-      reasonCode: "no_agent_selected",
-      reason: "Select an agent to use session goals.",
-    };
-  }
-  // Only native Paperclip Runner agents can expose session goals; provider-specific
-  // support rules stay owned by the server endpoint.
-  if (agent?.adapterType && agent.adapterType !== "paperclip_runner") {
-    return {
-      availability: "unsupported",
-      verified: true,
-      actions: [],
-      autonomousUpdates: false,
-      persistentAcrossResume: false,
-      maxObjectiveChars: 4_000,
-      tokenBudgetControl: false,
-      usageReporting: false,
-      reasonCode: "persistent_session_goal_extension_required",
-      reason: "This runner does not expose a durable session goal lifecycle.",
-    };
-  }
-  return null;
-}
-
-export function useRunnerGoalControl(
-  issueId: string | null,
-  agentId: string | null,
-  agent?: Pick<Agent, "adapterType" | "adapterConfig"> | null,
-  companyId?: string | null,
-) {
+export function useRunnerGoalControl(issueId: string | null, agentId: string | null, companyId?: string | null) {
   const queryClient = useQueryClient();
   const connected = useHasCompanyLiveConnection(companyId);
   const [expanded, setExpanded] = useState(false);
@@ -124,25 +59,18 @@ export function useRunnerGoalControl(
     setDialog(null);
     setActionError(null);
   }, [issueId, agentId]);
-  const unsupportedCapability = passiveUnsupportedGoalCapability(agent, agentId);
-  const savedIssue = Boolean(issueId) && !issueId?.startsWith("chat:");
   const key = queryKeys.issues.runnerGoal(issueId ?? "__none__", agentId);
   const query = useQuery({
     queryKey: key,
     queryFn: () => issuesApi.getRunnerGoal(issueId!, agentId),
-    enabled: savedIssue && Boolean(agentId) && unsupportedCapability === null,
-    staleTime: 30_000,
+    enabled: Boolean(issueId),
     refetchOnReconnect: true,
-    refetchOnWindowFocus: (state) => state.state.data?.goal != null,
+    refetchOnWindowFocus: true,
     // The socket pushes every revisioned goal change, socket open and reconnect
     // reconcile this query, and run events below cover `activeRunId`. Poll only
     // while the company socket is closed.
     refetchInterval: (state) => !connected && state.state.data?.goal?.status === "active" ? 30_000 : false,
   });
-  const fallbackProjection =
-    savedIssue && unsupportedCapability
-      ? unsupportedGoalProjection(issueId!, agentId, agent?.adapterType ?? null, unsupportedCapability)
-      : undefined;
   const mutation = useMutation({
     mutationFn: (request: RunnerGoalActionRequest) => issuesApi.actOnRunnerGoal(issueId!, request),
     onSuccess: (accepted) => {
@@ -259,7 +187,6 @@ export function useRunnerGoalControl(
 
   return {
     ...query,
-    data: unsupportedCapability ? fallbackProjection : query.data,
     expanded,
     setExpanded,
     dialog,

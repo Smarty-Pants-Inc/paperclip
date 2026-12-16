@@ -40,14 +40,8 @@ const authorizationContext = sql<Record<string, unknown> | null>`
   ) end
 `;
 
-export type ExternalWaitActiveEndpointRow = {
-  id: string;
-  assignedAgentId: string;
-};
-
 export type ListExternalReviewWaitsOptions = {
   traceSubPhase?: AttentionReviewLivenessTracer;
-  activeEndpoints?: readonly ExternalWaitActiveEndpointRow[];
 };
 
 export async function listExternalReviewWaits(
@@ -70,21 +64,6 @@ export async function listExternalReviewWaits(
     // `verifying` endpoint (setup test) is usable here as it is for the
     // finalizer: the authorization read below still accepts it only for
     // deliveries of the current setup test.
-    const activeEndpointRows = options?.activeEndpoints ?? await db
-      .select({
-        id: chatEndpoints.id,
-        assignedAgentId: chatEndpoints.assignedAgentId,
-      })
-      .from(chatEndpoints)
-      .where(and(
-        eq(chatEndpoints.companyId, companyId),
-        sql`${chatEndpoints.status} in ('active', 'verifying')`,
-      ));
-    if (activeEndpointRows.length === 0) {
-      setAttrs({ "attention.read.review_liveness.row_count": 0 });
-      return [];
-    }
-
     const activeEndpoints = db.$with("external_wait_active_endpoints").as(
       db
         .select({

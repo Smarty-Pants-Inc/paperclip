@@ -1,7 +1,6 @@
 import { chatMessageLinks, type Db, type issues } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
-import { PhotonChatAdapter, photonReplyReference } from "../../photon/adapter.js";
-import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
+import { photonReplyReference } from "../../photon/adapter.js";
 import { logActivity, type ActivityPublication } from "../../activity-log.js";
 import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
 
@@ -55,16 +54,6 @@ export async function recordPhotonInboundActivity(
       },
       inboundActivityPublications,
     );
-}
-
-export async function endPhotonTyping(
-  endpointRuntime: ChatEndpointRuntime | null | undefined,
-  threadId: string,
-): Promise<void> {
-  const adapter = endpointRuntime?.getProviderAdapter();
-  if (adapter instanceof PhotonChatAdapter) {
-    await adapter.endTyping(threadId).catch(() => {});
-  }
 }
 
 export async function photonConversationBindingIsComplete(

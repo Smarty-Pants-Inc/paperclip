@@ -75,7 +75,7 @@ export function antigravityNativeDistributionSpec(
 export async function verifyAntigravityInstallation(
   profile: QualifiedAcpxProfile,
   candidateAdmission?: AcpxCandidateStartupAdmission,
-  extraArguments: readonly string[] | (() => readonly string[]) = [],
+  extraArguments: readonly string[] = [],
 ): Promise<VerifiedAcpxInstallation> {
   assertAcpxExecutionAdmission(profile, candidateAdmission);
   const trusted = QUALIFIED_ACPX_PROFILES.antigravity;
@@ -85,11 +85,5 @@ export async function verifyAntigravityInstallation(
     || !profile.qualificationModel?.trim() || profile.reportedModelId !== profile.qualificationModel) {
     throw new Error("Antigravity installation requires its exact pinned profile and an explicit model");
   }
-  const staticArgs = typeof extraArguments === "function" ? [] : extraArguments;
-  const spec = antigravityNativeDistributionSpec(process.platform, process.arch, staticArgs);
-  const verified = await verifyNativeAcpxInstallation(
-    spec,
-    typeof extraArguments === "function" ? { resolveExtraArguments: extraArguments } : undefined,
-  );
-  return { ...verified, commandDigest: trusted.commandDigest };
+  return { ...await verifyNativeAcpxInstallation(antigravityNativeDistributionSpec(process.platform, process.arch, extraArguments)), commandDigest: trusted.commandDigest };
 }

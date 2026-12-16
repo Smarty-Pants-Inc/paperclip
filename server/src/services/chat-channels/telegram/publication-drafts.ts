@@ -10,7 +10,6 @@ import { type CredentialMutationLeaseGuard } from "../../chat-credential-mutatio
 import {
   and,
   eq,
-  inArray,
   sql,
 } from "drizzle-orm";
 
@@ -459,39 +458,4 @@ export function createTelegramPublicationDrafts(db: Db, options: TelegramPublica
     };
   }
   return { handleTelegramGenerationStopped, reserveTelegramPublicationDraft };
-}
-
-export async function abortTelegramPublicationDraftAttempt(
-  tx: DbTransaction,
-  input: {
-    companyId: string;
-    endpointId: string;
-    publicationId: string;
-    attempts: number;
-    publicationState: string;
-  },
-): Promise<void> {
-  await tx
-    .update(chatActions)
-    .set({
-      status: "cancelled",
-      result: {
-        phase: "aborted",
-        code: "telegram_draft_attempt_aborted",
-        publicationState: input.publicationState,
-      },
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(chatActions.companyId, input.companyId),
-        eq(chatActions.endpointId, input.endpointId),
-        eq(chatActions.kind, TELEGRAM_DRAFT_ACTION_KIND),
-        eq(
-          chatActions.providerActionId,
-          `telegram-draft-publication:${input.publicationId}:${input.attempts}`,
-        ),
-        inArray(chatActions.status, ["issued", "processing"]),
-      ),
-    );
 }

@@ -1,5 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
-import { inUuidArray } from "../../database-id-filter.js";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { AGENT_TOOL_CALL_LOOP } from "../native-runtime/repeated-tool-failure-guard.js";
@@ -30,7 +29,7 @@ export async function listCleanContinuationSourceRunIds(db: Db, companyId: strin
   const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
     cause: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'livenessContinuationReason'` })
     .from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, sourceRunIds)));
+    .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, sourceRunIds)));
   return new Set(rows.filter(row => row.status === "succeeded" && !(row.cause && CLEAN_CONTINUATION_CAUSES.has(row.cause)))
     .map(row => row.id));
 }

@@ -17,11 +17,7 @@ import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeS
   type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
 import { nativeCommandOwnerLiveCondition, readActiveNativeTurn, type NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
-import {
-  deliverSteeredMessage,
-  getSteerableSessionDisposition,
-  steeringDeliveryIsUncertain,
-} from "../../../services/queued-comment-steering.js";
+import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
 import { acceptSteeredIdentity, PendingSteeredIdentityError, rejectSteeredIdentity, reserveSteeredIdentity,
   reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
 import {
@@ -577,13 +573,10 @@ export async function readBoardQueuedComments(input: {
       ? "unsupported" : steering.kind !== "probe"
       ? steering.kind
       : input.steeringDisposition
-        ?? (await getSteerableSessionDisposition(input.executor as Db, {
-          executor: input.executor,
-          companyId: input.issue.companyId,
-          runId: steering.steeringRunId,
-        }).then((disposition) => disposition === "temporarily_unavailable" && crossProcessWorkEnabled()
-          ? readRemoteSteeringDisposition(input.executor, input.issue.companyId, steering.steeringRunId)
-          : disposition)
+        ?? (await getNativeSessionSteeringState(steering.steeringRunId)
+          .then(({ disposition }) => disposition === "temporarily_unavailable" && crossProcessWorkEnabled()
+            ? readRemoteSteeringDisposition(input.executor, input.issue.companyId, steering.steeringRunId)
+            : disposition)
           .catch(() => "temporarily_unavailable" as const));
   const wait = queueState?.state === "deferred" ? parseObject(parseObject(wake?.payload).executionWait) : {};
   // The user's Interrupt click is delivering these messages. Its stopped run

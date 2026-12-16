@@ -11,7 +11,6 @@ import {
   canonicalIssueActivityLogFilter,
   lowercaseUuidTextCondition,
   PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD,
-  PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING,
   supportsPgInputIsValid,
   type ParticipationSortDir,
   type ParticipationSortField,
@@ -115,13 +114,11 @@ function buildLatestActivityLaterals(
   canonicalLogFilter: SQL,
   options?: {
     minCreatedAtSql?: SQL;
-    afterUpdatedAt?: boolean;
     commentGateSql?: SQL;
     logGateSql?: SQL;
   },
 ): SQL {
   const minCreatedAt = options?.minCreatedAtSql;
-  const afterUpdatedAt = options?.afterUpdatedAt === true;
   const commentGate = options?.commentGateSql;
   const logGate = options?.logGateSql;
   return sql`
@@ -131,7 +128,6 @@ function buildLatestActivityLaterals(
       WHERE ${commentGate ? sql`${commentGate} AND` : sql``}
         ${issueComments.companyId} = ${companyId}
         AND ${issueComments.issueId} = e.id
-        ${afterUpdatedAt ? sql`AND ${issueComments.createdAt} > e.updated_at` : sql``}
         ${minCreatedAt ? sql`AND ${issueComments.createdAt} >= ${minCreatedAt}` : sql``}
       ORDER BY ${issueComments.createdAt} DESC
       LIMIT 1
@@ -142,7 +138,6 @@ function buildLatestActivityLaterals(
       WHERE ${logGate ? sql`${logGate} AND` : sql``}
         ${canonicalLogFilter}
         AND ${activityLog.entityId} = e.id::text
-        ${afterUpdatedAt ? sql`AND ${activityLog.createdAt} > e.updated_at` : sql``}
         ${minCreatedAt ? sql`AND ${activityLog.createdAt} >= ${minCreatedAt}` : sql``}
       ORDER BY ${activityLog.createdAt} DESC
       LIMIT 1
@@ -625,36 +620,6 @@ export async function selectAgentParticipationCandidates(
     await db.execute(sql`
       WITH
         ${baseCtes},
-        eligible_stats AS MATERIALIZED (
-          SELECT
-            count(*)::int AS cnt,
-            min(updated_at) AS min_updated_at
-          FROM eligible
-        ),
-        unbounded_comments_agg AS MATERIALIZED (
-          SELECT
-            ${issueComments.issueId} AS issue_id,
-            MAX(${issueComments.createdAt}) AS latest_comment_at
-          FROM ${issueComments}
-          INNER JOIN eligible e ON e.id = ${issueComments.issueId}
-          WHERE (SELECT cnt FROM eligible_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-            AND ${issueComments.companyId} = ${companyId}
-            AND ${issueComments.createdAt} > (SELECT min_updated_at FROM eligible_stats)
-            AND ${issueComments.createdAt} > e.updated_at
-          GROUP BY ${issueComments.issueId}
-        ),
-        unbounded_logs_agg AS MATERIALIZED (
-          SELECT
-            ${activityLog.entityId} AS entity_id,
-            MAX(${activityLog.createdAt}) AS latest_log_at
-          FROM ${activityLog}
-          INNER JOIN eligible e ON e.id::text = ${activityLog.entityId}
-          WHERE (SELECT cnt FROM eligible_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-            AND ${canonicalLogFilter}
-            AND ${activityLog.createdAt} > (SELECT min_updated_at FROM eligible_stats)
-            AND ${activityLog.createdAt} > e.updated_at
-          GROUP BY ${activityLog.entityId}
-        ),
         probed AS (
           SELECT
             e.id,
@@ -662,25 +627,15 @@ export async function selectAgentParticipationCandidates(
             e.created_at,
             e.updated_at,
             e.priority_rank,
-            COALESCE(uc.latest_comment_at, lc.latest_comment_at) AS latest_comment_at,
-            COALESCE(ul.latest_log_at, ll.latest_log_at) AS latest_log_at,
+            lc.latest_comment_at,
+            ll.latest_log_at,
             GREATEST(
               e.updated_at,
-              COALESCE(uc.latest_comment_at, lc.latest_comment_at, to_timestamp(0)),
-              COALESCE(ul.latest_log_at, ll.latest_log_at, to_timestamp(0))
+              COALESCE(lc.latest_comment_at, to_timestamp(0)),
+              COALESCE(ll.latest_log_at, to_timestamp(0))
             ) AS canonical_at
           FROM eligible e
-          LEFT JOIN unbounded_comments_agg uc
-            ON (SELECT cnt FROM eligible_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-            AND uc.issue_id = e.id
-          LEFT JOIN unbounded_logs_agg ul
-            ON (SELECT cnt FROM eligible_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-            AND ul.entity_id = e.id::text
-          ${buildLatestActivityLaterals(companyId, canonicalLogFilter, {
-            commentGateSql: sql`(SELECT cnt FROM eligible_stats) <= ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}`,
-            logGateSql: sql`(SELECT cnt FROM eligible_stats) <= ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}`,
-            afterUpdatedAt: true,
-          })}
+          ${buildLatestActivityLaterals(companyId, canonicalLogFilter)}
         )
       SELECT
         e.id::text AS id,

@@ -61,6 +61,7 @@ vi.mock("../services/delivery-work-notifications.js", async () => ({
 }));
 
 const {
+  caseHandoffDeliveryServiceFactoryMock,
   completionSweepMock,
   createAppMock,
   createBetterAuthInstanceMock,
@@ -79,6 +80,11 @@ const {
   resolveHeartbeatSchedulingSuppressionMock,
   routineServiceFactoryMock,
 } = vi.hoisted(() => {
+  const caseHandoffDeliveryServiceMock = {
+    hasPending: vi.fn(async () => false),
+    sweepPending: vi.fn(async (_signal?: AbortSignal) => undefined),
+  };
+  const caseHandoffDeliveryServiceFactoryMock = vi.fn(() => caseHandoffDeliveryServiceMock);
   const completionSweepMock = vi.fn(async () => undefined);
   const deliveryWorkRegisterMock = vi.fn((_queue: string, task: {
     retryMs?: number;
@@ -270,6 +276,7 @@ const {
   const loadConfigMock = vi.fn();
 
   return {
+    caseHandoffDeliveryServiceFactoryMock,
     completionSweepMock,
     createAppMock,
     createBetterAuthInstanceMock,
@@ -547,6 +554,12 @@ vi.mock("../services/index.js", () => ({
 vi.mock("../services/chat-completion-delivery.js", () => ({
   CHAT_COMPLETION_WAKE_REASON: "chat_task_completed",
   chatCompletionDeliveryService: () => ({ hasPending: vi.fn(async () => false), sweepPending: completionSweepMock }),
+}));
+
+// Only startup registration belongs here; real handoff persistence, authority,
+// and provider settlement are covered by the database-backed workflow suites.
+vi.mock("../services/case-handoff-delivery.js", () => ({
+  caseHandoffDeliveryService: caseHandoffDeliveryServiceFactoryMock,
 }));
 
 vi.mock("../services/connection-intent-delivery.js", () => ({

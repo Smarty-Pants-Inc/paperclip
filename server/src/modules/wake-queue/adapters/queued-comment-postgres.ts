@@ -24,7 +24,6 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
-import { retryTransientLockContention } from "../../../services/transient-lock-contention.js";
 import { decideQueuedCommentReorder, decideQueuedCommentWakeLookup } from "../domain/policy.js";
 import { WAKE_DISPATCH_SLOT } from "../dispatch-order.js";
 import { isChatDispatchRevision, lockChatDispatchGroup } from "./chat-dispatch-group.js";
@@ -312,11 +311,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
 export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQueuePostgresAdapterDeps): QueuedCommentIssueLockWriter {
   return {
     async withLockedQueue(input, fn) {
-      // This transaction locks the issue, then the wake, then the issue's
-      // running run. A concurrent transaction that locks that run before the
-      // issue makes Postgres abort one side with 40P01. Every write here goes
-      // through `tx` and the closure rebuilds its state, so retry it whole.
-      return retryTransientLockContention(() => db.transaction(async (rawTx) => {
+      return db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as Db;
         const companyId = input.issue.companyId;
         const issueScope = and(eq(issues.id, input.issue.id), eq(issues.companyId, companyId));
@@ -441,7 +436,7 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
             activeRun: group.activeRun, actor: input.actor, steeringDisposition: "temporarily_unavailable" });
         }
         return fn(locked, transaction);
-      }));
+      });
     },
   };
 }

@@ -16,7 +16,6 @@ import { settleCancelledLegacyPreparation } from "../services/legacy-execution-r
 import { legacyControllerBootId } from "../services/legacy-controller-lease.js";
 import { errorHandler } from "../middleware/index.js";
 import { activityRoutes } from "../routes/activity.js";
-import { activityService } from "../services/activity.js";
 
 let database: EmbeddedPostgresTestDatabase;
 let db: Db;
@@ -225,39 +224,6 @@ describe("a task's runs exclude another task's run that only wrote this task's a
       (await request(app).get(`/api/issues/${issueId}/runs`).expect(200)).body.map((row: { runId: string }) => row.runId);
     expect(await runIds(childId)).toEqual([childRun!.id, olderRun!.id]);
     expect(await runIds(parentId)).toEqual([parentRun!.id]);
-  });
-
-  // The multi-task chat bootstrap reads each task's newest two runs in one statement. Ownership applies before
-  // each limit: a newer parent run must neither show on the child nor push the child's older unbound run out.
-  it("keeps the same ownership in the multi-task read, before its per-task limit", async () => {
-    const companyId = id(), agentId = id(), parentId = id(), childId = id();
-    await db.insert(companies).values({ id: companyId, name: "Swatch", issuePrefix: `S${companyId.slice(0, 5).toUpperCase()}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "process" });
-    await db.insert(issues).values([{ id: parentId, companyId, title: "Swatch work" },
-      { id: childId, companyId, parentId, title: "Review the swatch", status: "backlog" }]);
-    const at = (second: number) => new Date(Date.UTC(2020, 0, 1, 0, 0, second));
-    const [olderRun, childRun, parentRun, nativeParentRun] = await db.insert(runs).values([
-      { companyId, agentId, status: "succeeded", contextSnapshot: {}, createdAt: at(1) },
-      { companyId, agentId, issueId: childId, status: "succeeded", contextSnapshot: { issueId: childId }, createdAt: at(2) },
-      { companyId, agentId, issueId: parentId, status: "succeeded", contextSnapshot: { issueId: parentId }, createdAt: at(3) },
-      // A native run whose own task is the parent is the parent's run, not the child's.
-      { companyId, agentId, issueId: childId, nativeIssueId: parentId, status: "succeeded", contextSnapshot: { issueId: parentId }, createdAt: at(4) },
-    ]).returning();
-    await db.insert(activityLog).values([
-      { companyId, actorType: "agent", actorId: agentId, agentId, runId: olderRun!.id, action: "issue.updated",
-        entityType: "issue", entityId: childId, details: {} },
-      { companyId, actorType: "agent", actorId: agentId, agentId, runId: parentRun!.id, action: "issue.updated",
-        entityType: "issue", entityId: childId, details: { parentId } },
-    ]);
-    const svc = activityService(db);
-    const ids = (rows: ReadonlyArray<{ runId: string }> | undefined) => (rows ?? []).map((row) => row.runId);
-    for (const conversationIssueIds of [undefined, new Set<string>()]) {
-      const byIssue = await svc.runsForIssues(companyId, [childId, parentId], "viewer", 2, { skipLivenessBackfill: true, conversationIssueIds });
-      expect(ids(byIssue.get(childId))).toEqual([childRun!.id, olderRun!.id]);
-      expect(ids(byIssue.get(parentId))).toEqual([nativeParentRun!.id, parentRun!.id]);
-    }
-    // The single-task read agrees.
-    expect(ids(await svc.runsForIssue(companyId, childId, "viewer", 2, undefined, { skipLivenessBackfill: true }))).toEqual([childRun!.id, olderRun!.id]);
   });
 });
 

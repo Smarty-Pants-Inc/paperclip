@@ -2,13 +2,7 @@ import { markReattachAuthenticated } from "../heartbeat/run-admission.js";
 import { existsSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import {
-  hasSshTunnelSpec,
-  parseLoopbackListenerPort,
-  resolvePaperclipRunnerTransport,
-  type PaperclipRunnerTransport,
-} from "@paperclipai/adapter-utils/runner-connectivity";
-import { acquireSshRunnerIngress } from "@paperclipai/adapter-utils/ssh-runner-tunnel";
+import { resolvePaperclipRunnerTransport, type PaperclipRunnerTransport } from "@paperclipai/adapter-utils/runner-connectivity";
 import type { RunnerExecutionDriver } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
@@ -17,7 +11,6 @@ import type { Db } from "@paperclipai/db";
 import { nativeRunnerCheckpointRegistration, registeredNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
 import { nativeRunnerIncarnation, retireNativeRunnerIncarnation } from "./native-runner-retirement.js";
 import { readEnvironmentRunnerIngressFailure, type PluginEnvironmentRunnerIngressFailure } from "@paperclipai/plugin-sdk";
-import { logger } from "../../middleware/logger.js";
 
 export class NativeRunnerIngressAcquisitionError extends Error {
   constructor(readonly failure: PluginEnvironmentRunnerIngressFailure) {
@@ -29,23 +22,14 @@ export class NativeRunnerIngressAcquisitionError extends Error {
 type ConnectionRegistration = NonNullable<RunnerExecutionDriver["controlPlaneRegistration"]>;
 type RunnerIdentity = Parameters<ConnectionRegistration>[1];
 
-export type RemoteRunnerTransportMode = "listen_ws" | "listen_ws_loopback" | "dial_wss";
-
-export interface NativeRunnerAttachmentContext {
-  checkpoint?: Awaited<ReturnType<ConnectionRegistration>>["checkpoint"];
-  trace?: NativeRunTrace;
-  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
-}
-
 export interface NativeRunnerExecutionDriverInput {
   target: AdapterExecutionTarget;
   binding: Omit<Parameters<typeof registerRunnerPrpAuthority>[0], "authority">;
   runnerIngressAuthorized?: boolean;
   runnerPublicUrl?: string | null;
   runnerCaBundlePath?: string | null;
-  acquireSshRunnerIngress?: Parameters<typeof resolvePaperclipRunnerTransport>[0]["acquireSshRunnerIngress"];
-  sshRunnerRemotePort?: number | null;
-  prepareRemote?: (mode: RemoteRunnerTransportMode) => Promise<void>;
+  /** Validate and stage environment resources before process dispatch. */
+  prepareRemote?: (mode: "listen_ws" | "dial_wss") => Promise<void>;
   mapCaBundle?: (sourcePath: string) => string | Promise<string>;
   processStarted?: Promise<void>;
   processIdentityReady?: Promise<void>;
@@ -57,7 +41,6 @@ export interface NativeRunnerExecutionDriverInput {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   /** The run's owner was refused a Runner stop: this controller lost the run. */
   onRunnerStopRefused?: () => void;
-  resolveAttachmentRegistrationContext?: (runId: string) => NativeRunnerAttachmentContext | undefined;
 }
 
 // A held Runner outlives the run that constructed its driver. Pass the calling
@@ -67,10 +50,10 @@ const deferredRegistrationRows = new Set([
   "runner.checkpoint.register", "runner.transport.connect", "runner.artifact.prepare", "runner.ingress.acquire",
   "runner.transport.selected", "runner.transport.activation", "runner.ingress.wait_for_process", "runner.transport.ready", "runner.prp.authenticate",
 ]);
-function registrationTiming(input: NativeRunnerExecutionDriverInput, identity: RunnerIdentity, fallbackTrace = input.trace) {
+function registrationTiming(input: NativeRunnerExecutionDriverInput, identity: RunnerIdentity) {
   const active = nativeRunnerRegistrationTrace.getStore();
   const retained = active !== undefined && active.runId === identity?.runId && active.runId !== input.binding.runId;
-  const trace = retained ? active.trace : fallbackTrace;
+  const trace = retained ? active.trace : input.trace;
   return { attachesHeldRunner: retained,
     measure<T>(name: string, work: () => Promise<T>, options: { parentName?: string } = {}) {
       return trace ? trace.measure(name, work, { ...options, deferRunLog: retained && deferredRegistrationRows.has(name) }) : work();
@@ -89,48 +72,40 @@ function registrationTiming(input: NativeRunnerExecutionDriverInput, identity: R
 export function resolveRemoteRunnerTransportMode(input: {
   target: AdapterExecutionTarget;
   runnerIngressAuthorized: boolean;
-  runnerPublicUrl?: string | null;
-}): RemoteRunnerTransportMode {
+}): "listen_ws" | "dial_wss" {
   if (input.target.kind !== "remote") {
     throw new Error("runner_transport_ineligible: remote target is required");
   }
-  if (
+  const requiredMode =
     input.target.transport === "sandbox" &&
     input.target.effectiveCapabilities?.runnerWebSocketIngress === true
-  ) {
-    if (!input.runnerIngressAuthorized) {
-      throw new Error("runner_ingress_unavailable");
-    }
-    return "listen_ws";
+      ? "listen_ws"
+      : "dial_wss";
+  if (requiredMode === "listen_ws" && !input.runnerIngressAuthorized) {
+    throw new Error("runner_ingress_unavailable");
   }
-  if (
-    input.target.transport === "ssh" &&
-    !input.runnerPublicUrl?.trim() &&
-    hasSshTunnelSpec(input.target.spec)
-  ) {
-    return "listen_ws_loopback";
-  }
-  return "dial_wss";
+  return requiredMode;
 }
 
 type RemotePreparation = Pick<NativeRunnerExecutionDriverInput,
-  "target" | "runnerIngressAuthorized" | "runnerPublicUrl" | "runnerCaBundlePath" | "acquireSshRunnerIngress" | "prepareRemote"> & { runId: string };
+  "target" | "runnerIngressAuthorized" | "runnerPublicUrl" | "runnerCaBundlePath" | "prepareRemote"> & { runId: string };
 
 async function resolveOutboundTransport(input: RemotePreparation): Promise<PaperclipRunnerTransport> {
   const transport = await resolvePaperclipRunnerTransport({ target: input.target, runId: input.runId,
     localConnectUrl: "ws://127.0.0.1/unused", runnerPublicUrl: input.runnerPublicUrl,
-    runnerCaBundlePath: input.runnerCaBundlePath, runnerIngressAuthorized: input.runnerIngressAuthorized === true,
-    acquireSshRunnerIngress: input.acquireSshRunnerIngress ?? acquireSshRunnerIngress });
+    runnerCaBundlePath: input.runnerCaBundlePath, runnerIngressAuthorized: input.runnerIngressAuthorized === true });
   if (transport.mode === "direct_outbound" && transport.caBundlePath && !existsSync(transport.caBundlePath)) {
     throw new Error("runner_direct_wss_failed: configured runner CA bundle is unavailable");
   }
   return transport;
 }
 
+/** Resolve artifacts before provider-profile binding. Endpoint acquisition stays
+ * in connection registration; outbound eligibility is checked before staging.
+ */
 export async function prepareNativeRemoteRunner(input: RemotePreparation) {
   const mode = resolveRemoteRunnerTransportMode({ target: input.target,
-    runnerIngressAuthorized: input.runnerIngressAuthorized === true,
-    runnerPublicUrl: input.runnerPublicUrl });
+    runnerIngressAuthorized: input.runnerIngressAuthorized === true });
   if (mode === "dial_wss") await resolveOutboundTransport(input);
   if (!input.prepareRemote) throw new Error("runner_remote_preparation_unavailable");
   await input.prepareRemote(mode);
@@ -140,14 +115,11 @@ export async function prepareNativeRemoteRunner(input: RemotePreparation) {
  * only environment preparation, process ownership, and connection routing vary.
  */
 export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDriverInput): RunnerExecutionDriver {
-  const acquireIngress = (timing: ReturnType<typeof registrationTiming>, runId: string, sshRunnerRemotePort?: number | null) => timing.measure("runner.ingress.acquire",
+  const acquireIngress = (timing: ReturnType<typeof registrationTiming>, runId: string) => timing.measure("runner.ingress.acquire",
     () => resolvePaperclipRunnerTransport({ target: input.target, runId, runnerIngressAuthorized: true, localConnectUrl: "ws://127.0.0.1/unused",
-      runnerPublicUrl: input.runnerPublicUrl, runnerCaBundlePath: input.runnerCaBundlePath,
-      acquireSshRunnerIngress: input.acquireSshRunnerIngress ?? acquireSshRunnerIngress, sshRunnerRemotePort }))
+      runnerPublicUrl: input.runnerPublicUrl, runnerCaBundlePath: input.runnerCaBundlePath }))
     .catch(error => { const failure = readEnvironmentRunnerIngressFailure(error); throw failure ? new NativeRunnerIngressAcquisitionError(failure) : error; });
   let prefetched: { runId: string; transport: Promise<PaperclipRunnerTransport> } | undefined;
-  let activeSshRemotePort: number | null = input.sshRunnerRemotePort ?? null;
-  let activeSshRegistrations = 0;
   return {
     ...input.process,
     // A held Runner attaching a later run requests its endpoint now; registration awaits it before run.attach.
@@ -174,23 +146,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
         }
       : undefined,
     controlPlaneRegistration: async (authority, attachmentIdentity) => {
-      const effectiveRunId = attachmentIdentity?.runId ?? input.binding.runId;
-      const attachmentContext = input.resolveAttachmentRegistrationContext?.(effectiveRunId);
-      if (input.resolveAttachmentRegistrationContext && effectiveRunId !== input.binding.runId && !attachmentContext) {
-        logger.warn(
-          {
-            initialRunId: input.binding.runId,
-            attachedRunId: effectiveRunId,
-            sessionId: attachmentIdentity?.normalizedSessionId ?? null,
-          },
-          "native runner attachment registration context missing; falling back to initial run registration context",
-        );
-      }
-      const effectiveTrace = attachmentContext?.trace ?? input.trace;
-      const effectiveOnLog = attachmentContext?.onLog ?? input.onLog;
-      const effectiveCheckpoint = attachmentContext?.checkpoint ?? input.checkpoint;
-      // A held Runner's registration timing (fork) wins; otherwise the attached run's own trace.
-      const timing = registrationTiming(input, attachmentIdentity, effectiveTrace);
+      const timing = registrationTiming(input, attachmentIdentity);
       await timing.measure("runner.checkpoint.register", async () => {
         await input.beforeConnect?.(attachmentIdentity, authority);
         if (input.controllerPersistence && input.binding.issueId) {
@@ -229,7 +185,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                 connectionOwner: "runnerd",
               },
             });
-            await effectiveOnLog?.(
+            await input.onLog?.(
               "stderr",
               "[paperclip-runner] transport mode=local_loopback state=connecting\n",
             );
@@ -238,7 +194,9 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               () =>
                 registerRunnerPrpAuthority({
                   ...input.binding,
-                  runId: effectiveRunId,
+                  runId:
+                    attachmentIdentity?.runId ??
+                    input.binding.runId,
                   authority,
                 }),
             );
@@ -252,14 +210,13 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           const requiredMode = resolveRemoteRunnerTransportMode({
             target: input.target,
             runnerIngressAuthorized: input.runnerIngressAuthorized === true,
-            runnerPublicUrl: input.runnerPublicUrl,
           });
           let transport: PaperclipRunnerTransport;
           if (requiredMode === "dial_wss") {
             // Validate eligibility before staging any artifact.
             transport = await timing.measure(
               "runner.transport.resolve",
-              () => resolveOutboundTransport({ ...input, runId: effectiveRunId }),
+              () => resolveOutboundTransport({ ...input, runId: attachmentIdentity?.runId ?? input.binding.runId }),
             );
             await timing.measure(
               "runner.artifact.prepare",
@@ -271,18 +228,9 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               () => input.prepareRemote!(requiredMode),
             );
             // The endpoint is acquired after staging and before run.attach; a warm attach requested it at its start.
-            if (requiredMode === "listen_ws_loopback" && activeSshRemotePort === null && input.process?.adoptExistingRunner) {
-              const state = await input.process.readRunnerState?.();
-              const savedPort = parseLoopbackListenerPort(state?.listenerAddress);
-              if (savedPort === null) {
-                throw new Error("runner_ingress_unavailable: adopted SSH runner listener port is unavailable");
-              }
-              activeSshRemotePort = savedPort;
-            }
-            const runId = effectiveRunId;
+            const runId = attachmentIdentity?.runId ?? input.binding.runId;
             const early = prefetched?.runId === runId ? prefetched.transport : undefined; prefetched = undefined;
-            transport = await (early ?? acquireIngress(timing, runId,
-              requiredMode === "listen_ws_loopback" ? activeSshRemotePort : undefined));
+            transport = await (early ?? acquireIngress(timing, runId));
           }
 
           const selectedAtMs = Date.now();
@@ -294,13 +242,13 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             attributes: {
               mode: transport.mode,
               connectionOwner:
-                transport.mode === "provider_ingress" || transport.mode === "ssh_tunnel"
+                transport.mode === "provider_ingress"
                   ? "paperclip"
                   : "runnerd",
             },
           });
 
-          await effectiveOnLog?.(
+          await input.onLog?.(
             "stderr",
             `[paperclip-runner] transport mode=${transport.mode} state=connecting\n`,
           );
@@ -314,7 +262,9 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               () =>
                 registerRunnerPrpAuthority({
                   ...input.binding,
-                  runId: effectiveRunId,
+                  runId:
+                    attachmentIdentity?.runId ??
+                    input.binding.runId,
                   authority,
                 }),
               { parentName: "runner.transport.connect" },
@@ -326,7 +276,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                 ...(caBundlePath ? { caBundlePath } : {}),
               },
               startupFailureCode: "runner_direct_wss_failed" as const,
-              checkpoint: effectiveCheckpoint,
+              checkpoint: input.checkpoint,
               ready: input.processStarted || input.processIdentityReady
                 ? async () => {
                     if (input.processStarted) await input.processStarted;
@@ -337,28 +287,22 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             };
           }
 
-          if (transport.mode !== "provider_ingress" && transport.mode !== "ssh_tunnel") {
+          if (transport.mode !== "provider_ingress") {
             throw new Error("runner_transport_mode_changed_after_dispatch");
           }
           if (!input.processStarted) {
             await transport.ingress.close();
             throw new Error("runner_process_start_barrier_unavailable");
           }
-          const ingressTransport = transport;
-          if (ingressTransport.mode === "ssh_tunnel") {
-            activeSshRemotePort = ingressTransport.listenPort;
-            activeSshRegistrations += 1;
-          }
-          let released = false;
           let outbound: ReturnType<typeof connectRunnerPrpIngress> | null =
             null;
-          let activation: Promise<void> | null = null;
+          let activation: Promise<void> | null = null, released = false;
           return {
             connection: {
               mode: "listen" as const,
-              listenAddress: ingressTransport.listenAddress,
-              listenPort: ingressTransport.listenPort,
-              listenPath: ingressTransport.listenPath,
+              listenAddress: transport.listenAddress,
+              listenPort: transport.listenPort,
+              listenPath: transport.listenPath,
             },
             activate: () => {
               activation = timing.measure(
@@ -371,17 +315,23 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                   if (released) throw new Error("runner_ingress_unavailable"); // released while waiting: never dial
                   outbound = connectRunnerPrpIngress({
                     authority,
-                    endpoint: ingressTransport.ingress,
+                    endpoint: transport.ingress,
                     onStateChange: (state, failureCode) => {
-                      void effectiveOnLog?.(
+                      void input.onLog?.(
                         "stderr",
-                        `[paperclip-runner] transport mode=${ingressTransport.mode} state=${state}${failureCode ? ` failure=${failureCode}` : ""}\n`,
+                        `[paperclip-runner] transport mode=provider_ingress state=${state}${failureCode ? ` failure=${failureCode}` : ""}\n`,
                       );
                     },
                   });
                 },
                 { parentName: "runner.session.startup" },
               );
+              // Cancellation can release the sandbox while activation is
+              // still waiting for the remote runner process. Attach a
+              // rejection observer immediately; `ready()` still awaits the
+              // original promise and reports the same startup failure, but
+              // an early teardown can no longer crash the controller with
+              // an unhandled plugin RPC rejection.
               void activation.catch(() => undefined);
             },
             ready: async () => {
@@ -395,7 +345,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                     "runner.prp.authenticate",
                     () => outbound!.ready,
                   );
-                  markReattachAuthenticated(effectiveRunId);
+                  markReattachAuthenticated(input.binding.runId);
                   await input.processIdentityReady;
                 },
                 { parentName: "runner.session.startup" },
@@ -405,19 +355,9 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               return outbound?.failure;
             },
             startupFailureCode: "runner_ingress_unavailable" as const,
-            checkpoint: effectiveCheckpoint,
+            checkpoint: input.checkpoint,
             quiesce: () => { outbound?.quiesce(); },
-            // The fork wraps this return in timing.measure (to attach retireRunner), so it is not contextually typed.
-            release: async (reason?: "detach") => {
-              if (!released) {
-                released = true;
-                if (ingressTransport.mode === "ssh_tunnel") {
-                  activeSshRegistrations = Math.max(0, activeSshRegistrations - 1);
-                  if (activeSshRegistrations === 0 && reason !== "detach") {
-                    activeSshRemotePort = input.sshRunnerRemotePort ?? null;
-                  }
-                }
-              }
+            release: async () => { released = true;
               if (outbound) await outbound.close();
               else await transport.ingress.close();
             },

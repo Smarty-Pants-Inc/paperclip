@@ -576,7 +576,6 @@ export function routineRoutes(
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
       runId: req.actor.runId ?? null,
-      requester: req.actor,
     });
     const actor = getActorInfo(req);
     await logActivity(db, {
@@ -626,7 +625,6 @@ export function routineRoutes(
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
       runId: req.actor.runId ?? null,
-      requester: req.actor,
     });
     const actor = getActorInfo(req);
     await logActivity(db, {
@@ -758,7 +756,6 @@ export function routineRoutes(
         agentId: req.actor.type === "agent" ? req.actor.agentId : null,
         userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
         runId: req.actor.runId ?? null,
-        requester: req.actor,
       });
       const actor = getActorInfo(req);
       await logActivity(db, {

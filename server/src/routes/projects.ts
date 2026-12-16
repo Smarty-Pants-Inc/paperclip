@@ -40,7 +40,6 @@ import { accessService, projectService, logActivity, workspaceOperationService }
 import { conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
@@ -105,7 +104,14 @@ export function projectRoutes(db: Db) {
    * when the payload actually carries a path.
    */
   async function assertNoManagedSandboxWorkspacePath(workspacePatch: unknown) {
-    await assertManagedSandboxAllowsHostWorkspaceFolder(instanceSettings, workspacePatch);
+    if (typeof workspacePatch !== "object" || workspacePatch === null || Array.isArray(workspacePatch)) return;
+    const patch = workspacePatch as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(patch, "cwd")) return;
+    if (patch.cwd === null || patch.cwd === undefined) return;
+    if ((await instanceSettings.getExperimental()).enableManagedSandboxOnly !== true) return;
+    throw unprocessable(
+      "This instance runs agents only in the platform-managed environment; local folders are not configurable.",
+    );
   }
 
   /**
@@ -144,35 +150,24 @@ export function projectRoutes(db: Db) {
     return null;
   }
 
-  const verifiedReadableProjectByRequest = new WeakMap<Request, { id: string; companyId: string }>();
-
   async function normalizeProjectReference(req: Request, rawId: string) {
     if (isUuidLike(rawId)) return rawId;
     const companyId = await resolveCompanyIdForProjectReference(req);
     if (!companyId) return rawId;
     const urlKey = normalizeProjectUrlKey(rawId);
     if (!urlKey) return rawId;
-    const candidateProjects = typeof svc.listUrlKeyCandidates === "function"
-      ? await svc.listUrlKeyCandidates(companyId, urlKey)
-      : (await svc.list(companyId, { includeArchived: true })).filter(
-          (project) => deriveProjectUrlKey(project.name, project.id) === urlKey,
-        );
-    const matches = await filterProjectsForActor(req, candidateProjects);
+    const visibleProjects = await filterProjectsForActor(
+      req,
+      await svc.list(companyId, { includeArchived: true }),
+    );
+    const matches = visibleProjects.filter((project) => deriveProjectUrlKey(project.name, project.id) === urlKey);
     if (matches.length > 1) {
       throw conflict("Project shortname is ambiguous in this company. Use the project ID.");
     }
-    if (matches.length === 1) {
-      verifiedReadableProjectByRequest.set(req, { id: matches[0]!.id, companyId });
-      return matches[0]!.id;
-    }
-    return rawId;
+    return matches[0]?.id ?? rawId;
   }
 
   async function assertProjectReadAllowed(req: Request, res: Response, project: { id: string; companyId: string }) {
-    const verified = verifiedReadableProjectByRequest.get(req);
-    if (verified && verified.id === project.id && verified.companyId === project.companyId) {
-      return true;
-    }
     const decision = await access.decide({
       actor: req.actor,
       action: "project:read",
@@ -832,8 +827,6 @@ export function projectRoutes(db: Db) {
       return;
     }
     if (!(await assertRuntimeManageAllowed(req, res, project.companyId))) return;
-
-    await assertManagedSandboxAllowsHostWorkspaceCommand(instanceSettings, action);
 
     const isSharedWorkspace = Boolean(workspace.sharedWorkspaceKey);
     if (

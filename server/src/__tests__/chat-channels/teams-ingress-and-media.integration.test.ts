@@ -3495,13 +3495,12 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
         endpoint.id,
         principal.id,
         1_800,
-        null,
       );
       const identityToken = new URL(intent.confirmationUrl).searchParams.get(
         "token",
       );
       if (!identityToken) throw new Error("Modal identity token was absent");
-      await service.confirmIdentityLink(identityToken, linkedUserId, null);
+      await service.confirmIdentityLink(identityToken, linkedUserId);
 
       const interaction = await issueThreadInteractionService(db).create(
         { id: conversation.issueId, companyId: fixture.companyId },

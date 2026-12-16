@@ -337,7 +337,7 @@ export function normalizeCodexQuestionSet(
         ...(normalizedOptions && normalizedOptions.options.length > 0
           ? { options: normalizedOptions.options }
           : {}),
-        ...(normalizedOptions && normalizedOptions.options.length > 0 && question.isOther !== false && question.allowOther !== false
+        ...(question.isOther === true || question.allowOther === true
           ? { customAnswer: { enabled: true, label: "Other", placeholder: "Enter another answer" } }
           : {}),
         ...(!(normalizedOptions && normalizedOptions.options.length > 0) && (typeof question.minLength === "number" || typeof question.maxLength === "number")

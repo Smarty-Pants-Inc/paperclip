@@ -1,5 +1,4 @@
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
-import { serverEnvironmentForRuns } from "@paperclipai/adapter-utils/host-process-policy";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
@@ -19,7 +18,6 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
-  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
@@ -328,7 +326,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     }
   }
   // The controller's own provider settings are a fallback only for a local target.
-  const providerFallbackEnv: NodeJS.ProcessEnv = executionTargetIsRemote ? {} : await serverEnvironmentForRuns();
+  const providerFallbackEnv: NodeJS.ProcessEnv = executionTargetIsRemote ? {} : process.env;
   if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? providerFallbackEnv.ANTHROPIC_BASE_URL)) {
     env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? providerFallbackEnv.ANTHROPIC_CUSTOM_HEADERS);
   }
@@ -347,19 +345,19 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     asNumber(config.timeoutSec, 0),
   );
   const graceSec = asNumber(config.graceSec, 20);
-  const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, commandPrepEnv, runtimeEnv);
   await ensureAdapterExecutionTargetRuntimeCommandInstalled({
     runId,
     target: executionTarget,
     installCommand: runtimeCommandSpec?.installCommand,
     detectCommand: runtimeCommandSpec?.detectCommand,
     cwd,
-    env: setupEnv,
+    env: commandPrepEnv,
     timeoutSec,
     graceSec,
     onLog,
   });
-  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
+  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandPrepEnv, {
+    localEnv: runtimeEnv,
     installCommand: SANDBOX_INSTALL_COMMAND,
     timeoutSec,
   });

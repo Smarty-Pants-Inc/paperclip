@@ -64,11 +64,7 @@ const CREDENTIAL_TAG_LABEL: Record<ModelConnectionMode, string> = {
  * what makes the outgoing label fall out of frame rather than slide past the
  * tile's padding and over the row below.
  */
-export function CredentialTag({ mode, animateLayout = true, layoutDependency }: {
-  mode: ModelConnectionMode;
-  animateLayout?: boolean;
-  layoutDependency?: string;
-}) {
+export function CredentialTag({ mode, animateLayout = true }: { mode: ModelConnectionMode; animateLayout?: boolean }) {
   return (
     <span className="relative flex h-4 w-full items-center justify-center overflow-hidden text-(length:--text-micro) text-muted-foreground">
       <AnimatePresence initial={false} mode="sync">
@@ -79,7 +75,7 @@ export function CredentialTag({ mode, animateLayout = true, layoutDependency }: 
           animate={{ opacity: 1, y: 0, transition: TAG_SWAP_ENTER }}
           exit={{ opacity: 0, y: TAG_SWAP_TRAVEL, transition: TAG_SWAP_EXIT }}
         >
-          <motion.span layout={animateLayout && "position"} layoutDependency={layoutDependency} transition={SOURCE_COLLAPSE_MOVE}>
+          <motion.span layout={animateLayout && "position"} transition={SOURCE_COLLAPSE_MOVE}>
             {CREDENTIAL_TAG_LABEL[mode]}
           </motion.span>
         </motion.span>
@@ -96,7 +92,6 @@ function ModelSourceTile({
   buttonRef,
   settling,
   animateLayout,
-  layoutDependency,
 }: {
   source: ModelSource;
   mode: ModelConnectionMode | null;
@@ -105,7 +100,6 @@ function ModelSourceTile({
   buttonRef: (node: HTMLButtonElement | null) => void;
   settling: boolean;
   animateLayout: boolean;
-  layoutDependency: string;
 }) {
   return (
     <button
@@ -143,7 +137,6 @@ function ModelSourceTile({
     >
       <motion.span
         layout={animateLayout && "position"}
-        layoutDependency={layoutDependency}
         transition={SOURCE_COLLAPSE_MOVE}
         className="flex size-(--sz-30px) shrink-0 items-center justify-center"
       >
@@ -158,20 +151,19 @@ function ModelSourceTile({
       */}
       <motion.span
         layout={animateLayout && "position"}
-        layoutDependency={layoutDependency}
         transition={SOURCE_COLLAPSE_MOVE}
         className="text-(length:--text-compact) font-medium text-foreground"
       >
         {source.label}
       </motion.span>
-      {mode ? <CredentialTag mode={mode} animateLayout={animateLayout} layoutDependency={layoutDependency} /> : null}
+      {mode ? <CredentialTag mode={mode} animateLayout={animateLayout} /> : <span aria-hidden className="h-4" />}
     </button>
   );
 }
 
 export function ModelSourceTiles({
   sources,
-  mode = null,
+  mode,
   selectedId,
   onSelect,
   label,
@@ -180,8 +172,7 @@ export function ModelSourceTiles({
   animateLayout = true,
 }: {
   sources: ModelSource[];
-  /** Optional credential tag shown below each tile. Omit on provider-picker steps. */
-  mode?: ModelConnectionMode | null;
+  mode: ModelConnectionMode;
   /** `null` before anything has been picked — the step opens this way. */
   selectedId: string | null;
   onSelect: (id: string) => void;
@@ -223,7 +214,6 @@ export function ModelSourceTiles({
   };
 
   const shown = collapsed ? sources.filter((source) => source.id === selectedId) : sources;
-  const layoutDependency = JSON.stringify([collapsed, mode, shown.map((source) => [source.id, source.label, source.credentialMode])]);
 
   return (
     <div
@@ -256,7 +246,6 @@ export function ModelSourceTiles({
           <motion.div
             key={source.id}
             layout={animateLayout}
-            layoutDependency={layoutDependency}
             transition={SOURCE_COLLAPSE_MOVE}
             exit={{ opacity: 0, transition: SOURCE_EXIT_FADE }}
             className={cn(
@@ -270,7 +259,6 @@ export function ModelSourceTiles({
               selected={source.id === selectedId}
               onSelect={() => onSelect(source.id)}
               animateLayout={animateLayout}
-              layoutDependency={layoutDependency}
               settling={settling}
               buttonRef={(node) => {
                 if (node) tiles.current.set(source.id, node);

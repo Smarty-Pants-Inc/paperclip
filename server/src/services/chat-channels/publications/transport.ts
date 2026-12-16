@@ -1,5 +1,4 @@
 import { slackPublicationCard } from "../slack/cards.js";
-import { isTelegramMessageNotModifiedError } from "../telegram/callback-dedupe.js";
 import { telegramPublicationCard } from "../telegram/interactions.js";
 import type { PublicationTransportInput } from "./types.js";
 import { createPhotonPublicationDelivery } from "../imessage-photon/publications.js";
@@ -102,25 +101,16 @@ async function attemptProviderPublication<T>(
   return await send();
 }
 
-function isProviderEditUnchangedError(
-  provider: ChatProvider,
-  error: unknown,
-): boolean {
-  return provider === "telegram" && isTelegramMessageNotModifiedError(error);
-}
-
 async function editOrPostProviderPublication<T>(
-  provider: ChatProvider,
   edit: () => Promise<T>,
   post: () => Promise<T>,
-  notModifiedResult?: () => T,
 ): Promise<T> {
   try {
     return await edit();
   } catch (error) {
-    if (notModifiedResult && isProviderEditUnchangedError(provider, error)) {
-      return notModifiedResult();
-    }
+    // A definite 404 proves the old progress comment no longer exists. It is
+    // therefore safe to create a replacement without risking a duplicate.
+    // Ambiguous transport failures must still enter delivery_unknown.
     if (classifyChatPublicationError(error, 1).kind !== "resource_unavailable")
       throw error;
     return await post();
@@ -316,17 +306,10 @@ function safeCardForPublication(
           ? "Complete response attached."
           : "Paperclip attached the complete response to preserve its Markdown formatting.";
     }
-    const existingEditResult = () =>
-      ({
-        id: input.replaceProviderMessageId!,
-        threadId: thread.id,
-        raw: {},
-      }) as Awaited<ReturnType<typeof thread.post>>;
     if (card && CAPABILITIES[input.endpoint.provider].cards) {
       return await attemptProviderPublication(async () =>
         input.replaceProviderMessageId
           ? await editOrPostProviderPublication(
-              input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
@@ -343,7 +326,6 @@ function safeCardForPublication(
                   fallbackText: text,
                   ...(files.length ? { files } : {}),
                 }),
-              existingEditResult,
             )
           : await thread.post({
               card,
@@ -360,7 +342,6 @@ function safeCardForPublication(
       return await attemptProviderPublication(async () =>
         input.replaceProviderMessageId
           ? await editOrPostProviderPublication(
-              input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
@@ -368,7 +349,6 @@ function safeCardForPublication(
                   attachmentMessage,
                 ),
               () => thread.post(attachmentMessage),
-              existingEditResult,
             )
           : await thread.post(attachmentMessage),
       );
@@ -406,7 +386,6 @@ function safeCardForPublication(
       return await attemptProviderPublication(async () =>
         input.replaceProviderMessageId
           ? await editOrPostProviderPublication(
-              input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
@@ -414,7 +393,6 @@ function safeCardForPublication(
                   fileMessage,
                 ),
               () => thread.post(fileMessage),
-              existingEditResult,
             )
           : await thread.post(fileMessage),
       );
@@ -424,6 +402,7 @@ function safeCardForPublication(
       !input.payload.transportPart &&
       CAPABILITIES[input.endpoint.provider].nativeStreaming &&
       (input.endpoint.provider !== "telegram" ||
+        !input.conversation.isDirectMessage ||
         input.telegramDraftControl !== undefined) &&
       shouldStreamSafePublicationText(text)
     ) {
@@ -440,7 +419,6 @@ function safeCardForPublication(
     return await attemptProviderPublication(async () =>
       input.replaceProviderMessageId
         ? await editOrPostProviderPublication(
-            input.endpoint.provider,
             () =>
               thread.adapter.editMessage(
                 thread.id,
@@ -448,7 +426,6 @@ function safeCardForPublication(
                 { markdown: text },
               ),
             () => thread.post({ markdown: text }),
-            existingEditResult,
           )
         : await thread.post({ markdown: text }),
     );

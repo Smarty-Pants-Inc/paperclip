@@ -12,12 +12,7 @@ import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import type { GitRemoteAuthProvider } from "./git-credentials.js";
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
-import {
-  MAX_SANDBOX_SYNC_TIMEOUT_MS,
-  sandboxSyncMinimumTimeoutMs,
-  sandboxSyncTimeoutMsForBytes,
-  type SandboxSyncOperation,
-} from "@paperclipai/adapter-utils/sandbox-managed-runtime";
+import { sandboxSyncMinimumTimeoutMs, type SandboxSyncOperation } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
@@ -882,23 +877,6 @@ export function isReadOnlyCaptureTimeout(error: unknown) {
   return error instanceof Error && READONLY_CAPTURE_TIMEOUT_FAILURE.test(error.message);
 }
 
-function readonlyCaptureStageTimeoutMs(inventory: { byteSize: number; entries: number }) {
-  const bySize = sandboxSyncTimeoutMsForBytes(Math.max(0, inventory.byteSize));
-  const byEntries = 60_000 + Math.ceil(Math.max(0, inventory.entries) / 250) * 1_000;
-  return Math.min(
-    MAX_SANDBOX_SYNC_TIMEOUT_MS,
-    Math.max(WORKSPACE_COMMAND_TIMEOUT_MS, bySize, byEntries),
-  );
-}
-
-function isReadOnlyCaptureStageTimeoutError(error: unknown): boolean {
-  if (error instanceof RemoteWorkspaceOperationTimeoutError) return true;
-  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
-    if (cause instanceof Error && cause.name === "TimeoutError") return true;
-  }
-  return false;
-}
-
 /** Captures a sandbox directory without writing to the sandbox. The copy is
  * verified against an inventory taken before and after the transfer. */
 export async function captureReadOnlyWorkspaceArchive(input: {
@@ -919,7 +897,6 @@ export async function captureReadOnlyWorkspaceArchive(input: {
   let stage: "inspect" | "transfer" | "verify" | "archive" = "inspect";
   try {
     const before = await inspect();
-    const stageTimeoutMs = readonlyCaptureStageTimeoutMs(before);
     root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-readonly-"));
     root = await realpath(root);
     const copy = path.join(root, "source"), archivePath = path.join(root, "workspace.pcws");
@@ -928,17 +905,17 @@ export async function captureReadOnlyWorkspaceArchive(input: {
       files: [{ kind: "directory", sourcePath: input.remoteCwd, targetPath: copy,
         followSymlinks: false, preserveSourceEntries: true, exclude: before.exclude }] }], Math.max(1, before.byteSize));
     stage = "verify";
-    const copyVerificationSignal = AbortSignal.timeout(stageTimeoutMs);
+    const copyVerificationSignal = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
     const received = await readWorkspaceInventory(copy, true, copyVerificationSignal);
     const same = (observed: typeof before) => observed.sha256 === before.sha256
       && observed.byteSize === before.byteSize && observed.entries === before.entries;
-    if (!same(received) || !same(await inspect(stageTimeoutMs))) throw new Error("remote_workspace_readonly_capture_changed");
+    if (!same(received) || !same(await inspect(WORKSPACE_COMMAND_TIMEOUT_MS))) throw new Error("remote_workspace_readonly_capture_changed");
     stage = "archive";
-    const captureSignal = AbortSignal.timeout(stageTimeoutMs);
+    const captureSignal = AbortSignal.timeout(WORKSPACE_COMMAND_TIMEOUT_MS);
     const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal });
     captureSignal.throwIfAborted();
     stage = "verify";
-    if (!same(await inspect(stageTimeoutMs))) throw new Error("remote_workspace_readonly_capture_changed");
+    if (!same(await inspect(WORKSPACE_COMMAND_TIMEOUT_MS))) throw new Error("remote_workspace_readonly_capture_changed");
     // Only the sealed portable archive remains a candidate for durable upload.
     await removeTaskDirectoryTree(copy);
     const savedRoot = root;
@@ -946,16 +923,14 @@ export async function captureReadOnlyWorkspaceArchive(input: {
   } catch (error) {
     if (root) await removeTaskDirectoryTree(root);
     const message = error instanceof Error ? error.message : "";
-    const { label, code } = sandboxProviderFailureLabel(error);
-    const timedOut = isReadOnlyCaptureStageTimeoutError(error)
-      || (stage !== "transfer" && label === "transport_timeout");
     const reason = message === "remote_workspace_readonly_capture_unsafe" ? "unsafe_source"
       : message === "remote_workspace_readonly_capture_changed" ? "source_changed"
         : message === "remote_workspace_readonly_capture_budget" ? "budget_exceeded"
           : message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL ? "disk_full"
             : /^remote_workspace_readonly_capture_(git_storage_limit|git_storage_guard_unavailable)$/.exec(message)?.[1]
               ?? /^remote_workspace_(?:readonly_capture|archive)_(fs_e[a-z0-9]{2,15})$/.exec(message)?.[1]
-              ?? (timedOut ? "timed_out" : "operation_failed");
+              ?? (error instanceof RemoteWorkspaceOperationTimeoutError ? "timed_out" : "operation_failed");
+    const { label, code } = sandboxProviderFailureLabel(error);
     throw new Error(`remote_workspace_readonly_capture_failed: stage=${stage} reason=${reason} transport=${label}${code ? ` code=${code}` : ""}`);
   }
 }
@@ -1371,7 +1346,7 @@ export async function restoreRemoteWorkspaceDirectory(input: {
     }
     if(receipt.identity===identity&&receipt.manifestDigest===digest){
      if(await stat(parked)){await allocation(parked);await fs.rm(parked,{recursive:true});}
-     await removeRetired();if(reclaimOnly)process.stdout.write('already_restored');return;}
+     await removeRetired();return;}
     if(replaceRetired!=='true')throw Error('workspace_owner_changed');
    }
    stage='inspect_root';
@@ -1418,28 +1393,21 @@ export async function restoreRemoteWorkspaceDirectory(input: {
     String(input.replaceRetiredRoot === true), input.restorationEpoch === undefined ? "" : String(input.restorationEpoch),
     budgetMs === undefined ? "" : String(budgetMs), phase];
   // Free what this root's earlier attempts left before anything new needs space.
-  const reclaimOutput = await command(input.target, "restore", args("reclaim"));
-  if (reclaimOutput.trim() === "already_restored") {
-    return { operationId, stagingRoot: parent, cleanupPending: true };
-  }
+  await command(input.target, "restore", args("reclaim"));
+  const staged = await installArchiveHelper(input.target, parent, operationId).catch((error: unknown) => {
+    throw error instanceof Error && error.message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL ? restoreDiskFull("archive_helper", "helper") : error;
+  });
+  if (staged.directory !== directory) throw new Error("remote_workspace_operation_identity_invalid");
   let archiveBytes: number | null = null;
-  const [helperResult, uploadResult] = await Promise.allSettled([
-    installArchiveHelper(input.target, parent, operationId).catch((error: unknown) => {
-      throw error instanceof Error && error.message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL ? restoreDiskFull("archive_helper", "helper") : error;
-    }),
-    measureRunPhase("workspace.snapshot.sandbox_upload", () => stat(input.archivePath).then(source => {
-      archiveBytes = source.size;
-      return transferArchive(input.target, "syncIn", [{ operationId,
-        files: [{ kind: "file", sourcePath: input.archivePath, targetPath: archive }],
-      }], source.size);
-    })).catch((error: unknown) => {
-      if (sandboxDiskFull(error)) throw restoreDiskFull("upload", "upload");
-      noteProviderRefusal("upload", error); throw error;
-    }),
-  ]);
-  if (helperResult.status === "rejected") throw helperResult.reason;
-  if (helperResult.value.directory !== directory) throw new Error("remote_workspace_operation_identity_invalid");
-  if (uploadResult.status === "rejected") throw uploadResult.reason;
+  await measureRunPhase("workspace.snapshot.sandbox_upload", () => stat(input.archivePath).then(source => {
+    archiveBytes = source.size;
+    return transferArchive(input.target, "syncIn", [{ operationId,
+      files: [{ kind: "file", sourcePath: input.archivePath, targetPath: archive }],
+    }], source.size);
+  })).catch((error: unknown) => {
+    if (sandboxDiskFull(error)) throw restoreDiskFull("upload", "upload");
+    noteProviderRefusal("upload", error); throw error;
+  });
   // Extraction writes and verifies every file of the archive: its budget follows the archive's size.
   const extractTimeoutMs = remoteWorkspaceArchiveTimeoutMs(archiveBytes);
   await measureRunPhase("workspace.snapshot.sandbox_extract", () => command(input.target, "restore", args("extract", extractTimeoutMs),

@@ -1516,7 +1516,7 @@ export interface PaperclipQuestionSetQuestion {
   initialText?: string;
   options?: PaperclipQuestionSetOption[];
   customAnswer?: {
-    enabled: boolean;
+    enabled: true;
     label?: string;
     placeholder?: string;
   };

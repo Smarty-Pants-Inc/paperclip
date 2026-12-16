@@ -25,7 +25,7 @@ import {
   heartbeatRuns,
   costEvents,
 } from "@paperclipai/db";
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { notFound, unprocessable } from "../errors.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { notifyCloudOfPrimaryCompanyLifecycleChange } from "./cloud-lifecycle-sync.js";
 import {
@@ -122,9 +122,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     status: companies.status,
     pauseReason: companies.pauseReason,
     pausedAt: companies.pausedAt,
-    stopReason: companies.stopReason,
-    stoppedAt: companies.stoppedAt,
-    aiBillingPolicy: companies.aiBillingPolicy,
     issuePrefix: companies.issuePrefix,
     issueCounter: companies.issueCounter,
     budgetMonthlyCents: companies.budgetMonthlyCents,
@@ -318,8 +315,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       id: string,
       data: Partial<Omit<typeof companies.$inferInsert, "lastResumedAt">> & { logoAssetId?: string | null },
       actor: CompanyActivityActor = SYSTEM_COMPANY_ACTOR,
-      /** Set when the caller was not checked for the archive role. The status is read again under the row lock. */
-      options: { refuseStatusChangeIfArchived?: boolean } = {},
     ) => {
       const budgetPublications: ActivityPublication[] = [];
       const result = await db.transaction(async (tx) => {
@@ -330,9 +325,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
-        if (options.refuseStatusChangeIfArchived && data.status !== undefined && existing.status === "archived") {
-          throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
-        }
 
         const { logoAssetId, ...companyPatch } = data;
         const willReactivate = existing.status !== "active" && companyPatch.status === "active";
@@ -389,6 +381,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           previousIssuePrefix: string;
           issuePrefix: string;
           issuesRekeyed: number;
+          casesRekeyed: number;
         } | null = null;
         if (renamedPrefix) {
           const rekeyed = await rekeyCompanyIssueIdentifiers(tx, {
@@ -400,6 +393,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             previousIssuePrefix: renamedPrefix.fromPrefix,
             issuePrefix: renamedPrefix.toPrefix,
             issuesRekeyed: rekeyed.issues,
+            casesRekeyed: rekeyed.cases,
           };
         }
 
@@ -562,7 +556,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return result.company;
     },
 
-    remove: (id: string, actorUserId?: string | null) => deleteCompany(db, id, actorUserId),
+    remove: (id: string) => deleteCompany(db, id),
 
     stats: () =>
       Promise.all([

@@ -23,7 +23,6 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, write
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { RUNNER_IMAGE_NAME, RUNNER_IMAGE_PLATFORMS } from "./runner-image-identity.mjs";
-import { createActionsReader } from "./github-actions-reader.mjs";
 import {
   environmentCredentials, readRunnerImageManifest, runnerImageTags, runnerLockState, runnerPublicationState,
 } from "./runner-image-publish.mjs";
@@ -141,17 +140,11 @@ export function runnerImageRuns(runs, sha) {
     && run.path === RUNNER_IMAGE_WORKFLOW_PATH && run.repository?.id === REPOSITORY_ID && run.head_repository?.id === REPOSITORY_ID);
 }
 
-export async function listRunnerImageRuns(sha, { token = "", fetchImpl = fetch, api } = {}) {
+export async function listRunnerImageRuns(sha, { token = "", fetchImpl = fetch } = {}) {
   assert.match(sha ?? "", REVISION, "The commit must be a full SHA");
-  const endpoint = `/repos/${REPOSITORY}/actions/workflows/runner-image.yml/runs?head_sha=${sha}&event=push&branch=master&per_page=30`;
-  if (api) {
-    const body = await api(endpoint);
-    assert.ok(Array.isArray(body?.workflow_runs), "GitHub API returned no list of workflow runs");
-    return body.workflow_runs;
-  }
   assert.ok(token, "A token is needed to list workflow runs");
   const response = await fetchImpl(
-    `https://api.github.com${endpoint}`,
+    `https://api.github.com/repos/${REPOSITORY}/actions/workflows/runner-image.yml/runs?head_sha=${sha}&event=push&branch=master&per_page=30`,
     { redirect: "error", headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(30_000) },
   );
   if (!response.ok) {
@@ -245,25 +238,14 @@ export async function runResolveCommand(argv, {
   const inputs = JSON.parse(readFileSync(path.join(directory, INPUTS_FILE), "utf8"));
   const resolve = () => resolveRunnerImage(inputs, { read, credentials: environmentCredentials(env) });
   const sha = env.GITHUB_SHA;
-  const writeToken = env.GITHUB_TOKEN;
-  const readToken = env.GITHUB_READ_TOKEN || writeToken;
+  const token = env.GITHUB_TOKEN;
   const resolved = wait
     ? await resolveRunnerImageAfterWait({
       resolve,
       wait: async () => {
-        if (!REVISION.test(sha ?? "") || !readToken) return { outcome: "unknown", detail: "no commit or no token to find its Runner image run with" };
-        const deadline = Date.now() + RUNNER_IMAGE_WAIT.limitMs;
-        const api = createActionsReader({
-          token: readToken,
-          fallbackToken: env.GITHUB_READ_TOKEN && writeToken ? writeToken : undefined,
-          tokenSource: env.GITHUB_TOKEN_SOURCE,
-          fetchImpl,
-          log,
-          deadlineAt: () => deadline,
-          maxRetryAfterMs: RUNNER_IMAGE_WAIT.limitMs,
-        });
+        if (!REVISION.test(sha ?? "") || !token) return { outcome: "unknown", detail: "no commit or no token to find its Runner image run with" };
         try {
-          return await waitFor({ sha, resolve, listRuns: (commit) => listRunnerImageRuns(commit, { api }) });
+          return await waitFor({ sha, resolve, listRuns: (commit) => listRunnerImageRuns(commit, { token, fetchImpl }) });
         } catch (error) {
           return { outcome: "unknown", detail: `the wait failed: ${message(error)}` };
         }

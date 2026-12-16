@@ -221,9 +221,9 @@ describe("OnboardingWizard model sources", () => {
     await reachModelSourceStep();
 
     expect(sourceTiles().map((tile) => tile.textContent)).toEqual([
-      "Claude",
-      "OpenAI",
-      "Grok",
+      "ClaudeSubscription",
+      "OpenAISubscription",
+      "GrokSubscription",
     ]);
   });
 
@@ -231,7 +231,7 @@ describe("OnboardingWizard model sources", () => {
     disabledAdapterTypes = new Set(["grok_local"]);
     await reachModelSourceStep();
 
-    expect(sourceTiles().map((tile) => tile.textContent)).toEqual(["Claude", "OpenAI"]);
+    expect(sourceTiles().map((tile) => tile.textContent)).toEqual(["ClaudeSubscription", "OpenAISubscription"]);
   });
 
   it("connects a Grok subscription automatically and falls back to the next preferred model", async () => {

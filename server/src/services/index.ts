@@ -103,8 +103,6 @@ export {
 } from "./vercel-connect.js";
 export { smokeLabService } from "./smoke-lab.js";
 export { backfillLegacyToolOAuthTokens } from "./tool-oauth-legacy-backfill.js";
-export { recordExistingCredentialDestinations } from "./connection-credential-destination-startup.js";
-export { tagConnectionOAuthTokenSecrets } from "./connection-oauth-secret-purpose.js";
 export { toolAccessPolicyService } from "./tool-access-policy.js";
 export { routineService } from "./routines.js";
 export { costService } from "./costs.js";
@@ -225,11 +223,3 @@ export {
 } from "./remote-agent-profiles.js";
 
 export { decisionModelService, defineDecisionFeature } from "./decision-models.js";
-export {
-  recordsService,
-  RecordGenerationConflictError,
-  RecordPropertiesValidationError,
-  resolveRecordServiceActor,
-  evaluateEffectivePermissions,
-  type RecordServiceActor,
-} from "./records.js";

@@ -11,7 +11,6 @@ import {
   authVerifications,
 } from "@paperclipai/db";
 import type { Config } from "../config.js";
-import { isPasswordAuthDisabled } from "./password-auth-policy.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
 import {
   workspaceLoginHandoffPlugin,
@@ -291,7 +290,7 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       },
     },
     emailAndPassword: {
-      enabled: !isPasswordAuthDisabled(),
+      enabled: true,
       requireEmailVerification: false,
       disableSignUp: config.authDisableSignUp,
     },

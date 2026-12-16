@@ -1,4 +1,3 @@
-import { assertCredentialDestination } from "../../connection-credential-destination.js";
 import { connectionActorUserId } from "../actor.js";
 import type { ActorInfo, DbTransaction, ToolAccessMutationDb } from "../types.js";
 import { oauthConfig } from "./metadata.js";
@@ -115,7 +114,6 @@ async function syncCredentialBindings(
       : credentialSecretRefs.find(
           (ref) => ref.configPath === "oauth.client_secret",
         );
-    if (clientSecretRef) await assertCredentialDestination(db, connection);
     const clientSecret = clientSecretRef
       ? await secrets.resolveSecretValue(
           connection.companyId,

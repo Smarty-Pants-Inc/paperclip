@@ -43,19 +43,11 @@ export function explainNativeTurnFailure(diagnostic: NativeTurnFailureDiagnostic
  */
 export function explainFailedRun(
   fallback: NativeRunFailureExplanation,
-  current: {
-    errorCode?: SQL;
-    error?: SQL;
-    preserveCancelled?: boolean;
-    requireExistingError?: boolean;
-  } = {},
+  current: { errorCode?: SQL; error?: SQL; preserveCancelled?: boolean } = {},
 ) {
   const errorCode = current.errorCode ?? sql`${heartbeatRuns.errorCode}`;
   const error = current.error ?? sql`${heartbeatRuns.error}`;
-  const hasExistingError = sql`nullif(btrim(${error}), '') is not null`;
-  const explainedCode = current.requireExistingError
-    ? sql`case when ${hasExistingError} then coalesce(nullif(btrim(${errorCode}), ''), ${fallback.errorCode}) else ${fallback.errorCode} end`
-    : sql`coalesce(nullif(btrim(${errorCode}), ''), ${fallback.errorCode})`;
+  const explainedCode = sql`coalesce(nullif(btrim(${errorCode}), ''), ${fallback.errorCode})`;
   const explainedError = sql`coalesce(nullif(btrim(${error}), ''), ${fallback.error})`;
   if (current.preserveCancelled === false) return { errorCode: explainedCode, error: explainedError };
   return {

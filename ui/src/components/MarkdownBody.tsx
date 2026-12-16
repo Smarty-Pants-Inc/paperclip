@@ -1,5 +1,4 @@
 import { PatchLines } from "./PatchLines";
-import { MermaidDiagramBlock } from "./MermaidDiagramBlock";
 import {
   parseJsonSchemaBlock,
   parseSchemaFenceMeta,
@@ -7,7 +6,7 @@ import {
   type ParsedFencedSchemaBlock,
 } from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
-import { Children, isValidElement, memo, useContext, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Children, isValidElement, memo, useContext, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -20,7 +19,7 @@ import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { MarkdownUrlLink } from "./MarkdownUrlLink";
 import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared";
-import { Link } from "@/lib/router";
+import { Link, useCaseHref } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
 import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
@@ -31,6 +30,16 @@ import { agentsApi } from "../api/agents";
 import { getCachedIssueDetail } from "../lib/issueDetailCache";
 import { queryKeys } from "../lib/queryKeys";
 import { parseIssueReferenceFromHref, remarkLinkIssueReferences } from "../lib/issue-reference";
+import { remarkLinkCaseReferences } from "../lib/case-reference";
+
+const CASE_HREF_RE = /^\/cases\/([A-Z][A-Z0-9]*-C\d+)$/i;
+
+/** Recover the case identifier from a `/cases/PAP-C7` href produced by the plugin. */
+function caseIdentifierFromHref(href: string | undefined): string | null {
+  if (!href) return null;
+  const match = decodeURIComponent(href.trim()).match(CASE_HREF_RE);
+  return match ? match[1]!.toUpperCase() : null;
+}
 import {
   createRemarkWorkspaceFileRefs,
   parseWorkspaceFileHref,
@@ -115,6 +124,11 @@ interface MarkdownBodyProps {
    */
   invisibleConstructs?: boolean;
   linkIssueReferences?: boolean;
+  /**
+   * Linkify bare case identifiers (`PAP-C7`) to the case detail page. Off by
+   * default; enabled on surfaces behind the experimental Cases flag (PAP-12969).
+   */
+  linkCaseReferences?: boolean;
   /** Opt into Obsidian-style [[target]] / [[target|label]] wikilinks. */
   enableWikiLinks?: boolean;
   /** Base href used for wikilinks when no resolver is supplied. */
@@ -154,6 +168,8 @@ interface MarkdownBodyProps {
    */
   replayContent?: "customer" | "work";
 }
+
+let mermaidLoaderPromise: Promise<typeof import("mermaid").default> | null = null;
 
 function MarkdownIssueLink({
   issuePathId,
@@ -249,6 +265,28 @@ function MarkdownIssueLink({
   );
 }
 
+function MarkdownCaseLink({
+  identifier,
+  children,
+}: {
+  identifier: string;
+  children: ReactNode;
+}) {
+  // Cases resolve via the get-by-identifier route; navigate there on click.
+  // Kept boxless/underlined to match the issue mention treatment.
+  const caseHref = useCaseHref();
+  return (
+    <Link
+      to={caseHref(identifier)}
+      data-mention-kind="case"
+      className={cn("paperclip-markdown-case-ref", "font-normal underline")}
+      aria-label={`Case ${identifier}`}
+    >
+      {children}
+    </Link>
+  );
+}
+
 function MarkdownExternalLink({
   href,
   reference,
@@ -306,6 +344,13 @@ function MarkdownExternalLink({
       {children}
     </a>
   );
+}
+
+function loadMermaid() {
+  if (!mermaidLoaderPromise) {
+    mermaidLoaderPromise = import("mermaid").then((module) => module.default);
+  }
+  return mermaidLoaderPromise;
 }
 
 const wrapAnywhereStyle: React.CSSProperties = {
@@ -758,6 +803,61 @@ function CodeBlock({
   );
 }
 
+function MermaidDiagramBlock({ source, darkMode }: { source: string; darkMode: boolean }) {
+  const renderId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const [svg, setSvg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setSvg(null);
+    setError(null);
+
+    loadMermaid()
+      .then(async (mermaid) => {
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          theme: darkMode ? "dark" : "default",
+          fontFamily: "inherit",
+          suppressErrorRendering: true,
+        });
+        const rendered = await mermaid.render(`paperclip-mermaid-${renderId}`, source);
+        if (!active) return;
+        setSvg(rendered.svg);
+      })
+      .catch((err) => {
+        if (!active) return;
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : "Failed to render Mermaid diagram.";
+        setError(message);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [darkMode, renderId, source]);
+
+  return (
+    <div className="paperclip-mermaid">
+      {svg ? (
+        <div dangerouslySetInnerHTML={{ __html: svg }} />
+      ) : (
+        <>
+          <p className={cn("paperclip-mermaid-status", error && "paperclip-mermaid-status-error")}>
+            {error ? `Unable to render Mermaid diagram: ${error}` : "Rendering Mermaid diagram..."}
+          </p>
+          <pre className="paperclip-mermaid-source">
+            <code className="language-mermaid">{source}</code>
+          </pre>
+        </>
+      )}
+    </div>
+  );
+}
+
 function MarkdownBodyImpl({
   children,
   className,
@@ -765,6 +865,7 @@ function MarkdownBodyImpl({
   softBreaks = true,
   invisibleConstructs = true,
   linkIssueReferences = true,
+  linkCaseReferences = false,
   enableWikiLinks = false,
   wikiLinkRoot,
   resolveWikiLinkHref,
@@ -830,6 +931,9 @@ function MarkdownBodyImpl({
     if (linkIssueReferences) {
       plugins.push([remarkLinkIssueReferences, { knownPrefixes }]);
     }
+    if (linkCaseReferences) {
+      plugins.push([remarkLinkCaseReferences, { knownPrefixes }]);
+    }
     if (softBreaks) {
       plugins.push(remarkSoftBreaks);
     }
@@ -837,7 +941,7 @@ function MarkdownBodyImpl({
       plugins.push(remarkNoInvisibleConstructs);
     }
     return plugins;
-  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, knownPrefixes, softBreaks, invisibleConstructs]);
+  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, linkCaseReferences, knownPrefixes, softBreaks, invisibleConstructs]);
   const components = useMemo<Components>(() => {
     const map: Components = {
     p: ({ node: _node, style: paragraphStyle, children: paragraphChildren, ...paragraphProps }) => (
@@ -880,7 +984,7 @@ function MarkdownBodyImpl({
     pre: ({ node: _node, children: preChildren, ...preProps }) => {
       const mermaidSource = extractMermaidSource(preChildren);
       if (mermaidSource && mediaMode === "render") {
-        return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} replayContent={replayContent} />;
+        return <MermaidDiagramBlock source={mermaidSource} darkMode={theme === "dark"} />;
       }
       const schemaBlock = mediaMode === "render" ? extractSchemaBlockSource(preChildren) : null;
       if (schemaBlock) {
@@ -935,6 +1039,11 @@ function MarkdownBodyImpl({
             {linkChildren}
           </MarkdownIssueLink>
         );
+      }
+
+      const caseIdentifier = linkCaseReferences ? caseIdentifierFromHref(href) : null;
+      if (caseIdentifier) {
+        return <MarkdownCaseLink identifier={caseIdentifier}>{linkChildren}</MarkdownCaseLink>;
       }
 
       const parsed = href ? parseMentionChipHref(href) : null;
@@ -1034,7 +1143,7 @@ function MarkdownBodyImpl({
       };
     }
     return map;
-  }, [theme, coordinator, linkIssueReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, replayContent, knownPrefixes, knownPrefixSet]);
+  }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, knownPrefixes, knownPrefixSet]);
 
   // A person's message that draws nothing visible shows its source text.
   // `blankSource` is the text whose rendering was measured as drawing nothing.

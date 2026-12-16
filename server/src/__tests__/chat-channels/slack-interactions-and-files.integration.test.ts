@@ -880,11 +880,10 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       endpoint.id,
       principal.id,
       1_800,
-      null,
     );
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Question-race identity token was absent");
-    await service.confirmIdentityLink(token, "owner-user", null);
+    await service.confirmIdentityLink(token, "owner-user");
 
     const interaction = await issueThreadInteractionService(db).create(
       { id: conversation.issueId, companyId: fixture.companyId },
@@ -1203,7 +1202,6 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       endpoint.id,
       principal.id,
       1_800,
-      null,
     );
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Identity-link confirmation token was absent");
@@ -1214,7 +1212,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       externalLabel: "Alex External",
     });
     await expect(
-      service.confirmIdentityLink(token, "linked-paperclip-user", null),
+      service.confirmIdentityLink(token, "linked-paperclip-user"),
     ).resolves.toEqual({
       ok: true,
       endpointId: endpoint.id,
@@ -1699,7 +1697,8 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
               prompt: "Which priority should we use?",
               selectionMode: "single",
               required: true,
-              allowOther: false,
+              // The shared contract defaults omission to a closed question.
+              // Native provider buttons must match that canonical shape.
               options: [
                 { id: "high", label: "High" },
                 { id: "normal", label: "Normal" },
@@ -1772,11 +1771,10 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       endpoint.id,
       principal.id,
       1_800,
-      null,
     );
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token) throw new Error("Question-user identity token was absent");
-    await service.confirmIdentityLink(token, linkedUserId, null);
+    await service.confirmIdentityLink(token, linkedUserId);
 
     const actionEvent = (
       overrides: Partial<{

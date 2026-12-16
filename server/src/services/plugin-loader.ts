@@ -92,13 +92,7 @@ export const DEFAULT_LOCAL_PLUGIN_DIR = path.join(
   "plugins",
 );
 
-// Fork: the production image ships runtime dependencies only (upstream #25154), so the cli
-// package's dev-only tsx is absent there; a plugin loaded from a path (a mounted add-on) then
-// uses the server's runtime tsx, the loader bundled plugins already get.
-const DEV_TSX_LOADER_PATH = [
-  path.resolve(__dirname, "../../../cli/node_modules/tsx/dist/loader.mjs"),
-  path.resolve(__dirname, "../../node_modules/tsx/dist/loader.mjs"),
-].find((candidate) => existsSync(candidate)) ?? path.resolve(__dirname, "../../../cli/node_modules/tsx/dist/loader.mjs");
+const DEV_TSX_LOADER_PATH = path.resolve(__dirname, "../../../cli/node_modules/tsx/dist/loader.mjs");
 
 /**
  * Model-provider API keys that sandbox-provider plugins (e.g.

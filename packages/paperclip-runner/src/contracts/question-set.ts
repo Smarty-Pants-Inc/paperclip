@@ -12,7 +12,7 @@ export interface PaperclipQuestionOption {
 }
 
 export interface PaperclipQuestionCustomAnswer {
-  enabled: boolean;
+  enabled: true;
   label?: string;
   placeholder?: string;
 }
@@ -196,13 +196,10 @@ export function parsePaperclipQuestionSet(value: unknown): PaperclipQuestionSet 
       throw new PaperclipQuestionValidationError(`${path}/initialText`, "only text questions can define initial text");
     }
     const custom = record(question.customAnswer);
-    if (custom !== null && typeof custom.enabled !== "boolean") {
-      throw new PaperclipQuestionValidationError(`${path}/customAnswer/enabled`, "must be boolean");
-    }
     const customAnswer = custom === null
       ? undefined
       : {
-          enabled: custom.enabled === true,
+          enabled: true as const,
           ...(optionalText(custom.label, `${path}/customAnswer/label`, 1_000) !== undefined
             ? { label: optionalText(custom.label, `${path}/customAnswer/label`, 1_000) }
             : {}),
@@ -210,6 +207,9 @@ export function parsePaperclipQuestionSet(value: unknown): PaperclipQuestionSet 
             ? { placeholder: optionalText(custom.placeholder, `${path}/customAnswer/placeholder`, 1_000) }
             : {}),
         };
+    if (custom !== null && custom.enabled !== true) {
+      throw new PaperclipQuestionValidationError(`${path}/customAnswer/enabled`, "must be true when customAnswer is present");
+    }
     if (answerMode === "text" && customAnswer !== undefined) {
       throw new PaperclipQuestionValidationError(`${path}/customAnswer`, "text questions do not use a separate custom answer");
     }

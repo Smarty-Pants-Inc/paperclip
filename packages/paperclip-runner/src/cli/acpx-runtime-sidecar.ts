@@ -432,10 +432,6 @@ async function dispatch(
       processGroupId: null,
       startedAt: new Date().toISOString(),
     });
-    const bootstrapTiming = openedHost.bootstrapTiming?.();
-    if (bootstrapTiming) {
-      diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
-    }
     return {
       identity: acpxProviderSessionIdentity(
         openedHost.identity(),

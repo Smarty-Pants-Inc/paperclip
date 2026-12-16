@@ -2,7 +2,6 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AGENT_SETUP_PROGRESS_LIMITS } from "@paperclipai/shared";
 import type {
-  AgentSetupOAuthClientResult,
   AgentSetupProgress,
   AgentSetupProgressHandoff,
   AgentSetupProgressItemStatus,
@@ -31,7 +30,6 @@ import { agentSetupHandoffStorageKey, storeAgentSetupHandoff, storedAgentSetupHa
 export interface AgentSetupProgressClient {
   create(companyId: string, input: CreateAgentSetupProgress): Promise<AgentSetupProgressHandoff>;
   get(id: string): Promise<AgentSetupProgress>;
-  getOAuthClient?(id: string): Promise<AgentSetupOAuthClientResult>;
 }
 
 export const agentSetupProgressApiClient: AgentSetupProgressClient = agentSetupProgressApi;

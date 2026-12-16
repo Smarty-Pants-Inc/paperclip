@@ -86,8 +86,6 @@ import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
-import { supportSessionAnswers } from "./middleware/support-session-answers.js";
-import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
 import {
   privateHostnameGuard,
@@ -116,7 +114,6 @@ import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
 } from "./services/cloud-trial-inference.js";
-import { createPeerIpcRouter } from "./services/peer-ipc.js";
 import { companyRoutes } from "./routes/companies.js";
 import { companySkillRoutes } from "./routes/company-skills.js";
 import { companySkillPolicyRoutes } from "./routes/company-skill-policy.js";
@@ -125,8 +122,6 @@ import { builtInAgentRoutes } from "./routes/built-in-agents.js";
 import { folderRoutes } from "./routes/folders.js";
 import { summarySlotRoutes } from "./routes/summary-slots.js";
 import { statusCardRoutes } from "./routes/status-cards.js";
-import { recordRoutes } from "./routes/records.js";
-import { coordinationRoutes } from "./routes/coordination.js";
 import { teamsCatalogRoutes } from "./routes/teams-catalog.js";
 import { agentRoutes } from "./routes/agents.js";
 import {
@@ -157,6 +152,9 @@ import { createManagedChannelPoolWorker } from "./services/headless-channel-admi
 import { createScheduledBoardPostsWorker } from "./services/headless-events-schedules-interactions.js";
 import { linkPreviewRoutes } from "./routes/link-previews.js";
 import { issueTreeControlRoutes } from "./routes/issue-tree-control.js";
+import { caseRoutes } from "./routes/cases.js";
+import { caseHandoffRoutes } from "./routes/case-handoffs.js";
+import { workflowRoutes } from "./routes/workflows.js";
 import { fileResourceRoutes } from "./routes/file-resources.js";
 import { createRemoteWorkspaceFiles } from "./services/remote-workspace-files.js";
 import { createSavedWorkspaceLoader } from "./services/remote-workspaces.js";
@@ -220,7 +218,6 @@ import {
 } from "./routes/instance-database-backups.js";
 import { llmRoutes } from "./routes/llms.js";
 import { authRoutes } from "./routes/auth.js";
-import { isPasswordAuthDisabled, passwordAuthGuard } from "./auth/password-auth-policy.js";
 import { resolvePostHogProxyMount } from "./routes/posthog-proxy.js";
 import { assetRoutes } from "./routes/assets.js";
 import { accessRoutes } from "./routes/access.js";
@@ -239,9 +236,6 @@ import { managedAgentProfileRoutes } from "./routes/managed-agent-profiles.js";
 import { remoteAgentProfileRoutes } from "./routes/remote-agent-profiles.js";
 import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
 import { readBrandedStaticIndexHtml } from "./static-index-html.js";
-import { applyUiContentSecurityPolicy } from "./ui-content-security-policy.js";
-import { sandboxedFrameRoutes } from "./routes/sandboxed-frame.js";
-import { photonLinkPreviewRoutes } from "./routes/photon-link-previews.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
 import { applyUiBranding } from "./ui-branding.js";
@@ -533,7 +527,6 @@ export async function createApp(
     chatWebhookPublicBaseUrl?: string;
     authReady: boolean;
     companyDeletionEnabled: boolean;
-    companyDeletionDisabled?: boolean;
     announcements?: { enabled: boolean; feedUrl: string };
     instanceId?: string;
     hostVersion?: string;
@@ -542,7 +535,6 @@ export async function createApp(
     pluginWorkerManager?: PluginWorkerManager;
     decisionServiceOptions: DecisionServiceOptions;
     betterAuthHandler?: express.RequestHandler;
-    passwordAuthDisabled?: boolean;
     resolveSession?: (
       req: ExpressRequest,
     ) => Promise<BetterAuthSessionResult | null>;
@@ -568,12 +560,6 @@ export async function createApp(
   app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
-  // Authenticated internal peer-to-peer mesh endpoint. Mounted after
-  // idleAdmissionMiddleware (which allows POST /internal/peer/v1/messages
-  // through idle drain as a control request while tracking it for
-  // drainHttpRequestWork shutdown) and before express.json() so HMAC
-  // signatures are verified before reading raw body bytes.
-  app.use(createPeerIpcRouter());
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
@@ -679,10 +665,6 @@ export async function createApp(
   // A signed claim above commits identity before any normal request can seed
   // company data. Unclaimed probes bypass session resolution as well as SQL.
   app.use(cloudWarmStandbyMiddleware(isWarmStandby, health, staticUi));
-  // Deterministic preset artwork carries no tenant or agent state; serve before
-  // actorMiddleware so browser image loads never trigger session SQL lookups.
-  const agentAvatars = agentAvatarRoutes();
-  app.use("/api", agentAvatars.router);
   const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
   app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
@@ -736,7 +718,6 @@ export async function createApp(
   // board/agent bearer authentication. Mount before actorMiddleware so its
   // per-session Bearer cannot be mistaken for an agent API key.
   app.use(voiceWebhookRoutes(db, chatChannels.voice));
-  if (opts.deploymentMode === "local_trusted") app.use("/api", localOperatorCredential().signInRoutes());
   // Internal OpenRouter trial inference proxy (authenticated strictly by
   // ephemeral per-run `pctrial_` bearer token, not board cookies or agent API
   // keys). Mount before actorMiddleware so its per-run Bearer token is not
@@ -760,11 +741,9 @@ export async function createApp(
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
   app.use(authorizationReadScope);
-  app.use(supportSessionAnswers(db));
   app.use(runnerCallOutcomeMiddleware(db));
   app.use(connectionEventWakeRoutes(db));
   app.use(skillAccessRequestContext);
-  app.use("/api/auth", passwordAuthGuard({ disabled: opts.passwordAuthDisabled ?? isPasswordAuthDisabled() }));
   app.use("/api/auth", authRoutes(db));
   if (opts.betterAuthHandler) {
     app.all("/api/auth/{*authPath}", opts.betterAuthHandler);
@@ -846,6 +825,8 @@ export async function createApp(
 
   // Mount API routes
   const api = Router();
+  const agentAvatars = agentAvatarRoutes();
+  api.use(agentAvatars.router);
   api.use(boardMutationGuard());
   api.use("/health", health);
   api.use(openApiRoutes());
@@ -862,7 +843,7 @@ export async function createApp(
     deploymentMode: opts.deploymentMode,
     heartbeat: headlessHeartbeat,
   }));
-  api.use("/companies", companyRoutes(db, opts.storageService, { companyDeletionDisabled: opts.companyDeletionDisabled }));
+  api.use("/companies", companyRoutes(db, opts.storageService));
   api.use(llmRoutes(db));
   api.use(folderRoutes(db));
   api.use(companySkillRoutes(db, { pluginWorkerManager: workerManager }));
@@ -873,8 +854,6 @@ export async function createApp(
   api.use(builtInAgentRoutes(db));
   api.use(summarySlotRoutes(db, connectionIntentHeartbeat));
   api.use(statusCardRoutes(db, { heartbeat: connectionIntentHeartbeat }));
-  api.use(recordRoutes(db, opts.storageService));
-  api.use(coordinationRoutes(db));
   api.use(teamsCatalogRoutes(db));
   // The setup-token login session service. The router builds it and hands it
   // back through the callback below, so the shutdown hook can cancel every live
@@ -972,6 +951,9 @@ export async function createApp(
   api.use(projectToolRoutes(db));
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
+  api.use(caseRoutes(db, opts.storageService));
+  api.use(caseHandoffRoutes(db));
+  api.use(workflowRoutes(db));
   api.use(issueTreeControlRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(fileResourceRoutes(db, { remoteFiles: createRemoteWorkspaceFiles(db, {
     environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: workerManager }),
@@ -1311,12 +1293,8 @@ export async function createApp(
         staticUi.use("/assets", retained.serve);
       }
       // Serve root/index through the same runtime HTML transform as SPA routes.
-      staticUi.get(["/", "/index.html"], (req, res) => {
-        const html = applyUiContentSecurityPolicy(res, readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
-        res
-          .type("html")
-          .set("Cache-Control", "no-cache")
-          .send(html);
+      staticUi.get(["/", "/index.html"], (_req, res) => {
+        res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist));
       });
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version
@@ -1344,12 +1322,11 @@ export async function createApp(
           res.status(404).end();
           return;
         }
-        const html = applyUiContentSecurityPolicy(res, readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
         res
           .status(200)
           .set("Content-Type", "text/html")
           .set("Cache-Control", "no-cache")
-          .end(html);
+          .end(readBrandedStaticIndexHtml(uiDist));
       });
     } else {
       console.warn("[paperclip] UI dist not found; running in API-only mode");
@@ -1428,7 +1405,6 @@ export async function createApp(
       vite,
       uiRoot,
       brandHtml: applyUiBranding,
-      getPublicOrigin: liveAuthPublicBaseUrl,
     });
     const renderViteHtml = viteHtmlRenderer;
 
@@ -1441,10 +1417,7 @@ export async function createApp(
         return;
       }
       try {
-        const html = applyUiContentSecurityPolicy(res, await renderViteHtml.render(req.originalUrl), {
-          // The dev client's HMR socket listens on its own port.
-          devConnectSources: [`ws://*:${hmrPort}`],
-        });
+        const html = await renderViteHtml.render(req.originalUrl);
         res.status(200).set({ "Content-Type": "text/html" }).end(html);
       } catch (err) {
         next(err);
@@ -1453,8 +1426,6 @@ export async function createApp(
     staticUi.use(vite.middlewares);
   }
 
-  app.use(photonLinkPreviewRoutes(db, liveAuthPublicBaseUrl));
-  if (opts.uiMode !== "none") app.use(sandboxedFrameRoutes());
   app.use(staticUi);
   app.use(errorHandler);
 

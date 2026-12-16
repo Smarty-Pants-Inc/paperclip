@@ -80,11 +80,4 @@ export {
 
 export { databaseWorkScopeKey, primeDatabaseWorkTransactionId, signalDatabaseWork, subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork } from "./work-signals.js";
 export { withDatabaseOperation } from "./response-capture.js";
-export {
-  resolveProcessDatabasePoolBudget,
-  resolveProcessDatabasePoolMax,
-  type PaperclipProcessRole,
-  type ProcessDatabasePoolBudget,
-  type ProcessDatabasePoolBudgetSource,
-} from "./pool-budget.js";
 export { databaseStatementCount } from "./statement-count.js";

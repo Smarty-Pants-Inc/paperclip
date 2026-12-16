@@ -1,5 +1,4 @@
 import type {
-  AiBillingPolicy,
   CompanyStatus,
   IssueThreadInteractionKind,
   IssueThreadInteractionResolverPolicy,
@@ -22,9 +21,6 @@ export interface Company {
   status: CompanyStatus;
   pauseReason: PauseReason | null;
   pausedAt: Date | null;
-  stopReason?: string | null;
-  stoppedAt?: Date | null;
-  aiBillingPolicy?: AiBillingPolicy;
   issuePrefix: string;
   issueCounter: number;
   budgetMonthlyCents: number;
@@ -64,33 +60,4 @@ export interface Company {
   logoUrl: string | null;
   createdAt: Date;
   updatedAt: Date;
-}
-
-export interface CompanyStopUnconfirmedLease {
-  leaseId: string;
-  provider: string | null;
-  providerLeaseId: string | null;
-  status: string;
-  cleanupStatus: string | null;
-  failureReason: string | null;
-}
-
-export interface CompanyStopStatus {
-  companyId: string;
-  companyStatus: CompanyStatus;
-  emergencyStopped: boolean;
-  pauseReason: PauseReason | null;
-  stopReason: string | null;
-  stoppedAt: Date | null;
-  admissionBlocked: boolean;
-  queuedRuns: number;
-  scheduledRetryRuns: number;
-  activeRuns: number;
-  activeBrowserSessions: number;
-  activeControllerLeases: number;
-  liveProviderSandboxes: number;
-  terminationReceipts: number;
-  unconfirmedLeases: CompanyStopUnconfirmedLease[];
-  verifiedStopped: boolean;
-  checkedAt: Date;
 }

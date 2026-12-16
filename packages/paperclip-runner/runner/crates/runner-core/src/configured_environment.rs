@@ -134,8 +134,6 @@ const RESERVED: &[&str] = &[
     "RUBYLIB",
     "RUBYOPT",
     "SHELL",
-    "USER",
-    "LOGNAME",
     "USERPROFILE",
     "XAI_API_KEY",
 ];
@@ -240,8 +238,6 @@ mod tests {
             "not-json",
             "[1]",
             "[\"NODE_OPTIONS\"]",
-            "[\"USER\"]",
-            "[\"LOGNAME\"]",
             "[\"BASH_ENV\"]",
             "[\"ZDOTDIR\"]",
             "[\"GH_CONFIG_DIR\"]",

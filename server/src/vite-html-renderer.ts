@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { applyRouteOpenGraph } from "./open-graph.js";
 
 type ViteWatcherEvent = "add" | "change" | "unlink";
 
@@ -23,7 +22,6 @@ export function createCachedViteHtmlRenderer(opts: {
   vite: ViteWatcherHost;
   uiRoot: string;
   brandHtml?: (html: string) => string;
-  getPublicOrigin?: () => string | null | undefined;
 }): CachedViteHtmlRenderer {
   const uiRoot = path.resolve(opts.uiRoot);
   const templatePath = path.resolve(uiRoot, "index.html");
@@ -60,10 +58,7 @@ export function createCachedViteHtmlRenderer(opts: {
       // the module graph after an HMR invalidation. Serving the raw entry tag
       // can otherwise evaluate main.tsx twice (unversioned + timestamped),
       // creating two React roots in the same container.
-      return opts.vite.transformIndexHtml(
-        url,
-        applyRouteOpenGraph(loadTemplate(), url, opts.getPublicOrigin?.()),
-      );
+      return opts.vite.transformIndexHtml(url, loadTemplate());
     },
 
     dispose(): void {

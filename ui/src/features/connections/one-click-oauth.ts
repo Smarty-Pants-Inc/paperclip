@@ -2,7 +2,6 @@ import {
   connectionMethodRequiresConfiguration,
   connectionMethodSupportsAutomaticOAuth,
   getAvailableConnectionMethods,
-  isGoogleWorkspaceUnifiedSlug,
   type AppDefinition,
   type ConnectionMethodDef,
 } from "@paperclipai/shared";
@@ -31,7 +30,7 @@ export function canUseAutomaticOAuthFastPath(entry: AppDefinition | null | undef
  * person must read or choose before the provider's own sign-in page.
  */
 export function isOneClickOAuthApp(entry: AppDefinition | null | undefined): boolean {
-  return Boolean(entry) && canUseAutomaticOAuthFastPath(entry) && !SIGN_IN_GUIDANCE_SLUGS.has(entry!.slug) && !isGoogleWorkspaceUnifiedSlug(entry!.slug);
+  return Boolean(entry) && canUseAutomaticOAuthFastPath(entry) && !SIGN_IN_GUIDANCE_SLUGS.has(entry!.slug) && entry!.slug !== "google-workspace";
 }
 
 /** Query flag that asks the connect flow to start sign-in without its confirmation screen. */

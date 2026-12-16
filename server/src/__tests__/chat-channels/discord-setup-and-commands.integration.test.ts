@@ -867,12 +867,10 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
         endpoint.id,
         principal.id,
         1800,
-        null,
       );
       await context.service.confirmIdentityLink(
         new URL(intent.confirmationUrl).searchParams.get("token")!,
         "owner-user",
-        null,
       );
       const scope = {
         companyId: fixture.companyId,
@@ -2045,8 +2043,8 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
               if (owner === "unlinked") {
                 restore = () => f.service.update(f.endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
               } else {
-                const intent = await f.service.createLinkIntent(f.endpoint.id, f.fresh.action.principalId!, 1800, null);
-                restore = () => f.service.confirmIdentityLink(new URL(intent.confirmationUrl).searchParams.get("token")!, "owner-user", null);
+                const intent = await f.service.createLinkIntent(f.endpoint.id, f.fresh.action.principalId!, 1800);
+                restore = () => f.service.confirmIdentityLink(new URL(intent.confirmationUrl).searchParams.get("token")!, "owner-user");
               }
             } else if (owner === "visibility") {
               await issueService(db).update(f.conversation.issueId, { hiddenAt: new Date() });
@@ -2132,8 +2130,8 @@ describeEmbeddedPostgres("chat channels: discord setup and commands", () => {
             if (owner === "identity") {
               await f.service.update(f.endpoint.id, { allowUnlinkedPeople: false }, "owner-user");
               await f.service.revokeLink(f.endpoint.id, f.fresh.action.principalId!);
-              const intent = await f.service.createLinkIntent(f.endpoint.id, f.fresh.action.principalId!, 1800, null);
-              restore = () => f.service.confirmIdentityLink(new URL(intent.confirmationUrl).searchParams.get("token")!, "owner-user", null);
+              const intent = await f.service.createLinkIntent(f.endpoint.id, f.fresh.action.principalId!, 1800);
+              restore = () => f.service.confirmIdentityLink(new URL(intent.confirmationUrl).searchParams.get("token")!, "owner-user");
             } else if (owner === "resource") {
               const [conversation] = await db.select().from(chatConversations).where(eq(chatConversations.id, f.conversation.id));
               expect(conversation.resourceId).not.toBeNull();

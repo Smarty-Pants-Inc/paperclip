@@ -1,7 +1,5 @@
-import { assertSignInServerUnchanged, destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
-import { retryTransientLockContention } from "../../transient-lock-contention.js";
 import { credentialScope } from "./client-settings.js";
 import { withoutOAuthRefreshLease } from "./refresh-leases.js";
 import type { ActorInfo } from "../types.js";
@@ -10,7 +8,7 @@ import { createOAuthClientProtocol, storedOAuthTokenEndpointAuthMethod } from ".
 import { normalizeOAuthProviderError, oauthProviderErrorMessage } from "./provider-errors.js";
 import { oauthConfig, normalizeOauthScopes, resolveGrantedOauthScopes } from "./metadata.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
-import { googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoogleWorkspaceScopeGrant, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
+import { googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoogleWorkspaceScopeGrant } from "@paperclipai/shared";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { and, eq, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -210,7 +208,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       code: effectiveCode,
       resource: endpoints.resource,
     });
-    if (isGoogleWorkspaceUnifiedSlug(sourceTemplateKey)) {
+    if (sourceTemplateKey === "google-workspace") {
       token.scope = googleWorkspaceEffectiveScopes(googleWorkspaceSubmittedScopesIn(authorizedScopes), googleWorkspaceSubmittedScopesIn(normalizeOauthScopes(token.scope))).join(" ");
       if (!isGoogleWorkspaceScopeGrant(normalizeOauthScopes(token.scope))) throw unprocessable("Google did not grant any selected service permissions", { code: "oauth_scope_grant_invalid" });
     }
@@ -219,10 +217,9 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       ? new Date(connectedAt.getTime() + token.expiresIn * 1000).toISOString()
       : null;
     if (stateRow.subjectUserId) {
-      const initialConnection = connection;
-      connection = await retryTransientLockContention(() => db.transaction(async (tx) => {
-        let personalCredentialSecretRefs: typeof connectionGrants.$inferSelect.credentialSecretRefs =
-          [];
+      let personalCredentialSecretRefs: typeof connectionGrants.$inferSelect.credentialSecretRefs =
+        [];
+      await db.transaction(async (tx) => {
         // Serialize callback persistence with suspension/removal. Those paths
         // lock this same membership row before sweeping personal credentials.
         const [membership] = await tx
@@ -230,7 +227,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           .from(companyMemberships)
           .where(
             and(
-              eq(companyMemberships.companyId, initialConnection.companyId),
+              eq(companyMemberships.companyId, connection.companyId),
               eq(companyMemberships.principalType, "user"),
               eq(companyMemberships.principalId, stateRow.subjectUserId!),
               eq(companyMemberships.status, "active"),
@@ -264,7 +261,6 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
           .for("update");
         await lockConnectionForSignIn(tx, connection);
-        await assertSignInServerUnchanged(tx, connection, endpoints.tokenUrl);
         const subjectCredentialSecretRefs =
           existingUserGrant?.credentialSecretRefs ?? [];
         const accessRef = await createOrRotateOAuthSecret(
@@ -402,7 +398,6 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             credentialPolicy: connection.credentialPolicy,
             config: nextConfig,
             transportConfig: nextConfig,
-            credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
             // A personal-only connection keeps tokens exclusively on its user
             // grant. Adding a personal identity to an existing shared/fallback
             // connection must not erase that connection's organization token.
@@ -426,13 +421,14 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           .returning();
         if (!updatedConnection)
           throw new Error("OAuth connection was not found");
+        connection = updatedConnection;
         await tx
           .update(toolApplications)
           .set({
             status: "active",
             updatedAt: new Date(),
           })
-          .where(eq(toolApplications.id, updatedConnection.applicationId));
+          .where(eq(toolApplications.id, connection.applicationId));
         const linkedInteraction = stateRow.interactionId
           ? await tx
               .select({ kind: issueThreadInteractions.kind, issueId: issueThreadInteractions.issueId })
@@ -445,7 +441,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           stateRow.interactionId &&
           linkedInteraction?.kind === "request_confirmation"
         ) {
-          await notifyIssueReviewState(tx, { companyId: updatedConnection.companyId, issueId: linkedInteraction.issueId });
+          await notifyIssueReviewState(tx, { companyId: connection.companyId, issueId: linkedInteraction.issueId });
           await tx
             .update(issueThreadInteractions)
             .set({
@@ -458,19 +454,18 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             .where(
               and(
                 eq(issueThreadInteractions.id, stateRow.interactionId),
-                eq(issueThreadInteractions.companyId, updatedConnection.companyId),
+                eq(issueThreadInteractions.companyId, connection.companyId),
               ),
             );
         }
         await syncCredentialBindings(
-          updatedConnection,
-          updatedConnection.credentialPolicy === "per_user"
+          connection,
+          connection.credentialPolicy === "per_user"
             ? personalCredentialSecretRefs
             : [],
           tx,
         );
-        return updatedConnection;
-      }));
+      });
       emitConnectionUpdated(
         connection,
         preCallbackLifecycle,
@@ -525,7 +520,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         "Organization OAuth completion requires the user who started sign-in",
       );
     }
-    connection = await retryTransientLockContention(() => db.transaction(async (tx) => {
+    await db.transaction(async (tx) => {
       // Keep callback persistence serialized with membership suspension, role
       // downgrade, and removal. Once this row is locked, authority cannot be
       // revoked between the live check and the shared credential/grant writes.
@@ -590,7 +585,6 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
         .for("update");
       await lockConnectionForSignIn(tx, connection);
-      await assertSignInServerUnchanged(tx, connection, endpoints.tokenUrl);
       const txSecrets = secretService(tx);
       const txSecretContext = { dbClient: tx, secretClient: txSecrets };
 
@@ -682,7 +676,6 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           authKind: "oauth",
           config: nextConfig,
           transportConfig: nextConfig,
-          credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
           credentialSecretRefs: nextCredentialSecretRefs,
           credentialRefs: [
             ...connection.credentialRefs.filter(
@@ -701,25 +694,23 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
-      if (!updatedConnection)
-        throw new Error("OAuth connection was not found");
+      connection = updatedConnection;
       await tx
         .update(toolApplications)
         .set({ status: "active", updatedAt: new Date() })
-        .where(eq(toolApplications.id, updatedConnection.applicationId));
+        .where(eq(toolApplications.id, connection.applicationId));
       // The organization grant is created before OAuth has any secrets to attach.
       // Synchronize it after every successful callback/rotation so all real tool
       // execution paths receive the credentials that setup and catalog discovery
       // just proved.
-      await ensureDefaultOrganizationGrant(updatedConnection, tx, undefined, {
+      await ensureDefaultOrganizationGrant(connection, tx, undefined, {
         scopes: organizationGrantedScopes.scopes,
         scopeSource: organizationGrantedScopes.scopeSource,
         unrequestedScopes: organizationGrantedScopes.unrequestedScopes,
         requestedScopes: authorizedScopes,
       });
-      await syncCredentialBindings(updatedConnection, [], tx);
-      return updatedConnection;
-    }));
+      await syncCredentialBindings(connection, [], tx);
+    });
     emitConnectionUpdated(
       connection,
       preCallbackLifecycle,

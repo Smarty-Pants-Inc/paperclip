@@ -19,13 +19,11 @@ import {
 import {
   assertSyncOperationsConfined,
   escapeTarExcludeLiteral,
-  MAX_SANDBOX_SYNC_TIMEOUT_MS,
   mirrorDirectory,
   prepareSandboxManagedRuntime,
   REFERENCED_SOURCE_IGNORE_FAILURE_REASONS,
   resolveReferencedSourceIgnore,
-  resolveSandboxSyncOptions,
-  sandboxSyncTimeoutMsForBytes,
+  sandboxSyncMinimumTimeoutMs,
   type PreparedSandboxManagedRuntime,
   type ReferencedSourceIgnoreResolution,
   type SandboxManagedRuntimeAsset,
@@ -2027,6 +2025,15 @@ describe("sandbox managed runtime", () => {
     const captured: SandboxSyncOperation[] = [];
     attachNativeRecordingSyncIn(client, captured);
 
+    expect(sandboxSyncMinimumTimeoutMs(0)).toBe(60_000);
+    await writeFile(path.join(localWorkspaceDir, "upload.bin"), randomBytes(2 * 1024 ** 2 + 1));
+    const syncIn = client.syncIn!;
+    client.syncIn = async (operations, options) => {
+      const bytes = (await Promise.all(operations.flatMap(op => op.files.map(async file => (await stat(file.sourcePath)).size)))).reduce((sum, size) => sum + size, 0);
+      expect(bytes).toBeGreaterThan(2 * 1024 ** 2);
+      expect(options).toEqual({ minimumTimeoutMs: 60_000 + Math.ceil(bytes / 1024 ** 2) * 1_000 });
+      return syncIn(operations, options);
+    };
     const prepared = await prepareSandboxManagedRuntime(sandboxRuntimeInput(sandboxSpec("sandbox-1", remoteWorkspaceDir), "test-adapter", client, localWorkspaceDir));
 
     // Delegated entirely to syncIn.
@@ -4420,19 +4427,5 @@ describe("sandbox git-bundle export transport", () => {
     expect(restoreLines.length).toBeGreaterThan(0);
     expect(restoreLines.some((line) => /\(\d+\.\d\/\d+\.\d MB\)/.test(line))).toBe(true);
     expect(restoreLines.some((line) => line.includes("(0.0/0.0 MB)"))).toBe(false);
-  });
-});
-
-describe("resolveSandboxSyncOptions", () => {
-  it("keeps the 300s default for small payloads and scales large transfers up to the max cap", () => {
-    expect(resolveSandboxSyncOptions(null)).toBeUndefined();
-    expect(resolveSandboxSyncOptions(0)).toBeUndefined();
-    expect(resolveSandboxSyncOptions(100 * 1024 * 1024, 1_000)).toBeUndefined();
-    expect(resolveSandboxSyncOptions(150 * 1024 * 1024, 2_000)).toEqual({
-      minimumTimeoutMs: 360_000,
-    });
-    expect(sandboxSyncTimeoutMsForBytes(10 * 1024 * 1024 * 1024, 2_000)).toBe(
-      MAX_SANDBOX_SYNC_TIMEOUT_MS,
-    );
   });
 });

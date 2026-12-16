@@ -1,5 +1,4 @@
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
-import { runnerStageSyncMinimumTimeoutMs } from "./runner-stage-sync-budget.js";
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
@@ -242,8 +241,6 @@ export async function resolveEnvironmentExecutionTarget(input: {
   leaseMetadata: Record<string, unknown> | null;
   lease?: EnvironmentLease | null;
   environmentRuntime?: EnvironmentRuntimeService | null;
-  /** Pre-verified result of `environmentRuntime.supportsTasks({ lease })` from the caller. */
-  supportsTasks?: boolean;
   signal?: AbortSignal;
   // The startup tracer for the provider-exec span. Defaults to the endpoint-
   // gated server tracer, which is a no-op when tracing is off. Tests inject a
@@ -267,13 +264,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
     const lease = input.lease;
     const runtime = input.environmentRuntime;
     if (!lease || !runtime || lease.companyId !== input.companyId ||
-        lease.environmentId !== input.environment.id) {
-      throw new Error("Plugin environment does not provide native Runner task execution");
-    }
-    const tasksSupported = typeof input.supportsTasks === "boolean"
-      ? input.supportsTasks
-      : await runtime.supportsTasks({ lease });
-    if (!tasksSupported) {
+        lease.environmentId !== input.environment.id || !await runtime.supportsTasks({ lease })) {
       throw new Error("Plugin environment does not provide native Runner task execution");
     }
     // The Runner resolves its workspace locally; this is only a relative scope marker.
@@ -648,15 +639,13 @@ export async function resolveEnvironmentExecutionTarget(input: {
               lease: input.lease,
             })
               ? {
-                  syncIn: async (operations, options) => {
-                    const minimumTimeoutMs = await runnerStageSyncMinimumTimeoutMs(operations, options?.minimumTimeoutMs);
-                    return await input.environmentRuntime!.syncIn({
+                  syncIn: (operations, options) =>
+                    input.environmentRuntime!.syncIn({
                       environment: input.environment as Environment,
                       lease: input.lease!,
                       operations,
-                      ...(minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs }),
-                    });
-                  },
+                      ...(options?.minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs: options.minimumTimeoutMs }),
+                    }),
                   syncOut: (operations, options) =>
                     input.environmentRuntime!.syncOut({
                       environment: input.environment as Environment,

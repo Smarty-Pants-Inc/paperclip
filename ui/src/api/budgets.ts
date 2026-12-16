@@ -4,27 +4,12 @@ import type {
   BudgetOverview,
   BudgetPolicySummary,
   BudgetPolicyUpsertInput,
-  BudgetScopeType,
 } from "@paperclipai/shared";
-import { api, type RequestOptions } from "./client";
-
-export interface BudgetOverviewOptions extends RequestOptions {
-  scopeType?: BudgetScopeType;
-  scopeId?: string;
-}
-
-function overviewParams(options?: BudgetOverviewOptions): string {
-  if (!options?.scopeType && !options?.scopeId) return "";
-  const params = new URLSearchParams();
-  if (options.scopeType) params.set("scopeType", options.scopeType);
-  if (options.scopeId) params.set("scopeId", options.scopeId);
-  const qs = params.toString();
-  return qs ? `?${qs}` : "";
-}
+import { api } from "./client";
 
 export const budgetsApi = {
-  overview: (companyId: string, options?: BudgetOverviewOptions) =>
-    api.get<BudgetOverview>(`/companies/${companyId}/budgets/overview${overviewParams(options)}`, options),
+  overview: (companyId: string) =>
+    api.get<BudgetOverview>(`/companies/${companyId}/budgets/overview`),
   upsertPolicy: (companyId: string, data: BudgetPolicyUpsertInput) =>
     api.post<BudgetPolicySummary>(`/companies/${companyId}/budgets/policies`, data),
   resolveIncident: (companyId: string, incidentId: string, data: BudgetIncidentResolutionInput) =>

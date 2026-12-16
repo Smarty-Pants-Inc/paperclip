@@ -106,9 +106,13 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
   async function resolveInstalledConnectionsForAgent(
     companyId: string,
     agentId: string,
-    options?: { agentVerified?: boolean },
   ): Promise<ToolConnection[]> {
-    const installRowsQuery = db
+    await assertOptionalAgent(
+      companyId,
+      agentId,
+      "Tool connection install agent",
+    );
+    const installRows = await db
       .select()
       .from(toolConnectionInstalls)
       .where(
@@ -117,21 +121,6 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           sql`((${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${companyId}) or (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId}))`,
         ),
       );
-    let installRows: Array<typeof toolConnectionInstalls.$inferSelect>;
-    if (!options?.agentVerified) {
-      const installRowsPromise = installRowsQuery.then((rows) => rows);
-      installRowsPromise.catch(() => undefined);
-      [, installRows] = await Promise.all([
-        assertOptionalAgent(
-          companyId,
-          agentId,
-          "Tool connection install agent",
-        ),
-        installRowsPromise,
-      ]);
-    } else {
-      installRows = await installRowsQuery;
-    }
     if (installRows.length === 0) return [];
     const connectionIds = [
       ...new Set(installRows.map((install) => install.connectionId)),
@@ -255,15 +244,9 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           // still makes `finishApp`, which rebuilds `access` from the bindings,
           // read a target the operator already removed.
           //
-          // Only managed connection-access bindings are removed. For tool
-          // connections, `finishApp` (`app_gallery_finish`) and
-          // `putConnectionInstalls` (`tool_connection_install`) share the same
-          // `app:<connectionId>` access boundary, so removing an install target
-          // must also remove any `app_gallery_finish` binding for that target;
-          // otherwise the Permissions UI still displays the removed agent as
-          // Allowed while runtime denies it with `deny_connection_not_installed`.
-          // A binding authored outside the managed app access flow carries a
-          // different source and survives an uninstall.
+          // Only bindings tagged `source: "tool_connection_install"` are removed.
+          // A binding the operator authored through the access model carries a
+          // different source and must survive an uninstall.
           const [installProfile] = await tx
             .select({ id: toolProfiles.id })
             .from(toolProfiles)
@@ -275,9 +258,6 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             )
             .limit(1);
           if (installProfile) {
-            const managedSourceCondition = connection.connectionPurpose === "tool"
-              ? sql`${toolProfileBindings.metadata}->>'source' in ('tool_connection_install', 'app_gallery_finish')`
-              : sql`${toolProfileBindings.metadata}->>'source' = 'tool_connection_install'`;
             for (const install of removals) {
               await tx
                 .delete(toolProfileBindings)
@@ -287,7 +267,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
                     eq(toolProfileBindings.profileId, installProfile.id),
                     eq(toolProfileBindings.targetType, install.targetType),
                     eq(toolProfileBindings.targetId, install.targetId),
-                    managedSourceCondition,
+                    sql`${toolProfileBindings.metadata}->>'source' = 'tool_connection_install'`,
                   ),
                 );
             }

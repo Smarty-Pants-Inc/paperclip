@@ -16,11 +16,9 @@ import {
 // yet still below the 30s hook timeout.
 vi.setConfig({ testTimeout: 30000 });
 
-const mockWakeup = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<{ id: string } | null | undefined>>(async () => undefined));
-const mockLogActivity = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<undefined>>(async () => undefined));
+const mockWakeup = vi.hoisted(() => vi.fn(async () => undefined));
 const mockFindExistingIssueBlockersResolvedWakeForReadyState = vi.hoisted(() => vi.fn(async () => null));
 const mockIssueService = vi.hoisted(() => ({
-  assertCheckoutOwner: vi.fn(async () => ({ adoptedFromRunId: null })),
   getAncestors: vi.fn(),
   getById: vi.fn(),
   getByIdForUpdate: vi.fn(),
@@ -42,18 +40,15 @@ vi.mock("../services/index.js", () => ({
   accessService: () => ({
     canUser: vi.fn(),
     decide: vi.fn(async (input: { action: string }) => ({
-      allowed:
-        input.action.startsWith("issue:") ||
-        input.action === "project:read",
+      allowed: input.action === "issue:read" || input.action === "project:read",
       action: input.action,
       reason: "allow_test_read",
-      explanation: "The fixture actor can read and mutate the task.",
+      explanation: "The fixture actor can read the task.",
     })),
     hasPermission: vi.fn(),
   }),
   agentService: () => ({
-    getById: vi.fn(async (id: string) => ({ id, companyId: "company-1", role: "engineer", status: "idle" })),
-    list: vi.fn(async () => []),
+    getById: vi.fn(),
   }),
   companySkillService: () => ({
     completeTestRunForIssue: vi.fn(async () => null),
@@ -73,9 +68,6 @@ vi.mock("../services/index.js", () => ({
   heartbeatService: () => ({
     wakeup: mockWakeup,
     reportRunActivity: vi.fn(async () => undefined),
-    getRun: vi.fn(async () => null),
-    getActiveRunForAgent: vi.fn(async () => null),
-    cancelRun: vi.fn(async () => null),
   }),
   getIssueContinuationSummaryDocument: vi.fn(async () => null),
   instanceSettingsService: () => ({
@@ -100,13 +92,6 @@ vi.mock("../services/index.js", () => ({
     getActiveForIssue: vi.fn(async () => null),
     listActiveForIssues: vi.fn(async () => new Map()),
   }),
-  issueTreeControlService: () => ({
-    getActivePauseHoldGate: vi.fn(async () => null),
-  }),
-  runnerGoalService: () => ({
-    projection: vi.fn(async () => null),
-    act: vi.fn(async () => undefined),
-  }),
   issueThreadInteractionService: () => ({
     listForIssue: vi.fn(async () => []),
     expirePendingInteractionsForTerminalIssue: vi.fn(async () => []),
@@ -114,7 +99,7 @@ vi.mock("../services/index.js", () => ({
     expireStaleRequestConfirmationsForIssueDocument: vi.fn(async () => []),
   }),
   issueService: () => mockIssueService,
-  logActivity: mockLogActivity,
+  logActivity: vi.fn(async () => undefined),
   projectService: () => ({
     getById: vi.fn(),
     listByIds: vi.fn(async () => []),
@@ -127,26 +112,6 @@ vi.mock("../services/index.js", () => ({
   }),
 }));
 
-vi.mock("../services/cross-issue-influence-limit.js", async () => {
-  const actual = await vi.importActual<typeof import("../services/cross-issue-influence-limit.js")>(
-    "../services/cross-issue-influence-limit.js",
-  );
-  return {
-    ...actual,
-    observeCrossIssueInfluence: vi.fn(async () => ({ allowed: true })),
-  };
-});
-
-vi.mock("../services/agent-interaction-policy.js", async () => {
-  const actual = await vi.importActual<typeof import("../services/agent-interaction-policy.js")>(
-    "../services/agent-interaction-policy.js",
-  );
-  return {
-    ...actual,
-    assertAgentInteraction: vi.fn(async () => undefined),
-  };
-});
-
 vi.mock("../services/issue-dependency-wakeups.js", async () => {
   const actual = await vi.importActual<typeof import("../services/issue-dependency-wakeups.js")>(
     "../services/issue-dependency-wakeups.js",
@@ -158,16 +123,14 @@ vi.mock("../services/issue-dependency-wakeups.js", async () => {
   };
 });
 
-async function createApp(actorOverride?: Record<string, unknown>) {
+async function createApp() {
   const emptyRows: unknown[] = [];
-  const whereResult: Record<string, unknown> = {
+  const whereResult = {
     limit: vi.fn(async () => emptyRows),
     then: async (resolve: (rows: unknown[]) => unknown) => resolve(emptyRows),
   };
-  whereResult.orderBy = vi.fn(() => whereResult);
   const query: Record<string, unknown> = {};
   query.innerJoin = vi.fn(() => query);
-  query.leftJoin = vi.fn(() => query);
   query.where = vi.fn(() => whereResult);
   const routeDb = {
     select: vi.fn(() => ({
@@ -182,7 +145,7 @@ async function createApp(actorOverride?: Record<string, unknown>) {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    (req as any).actor = actorOverride ?? {
+    (req as any).actor = {
       type: "board",
       userId: "local-board",
       companyIds: ["company-1"],
@@ -203,7 +166,6 @@ describe("issue dependency wakeups in issue routes", () => {
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     vi.clearAllMocks();
-    mockWakeup.mockReset().mockResolvedValue(undefined);
     mockFindExistingIssueBlockersResolvedWakeForReadyState.mockResolvedValue(null);
     mockIssueService.getAncestors.mockResolvedValue([]);
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
@@ -724,101 +686,5 @@ describe("issue dependency wakeups in issue routes", () => {
     expect(res.status).toBe(200);
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(mockWakeup).not.toHaveBeenCalled();
-  });
-
-  it("attributes issue.blockers_resolved_wake_emitted to the woken dependent run instead of the blocker-closing actor", async () => {
-    const blockerId = "blocker-impl-1";
-    const dependentId = "dependent-qa-1";
-    const implementerAgentId = "agent-impl";
-    const qaAgentId = "agent-qa";
-    const implementerRunId = "run-impl-1";
-    const implementerKeyId = "key-impl-1";
-    const qaWakeRunId = "run-qa-1";
-
-    mockIssueService.getById.mockResolvedValue(issueRecord({
-      id: blockerId,
-      status: "in_progress",
-      assigneeAgentId: implementerAgentId,
-    }));
-    mockIssueService.update.mockResolvedValue(issueRecord({
-      id: blockerId,
-      status: "done",
-      assigneeAgentId: implementerAgentId,
-    }));
-    mockIssueService.listWakeableBlockedDependents.mockResolvedValue([
-      {
-        id: dependentId,
-        assigneeAgentId: qaAgentId,
-        blockerIssueIds: [blockerId],
-      },
-    ]);
-    mockWakeup.mockResolvedValueOnce({ id: qaWakeRunId });
-
-    const app = await createApp({
-      type: "agent",
-      agentId: implementerAgentId,
-      companyId: "company-1",
-      source: "agent_key",
-      runId: implementerRunId,
-      keyId: implementerKeyId,
-    });
-    const res = await request(app).patch(`/api/issues/${blockerId}`).send({ status: "done" });
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
-
-    await vi.waitFor(() => {
-      expect(mockLogActivity).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({
-          action: "issue.blockers_resolved_wake_emitted",
-          entityId: dependentId,
-          agentId: qaAgentId,
-          runId: qaWakeRunId,
-          details: expect.objectContaining({
-            wakeupRunId: qaWakeRunId,
-            triggerRunId: implementerRunId,
-            resolvedBlockerIssueId: blockerId,
-          }),
-        }),
-      );
-    });
-    const wakeLogCall = mockLogActivity.mock.calls
-      .map((call) => call[1] as Record<string, unknown>)
-      .find((entry) => entry?.action === "issue.blockers_resolved_wake_emitted");
-    expect(wakeLogCall?.agentApiKeyId).toBeUndefined();
-  });
-
-  it("does not log issue.blockers_resolved_wake_emitted when heartbeat.wakeup returns null", async () => {
-    const blockerId = "blocker-null-1";
-    const dependentId = "dependent-null-1";
-
-    mockIssueService.getById.mockResolvedValue(issueRecord({
-      id: blockerId,
-      status: "in_progress",
-      assigneeAgentId: "agent-impl",
-    }));
-    mockIssueService.update.mockResolvedValue(issueRecord({
-      id: blockerId,
-      status: "done",
-      assigneeAgentId: "agent-impl",
-    }));
-    mockIssueService.listWakeableBlockedDependents.mockResolvedValue([
-      {
-        id: dependentId,
-        assigneeAgentId: "agent-qa",
-        blockerIssueIds: [blockerId],
-      },
-    ]);
-    mockWakeup.mockResolvedValueOnce(null);
-
-    const res = await request(await createApp()).patch(`/api/issues/${blockerId}`).send({ status: "done" });
-    expect(res.status).toBe(200);
-    await vi.waitFor(() => {
-      expect(mockWakeup).toHaveBeenCalledTimes(1);
-    });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const wakeLogCalls = mockLogActivity.mock.calls
-      .map((call) => call[1] as Record<string, unknown>)
-      .filter((entry) => entry?.action === "issue.blockers_resolved_wake_emitted");
-    expect(wakeLogCalls).toHaveLength(0);
   });
 });

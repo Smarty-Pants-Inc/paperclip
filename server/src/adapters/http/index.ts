@@ -4,8 +4,6 @@ import { testEnvironment } from "./test.js";
 
 export const httpAdapter: ServerAdapterModule = {
   type: "http",
-  startsNoHostProcess: true,
-  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
   execute,
   testEnvironment,

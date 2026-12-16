@@ -11,15 +11,15 @@ const pending = [
     payload: {
       questions: [
         {
-          id: "connection-provider:salesforce",
+          id: "connection-provider:hubspot",
           prompt:
-            "Connect Salesforce through an external service? These services handle the connection and requests to Salesforce. Connecting a provider does not yet authorize Salesforce.",
+            "Connect HubSpot through an external service? These services handle the connection and requests to HubSpot. Connecting a provider does not yet authorize HubSpot.",
           helpText: "",
           selectionMode: "single",
           options: [
-            "via:composio:salesforce",
-            "via:arcade:salesforce",
-            "via:zapier:salesforce",
+            "via:composio:hubspot",
+            "via:arcade:hubspot",
+            "via:zapier:hubspot",
             "none",
           ].map((id) => ({ id })),
         },
@@ -35,7 +35,7 @@ describe("external-provider evidence oracle", () => {
     const wrong = structuredClone(pending);
     wrong[0]!.payload.questions[0]!.options.reverse();
     expect(() => gradeProviderChoice(wrong, 0)).toThrow("ordering");
-    wrong[0]!.payload.questions[0]!.prompt = "Connect Salesforce?";
+    wrong[0]!.payload.questions[0]!.prompt = "Connect HubSpot?";
     wrong[0]!.payload.questions[0]!.helpText = "";
     expect(() => gradeProviderChoice(wrong, 0)).toThrow("disclosure");
   });
@@ -49,15 +49,15 @@ describe("external-provider evidence oracle", () => {
           result: {
             answers: [
               {
-                questionId: "connection-provider:salesforce",
-                optionIds: ["via:arcade:salesforce"],
+                questionId: "connection-provider:hubspot",
+                optionIds: ["via:arcade:hubspot"],
               },
             ],
           },
         },
       ],
       decisionId: "question",
-      selected: "via:arcade:salesforce",
+      selected: "via:arcade:hubspot",
       calls: 1,
       response: "Ada, MARKER",
       marker: "MARKER",

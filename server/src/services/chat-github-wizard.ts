@@ -1,4 +1,3 @@
-import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyGitHubWebhookRecovery } from "./chat-channels/github/webhook-recovery-notifications.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -111,7 +110,6 @@ export function githubChatWizardService(
       endpointId: string,
       userId: string,
       credentials: Record<string, string>,
-      requester: SupportSessionActor | null,
     ) => Promise<void>;
     refreshRepositories: (
       endpointId: string,
@@ -996,7 +994,7 @@ export function githubChatWizardService(
           githubUserId: prior.githubUserId,
           login: prior.login,
           avatarUrl: null,
-        }, managementContext?.actor ?? null);
+        });
         linked = true;
       }
     }
@@ -1192,7 +1190,6 @@ export function githubChatWizardService(
     // Internal provider workflows already own their authenticated subject. HTTP
     // callbacks always pass their actual browser actor before consuming state.
     if (!actor) return;
-    assertSupportSessionMayMintCredentials(actor);
     const sessionId = identity ? session.handoff?.identitySessionId : session.handoff?.browserSessionId;
     if (actor.type !== "board" || actor.userId !== session.userId || (sessionId && actor.sessionId !== sessionId)) throw forbidden("Open this saved setup in the configuring user's browser session");
     const bot = await endpoint(session.endpointId, session.userId);
@@ -1233,7 +1230,7 @@ export function githubChatWizardService(
     await assertOwned();
     await options.storeCredentials(id, userId, {
       identityCodeVerifier: verifier,
-    }, actor ?? null);
+    });
     await assertOwned();
     await db
       .update(chatGitHubRegistrations)
@@ -1403,7 +1400,7 @@ export function githubChatWizardService(
     await assertOwned();
     await options.storeCredentials(bot.id, session.userId, {
       identityCodeVerifier: nonce(),
-    }, actor ?? null);
+    });
     return resume(bot);
   }
   async function directCallback(state: string, code: string, actor?: AuthorizationActor) {
@@ -1585,7 +1582,6 @@ export function githubChatWizardService(
     id: string,
     userId: string,
     githubUserId: string,
-    requester: SupportSessionActor | null,
   ) {
     const bot = await endpoint(id, userId),
       session = await registration(bot),
@@ -1610,7 +1606,7 @@ export function githubChatWizardService(
       )
         throw conflict("GitHub identity changed. Connect your account again.");
       await assertOwned();
-      await management.linkObservedIdentity(id, userId, candidate, requester);
+      await management.linkObservedIdentity(id, userId, candidate);
       await db
         .update(chatGitHubRegistrations)
         .set({ handoff: sql`${chatGitHubRegistrations.handoff} - 'identity'` })

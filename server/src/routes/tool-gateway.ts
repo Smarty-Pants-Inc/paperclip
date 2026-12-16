@@ -1,5 +1,4 @@
 import { filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId, requiredConnectionUserAction } from "./connection-management-authz.js";
-import { assertSupportSessionMayMintCredentials, isCloudSupportSession, SUPPORT_SESSION_GOOGLE_DATA_CODE } from "../services/cloud-support-session.js";
 import { Router, type Request, type Response } from "express";
 import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -529,7 +528,6 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
           "Final: only a person can reveal a gateway client token value, on the gateway's Tokens page. Do not ask for or repeat token values in chat.",
           "gateway_token_requires_person");
       }
-      assertSupportSessionMayMintCredentials(req.actor);
       await assertBoardPermission(req, companyId, "tools:admin");
       res.json(await toolGateway.revealNamedGatewayToken({ companyId, tokenId: req.params.tokenId as string, userId: req.actor.userId }));
     } catch (err) {
@@ -581,14 +579,6 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         return;
       }
       assertCompanyAccess(req, companyId);
-      // A gateway session acts with the agent's full tool access, the owner's
-      // Google Workspace grants included, so a support session gets none.
-      if (isCloudSupportSession(req.actor)) {
-        throw forbidden(
-          "Paperclip support sessions can't open tool gateway sessions in this workspace.",
-          { code: SUPPORT_SESSION_GOOGLE_DATA_CODE },
-        );
-      }
       if (req.actor.type === "board") {
         const decision = await access.decide({
           actor: req.actor,
@@ -731,7 +721,6 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         actor: {
           agentId: actor.agentId,
           userId: req.actor.type === "board" ? req.actor.userId : null,
-          ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
         },
       });
       res.json(actionRequest);

@@ -18,8 +18,6 @@ export type StrandedHoldRun = {
   error: string | null;
   finishedAt: Date | null;
   executionRecovery: { kind?: unknown; providerWorkStarted?: unknown } | null;
-  providerFailure?: unknown;
-  configurationIncomplete?: unknown;
   retryOfRunId?: string | null;
   scheduledRetryReason?: string | null;
   contextSnapshot?: Record<string, unknown> | null;
@@ -41,15 +39,11 @@ export function strandedHoldContinuesAutomatically(
 }
 
 export function strandedRunCauseIsTemporary(
-  run: Pick<StrandedHoldRun, "status" | "errorCode" | "error" | "executionRecovery" | "providerFailure" | "configurationIncomplete"
-    | "retryOfRunId" | "scheduledRetryReason" | "contextSnapshot" | "runnerProfileJson">,
+  run: Pick<StrandedHoldRun, "status" | "errorCode" | "error" | "executionRecovery" | "retryOfRunId" | "scheduledRetryReason"
+    | "contextSnapshot" | "runnerProfileJson">,
 ): boolean {
   return continuesAutomatically({ status: run.status, errorCode: run.errorCode, error: run.error,
     retryOfRunId: run.retryOfRunId ?? null, scheduledRetryReason: run.scheduledRetryReason ?? null,
     contextSnapshot: run.contextSnapshot ?? null, runnerProfileJson: run.runnerProfileJson,
-    resultJson: {
-      executionRecovery: run.executionRecovery,
-      ...(run.providerFailure !== undefined ? { providerFailure: run.providerFailure } : {}),
-      ...(run.configurationIncomplete !== undefined ? { configurationIncomplete: run.configurationIncomplete } : {}),
-    } });
+    resultJson: { executionRecovery: run.executionRecovery } });
 }

@@ -1,35 +1,8 @@
 import { createHash } from "node:crypto";
-import {
-  CHAT_NO_TASKS_SELECTED_NOTICE,
-  CHAT_SELECTION_REQUIRED_NOTICE,
-} from "./chat-channels/interactions/notices.js";
 
 export const TELEGRAM_EPHEMERAL_WINDOW_MS = 15_000;
 export const TELEGRAM_PRIVATE_ACTION_UNAVAILABLE =
   "This Paperclip action is no longer available. Open the linked task or ask an operator to link this account.";
-export const TELEGRAM_CARD_BUSY_NOTICE =
-  "Too many simultaneous updates. Please tap the option again.";
-export const TELEGRAM_CARD_EDIT_FAILED_NOTICE =
-  "Could not update the card in Telegram. Please try again.";
-export const TELEGRAM_CUSTOM_ANSWER_PROMPT_FAILED_NOTICE =
-  "Could not open the custom answer prompt in Telegram. Please try again.";
-const TELEGRAM_PRIVATE_NOTICE_TEXTS: ReadonlySet<string> = new Set([
-  TELEGRAM_PRIVATE_ACTION_UNAVAILABLE,
-  TELEGRAM_CARD_BUSY_NOTICE,
-  TELEGRAM_CARD_EDIT_FAILED_NOTICE,
-  TELEGRAM_CUSTOM_ANSWER_PROMPT_FAILED_NOTICE,
-  CHAT_SELECTION_REQUIRED_NOTICE,
-  CHAT_NO_TASKS_SELECTED_NOTICE,
-]);
-const CHAT_CHECKBOX_SELECTION_COUNT_NOTICE =
-  /^That selection was not saved\. Select (?:exactly [0-9]{1,4}|between [0-9]{1,4} and [0-9]{1,4}) checks, then save\.$/;
-
-export function isTelegramPrivateNoticeText(text: string): boolean {
-  return (
-    TELEGRAM_PRIVATE_NOTICE_TEXTS.has(text) ||
-    CHAT_CHECKBOX_SELECTION_COUNT_NOTICE.test(text)
-  );
-}
 
 export interface TelegramCallbackReceipt {
   version: 1;
@@ -270,7 +243,7 @@ export async function sendTelegramCallbackNotice(
   const receipt = parseTelegramCallbackReceipt(input.receipt);
   if (
     !receipt ||
-    !isTelegramPrivateNoticeText(input.text) ||
+    input.text !== TELEGRAM_PRIVATE_ACTION_UNAVAILABLE ||
     !/^[0-9]+:[A-Za-z0-9_-]+$/.test(input.botToken) ||
     input.botToken.split(":")[0] !== receipt.botUserId ||
     Date.now() < receipt.receivedAtMs ||
@@ -294,7 +267,7 @@ export async function sendTelegramCallbackNotice(
         signal: controller.signal,
         body: JSON.stringify({
           chat_id: receipt.chatId,
-          ...(receipt.messageThreadId === null || receipt.messageThreadId === 1
+          ...(receipt.messageThreadId === null
             ? {}
             : { message_thread_id: receipt.messageThreadId }),
           text: input.text,
@@ -367,17 +340,11 @@ export async function sendTelegramCallbackNotice(
     throw unknown();
   }
   const result = body.result;
-  const expectedResultThreadId =
-    receipt.messageThreadId === 1 ? null : receipt.messageThreadId;
-  const actualResultThreadId = result && record(result) ? (result.message_thread_id ?? null) : null;
-  const threadMatches =
-    actualResultThreadId === receipt.messageThreadId ||
-    actualResultThreadId === expectedResultThreadId;
   if (
     !record(result) ||
     !record(result.chat) ||
     String(result.chat.id) !== receipt.chatId ||
-    !threadMatches ||
+    (result.message_thread_id ?? null) !== receipt.messageThreadId ||
     !record(result.from) ||
     String(result.from.id) !== receipt.botUserId ||
     result.from.is_bot !== true

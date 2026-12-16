@@ -1,5 +1,4 @@
 import type { OpenCodeProxyFrameOptions } from "./opencode-proxy-output.js";
-import { isOpenCodeStoppedToolReply, OpenCodeStoppedToolResult } from "../drivers/opencode/stopped-tool-result.js";
 
 type Waiter = { resolve(value: unknown): void; reject(error: Error): void; retainEnvelope: boolean };
 
@@ -55,15 +54,12 @@ export function createOpenCodeProxyControllerRequests(
       if (message.error !== undefined) {
         waiter.reject(new Error(JSON.stringify(message.error)));
       } else {
-        const result = record(message.result);
-        if (!waiter.retainEnvelope && Array.isArray(result.contentItems)) {
-          const content = result.contentItems[0] ?? message.result;
-          waiter.resolve(isOpenCodeStoppedToolReply(result)
-            ? new OpenCodeStoppedToolResult(content)
-            : content);
-        } else {
-          waiter.resolve(message.result);
-        }
+        const contentItems = record(message.result).contentItems;
+        waiter.resolve(
+          !waiter.retainEnvelope && Array.isArray(contentItems)
+            ? (contentItems[0] ?? message.result)
+            : message.result,
+        );
       }
       return true;
     },

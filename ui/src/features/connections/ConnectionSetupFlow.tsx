@@ -18,7 +18,6 @@ export {
 } from "./oauthFailureMessages";
 import { bindAccount } from "@/lib/account-scope";
 import { StepHeader } from "./ConnectionSetupHeader";
-import { GoogleOAuthAgentSetup } from "./GoogleOAuthAgentSetup";
 import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
 import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
 export { StepHeader } from "./ConnectionSetupHeader";
@@ -30,7 +29,6 @@ import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
 import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
 import { ConnectionChoiceList } from "./ConnectionChoiceList";
 import { GenericMcpConnectStep } from "./GenericMcpConnectStep";
-import { ManualOAuthCodePanel, type ManualOAuthCodeCompletionProps } from "./ManualOAuthCodePanel";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -83,10 +81,6 @@ import {
   appDefinitionForDeployment,
   isCloudOnlyConnectionMethod,
   GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE,
-  GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE,
-  GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
-  GOOGLE_WORKSPACE_DEFAULT_SELECTION,
-  isGoogleWorkspaceUnifiedSlug,
 } from "@paperclipai/shared";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useNavigate, useParams, useSearchParams } from "@/lib/router";
@@ -868,15 +862,6 @@ function StandardConnectionSetupFlow({
     setDialogOAuthConnectionId(connection.id);
   }, []);
   const [authorizationFallbackUrl, setAuthorizationFallbackUrl] = useState<string | null>(null);
-  const [manualOAuthContext, setManualOAuthContext] = useState<{ connectionId: string; state: string; attemptId: number } | null>(null);
-  const [manualOAuthError, setManualOAuthError] = useState<string | null>(null);
-  const manualOAuthAttemptSeqRef = useRef(0);
-  const activeManualOAuthAttemptRef = useRef<number | null>(null);
-  const clearManualOAuthContext = useCallback(() => {
-    activeManualOAuthAttemptRef.current = null;
-    setManualOAuthContext(null);
-    setManualOAuthError(null);
-  }, []);
   const oauthHandoffAbortRef = useRef<AbortController | null>(null);
   const oauthLookupScope = JSON.stringify([selectedCompanyId, requestedAppKey, resumeConnectionId, connectionIntentId, credentialSource, host, createNewConnection]);
   const oauthLookupScopeRef = useRef(oauthLookupScope);
@@ -1002,10 +987,9 @@ function StandardConnectionSetupFlow({
   }, [dialogOAuthConnectionId, host, oauthPhase, onPhaseChange]);
 
   const prepareAndOpenOAuth = useCallback(async (
-    start: Pick<ToolOAuthStartResult, "authorizationUrl" | "handoff"> & { connectionId?: string },
+    start: Pick<ToolOAuthStartResult, "authorizationUrl" | "handoff">,
   ) => {
     setIntentGitHubRecovery(null);
-    setManualOAuthError(null);
     oauthHandoffAbortRef.current?.abort();
     const controller = new AbortController();
     oauthHandoffAbortRef.current = controller;
@@ -1017,36 +1001,9 @@ function StandardConnectionSetupFlow({
           throw new Error("Paperclip couldn’t preserve this sign-in while refreshing your account.");
         }
         savePendingCloudHandoff(start.handoff.session, destination.sessionStorage);
-        clearManualOAuthContext();
         setOAuthPhase("starting");
       } else {
         setAuthorizationHost(target.host);
-        let parsedState: string | null = null;
-        let isDirectLocalCallback = false;
-        if (!start.handoff) {
-          try {
-            const parsedTarget = new URL(target.url);
-            parsedState = parsedTarget.searchParams.get("state");
-            const redirectParam = parsedTarget.searchParams.get("redirect_uri");
-            isDirectLocalCallback = Boolean(
-              redirectParam
-              && new URL(redirectParam).pathname === "/api/tools/oauth/callback",
-            );
-          } catch {
-            parsedState = null;
-            isDirectLocalCallback = false;
-          }
-        }
-        const activeConnectionId = start.connectionId ?? dialogOAuthConnectionId ?? null;
-        if (!start.handoff && isDirectLocalCallback && activeConnectionId && parsedState) {
-          manualOAuthAttemptSeqRef.current += 1;
-          const attemptId = manualOAuthAttemptSeqRef.current;
-          activeManualOAuthAttemptRef.current = attemptId;
-          setManualOAuthContext({ connectionId: activeConnectionId, state: parsedState, attemptId });
-          setManualOAuthError(null);
-        } else {
-          clearManualOAuthContext();
-        }
         setOAuthPhase("redirecting");
       }
       openAuthorization(target.url);
@@ -1055,19 +1012,15 @@ function StandardConnectionSetupFlow({
       if (controller.signal.aborted) return;
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
-      clearManualOAuthContext();
       setOAuthPhase("error");
       setOAuthError(describeError(error).body);
       onPhaseChange?.("needs_retry");
     } finally {
       if (oauthHandoffAbortRef.current === controller) oauthHandoffAbortRef.current = null;
     }
-  }, [clearManualOAuthContext, dialogOAuthConnectionId, host, onPhaseChange, openAuthorization]);
+  }, [host, onPhaseChange, openAuthorization]);
 
-  useEffect(() => () => {
-    oauthHandoffAbortRef.current?.abort();
-    activeManualOAuthAttemptRef.current = null;
-  }, []);
+  useEffect(() => () => oauthHandoffAbortRef.current?.abort(), []);
 
   useEffect(() => {
     if (!connectionIntentId) return;
@@ -1206,7 +1159,6 @@ function StandardConnectionSetupFlow({
     setLinkAdvancedOpen(false);
     setLinkGuidance(null);
     setGenericOAuthPending(false);
-    clearManualOAuthContext();
   };
 
   /**
@@ -1649,7 +1601,7 @@ function StandardConnectionSetupFlow({
         });
       }
       return toolsApi.startOAuth(connection.id, {
-      ...(isGoogleWorkspaceUnifiedSlug(connection.config?.sourceTemplateKey) && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
+      ...(connection.config?.sourceTemplateKey === "google-workspace" && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
       asCurrentUser: connection.credentialPolicy === "per_user",
       ...(connection.credentialPolicy === "per_agent"
         ? { asAgentId: configuredAgentIdentity(connection) ?? [...installAgentIds][0] }
@@ -1685,63 +1637,10 @@ function StandardConnectionSetupFlow({
       setOAuthError(oauthStartFailureMessage(error, describeError(error).body));
     },
   });
-  const completeOAuthCodeMutation = useMutation({
-    mutationFn: async (variables: { input: string; connectionId: string; state: string; attemptId: number }) => {
-      return toolsApi.completeOAuthCode(variables.connectionId, {
-        input: variables.input,
-        state: variables.state,
-      });
-    },
-    onSuccess: (result, variables) => {
-      if (activeManualOAuthAttemptRef.current !== variables.attemptId) return;
-      oauthPopupRef.current?.close();
-      oauthPopupRef.current = null;
-      firstSignInDraftRef.current = null;
-      setDialogOAuthConnectionId(null);
-      setAuthorizationFallbackUrl(null);
-      clearManualOAuthContext();
-      setGenericOAuthPending(false);
-      setOAuthPhase("entry");
-      if (selectedCompanyId) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.tools.applications(selectedCompanyId) });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId) });
-      }
-      if (connectionIntentId) {
-        if (onComplete) onComplete({ resolvedByCallback: true });
-        else navigate(`/apps/${result.connection.id}/permissions?success=1`);
-        return;
-      }
-      if (onComplete) onComplete({ connectionId: result.connection.id });
-      else navigate(`/apps/${result.connection.id}/permissions?success=1`);
-    },
-    onError: (error, variables) => {
-      if (activeManualOAuthAttemptRef.current !== variables.attemptId) return;
-      setManualOAuthError(describeError(error).body);
-    },
-  });
-  const manualCodeCompletionProp: ManualOAuthCodeCompletionProps | undefined = manualOAuthContext
-    ? {
-        state: manualOAuthContext.state,
-        submitting: completeOAuthCodeMutation.isPending
-          && completeOAuthCodeMutation.variables?.attemptId === manualOAuthContext.attemptId,
-        error: manualOAuthError,
-        onClearError: () => setManualOAuthError(null),
-        onSubmit: (input) => {
-          setManualOAuthError(null);
-          completeOAuthCodeMutation.mutate({
-            input,
-            connectionId: manualOAuthContext.connectionId,
-            state: manualOAuthContext.state,
-            attemptId: manualOAuthContext.attemptId,
-          });
-        },
-      }
-    : undefined;
   const mutateOAuthStart = oauthStartMutation.mutate;
   const startOAuth = useCallback((connection: ToolConnection) => {
     trackFirstSignInDraft(connection);
-    if (isGoogleWorkspaceUnifiedSlug(connection.config?.sourceTemplateKey) && !workspaceSelectionRef.current) {
+    if (connection.config?.sourceTemplateKey === "google-workspace" && !workspaceSelectionRef.current) {
       setWorkspaceConnection(connection);
       setWorkspaceConsent(() => () => {
         onPhaseChange?.("authorizing");
@@ -1819,7 +1718,7 @@ function StandardConnectionSetupFlow({
         const awsRole = awsRoleSetup.requestOptions(resumeConnectionId);
         result = await toolsApi.connectApp(selectedCompanyId!, {
           ...(awsRole.saveDraft ? { saveDraft: true } : {}),
-          ...(isGoogleWorkspaceUnifiedSlug(connectEntry.slug) && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
+          ...(connectEntry.slug === "google-workspace" && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
           galleryKey: connectEntry.slug,
           ...(connectionMethodKey ? { connectionMethodKey } : {}),
           name: connectionName,
@@ -1939,11 +1838,7 @@ function StandardConnectionSetupFlow({
         if (startUrl && !connectionIntentId) {
           trackFirstSignInDraft(result.connection);
           beginDialogOAuthTracking(result.connection);
-          void prepareAndOpenOAuth({
-            connectionId: result.connection.id,
-            authorizationUrl: startUrl,
-            handoff: result.auth.handoff,
-          });
+          void prepareAndOpenOAuth({ authorizationUrl: startUrl, handoff: result.auth.handoff });
         } else startOAuth(result.connection);
         return;
       }
@@ -1956,7 +1851,7 @@ function StandardConnectionSetupFlow({
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
       if (awsRoleSetup.acceptError(error)) return;
-      if (isGoogleWorkspaceUnifiedSlug(entry?.slug)) workspaceSelectionRef.current = null;
+      if (entry?.slug === "google-workspace") workspaceSelectionRef.current = null;
       if (automaticOAuthEntry) {
         setOAuthPhase("error");
         onPhaseChange?.("needs_retry");
@@ -1996,7 +1891,7 @@ function StandardConnectionSetupFlow({
       ? availableToolConnectionMethod(connectEntry, connectionMethodKey || null)
       : null;
     if (awsRoleSetup.openForReconnect()) return;
-    if (isGoogleWorkspaceUnifiedSlug(connectEntry?.slug) && !workspaceSelectionRef.current) {
+    if (connectEntry?.slug === "google-workspace" && !workspaceSelectionRef.current) {
       setWorkspaceConnection(identityConnection ?? undefined);
       setWorkspaceConsent(() => () => {
         reserveOAuthPopup();
@@ -2859,7 +2754,7 @@ function StandardConnectionSetupFlow({
     // Cached empty lists cannot authorize creation. A fresh lookup also
     // recovers an earlier create whose response never reached this tab.
     // Reserve the dialog window while this click still has user activation.
-    if (!isGoogleWorkspaceUnifiedSlug(automaticOAuthEntry?.slug) || workspaceSelectionRef.current) reserveOAuthPopup();
+    if (automaticOAuthEntry?.slug !== "google-workspace" || workspaceSelectionRef.current) reserveOAuthPopup();
     const lookup = { scope: oauthLookupScope, account: bindAccount(queryClient) };
     pendingOAuthLookupRef.current = lookup;
     const isCurrentLookup = () => pendingOAuthLookupRef.current === lookup && oauthLookupScopeRef.current === lookup.scope && lookup.account.isCurrentScope();
@@ -2933,7 +2828,7 @@ function StandardConnectionSetupFlow({
         && oauthPhase === "entry"
         && !resumeConnectionId
         && !SIGN_IN_GUIDANCE_SLUGS.has(entry.slug)
-        && !isGoogleWorkspaceUnifiedSlug(entry.slug)
+        && entry.slug !== "google-workspace"
         && additionalSettingsValid,
       ),
       begin: () => void beginDirectOAuth(),
@@ -2953,7 +2848,6 @@ function StandardConnectionSetupFlow({
         } : intentGitHubRecovery ?? undefined}
         authorizationHost={authorizationHost}
         authorizationUrl={authorizationFallbackUrl}
-        manualCodeCompletion={manualCodeCompletionProp}
         guidance={entry && SIGN_IN_GUIDANCE_SLUGS.has(entry.slug) && accessStepMethod ? (
           <div className="space-y-3 text-sm text-muted-foreground">
             <p>{accessStepMethod.guidanceMd}</p>
@@ -2969,7 +2863,6 @@ function StandardConnectionSetupFlow({
         onRetry={beginDirectOAuth}
         onBack={() => {
           oauthHandoffAbortRef.current?.abort();
-          clearManualOAuthContext();
           setOAuthPhase("entry");
           setOAuthError(null);
           backToGallery();
@@ -2978,7 +2871,6 @@ function StandardConnectionSetupFlow({
           if (cancellingSignIn) return;
           cancelOAuthLookup();
           oauthHandoffAbortRef.current?.abort();
-          clearManualOAuthContext();
           if (!await cancelFirstSignInDraft()) return;
           (onCancel ?? (() => navigate("/apps")))();
         }}
@@ -3002,13 +2894,11 @@ function StandardConnectionSetupFlow({
         error={oauthError}
         authorizationHost={authorizationHost}
         authorizationUrl={authorizationFallbackUrl}
-        manualCodeCompletion={manualCodeCompletionProp}
         defaults={connectionDefaults}
         onOpenAuthorization={openAuthorizationTab}
         cancelling={cancellingSignIn}
         onRetry={() => {
           setOAuthError(null);
-          clearManualOAuthContext();
           const connection = connectResult?.connection;
           if (connection) {
             setOAuthPhase("starting");
@@ -3022,7 +2912,6 @@ function StandardConnectionSetupFlow({
         }}
         onBack={() => {
           oauthHandoffAbortRef.current?.abort();
-          clearManualOAuthContext();
           setGenericOAuthPending(false);
           setOAuthPhase("entry");
           setOAuthError(null);
@@ -3031,7 +2920,6 @@ function StandardConnectionSetupFlow({
           if (cancellingSignIn) return;
           cancelOAuthLookup();
           oauthHandoffAbortRef.current?.abort();
-          clearManualOAuthContext();
           if (!await cancelFirstSignInDraft()) return;
           (onCancel ?? (() => navigate("/apps")))();
         }}
@@ -3261,7 +3149,6 @@ function StandardConnectionSetupFlow({
         </div>
       ) : step === "key" && entry && credentialStep !== undefined ? credentialStep : step === "key" && entry ? (
         <KeyStep
-          companyId={selectedCompanyId}
           settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
           entry={entry}
           selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
@@ -3296,21 +3183,12 @@ function StandardConnectionSetupFlow({
             setGoogleSheetsLinks(next);
             setGoogleSheetsError(null);
           }}
-          workspaceServices={isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection ? (workspaceDraft ?? GOOGLE_WORKSPACE_DEFAULT_SELECTION) : undefined}
-          onWorkspaceServicesChange={isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection ? (next) => {
-            setWorkspaceDraft(next);
-            workspaceSelectionRef.current = next;
-          } : undefined}
           submitting={connectMutation.isPending}
           renderDefaults={renderConnectionDefaults ?? undefined}
           // Back returns to the connector gallery for new, resumed, and
           // reconnected accounts. Cancel is the separate exit to the app list.
           onBack={backToGallery}
           onConnect={() => {
-            if (isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection && !workspaceSelectionRef.current) {
-              const selected = workspaceDraft ?? GOOGLE_WORKSPACE_DEFAULT_SELECTION;
-              workspaceSelectionRef.current = selected;
-            }
             if (isGoogleSheetsRobotMethod(entry, connectionMethodKey)) {
               const parsed = parseGoogleSheetIds(googleSheetsLinks);
               if (parsed.invalidCount > 0) {
@@ -3479,7 +3357,6 @@ export function OAuthConnectStateScreen({
   recoveryActions,
   authorizationHost,
   authorizationUrl,
-  manualCodeCompletion,
   steps = { labels: OAUTH_SIGN_IN_STEP_LABELS, activeIndex: 0 },
   guidance,
   defaults,
@@ -3507,8 +3384,6 @@ export function OAuthConnectStateScreen({
   authorizationHost?: string | null;
   /** Already validated by prepareOAuthNavigation; used for a native browser link. */
   authorizationUrl?: string | null;
-  /** Optional fallback for completing direct OAuth by pasting a code or callback URL. */
-  manualCodeCompletion?: ManualOAuthCodeCompletionProps;
   /**
    * Step model of the flow that opened this screen, so the stepper keeps the
    * shape it had on the previous screen. Defaults to the two-step curated
@@ -3635,9 +3510,6 @@ export function OAuthConnectStateScreen({
           ) : null}
           <Button type="button" variant="ghost" onClick={onBack} disabled={cancelling}>Back</Button>
         </div>
-        {manualCodeCompletion && (phase === "redirecting" || (phase === "error" && Boolean(authorizationUrl))) ? (
-          <ManualOAuthCodePanel {...manualCodeCompletion} />
-        ) : null}
       </div>
     </div>
   );
@@ -3967,7 +3839,6 @@ function normalizeAppLink(value: string): string | null {
 }
 
 function KeyStep({
-  companyId,
   settingsValid = true,
   entry,
   selfHostedGoogleApp = false,
@@ -3995,14 +3866,11 @@ function KeyStep({
   googleSheetsLinks,
   googleSheetsError,
   onGoogleSheetsLinksChange,
-  workspaceServices,
-  onWorkspaceServicesChange,
   submitting,
   renderDefaults,
   onBack,
   onConnect,
 }: {
-  companyId?: string | null;
   settingsValid?: boolean;
   entry: AppDefinition;
   selfHostedGoogleApp?: boolean;
@@ -4035,8 +3903,6 @@ function KeyStep({
   googleSheetsLinks: string;
   googleSheetsError: string | null;
   onGoogleSheetsLinksChange: (next: string) => void;
-  workspaceServices?: GoogleWorkspaceServiceSelection;
-  onWorkspaceServicesChange?: (next: GoogleWorkspaceServiceSelection) => void;
   submitting: boolean;
   /**
    * Builds the one Advanced disclosure this screen has (PAP-659 C0). The key
@@ -4309,33 +4175,7 @@ function KeyStep({
 
   const managedAsana = method?.connectorProfile === "asana.mcp";
   const requirementsUrl = managedAsana ? null : method?.consoleLinks?.docs ?? entry.docsUrl;
-  const [oauthClientEditedByUser, setOauthClientEditedByUser] = useState(false);
-  const [oauthClientFromAgent, setOauthClientFromAgent] = useState(false);
-  useEffect(() => {
-    setOauthClientEditedByUser(false);
-    setOauthClientFromAgent(false);
-  }, [entry.slug]);
-
-  const handleAgentOAuthClientReceived = useCallback(
-    (client: { clientId: string; clientSecret: string | null }) => {
-      if (oauthClientEditedByUser) return;
-      setOauthClientFromAgent(true);
-      onOAuthClientIdChange(client.clientId);
-      if (client.clientSecret !== null) {
-        onOAuthClientSecretChange(client.clientSecret);
-      }
-    },
-    [oauthClientEditedByUser, onOAuthClientIdChange, onOAuthClientSecretChange],
-  );
-
-  const closedBetaGoogleWorkspace = entry.slug === GOOGLE_WORKSPACE_CLOSED_BETA_SLUG;
   const selfHostedGoogleClient = selfHostedGoogleApp && connectionMethodAcceptsCustomerOAuthClient(method);
-  const googleAgentSetupClient = (selfHostedGoogleClient || closedBetaGoogleWorkspace)
-    && connectionMethodAcceptsCustomerOAuthClient(method);
-  const inlineWorkspaceServices = googleAgentSetupClient && isGoogleWorkspaceUnifiedSlug(entry.slug)
-    ? workspaceServices
-    : undefined;
-  const workspaceServicesReady = !inlineWorkspaceServices || Object.keys(inlineWorkspaceServices).length > 0;
   const selfHostedGoogleClientGuide = method?.consoleLinks?.docs ?? entry.docsUrl ?? null;
 
   return (
@@ -4358,7 +4198,7 @@ function KeyStep({
         {managedAsana ? (
           <p className="text-sm text-muted-foreground">Sign in with Asana to choose your workspace and connect it to Paperclip.</p>
         ) : null}
-        {selfHostedGoogleClient && !closedBetaGoogleWorkspace ? (
+        {selfHostedGoogleClient ? (
           <InlineBanner tone="info">
             {GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE}
             {selfHostedGoogleClientGuide ? (
@@ -4455,54 +4295,16 @@ function KeyStep({
 
         {!usingVercel && method?.auth === "oauth" && customerOAuthClientRequired ? (
           <div id={customOAuthFieldsId} role="region" aria-label="Your OAuth app">
-            {googleAgentSetupClient ? (
-              <GoogleOAuthAgentSetup
-                entry={entry}
-                method={method}
-                callbackUrl={oauthCallbackUrl}
-                companyId={companyId}
-                onAgentOAuthClientReceived={handleAgentOAuthClientReceived}
-                alphaNotice={closedBetaGoogleWorkspace ? GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE : null}
-                workspaceServices={inlineWorkspaceServices}
-                onWorkspaceServicesChange={inlineWorkspaceServices ? onWorkspaceServicesChange : undefined}
-                hasCredentials={
-                  !oauthClientFromAgent
-                  && (oauthClientId.trim().length > 0 || oauthClientSecret.trim().length > 0)
-                }
-                error={error}
-                manualFields={
-                  <OAuthClientFields
-                    entry={entry}
-                    method={method}
-                    callbackUrl={oauthCallbackUrl}
-                    clientId={oauthClientId}
-                    onClientIdChange={(next) => {
-                      setOauthClientEditedByUser(true);
-                      setOauthClientFromAgent(false);
-                      onOAuthClientIdChange(next);
-                    }}
-                    clientSecret={oauthClientSecret}
-                    onClientSecretChange={(next) => {
-                      setOauthClientEditedByUser(true);
-                      setOauthClientFromAgent(false);
-                      onOAuthClientSecretChange(next);
-                    }}
-                    required
-                  />
-                }
-              />
-            ) : (
-              <OAuthClientFields
-                entry={entry}
-                method={method}
-                callbackUrl={oauthCallbackUrl}
-                clientId={oauthClientId}
-                onClientIdChange={onOAuthClientIdChange}
-                clientSecret={oauthClientSecret}
-                onClientSecretChange={onOAuthClientSecretChange}
-                required
-              />
-            )}
+            <OAuthClientFields
+              entry={entry}
+              method={method}
+              callbackUrl={oauthCallbackUrl}
+              clientId={oauthClientId}
+              onClientIdChange={onOAuthClientIdChange}
+              clientSecret={oauthClientSecret}
+              onClientSecretChange={onOAuthClientSecretChange}
+              required
+            />
           </div>
         ) : null}
 
@@ -4559,7 +4361,7 @@ function KeyStep({
         <Button variant="ghost" onClick={onBack} disabled={submitting}>
           Back
         </Button>
-        <Button onClick={onConnect} disabled={submitting || !settingsValid || !hasMethodSelection || !allFilled || !oauthClientFilled || !vercelConnectorFilled || !configFilled || !configRequirementMet || !workspaceServicesReady}>
+        <Button onClick={onConnect} disabled={submitting || !settingsValid || !hasMethodSelection || !allFilled || !oauthClientFilled || !vercelConnectorFilled || !configFilled || !configRequirementMet}>
           {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
           {submitting
             ? "Checking…"

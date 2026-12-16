@@ -1,4 +1,3 @@
-import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { open } from "node:fs/promises";
 import { constants } from "node:fs";
@@ -112,7 +111,7 @@ export function startLocalBrowserLogin(provider: "anthropic" | "openai" | "googl
         }
       }
       if (controller.signal.aborted) throw new Error("Local sign-in cancelled before launch");
-      const env = { ...withoutServerEnvironmentMarker(process.env),
+      const env = { ...process.env,
         ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "",
         OPENAI_API_KEY: "", CODEX_API_KEY: "", XAI_API_KEY: "",
         CLAUDE_CONFIG_DIR: provider === "anthropic" ? home : process.env.CLAUDE_CONFIG_DIR,

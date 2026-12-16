@@ -12,7 +12,6 @@ import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
 import { readRemoteUserHome } from "./remote-user-home.js";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { resolvePaperclipRunnerTransport } from "@paperclipai/adapter-utils/runner-connectivity";
-import { hasSshTunnelSpec } from "@paperclipai/adapter-utils/ssh-runner-tunnel";
 import { createNativeRunnerExecutionDriver } from "./native-runner-execution-driver.js";
 import { setupProbeFailure } from "./setup-probe-failure.js";
 import { resolvePaperclipRunnerNativeProviderInput } from "./provider-profile.js";
@@ -111,12 +110,9 @@ async function probeRemoteNativeCodex(options: {
   }
   const id = crypto.randomUUID();
   const runnerInstanceId = `setup-${id}`;
-  const runnerPublicUrl = process.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() || null;
-  const ingress =
-    (target.transport === "sandbox" && target.effectiveCapabilities?.runnerWebSocketIngress === true) ||
-    (target.transport === "ssh" && !runnerPublicUrl && hasSshTunnelSpec(target.spec));
+  const ingress = target.transport === "sandbox" && target.effectiveCapabilities?.runnerWebSocketIngress === true;
   const outbound = !ingress ? await resolvePaperclipRunnerTransport({ target, runId: id, localConnectUrl: "ws://127.0.0.1/unused",
-    runnerPublicUrl,
+    runnerPublicUrl: process.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() || null,
     runnerCaBundlePath: process.env.PAPERCLIP_RUNNER_CA_BUNDLE_PATH?.trim() || null, runnerIngressAuthorized: true }) : null;
   if (outbound && outbound.mode !== "direct_outbound") throw new Error("runner_transport_ineligible: expected outbound native transport");
   if (outbound?.mode === "direct_outbound" && outbound.caBundlePath) await stat(outbound.caBundlePath).catch(() => { throw new Error("runner_direct_wss_failed: configured runner CA bundle is unavailable"); });

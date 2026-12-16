@@ -1,5 +1,5 @@
 import { badRequest } from "../errors.js";
-import { googleWorkspaceToolTarget, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
+import { googleWorkspaceToolTarget } from "@paperclipai/shared";
 
 type Connection = { config: Record<string, unknown> };
 
@@ -10,7 +10,7 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 function isChatSearch(connection: Connection, toolName: string): boolean {
-  if (isGoogleWorkspaceUnifiedSlug(typeof connection.config.sourceTemplateKey === "string" ? connection.config.sourceTemplateKey : null)) {
+  if (connection.config.sourceTemplateKey === "google-workspace") {
     const target = googleWorkspaceToolTarget(toolName);
     return target?.service === "chat" && target.leaf === "search_messages";
   }

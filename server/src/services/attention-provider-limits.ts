@@ -3,13 +3,10 @@ import { agentWakeupRequests, agents, heartbeatRuns, issueRecoveryActions, issue
 import type { AttentionItem, AttentionProviderLimit, AttentionRunHistoryEntry } from "@paperclipai/shared";
 import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
-import { textAsUuid } from "../database-id-filter.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 
 const taskId = sql<string>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.nativeIssueId}::text,
   ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`;
-const taskIdUuid = sql<string | null>`coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId},
-  ${textAsUuid(sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`)})`;
 const account = sql<string | null>`coalesce(nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,subscriptionId}', ''),
   nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,connectionId}', ''))`;
 
@@ -32,9 +29,7 @@ export async function scheduledProviderWaits(db: Db, companyId: string) {
     retryStatus: retry.status, due: retry.scheduledRetryAt }).from(retry)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, retry.retryOfRunId), eq(heartbeatRuns.companyId, companyId)))
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId)))
-    .where(and(eq(retry.companyId, companyId),
-      sql`${retry.status} in ('scheduled_retry', 'queued') and ${retry.retryOfRunId} is not null`,
-      usageLimitFailure,
+    .where(and(eq(retry.companyId, companyId), inArray(retry.status, ["scheduled_retry", "queued"]), usageLimitFailure,
       sql`coalesce(${retry.issueId}::text, ${retry.nativeIssueId}::text, ${retry.contextSnapshot}->>'issueId',
         ${retry.contextSnapshot}->>'taskId', ${taskId}) = ${taskId}`,
       sql`not ${providerWorkResumed}`));
@@ -51,7 +46,7 @@ export async function scheduledProviderWaits(db: Db, companyId: string) {
 export async function recoveredProviderRuns(db: Db, companyId: string, runIds: string[], readCondition: SQL) {
   if (!runIds.length) return [];
   return db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, taskIdUuid)))
+    .innerJoin(issues, and(eq(issues.companyId, companyId), sql`${issues.id}::text = ${taskId}`))
     .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds),
       eq(heartbeatRuns.errorCode, "native_provider_usage_limit"), readCondition,
       or(inArray(issues.status, ["done", "cancelled"]), providerWorkResumed, sql`exists(
@@ -115,7 +110,7 @@ export async function attachProviderRetryChains(db: Db, companyId: string, items
       from chain c
       left join ${agentWakeupRequests} wake on c.parent_id is null
         and wake.company_id = ${companyId} and wake.run_id = c.id and wake.agent_id = c.agent_id
-        and wake.id = ${textAsUuid(sql`c.retry_request_id`)} and wake.reason = 'task_retry'
+        and wake.id::text = c.retry_request_id and wake.reason = 'task_retry'
         and wake.payload->>'issueId' = c.task_id
         and wake.payload#>>'{taskRetry,schema}' = 'paperclip.task-retry.v1'
         and wake.payload#>>'{taskRetry,generationId}' = c.retry_request_id
@@ -184,7 +179,7 @@ export function attentionRunHistoryQuery(db: Db, companyId: string, readConditio
     taskId: issues.id, taskTitle: issues.title, identifier: issues.identifier, status: issues.status,
     holdStatus: issueRecoveryActions.status, recordedAt: sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`, code: heartbeatRuns.errorCode,
     resumed: providerWorkResumed })
-    .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId,companyId), eq(issues.id, taskIdUuid)))
+    .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId,companyId), sql`${issues.id}::text = ${taskId}`))
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId)))
     .leftJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${heartbeatRuns.id}::text`, eq(issueRecoveryActions.cause, "native_provider_usage_limit")))

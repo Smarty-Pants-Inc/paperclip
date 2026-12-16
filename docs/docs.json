@@ -105,7 +105,6 @@
               "adapters/overview",
               "adapters/claude-local",
               "adapters/codex-local",
-              "adapters/antigravity",
               "adapters/process",
               "adapters/http",
               "adapters/external-adapters",

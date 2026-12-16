@@ -99,7 +99,6 @@ import {
   resolveProjectReference,
   serializeCommentView,
   touchChannelsLastActivity,
-  tryResolveFastBoardReadActor,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
@@ -225,23 +224,12 @@ export function headlessChannelsSchemasRoutes(
     "/companies/:companyId/channels",
     async (req: Request, res: Response) => {
       const companyId = req.params.companyId as string;
-      const prefix =
-        typeof req.query.prefix === "string" ? req.query.prefix : undefined;
-      const fastActor = tryResolveFastBoardReadActor(req, companyId, {
-        deploymentMode,
-        requiredAction: "read",
-      });
-      if (fastActor) {
-        const items = await listChannels(db, companyId, fastActor, prefix, {
-          verifyCompanyExists: true,
-        });
-        res.json({ items });
-        return;
-      }
       const actor = await resolveHeadlessActor(db, req, companyId, {
         deploymentMode,
         requiredAction: "read",
       });
+      const prefix =
+        typeof req.query.prefix === "string" ? req.query.prefix : undefined;
       const items = await listChannels(db, companyId, actor, prefix);
       res.json({ items });
     },

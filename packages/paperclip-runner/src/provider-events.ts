@@ -1476,9 +1476,6 @@ export function canonicalProviderEventsFromOpenCodePart(
   const nativeStatus = text(state.status).toLowerCase().replaceAll("_", "-");
   const status = canonicalStatus(state.status, "running");
   if (["tool", "tool-call", "tool_call", "bash", "command"].includes(type)) {
-    const toolStatus = status === "failed" && record(state.metadata).interrupted === true
-      ? "interrupted"
-      : status;
     const tool = canonicalOpenCodeDisplayToolName(
       text(part.tool, text(part.name, type)),
       text(part.callID, text(part.callId)),
@@ -1512,11 +1509,11 @@ export function canonicalProviderEventsFromOpenCodePart(
       target: null,
       namespace: null,
       readOnly: /read|search|grep|find|list|glob/i.test(tool),
-      status: toolStatus,
+      status,
       durationMs: integer(state.time),
       exitCode: openCodeToolExitCode(part, state),
       progress:
-        toolStatus === "running" ? text(state.title).slice(0, 4000) || null : null,
+        status === "running" ? text(state.title).slice(0, 4000) || null : null,
       ...boundedOutput(
         output,
         outputOwner ? omittedProviderText(...outputOwner) : null,
@@ -1525,7 +1522,7 @@ export function canonicalProviderEventsFromOpenCodePart(
     const eventType =
       nativeStatus === "pending"
         ? "tool.execution.started"
-        : toolStatus === "running"
+        : status === "running"
           ? "tool.execution.progressed"
           : "tool.execution.completed";
     return [{ eventType, payload, itemId }];

@@ -7,7 +7,6 @@ import {
 import { createPortal } from "react-dom";
 
 interface TaskChatComposerTakeoverActions {
-  mobile: boolean;
   skipButton: ReactNode;
   /** Hides the takeover without resolving it, returning the plain composer. */
   dismiss: () => void;

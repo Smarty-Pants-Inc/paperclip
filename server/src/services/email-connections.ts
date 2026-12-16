@@ -1,4 +1,3 @@
-import { assertSupportSessionMayMintCredentials } from "./cloud-support-session.js";
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
@@ -16,7 +15,7 @@ import { secretService } from "./secrets.js";
 import { lockToolConnectionRuntimeInputs, toolAccessService } from "./tool-access.js";
 import { agentmailApi } from "./agentmail-api.js";
 import { logActivity } from "./activity-log.js";
-import type { EmailActor, EmailCredentialActor } from "./email-channels.js";
+import type { EmailActor } from "./email-channels.js";
 import { connectionManagementService } from "./connection-management.js";
 
 export function emailConnectionService(
@@ -184,9 +183,8 @@ export function emailConnectionService(
   async function connect(
     companyId: string,
     input: EmailConnectionInput,
-    actor: EmailCredentialActor,
+    actor: EmailActor,
   ) {
-    assertSupportSessionMayMintCredentials(actor.requester);
     await actor.managementContext?.reauthorize();
     const identity = await agentmailApi(input.apiKey, fetchImpl).whoami();
     await actor.managementContext?.reauthorize();

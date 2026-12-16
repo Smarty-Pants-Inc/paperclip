@@ -6,13 +6,8 @@ import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { queryKeys } from "@/lib/queryKeys";
 import { keepPreviousDataForSameQueryTail } from "@/lib/query-placeholder-data";
 
-const WORK_PRODUCTS_STALE_TIME_MS = 30_000;
-
 /** Saved rows stay authoritative while GitHub enriches matching PR versions. */
-export function useIssueWorkProducts(
-  issueId: string | null | undefined,
-  options?: { enableProviderRefresh?: boolean },
-) {
+export function useIssueWorkProducts(issueId: string | null | undefined) {
   const queryClient = useQueryClient();
   const storedKey = queryKeys.issues.workProducts(issueId ?? "__none__");
   const stored = useQuery({
@@ -26,18 +21,17 @@ export function useIssueWorkProducts(
         () => issuesApi.listWorkProducts(issueId!, { signal, fresh: true }),
       ),
     enabled: Boolean(issueId),
-    staleTime: WORK_PRODUCTS_STALE_TIME_MS,
+    refetchOnMount: "always",
     placeholderData: keepPreviousDataForSameQueryTail<IssueWorkProduct[]>(issueId ?? "__none__"),
   });
   const pullRequests = stored.data?.filter((product) => product.type === "pull_request") ?? [];
   const hasPullRequests = Boolean(issueId) && pullRequests.length > 0;
-  const providerEnabled = hasPullRequests && options?.enableProviderRefresh !== false;
   const provider = useQuery({
     // A saved PR change gets its own refresh; adding an artifact does not restart GitHub.
     queryKey: [...queryKeys.issues.workProductPullRequestRefresh(issueId ?? "__none__"), pullRequests],
     queryFn: ({ signal }) => issuesApi.listWorkProducts(issueId!, { refreshPullRequests: true, signal, fresh: true }),
-    enabled: providerEnabled,
-    staleTime: WORK_PRODUCTS_STALE_TIME_MS,
+    enabled: hasPullRequests,
+    refetchOnMount: "always",
   });
   const data = useMemo(() => {
     const refreshed = new Map(provider.data?.map((product) => [product.id, product]));

@@ -27,9 +27,8 @@ import type {
   DecisionQueueSeedRule,
   DecisionTriage,
 } from "@paperclipai/shared";
-import { inUuidArray } from "../database-id-filter.js";
 import { notFound, unprocessable } from "../errors.js";
-import { logActivitiesBatch, logActivity } from "./activity-log.js";
+import { logActivity } from "./activity-log.js";
 import {
   authorizationService,
   type AuthorizationActor,
@@ -405,7 +404,7 @@ export function decisionQueueService(db: Db) {
       .from(issueWorkProducts)
       .where(and(
         pullRequestSeedProductCondition(companyId),
-        inUuidArray(issueWorkProducts.issueId, issueIds),
+        inArray(issueWorkProducts.issueId, issueIds),
       )).then((rows) => rows.map((row) => row.issueId)));
 
     const matches = new Map<string, DecisionQueueSeedSource[]>();
@@ -469,8 +468,8 @@ export function decisionQueueService(db: Db) {
           }).returning();
           if (inserted.length === 0) continue;
           insertedAnyItem = true;
-          await txDb.insert(decisionTriageEvents).values(
-            inserted.map((item) => ({
+          for (const item of inserted) {
+            await txDb.insert(decisionTriageEvents).values({
               companyId,
               queueId: queue.id,
               sourceKind: item.sourceKind,
@@ -478,24 +477,15 @@ export function decisionQueueService(db: Db) {
               action: "queue_item.seeded",
               ...eventActorColumns(SYSTEM_ACTOR),
               details: { seedKey: seed.key },
-            })),
-          );
-          await logActivitiesBatch(
-            txDb,
-            inserted.map((item) => ({
+            });
+            await recordActivity(txDb, SYSTEM_ACTOR, {
               companyId,
-              actorType: SYSTEM_ACTOR.actorType,
-              actorId: SYSTEM_ACTOR.actorId,
-              agentId: SYSTEM_ACTOR.agentId,
-              runId: SYSTEM_ACTOR.runId,
-              agentApiKeyId: SYSTEM_ACTOR.agentApiKeyId,
-              responsibleUserIdOverride: SYSTEM_ACTOR.responsibleUserId,
               action: "decision_queue_item.seeded",
               entityType: "decision_queue",
               entityId: queue.id,
               details: { sourceKind: item.sourceKind, sourceId: item.sourceId, seedKey: seed.key },
-            })),
-          );
+            });
+          }
         }
         if (insertedAnyItem) {
           await txDb.update(decisionQueues).set({ updatedAt: new Date() })

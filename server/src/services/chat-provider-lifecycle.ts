@@ -422,10 +422,9 @@ function parseTelegramLifecycle(
   ) {
     const title =
       string(migrationChat.title) ??
-      ([string(migrationChat.first_name), string(migrationChat.last_name)]
+      [string(migrationChat.first_name), string(migrationChat.last_name)]
         .filter(Boolean)
-        .join(" ") ||
-        null) ??
+        .join(" ") ??
       string(migrationChat.username) ??
       migrationToId;
     const updateId = numericSequence(payload.update_id);
@@ -465,10 +464,9 @@ function parseTelegramLifecycle(
   if (!available && !unavailable) return [];
   const title =
     string(chat.title) ??
-    ([string(chat.first_name), string(chat.last_name)]
+    [string(chat.first_name), string(chat.last_name)]
       .filter(Boolean)
-      .join(" ") ||
-      null) ??
+      .join(" ") ??
     string(chat.username) ??
     chatId;
   return [

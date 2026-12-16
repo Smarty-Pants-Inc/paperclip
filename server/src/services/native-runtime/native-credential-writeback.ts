@@ -87,8 +87,6 @@ export function prepareNativeCredentialWriteback(input: {
       liveWriteback: { provider: harness, synchronize },
       bindTurn: session => bindAntigravityCredentialTurn(session, {
         managedHome, credential, runtimeHome, runtimeStore, saveRotation: () => synchronize(true),
-        cleanupScope: { companyId: input.companyId, accountKey: binding.grantId },
-        deferHandoffToClose: true,
       }),
     };
   }

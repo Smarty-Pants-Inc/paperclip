@@ -59,7 +59,8 @@ type InboundAdmissionInput = {
   scheduledAt: number | null;
   envelope: Pick<InboundEnvelope, "providerEventId" | "addressed" | "eventKind" | "normalized" | "redactedDestinationNormalized" | "githubAutomatic" | "githubIssue">;
 };
-type LeasedReceiverAdmissionState = {
+type GatewayAdmissionState = {
+  lost?: DiscordGatewayOwnership;
   renewed?: { expiresAt: Date; ownership: DiscordGatewayOwnership };
 };
 type InboundAdmissionOptions = {
@@ -75,7 +76,7 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
   const { admitTeamsDestination } = createTeamsDestinationAdmission({ ensureResource });
   const { admitTelegramDestination } = createTelegramDestinationAdmission({ ensureResource });
   const { admitPhotonDestination } = createPhotonDestinationAdmission({ ensureResource });
-  async function admitInboundMessage(input: InboundAdmissionInput, leasedReceiverState: LeasedReceiverAdmissionState) {
+  async function admitInboundMessage(input: InboundAdmissionInput, discordGatewayAdmissionState: GatewayAdmissionState) {
     const { endpoint, thread, message, trigger, runtimeContext, admittedDeliveryId, deferDrainUntilFollowup, scheduledAt, envelope } = input;
     const { providerEventId, addressed, eventKind, normalized, redactedDestinationNormalized, githubAutomatic, githubIssue } = envelope;
     return await db.transaction(async (tx) => {
@@ -133,19 +134,19 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         // locked so a standby takeover cannot be followed by an obsolete
         // callback write. This renews only the exact token that authenticated
         // the callback; generation and credential checks above remain intact.
-        const receiverOwnership =
+        const gatewayOwnership =
           await renewDiscordGatewayOwnershipForMessageAdmission(
             tx,
             endpoint.id,
             runtimeContext,
           );
-        if (receiverOwnership.kind === "lost") {
-          return {
-            kind: "lease_lost" as const,
-            ownership: receiverOwnership.ownership,
-          };
+        if (gatewayOwnership.kind === "lost") {
+          if (gatewayOwnership.ownership) {
+            discordGatewayAdmissionState.lost = gatewayOwnership.ownership;
+          }
+          return null;
         }
-        leasedReceiverState.renewed = receiverOwnership;
+        discordGatewayAdmissionState.renewed = gatewayOwnership;
       }
       let provisionalTeamsSetupReply = false;
       let destinationAccepting = true;
@@ -424,7 +425,6 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
           .where(eq(chatEndpoints.id, endpoint.id));
       }
       return {
-        kind: "admitted" as const,
         accepting,
         candidate: candidate ?? null,
         provisionalTeamsSetupReply,

@@ -13,7 +13,6 @@ import {
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
-  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   maybeRunSandboxInstallCommand,
   ensureAdapterExecutionTargetDirectory,
@@ -125,7 +124,6 @@ export async function testEnvironment(
     env.GEMINI_CLI_TRUST_WORKSPACE = "true";
   }
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
-  const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
   const installCheck = await maybeRunSandboxInstallCommand({
     runId,
     target,
@@ -136,7 +134,7 @@ export async function testEnvironment(
   });
   if (installCheck) checks.push(installCheck);
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, env, { localEnv: runtimeEnv });
     checks.push({
       code: "gemini_command_resolvable",
       level: "info",

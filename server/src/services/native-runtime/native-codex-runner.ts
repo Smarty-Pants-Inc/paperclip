@@ -1,4 +1,3 @@
-import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, chmodSync, constants, mkdirSync } from "node:fs";
@@ -505,7 +504,7 @@ export async function executeNativeCodexRunner(input: {
     cwd: input.cwd,
     detached: process.platform !== "win32",
     env: {
-      ...withoutServerEnvironmentMarker(process.env),
+      ...process.env,
       ...input.environment,
       PAPERCLIP_RUNNER_BOOTSTRAP_TICKET: prepared.bootstrapTicket,
     },

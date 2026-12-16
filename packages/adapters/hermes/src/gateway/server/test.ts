@@ -4,7 +4,6 @@ import type {
   AdapterEnvironmentTestResult,
 } from "@paperclipai/adapter-utils";
 import { asString } from "@paperclipai/adapter-utils/server-utils";
-import { GatewayAddressRefusedError, gatewayFetch, type HermesGatewayNetwork } from "./network.js";
 import {
   allowsInsecureRemoteHttp,
   isLoopbackHostname,
@@ -58,7 +57,6 @@ function errorDetail(err: unknown): string {
 
 export async function testEnvironment(
   ctx: AdapterEnvironmentTestContext,
-  network?: HermesGatewayNetwork,
 ): Promise<AdapterEnvironmentTestResult> {
   const checks: AdapterEnvironmentCheck[] = [];
   const apiBaseUrl = asString(ctx.config.apiBaseUrl ?? ctx.config.url, "").trim();
@@ -134,7 +132,7 @@ export async function testEnvironment(
 
   try {
     const healthUrl = apiUrl(parsed, "/health");
-    const response = await gatewayFetch(network)(healthUrl, {
+    const response = await fetch(healthUrl, {
       method: "GET",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -153,12 +151,7 @@ export async function testEnvironment(
         : "Check apiBaseUrl, API_SERVER_KEY, and that the Hermes API server is reachable from Paperclip.",
     });
   } catch (err) {
-    checks.push(err instanceof GatewayAddressRefusedError ? {
-      code: "hermes_gateway_address_not_allowed",
-      level: "error",
-      message: err.message,
-      hint: "Set apiBaseUrl to the gateway's public address.",
-    } : {
+    checks.push({
       code: "hermes_gateway_health_unreachable",
       level: "error",
       message: "Could not reach Hermes Gateway health endpoint.",

@@ -24,18 +24,8 @@ async function render(ids = [first], companyId = "company-1", userId = "human-1"
 }
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  let rafId = 0;
-  const cancelledFrames = new Set<number>();
-  vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
-    const id = ++rafId;
-    queueMicrotask(() => {
-      if (!cancelledFrames.has(id)) cb(16);
-    });
-    return id;
-  }));
-  vi.stubGlobal("cancelAnimationFrame", vi.fn((id: number) => {
-    cancelledFrames.add(id);
-  }));
+  vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
+  vi.stubGlobal("cancelAnimationFrame", vi.fn());
   focused = true; latest = true; visible = true;
   vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visible ? "visible" : "hidden");

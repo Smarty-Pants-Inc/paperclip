@@ -9,6 +9,7 @@ import { NavigationPinButton } from "../components/NavigationPinButton";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { projectPinKey, usePinnedNavigation } from "../hooks/usePinnedNavigation";
 import { ProjectTile } from "../components/ProjectTile";
+import { StatusBadge } from "../components/StatusBadge";
 import { MembershipAction } from "../components/MembershipAction";
 import { StarToggle } from "../components/StarToggle";
 import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGraphic";
@@ -214,6 +215,7 @@ export function Projects() {
                                 {formatDate(project.targetDate)}
                               </span>
                             )}
+                            <StatusBadge status={project.status} />
                             {pins.canPin && (
                               <NavigationPinButton
                                 pinKey={projectPinKey(project)}

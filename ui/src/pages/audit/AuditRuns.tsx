@@ -9,7 +9,6 @@ import { EmptyState } from "@/components/EmptyState";
 import { QueryErrorState, useQueryView, type QueryViewState } from "@/components/QueryView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
-import { formatRunDuration, invocationSourceLabel, readableSource, runInvocationSource } from "@/lib/heartbeat-runs";
 import {
   Select,
   SelectContent,
@@ -19,8 +18,7 @@ import {
 } from "@/components/ui/select";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useSearchParams } from "@/lib/router";
-import { issueUrl, relativeTime } from "@/lib/utils";
-import { AgentScopedRuns } from "./AgentScopedRuns";
+import { relativeTime } from "@/lib/utils";
 
 const ALL = "__all";
 const RUN_LIMIT = 200;
@@ -29,6 +27,20 @@ function runSummary(run: HeartbeatRun) {
   const result = run.resultJson as { summary?: unknown; result?: unknown } | null;
   const value = result?.summary ?? result?.result ?? run.error;
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function runDuration(run: HeartbeatRun) {
+  const start = run.startedAt ? new Date(run.startedAt).getTime() : null;
+  const end = run.finishedAt ? new Date(run.finishedAt).getTime() : null;
+  if (start == null || end == null || !Number.isFinite(start) || !Number.isFinite(end)) return null;
+  const seconds = Math.max(0, Math.round((end - start) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${seconds % 60}s`;
+}
+
+function readableSource(source: string) {
+  return source.replaceAll("_", " ");
 }
 
 function routineRunTitle(run: RoutineRunSummary) {
@@ -100,7 +112,7 @@ function RoutineScopedRuns({
           return (
             <li key={run.id}>
               {run.linkedIssue ? (
-                <Link to={issueUrl(run.linkedIssue)} className={rowClassName}>
+                <Link to={`/issues/${run.linkedIssue.identifier ?? run.linkedIssue.id}`} className={rowClassName}>
                   {content}
                 </Link>
               ) : (
@@ -133,7 +145,7 @@ export function AuditRuns({
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
-    enabled: !routineId && !lockedAgentId,
+    enabled: !routineId,
   });
   const runs = useQuery({
     queryKey: queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId),
@@ -266,15 +278,12 @@ export function AuditRuns({
           icon={agentId !== ALL || status !== ALL ? CircleDotDashed : Activity}
           message={agentId !== ALL || status !== ALL ? "No runs match these filters." : "No runs yet."}
         />
-      ) : lockedAgentId ? (
-        <AgentScopedRuns companyId={companyId} runs={visibleRuns} />
       ) : (
         <ul className="divide-y divide-border border-y border-border" aria-label="Recent runs">
           {visibleRuns.map((run) => {
             const agent = agentById.get(run.agentId);
             const summary = runSummary(run);
-            const sourceLabel = invocationSourceLabel(runInvocationSource(run));
-            const duration = formatRunDuration(run);
+            const duration = runDuration(run);
             return (
               <li key={run.id}>
                 <Link
@@ -292,11 +301,11 @@ export function AuditRuns({
                       <StatusBadge status={run.status} />
                     </div>
                     <p className="mt-1 truncate text-sm text-muted-foreground">
-                      {summary ?? `${sourceLabel} run`}
+                      {summary ?? `${readableSource(run.invocationSource)} run`}
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground sm:justify-end">
-                    <span>{sourceLabel}</span>
+                    <span className="capitalize">{readableSource(run.invocationSource)}</span>
                     {duration ? <span>{duration}</span> : null}
                     <time dateTime={new Date(run.createdAt).toISOString()}>
                       {relativeTime(run.createdAt)}

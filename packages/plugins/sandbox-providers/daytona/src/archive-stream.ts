@@ -80,17 +80,15 @@ export async function streamSandboxArchive(input: {
         `printf '\\n%s\\n' ${quote(ready)}; IFS= read -r script && eval "$(printf %s \"$script\" | base64 -d)"`],
       { cwd: input.cwd, diagnosticsPath: "/dev/null" });
     if (stopped) { await closeArchiveSession(session); return; }
-    const ackFrame = Buffer.from(`${marker}\n`);
-    const doneFrame = Buffer.from(`${done}\n`);
     session.onData(bytes => {
       if (stopped) return;
-      buffer += Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+      buffer += Buffer.from(bytes).toString("utf8");
       if (buffer.length > MAX_BUFFER_BYTES) { fail("Daytona archive stream exceeded its buffer limit"); return; }
-      let offset = 0;
-      for (let newline = buffer.indexOf("\n", offset); newline >= 0; newline = buffer.indexOf("\n", offset)) {
-        const lineEnd = newline > offset && buffer.charCodeAt(newline - 1) === 13 ? newline - 1 : newline;
-        const line = buffer.slice(offset, lineEnd);
-        offset = newline + 1;
+      for (let newline = buffer.indexOf("\n"); newline >= 0; newline = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, newline).replace(/\r$/, "");
+        buffer = buffer.slice(newline + 1);
+        // The bootstrap confirms raw mode before sending the potentially long
+        // archive script, which would exceed a canonical terminal's line cap.
         if (!launched && line === ready) {
           launched = true;
           session!.write(Buffer.from(`${Buffer.from(launch).toString("base64")}\n`));
@@ -99,7 +97,7 @@ export async function streamSandboxArchive(input: {
         if (!started) { if (line === start) started = true; continue; }
         if (line === done && !complete && pendingFrames === 0) {
           complete = true;
-          session!.write(doneFrame);
+          session!.write(Buffer.from(`${done}\n`));
           continue;
         }
         if (!line || complete || !line.startsWith("data:")) { fail("Invalid Daytona archive stream frame"); return; }
@@ -123,10 +121,9 @@ export async function streamSandboxArchive(input: {
           await file.writeFile(data);
           receivedBytes += data.length;
           pendingFrames -= 1;
-          session!.write(ackFrame);
+          session!.write(Buffer.from(`${marker}\n`));
         }).catch(error => { stopped = true; rejectFailure(error); });
       }
-      if (offset > 0) buffer = buffer.slice(offset);
     });
     const exit = await session.wait();
     await pending;

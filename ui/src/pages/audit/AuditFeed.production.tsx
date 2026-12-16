@@ -22,7 +22,7 @@ import { formatActivityVerb } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { agentsApi } from "@/api/agents";
-import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
+import { accessApi } from "@/api/access";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -276,28 +276,13 @@ export function AuditFeed({
   const [exporting, setExporting] = useState(false);
   const [downgradeRecoveryAttempted, setDowngradeRecoveryAttempted] = useState(false);
 
-  const boardAccess = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-    enabled: Boolean(companyId),
-    staleTime: 60_000,
-  });
-  const lacksAgentAuditPermission =
-    evaluateBoardAccessPermission(boardAccess.data, companyId, "audit:view_agent_actions") === "denied";
-  const hasLockedScope = Boolean(lockedAgentId);
-  const skipLockedDirectoryReads = Boolean(
-    hasLockedScope && (boardAccess.isLoading || lacksAgentAuditPermission),
-  );
-
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
-    enabled: Boolean(companyId) && !skipLockedDirectoryReads,
   });
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
     queryFn: () => accessApi.listUserDirectory(companyId),
-    enabled: Boolean(companyId) && !skipLockedDirectoryReads,
   });
 
   const agentMap = useMemo(
@@ -333,13 +318,6 @@ export function AuditFeed({
       || dateTo,
   );
 
-  const hasPrivilegedFilters = Boolean(
-    !hasLockedScope && (agent !== ALL || responsibleUser !== ALL),
-  );
-  const requiresPrivilegedPermission = resolvedMode === "agents" || hasPrivilegedFilters || hasActiveFilters;
-  const boardAccessPendingForPrivileged = boardAccess.isLoading && requiresPrivilegedPermission;
-  const clientPermissionDenied = lacksAgentAuditPermission && requiresPrivilegedPermission;
-
   const feed = useInfiniteQuery({
     queryKey: queryKeys.audit.agentActions(companyId, {
       actorScope: filters.actorScope,
@@ -352,7 +330,6 @@ export function AuditFeed({
     }),
     queryFn: ({ pageParam }) =>
       auditApi.listAgentActions(companyId, { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined }),
-    enabled: Boolean(companyId) && !boardAccessPendingForPrivileged && !clientPermissionDenied,
     initialPageParam: null as string | null,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     // The shared retry policy already covers this: a 403 never retries, a
@@ -360,8 +337,7 @@ export function AuditFeed({
   });
 
   const feedView = useQueryView(feed);
-  const permissionDenied =
-    clientPermissionDenied || (feed.error instanceof ApiError && feed.error.status === 403);
+  const permissionDenied = feed.error instanceof ApiError && feed.error.status === 403;
   const hasBasicPage = feed.data?.pages.some((page) => page.accessTier === "basic") ?? false;
   const hasFullPage = feed.data?.pages.some((page) => page.accessTier === "full") ?? false;
 
@@ -376,8 +352,7 @@ export function AuditFeed({
   }, [feed.data, hasBasicPage]);
   // Access may be revoked between cursor requests. Treat the least-privileged
   // page as authoritative until every cached page has been fetched again.
-  const accessTier =
-    hasBasicPage || lacksAgentAuditPermission ? "basic" : feed.data?.pages[0]?.accessTier;
+  const accessTier = hasBasicPage ? "basic" : feed.data?.pages[0]?.accessTier;
   const hasMixedAccessTiers = hasBasicPage && hasFullPage;
   const canUseAdvancedControls = lockedAgentId
     ? true

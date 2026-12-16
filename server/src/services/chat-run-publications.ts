@@ -130,8 +130,8 @@ export async function githubLatestTaskResponseUrl(
   )).where(and(
     eq(chatActions.companyId, input.companyId),
     eq(chatActions.endpointId, input.endpointId),
-    sql`${chatActions.kind} = 'github_review_publication'`,
-    sql`${chatActions.status} = 'processed'`,
+    eq(chatActions.kind, "github_review_publication"),
+    eq(chatActions.status, "processed"),
     sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
     sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
     sql`${chatActions.payload}->'session'->>'agentId' = (select ${chatEndpoints.assignedAgentId}::text from ${chatEndpoints}
@@ -175,7 +175,7 @@ export async function githubRunReplyState(
     .where(and(
       eq(chatActions.companyId, input.companyId),
       eq(chatActions.endpointId, input.endpointId),
-      sql`${chatActions.kind} = 'github_review_publication'`,
+      eq(chatActions.kind, "github_review_publication"),
       sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
       sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
       sql`${chatActions.payload}->'session'->>'runId' = ${input.runId}`,
@@ -475,9 +475,8 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         chatConversations,
         and(
           eq(chatConversations.companyId, heartbeatRuns.companyId),
-          // The sweep source keeps the bound task id as text (it is matched as text inside the source).
           sql`${issueIdFromContext} = ${chatConversations.issueId}::text`,
-          sql`${chatConversations.state} in ('active', 'waiting')`,
+          inArray(chatConversations.state, ["active", "waiting"]),
         ),
       )
       .innerJoin(
