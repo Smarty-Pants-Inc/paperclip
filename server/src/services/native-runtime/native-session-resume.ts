@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
 import { readNativeStartupCleanup } from "./native-startup-cleanup-marker.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
-import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNotNull, ne, not, or, sql } from "drizzle-orm";
 import {
   heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db,
 } from "@paperclipai/db";
@@ -310,6 +310,8 @@ type NativeSessionResumeSelection = {
 };
 
 const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
+/** Unstarted follow-ups skipped on the way to their source. */
+const NATIVE_RESUME_SKIP_LIMIT = 256;
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
 
 export async function findNativeSessionResumeRun(db: Db, input: NativeSessionResumeSelection) {
@@ -320,17 +322,21 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     } catch { /* measuring only */ }
     return null;
   }
-  const barrier = await selectNativeSessionResumeBarrier(db, input, []);
+  const barrier = await selectNativeSessionResumeBarrier(db, input, null);
   // A failed follow-up may have started a process/controller without a turn.
   // Select its inherited source only when every skipped run has no own
   // checkpoint, result or provider progress and inherited that exact session.
+  // The search goes on strictly older than the last skipped run, so a long run of such
+  // follow-ups does not hide the source behind them (the 32-run window is taken anew from each skipped run).
   const skipped: NonNullable<typeof barrier>[] = [];
   let selected = barrier;
-  while (selected && skipped.length < NATIVE_RESUME_CANDIDATE_WINDOW &&
+  while (selected && skipped.length < NATIVE_RESUME_SKIP_LIMIT &&
       await isUnstartedInheritedFollowUp(db, input, selected)) {
     skipped.push(selected);
-    selected = await selectNativeSessionResumeBarrier(db, input, skipped.map(run => run.id));
+    selected = await selectNativeSessionResumeBarrier(db, input, selected.id);
   }
+  // A search that ran out of its bound is not a proof that the source was found.
+  if (selected && skipped.length >= NATIVE_RESUME_SKIP_LIMIT && await isUnstartedInheritedFollowUp(db, input, selected)) return barrier;
   if (!skipped.length) return selected;
   const source = record(selected?.runnerProfileJson.sessionCheckpoint);
   const inherited = selected !== null && typeof source.sessionId === "string" && skipped.every(run => {
@@ -450,7 +456,9 @@ export async function nativeRunHasNoProviderWork(db: Db,
   return !(await nativeSessionProviderEvidence(db, [runId])).has(runId);
 }
 
-async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[]) {
+/** The newest barrier among the window of the 32 newest runs of the session, strictly older than `olderThanRunId` when given. The cursor is a run row compared by
+ * (created_at, id) in SQL (never a JS Date), so a search that skips runs goes on past them. */
+async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, olderThanRunId: string | null) {
   const candidates = db.$with("native_resume_candidates").as(db
     .select({
       id: heartbeatRuns.id,
@@ -472,6 +480,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         eq(heartbeatRuns.agentId, input.agentId),
         eq(heartbeatRuns.nativeIssueId, input.issueId),
         eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+        olderThanRunId ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${olderThanRunId}::uuid and hr.company_id = ${input.companyId}::uuid)` : undefined,
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -480,7 +489,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
   const barrier = db.$with("native_resume_barrier").as(db
     .select()
     .from(candidates)
-    .where(and(skippedRunIds.length ? notInArray(candidates.id, skippedRunIds) : undefined, or(
+    .where(or(
       ne(candidates.runtimeMode, "native"),
       not(inArray(candidates.status, terminalStatuses)),
       candidates.hasCheckpoint,
@@ -495,7 +504,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
           eq(heartbeatRunEvents.runId, candidates.id),
           inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
         ))),
-    )))
+    ))
     .orderBy(desc(candidates.createdAt), desc(candidates.id))
     .limit(1));
   const [run] = await db.with(candidates, barrier)

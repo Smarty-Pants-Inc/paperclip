@@ -221,6 +221,38 @@ const supported = Boolean(externalUrl) || (await getEmbeddedPostgresTestSupport(
     expect(selected?.runnerProfileJson.sessionCheckpoint).toBe(0);
   });
 
+  /** The saved run's durable controller checkpoint: what controller recovery loads when it selects that run. */
+  async function seedDurableCheckpoint(saved: { id: string }, runnerInstanceId: string) {
+    const stateDir = mkdtempSync(`${tmpdir()}/paperclip-resume-proj-`);
+    try {
+      const controller = new DurablePrpControlPlane({
+        stateDirectory: stateDir,
+        identity: {
+          runId: saved.id,
+          normalizedSessionId,
+          runnerInstanceId,
+          environmentLeaseId: "lease-1",
+          turnId: "turn-1",
+          itemId: "item-1",
+        },
+        expectedRunnerVersion: "0.0.0",
+        expectedRunnerDigest: `sha256:${"b".repeat(64)}`,
+      });
+      const durableCheckpoint = captureLegacyDurablePrpCheckpoint(
+        JSON.stringify(controller.store.state),
+        { runId: saved.id, runnerInstanceId, normalizedSessionId },
+        { version: "0.0.0", digest: `sha256:${"b".repeat(64)}` },
+      );
+      await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, {
+        companyId,
+        issueId,
+        runId: saved.id,
+      }, durableCheckpoint));
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
   it("skips pre-turn failed follow-ups that never started execution or provider work", async () => {
     const savedId = randomUUID();
     const savedCheckpoint = {
@@ -266,34 +298,7 @@ const supported = Boolean(externalUrl) || (await getEmbeddedPostgresTestSupport(
     const retryRun = run(20, { id: currentRunId, status: "running" });
 
     await db.insert(heartbeatRuns).values([saved, followUp, retryRun]);
-    const stateDir = mkdtempSync(`${tmpdir()}/paperclip-resume-proj-`);
-    try {
-      const controller = new DurablePrpControlPlane({
-        stateDirectory: stateDir,
-        identity: {
-          runId: saved.id,
-          normalizedSessionId,
-          runnerInstanceId,
-          environmentLeaseId: "lease-1",
-          turnId: "turn-1",
-          itemId: "item-1",
-        },
-        expectedRunnerVersion: "0.0.0",
-        expectedRunnerDigest: `sha256:${"b".repeat(64)}`,
-      });
-      const durableCheckpoint = captureLegacyDurablePrpCheckpoint(
-        JSON.stringify(controller.store.state),
-        { runId: saved.id, runnerInstanceId, normalizedSessionId },
-        { version: "0.0.0", digest: `sha256:${"b".repeat(64)}` },
-      );
-      await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, {
-        companyId,
-        issueId,
-        runId: saved.id,
-      }, durableCheckpoint));
-    } finally {
-      rmSync(stateDir, { recursive: true, force: true });
-    }
+    await seedDurableCheckpoint(saved, runnerInstanceId);
     await db.insert(nativeRunFinalizations).values([
       {
         companyId,
@@ -337,6 +342,48 @@ const supported = Boolean(externalUrl) || (await getEmbeddedPostgresTestSupport(
       .where(eq(nativeRunFinalizations.runId, followUp.id));
     expect((await select())?.id).toBe(saved.id);
   });
+
+  /** A saved owner (succeeded, durable controller checkpoint) followed by `count` failed pre-turn follow-ups, each carrying a checkpoint rebound to itself, then the
+   * run being prepared. `blocker` puts a run the provider ended terminally between the owner and the follow-ups. */
+  async function seedOwnerBehindFollowUps(count: number, blocker = false) {
+    const savedId = randomUUID(), runnerInstanceId = randomUUID();
+    const savedCheckpoint = { sessionId: "provider-session", cursor: 4, activeTurnId: null, terminal: null, pendingRuntimeRequests: [],
+      identity: { companyId, issueId, runId: savedId, agentId, sessionId: normalizedSessionId } };
+    const saved = run(0, { id: savedId, status: "succeeded", runnerInstanceId, processPid: 17, processGroupId: 19, processStartedAt: at(0),
+      runnerProfileJson: { ...profile, sessionCheckpoint: savedCheckpoint, nativeControllerRecovery: createNativeControllerRecovery(savedCheckpoint as never,
+        { configDigest: `sha256:${"a".repeat(64)}`, processConfigDigest: null }, { runId: savedId, runnerInstanceId, normalizedSessionId }) } });
+    const rebound = (id: string) => ({ ...savedCheckpoint, cursor: null, identity: { ...savedCheckpoint.identity, runId: id } });
+    const terminal = run(1, { status: "failed", errorCode: "native_provider_terminal_failed", processPid: 18, processGroupId: 20, processStartedAt: at(1),
+      runnerProfileJson: { nativeExecutionInput, sessionCheckpoint: { ...savedCheckpoint, identity: { ...savedCheckpoint.identity, runId: randomUUID() } } } });
+    const followUps = Array.from({ length: count }, (_, index) => { const id = randomUUID();
+      return run(2 + index, { id, status: "failed", errorCode: "runner_revision_mismatch", runnerInstanceId: null, processPid: null, processGroupId: null,
+        processStartedAt: null, sessionIdAfter: null, runnerProfileJson: { nativeExecutionInput, sessionCheckpoint: rebound(id) } }); });
+    const current = run(count + 10, { id: currentRunId, status: "running" });
+    await db.insert(heartbeatRuns).values([saved, ...(blocker ? [terminal] : []), ...followUps, current]);
+    await seedDurableCheckpoint(saved, runnerInstanceId);
+    await db.insert(nativeRunFinalizations).values([{ companyId, issueId, runId: saved.id, phase: "committed", resultId: null, leaseOwner: null, controllerPid: 17 },
+      ...followUps.map(followUp => ({ companyId, issueId, runId: followUp.id, phase: "terminal_failure", failureCode: "runner_revision_mismatch", resultId: null,
+        leaseOwner: null, controllerPid: 4242 }))]);
+    return { saved, terminal, newest: followUps[followUps.length - 1]!, lookup: { companyId, agentId, issueId, normalizedSessionId, currentRunId, beforeCreatedAt: at(count + 30) } };
+  }
+
+  // The window is a page, not a limit: the saved owner is selected, by selection and by controller recovery (the two the executor uses), however many
+  // unstarted follow-ups lie between it and the run being prepared (31 fit one window with the owner; more did not).
+  it.each([31, 32, 140])("selects the saved owner behind %i unstarted follow-ups, for selection and for controller recovery", async count => {
+    const { saved, lookup } = await seedOwnerBehindFollowUps(count);
+    expect((await findNativeSessionResumeRun(db, lookup))?.id).toBe(saved.id);
+    const recovered = await resolveNativeControllerRecovery(db, { companyId, agentId, issueId, currentRunId, normalizedSessionId });
+    expect(recovered.kind).toBe("recoverable");
+    if (recovered.kind === "recoverable") expect(recovered.checkpoint.runId).toBe(saved.id);
+  }, 120_000);
+
+  // A run the provider ended terminally is a barrier beyond the window too: nothing earlier than it is loaded.
+  it.each([3, 40])("never selects the owner behind a provider-terminal run (%i unstarted follow-ups after it)", async count => {
+    const { saved, lookup } = await seedOwnerBehindFollowUps(count, true);
+    expect((await findNativeSessionResumeRun(db, lookup))?.id).not.toBe(saved.id);
+    const recovered = await resolveNativeControllerRecovery(db, { companyId, agentId, issueId, currentRunId, normalizedSessionId });
+    expect(recovered.kind === "recoverable" && recovered.checkpoint.runId === saved.id).toBe(false);
+  }, 120_000);
 
   it.each([
     "process-start-event",
