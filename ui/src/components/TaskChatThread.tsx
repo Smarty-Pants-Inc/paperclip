@@ -1780,19 +1780,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const deferred = new Set<string>();
     if (!deferSavedCompletedTranscripts) return deferred;
     const pendingInteractionRunIds = new Set<string>();
+    const cardRunIds = new Set<string>();
     if (interactions) {
       for (const interaction of interactions) {
-        if (interaction.status === "pending" && interaction.sourceRunId) {
-          pendingInteractionRunIds.add(interaction.sourceRunId);
-        }
+        if (!interaction.sourceRunId) continue;
+        cardRunIds.add(interaction.sourceRunId);
+        if (interaction.status === "pending") pendingInteractionRunIds.add(interaction.sourceRunId);
       }
     }
     // A run that asked the person (it yielded, or its card still waits) may have words only in its transcript,
-    // so neither a slow read nor a saved answer defers it.
+    // so a saved answer does not defer it.
     const asked = (runId: string) =>
       acceptedSemanticResultDisposition(linkedRunMetaById.get(runId)?.resultJson) === "yielded" || pendingInteractionRunIds.has(runId);
+    // Nor does a slow read, even once its card is answered, so the turn stays put.
     if (compactTranscriptDeferral) {
-      for (const run of runs) if (slowSettledTranscriptRunIds.has(run.id) && !asked(run.id)) deferred.add(run.id);
+      for (const run of runs) {
+        if (slowSettledTranscriptRunIds.has(run.id) && !asked(run.id) && !cardRunIds.has(run.id)) deferred.add(run.id);
+      }
     }
     for (const run of runs) {
       if (requestedTranscripts.current.ids.has(run.id) || run.status !== "succeeded" ||
