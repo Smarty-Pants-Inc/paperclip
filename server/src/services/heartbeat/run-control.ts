@@ -1593,8 +1593,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             ?? requestedRunCancellation(options.resultJson ?? {}, reason),
           // Promotion must remain fenced after this transaction releases the
           // run lock, before the ordinary Stop path performs its settlement.
+          // The locked run's own fence stays whole (a budget Stop, a claimed request): this adds only what is absent.
           startupCancellation: { requestedAt, beforeNativeSelection: currentRun.runtimeMode === "legacy" && !currentRun.runtimeModeResolvedAt
-            && currentRun.executionStage === "preparing" && parseObject(currentRun.runnerProfileJson?.adapterDispatch).adapterType === "paperclip_runner" },
+            && currentRun.executionStage === "preparing" && parseObject(currentRun.runnerProfileJson?.adapterDispatch).adapterType === "paperclip_runner",
+            ...parseObject(currentRun.resultJson?.startupCancellation) },
         } : {};
         await notifyScheduledRetryCancellation(tx, { companyId: run!.companyId, runId });
         const [fenced] = await tx.update(heartbeatRuns).set({

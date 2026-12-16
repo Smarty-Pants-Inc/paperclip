@@ -3,7 +3,7 @@
 // Ordering is by PostgreSQL advisory locks only.
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { agents, authUsers, companyMemberships, createDb, issues } from "@paperclipai/db";
+import { agents, authUsers, budgetPolicies, companyMemberships, costEvents, createDb, issues } from "@paperclipai/db";
 import { beforeAll, describe, expect, it } from "vitest";
 import { boardAuthService } from "../services/board-auth.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -62,7 +62,8 @@ describeDatabase("Retry on a scheduled run that Stop has fenced", () => {
           const cleanup = createDb(databaseUrl, { maxConnections: 1 });
           try {
             await cleanup.$client.unsafe(`drop trigger if exists retry_expedite_gate on heartbeat_runs;
-              drop trigger if exists retry_fence_gate on heartbeat_runs; drop function if exists held_retry_gate()`);
+              drop trigger if exists retry_fence_gate on heartbeat_runs; drop trigger if exists retry_budget_gate on heartbeat_runs;
+              drop function if exists held_retry_gate(); drop function if exists held_budget_gate()`);
           } finally { await cleanup.$client.end(); }
         }
       }
@@ -136,7 +137,7 @@ describeDatabase("Retry on a scheduled run that Stop has fenced", () => {
       const backoff = await heartbeatService(db).scheduleBoundedRetry(source.id, { delayMs: 3_600_000 });
       expect(backoff).toMatchObject({ outcome: "scheduled", run: { status: "scheduled_retry", retryOfRunId: source.id } });
       const scheduledId = (backoff as { run: { id: string } }).run.id;
-      return { server, sql, gate, waiting, runs, read, click, runsOnce, scheduledId, dispose };
+      return { server, sql, gate, waiting, runs, read, click, runsOnce, scheduledId, dispose, companyId: company.id, agentId: agent!.id };
     } catch (error) {
       await dispose();
       throw error;
@@ -207,6 +208,55 @@ describeDatabase("Retry on a scheduled run that Stop has fenced", () => {
       await runsOnce(scheduledId);
     } finally {
       await dispose();
+    }
+  }, 150_000);
+
+  retryTest("keeps a budget Stop that fan-out committed when an ordinary Stop lands before its delivery", async ({ databaseUrl }) => {
+    const { server, sql, gate, waiting, runs, scheduledId, dispose, companyId, agentId } = await scheduledRun(databaseUrl);
+    const budgetDb = createDb(databaseUrl, { maxConnections: 3 });
+    try {
+      // A real policy that is already over its limit. Its enforcement is marked delivered, so no worker repeats it.
+      const [policy] = await budgetDb.insert(budgetPolicies).values({ companyId, scopeType: "agent", scopeId: agentId,
+        windowKind: "lifetime", amount: 1, enforcementVersion: 1, enforcementDeliveredVersion: 1 }).returning();
+      await budgetDb.insert(costEvents).values({ companyId, agentId, provider: "test", model: "overrun",
+        inputTokens: 1, outputTokens: 1, costCents: 2, occurredAt: new Date() });
+      // Hold every later write of Stop's fence data, once a budget Stop is committed on a run: the budget delivery's
+      // attempt record, and the fence writes of Stop and of the server's own cancellation recovery. The hold is
+      // statement-level, so it locks no run row and Stop's first transaction can run. Stop's first write carries no
+      // such text, and the fan-out's own fence write runs before any budget Stop is committed, so neither is held.
+      await sql.unsafe(`create function held_budget_gate() returns trigger language plpgsql as $$begin
+        if exists (select 1 from heartbeat_runs where result_json->'startupCancellation' ? 'budgetEnforcement')
+          and (position('budgetEnforcement,lastAttemptAt' in current_query()) > 0
+            or position('jsonb_build_object(''startupCancellation''' in current_query()) > 0)
+        then perform pg_advisory_xact_lock(13680448); end if; return null; end$$;
+        create trigger retry_budget_gate before update of result_json on heartbeat_runs
+          for each statement execute function held_budget_gate()`);
+      const hold = await gate(13680448);
+      // The budget fan-out commits its Stop on the scheduled run, then waits at its delivery write.
+      const budget = heartbeatService(budgetDb).cancelBudgetScopeWork({ companyId, scopeType: "agent", scopeId: agentId,
+        enforcement: { policyId: policy!.id, version: 1 } }).then(() => null, (error: unknown) => error);
+      await waiting(13680448);
+      const committed = (await sql`select result_json->'startupCancellation'->'budgetEnforcement' as intent
+        from heartbeat_runs where id=${scheduledId}`)[0];
+      expect(committed!.intent, "the fan-out committed its Stop").toMatchObject({ companyId, scopeType: "agent", scopeId: agentId,
+        policyId: policy!.id, version: 1 });
+      // A board Stop lands in that gap. Its first transaction commits; it then waits at its own fence write.
+      const stop = server.api<{ status: string }>("POST", `/heartbeat-runs/${scheduledId}/cancel`, {});
+      await until("Stop's first write", async () => (await sql`select 1 from heartbeat_runs where id=${scheduledId}
+        and result_json ? 'executionCancellation'`).length > 0);
+      await hold();
+      expect((await stop).status).toBe("cancelled");
+      const delivery = await budget;
+      await sql.unsafe(`drop trigger retry_budget_gate on heartbeat_runs; drop function held_budget_gate()`);
+      const [saved] = await sql`select status, result_json->'startupCancellation'->'budgetEnforcement' as intent
+        from heartbeat_runs where id=${scheduledId}`;
+      expect((await runs()).find(row => row.id === scheduledId)).toMatchObject({ status: "cancelled", started_at: null });
+      // The ordinary Stop leaves the committed budget Stop on the run, and the budget Stop is then delivered.
+      expect.soft(saved!.intent, JSON.stringify({ delivery: String(delivery) })).toMatchObject({ companyId, scopeType: "agent",
+        scopeId: agentId, policyId: policy!.id, version: 1, deliveredAt: expect.any(String) });
+      expect.soft(delivery, "the budget delivery finished").toBeNull();
+    } finally {
+      try { await budgetDb.$client.end({ timeout: 1 }); } finally { await dispose(); }
     }
   }, 150_000);
 });
