@@ -67,6 +67,9 @@ function sensitiveStart(line: string): { index: number; name: number; value: Val
  */
 type ValueDrop = {
   phase: "gap" | "scheme" | "afterScheme" | "value" | "quoted"; word: string; quote: string; escapedQuote: boolean;
+  /** A backslash that ended the last delta: read again with the next delta, so an escape or an escaped closing quote
+   * split after its backslash is still found. */
+  carry: string;
   /** The end of what was dropped, to find a known value the drop stopped inside. */
   dropped: string;
   /** The rest of a known value the drop may have stopped inside: text is held while it matches. */
@@ -103,6 +106,7 @@ function dropValue(drop: ValueDrop, text: string): number {
       case "afterScheme":
         if (char === " " || char === "\t") continue;
         if (char === "\"" || char === "'") { drop.phase = "quoted"; drop.quote = char; continue; }
+        if (char === "\\" && index + 1 === text.length) { drop.carry = char; return -1; }
         if (char === "\\" && (text[index + 1] === "\"" || text[index + 1] === "'")) {
           drop.phase = "quoted"; drop.quote = text[index + 1]!; drop.escapedQuote = true; index++; continue;
         }
@@ -119,8 +123,12 @@ function dropValue(drop: ValueDrop, text: string): number {
         if (VALUE_END_RE.test(char)) return index;
         continue;
       case "quoted":
-        if (drop.escapedQuote ? char === "\\" && text[index + 1] === drop.quote : char === drop.quote) return index;
-        if (char === "\\") index++;
+        if (!drop.escapedQuote && char === drop.quote) return index;
+        if (char !== "\\") continue;
+        // The backslash's next character is in the next delta: read it there, with the backslash.
+        if (index + 1 === text.length) { drop.carry = char; return -1; }
+        if (drop.escapedQuote && text[index + 1] === drop.quote) return index;
+        index++;
         continue;
     }
   }
@@ -337,6 +345,13 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     deltaStreams.delete(stream);
     return text ? { itemId: descriptor.itemId, payload: { ...descriptor.payload, text } } : null;
   };
+  const pickStrings = (source: Record<string, unknown>, keys: readonly string[]) => Object.fromEntries(keys
+    .filter(key => typeof source[key] === "string").map(key => [key, redactor.redact(source[key], key)]));
+  const nestedStrings = (name: string, source: unknown, keys: readonly string[]) => {
+    if (!source || typeof source !== "object" || Array.isArray(source)) return {};
+    const picked = pickStrings(source as Record<string, unknown>, keys);
+    return Object.keys(picked).length ? { [name]: picked } : {};
+  };
   const redactor = {
     values,
     secretSources,
@@ -390,9 +405,13 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
             text = text.slice(taken);
           }
         } else {
+          text = overflow.carry + text;
+          overflow.carry = "";
           const stop = dropValue(overflow, text);
           const longest = candidates[0]?.length ?? 0;
-          overflow.dropped = longest ? (overflow.dropped + (stop === -1 ? text : text.slice(0, stop))).slice(-longest) : "";
+          // A carried backslash is counted as dropped when it is read again.
+          const consumed = stop === -1 ? text.slice(0, text.length - overflow.carry.length) : text.slice(0, stop);
+          overflow.dropped = longest ? (overflow.dropped + consumed).slice(-longest) : "";
           if (stop === -1) return "";
           const straddle = knownStraddle(overflow.dropped, text.slice(stop), candidates);
           if (straddle.rest) { overflow.knownRest = straddle.rest; overflow.tentative = text.slice(stop); return ""; }
@@ -475,7 +494,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       maskedPending.delete(stream);
       const released = shapeMask(stream, output) + REDACTED_EVENT_VALUE;
       shapeContext.set(stream, ((shapeContext.get(stream) ?? "") + REDACTED_EVENT_VALUE).slice(-SHAPE_CONTEXT_CHARS));
-      overflowing.set(stream, { phase: overflowFrom.value, word: "", quote: "", escapedQuote: false, dropped: "", knownRest: "",
+      overflowing.set(stream, { phase: overflowFrom.value, word: "", quote: "", escapedQuote: false, carry: "", dropped: "", knownRest: "",
         tentative: "" });
       return released + redactor.chunk(stream, text.slice(overflowFrom.index), true);
     },
@@ -546,10 +565,13 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         if (pending.has(previous) && !paths.includes(previous)) paths.push(previous);
       }
       if (paths.length) deltaStreams.set(stream, { scope, itemId, messageId, paths,
+        // The tail carries its message's identity as the deltas did: the channel may be named at the top level, on the
+        // item or on the update (a progress message), and a reader takes it from any of them.
         payload: {
-          ...Object.fromEntries(["itemId", "providerItemId", "kind", "channel", "stream"]
-            .filter(key => typeof payload[key] === "string").map(key => [key, redactor.redact(payload[key], key)])),
+          ...pickStrings(payload, ["itemId", "providerItemId", "kind", "channel", "stream"]),
           ...(messageId ? { providerItemId: redactor.redact(messageId, "providerItemId") } : {}),
+          ...nestedStrings("item", payload.item, ["id", "kind", "type", "channel"]),
+          ...nestedStrings("update", payload.update, ["kind", "channel", "providerItemId"]),
         },
       });
       else deltaStreams.delete(stream);

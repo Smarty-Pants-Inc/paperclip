@@ -43,8 +43,9 @@ function event(seq: number, eventType: string, payload: Record<string, unknown>,
   };
 }
 
-const tail = (messageId: string, text: string) =>
-  ({ itemId: ITEM, payload: { itemId: ITEM, kind: "agentMessage", providerItemId: messageId, text } });
+// The tail as the server writes it: its message's identity as the deltas carried it, the channel on the update included.
+const tail = (messageId: string, text: string) => ({ itemId: ITEM, payload: { itemId: ITEM, kind: "agentMessage", channel: "unknown",
+  providerItemId: messageId, update: { kind: "agentMessage", channel: "progress", providerItemId: messageId }, text } });
 const delta = (seq: number, messageId: string, text: string, tails: unknown[] = []) =>
   event(seq, "item.delta", {
     kind: "agentMessage",
@@ -84,5 +85,18 @@ describe("a held word settled after its message", () => {
       delta(1, "msg_a", "Checked "),
       delta(2, "msg_b", "Moving on.", [tail("msg_a", "check_status.")]),
     ])).toEqual(["Checked check_status.\n\nMoving on."]);
+  });
+
+  // A message whose text was all held so far has no row yet: its tail goes where the message began, before the tool call
+  // that followed it.
+  it("shows a fully held message before the tool call that followed it", () => {
+    const rows = nativeRunEventsToTranscript([
+      delta(1, "msg_a", ""),
+      toolStarted(2),
+      delta(3, "msg_b", "Moving on.", [tail("msg_a", "check_status.")]),
+    ]).flatMap((entry) => entry.kind === "assistant" ? [`assistant: ${entry.text}`] : entry.kind.startsWith("tool") ? [entry.kind] : []);
+    expect(rows[0]).toBe("assistant: check_status.");
+    expect(rows.at(-1)).toBe("assistant: Moving on.");
+    expect(rows.length).toBeGreaterThan(2);
   });
 });

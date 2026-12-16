@@ -96,6 +96,7 @@ suite("streamed output split across deltas", () => {
     }
     return {
       messages,
+      tails: rows.flatMap(row => tailsOf(prp(row.payload))),
       // Every stored event still reads back as a valid protocol event (a replay reads them).
       valid: rows.every(row => validatePrpEvent((row.payload as { prpEvent: unknown }).prpEvent).ok),
       stored: rows.map(row => streamed(prp(row.payload))).join(""),
@@ -233,6 +234,22 @@ suite("streamed output split across deltas", () => {
     expect(read.stored).toBe(`${masked}${fields}, "end": "kept"}\nNext.\n`);
   }, 60_000);
 
+  // An escaped value (a JSON string inside a JSON string) past the bound ends at its escaped closing quote. A delta that ends
+  // right after that quote's backslash leaves the quote to the next delta: the value still ends there, and the rest of the
+  // line is kept.
+  it.each([
+    ["the escaped closing quote", '\\"'],
+    ["an escape inside the value", '\\\\'],
+  ])("keeps the rest of a line past the bound when a delta ends after the backslash of %s", async (_case, escape) => {
+    const value = `${"x".repeat(16_400)}${escape === '\\"' ? "" : `${escape}y`}`;
+    const line = `{"config": "{\\"password\\": \\"${value}\\"}", "status": "kept", "next": "also kept"}\n`;
+    const backslash = line.indexOf('\\"}"');
+    const cut = escape === '\\"' ? backslash + 1 : line.indexOf(escape) + 1;
+    const read = await stream([line.slice(0, 8_000), line.slice(8_000, cut), line.slice(cut), "Next.\n"]);
+    for (const copy of [read.stored, read.served, read.logged]) expect(copy).not.toContain("x".repeat(64));
+    expect(read.stored).toBe('{"config": "{\\"password\\":***REDACTED***\\"}", "status": "kept", "next": "also kept"}\nNext.\n');
+  }, 60_000);
+
   // Past the bound the value is dropped up to a delimiter. A registered value the drop stops inside (at its space) is
   // dropped to its end: no part of it is emitted, as the known-value hold never emits one.
   it.each([
@@ -276,6 +293,9 @@ suite("streamed output split across deltas", () => {
       { text: "Moving on.", messageId: "msg_b" },
     ]);
     expect([...read.messages]).toEqual([["msg_a", "Checked check_status."], ["msg_b", "Moving on."]]);
+    // The tail names its message's channel as the deltas did (on the update), so a reader keeps it in the same message.
+    expect(read.tails).toEqual([expect.objectContaining({ payload: expect.objectContaining({ channel: "unknown", providerItemId: "msg_a",
+      update: { kind: "agentMessage", channel: "progress", providerItemId: "msg_a" } }) })]);
     expect(read.valid).toBe(true);
   }, 60_000);
 
