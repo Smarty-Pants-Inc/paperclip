@@ -140,7 +140,8 @@ function TaskChatTurnContent({
           ) : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
-        {item.workHistory && <SavedWork item={item} completed={completed || (item.settled && item.summary.failed === true) || item.workOnly === true} />}
+        {item.workHistory && <SavedWork item={item} completed={completed || (item.settled && item.summary.failed === true) || item.workOnly === true ||
+          item.workHistory.withoutAnswer === true} />}
         {item.items.length > 0 ? (
           <div
             className="flex min-w-0 flex-col gap-2 py-1"
