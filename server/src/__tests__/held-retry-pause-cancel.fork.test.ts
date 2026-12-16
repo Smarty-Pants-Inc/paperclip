@@ -19,6 +19,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 // Fork-only. A Retry pressed under a Pause is accepted and parked (Paperclip's contract). When a pause
 // then cancels that runless receipt, Paperclip's cancel mechanics stay, but the person must be told and
 // the record must say cancelled, never "deferred". Real server routes, real services, real PostgreSQL.
+// Also here: the default Resume (Wake agents on) starts the parked Retry once instead of retiring it as
+// superseded, and a parent's hold reason stays out of the child's Retry answer and the task.
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
 const NOTICE = "Retry cancelled by the pause; press Retry after Resume.";
