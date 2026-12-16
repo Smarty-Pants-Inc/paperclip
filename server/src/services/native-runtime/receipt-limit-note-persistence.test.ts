@@ -98,7 +98,7 @@ describe("receipt-limit note persistence through the real control-plane port", (
       runId, normalizedSessionId: sessionId, turnId: "turn-receipt-limit", itemId: "item-receipt-limit",
       eventType: "harness.diagnostic", priority: 0,
       emittedAt: "2026-12-02T07:14:57.422Z", payload: { ...stopPayload },
-    };
+    } as PrpEvent; // merge note: `generation` is not a PrpEvent field in either tree; the fork's test object is kept as written
     const rows = () => database.select().from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
     )).orderBy(asc(heartbeatRunEvents.sourceSeq));

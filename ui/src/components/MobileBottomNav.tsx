@@ -20,7 +20,6 @@ import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabl
 import { useCachedUnreadChatCount } from "@/hooks/useCachedUnreadChatCount";
 import { useCompanyHomePath } from "@/hooks/useCompanyHomePath";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
-import { Badge } from "@/components/ui/badge";
 
 interface MobileBottomNavProps {
   visible: boolean;
@@ -168,13 +167,9 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
                   <span className="relative inline-flex items-center justify-center">
                     <Icon className={cn("h-(--sz-18px) w-(--sz-18px)", isActive && "stroke-(length:--sw-2_3)")} />
                     {item.badge != null && item.badge > 0 && (
-                      <Badge
-                        variant="ghost"
-                        data-slot="mobile-nav-badge"
-                        className="pointer-events-none absolute -top-1.5 left-3 min-w-4 bg-primary px-1 py-0.5 text-(length:--text-nano) leading-none tabular-nums text-primary-foreground"
-                      >
+                      <span aria-hidden="true" data-slot="mobile-nav-badge" className="mobile-tab-badge pointer-events-none absolute -top-1.5 left-3 tabular-nums">
                         {item.badge > 99 ? "99+" : item.badge}
-                      </Badge>
+                      </span>
                     )}
                   </span>
                   <span className="truncate">{item.label}</span>
