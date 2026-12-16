@@ -465,12 +465,13 @@ fn semantic_result_event(
     }
 }
 
-/// Local Codex app-server and OpenCode server restart their own process and
-/// restore the same conversation after runner loss, so a turn that vanished
+/// Local Codex app-server, OpenCode server and the Pi proxy restart their own
+/// process and restore the same conversation after runner loss (the Pi proxy
+/// reopens the same Pi session file on thread/resume), so a turn that vanished
 /// meanwhile is a restart interruption the controller may continue once. A
 /// Cursor Cloud agent runs remotely; its lost turn is not a process restart.
 fn restart_lost_turn_is_continuable(provider: &str) -> bool {
-    matches!(provider, "codex" | "opencode")
+    matches!(provider, "codex" | "opencode" | "pi_rpc")
 }
 
 /// Longest wait, at a failed provider launch, for the process and process
@@ -6873,6 +6874,7 @@ mod tests {
     fn restart_lost_turns_continue_only_for_locally_restored_providers() {
         assert!(super::restart_lost_turn_is_continuable("codex"));
         assert!(super::restart_lost_turn_is_continuable("opencode"));
+        assert!(super::restart_lost_turn_is_continuable("pi_rpc"));
         assert!(!super::restart_lost_turn_is_continuable("cursor_cloud"));
     }
 
