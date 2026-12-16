@@ -212,7 +212,7 @@ export function ComposerRunSettingsPicker({
   const nextEffortLabel = unsupportedLabel ?? (nextEffort ? levelName(nextEffort) : "Default");
   // Catalog labels are preferred. Until discovery returns, omit provider prefixes
   // without guessing a friendlier name for a custom model ID.
-  const shortModelName = (modelName || "Default").split("/").pop() || "Default";
+  const shortModelName = modelName && modelName !== model ? modelName : (modelName || "Default").split("/").pop() || "Default";
   const stacked = triggerLayout === "stacked";
   const fastAvailable = composerFastAvailable(agent, model);
   const preferredEffort = hasTaskOverrides ? undefined : remembered ? remembered.effort : getLastComposerEffort(companyId);
