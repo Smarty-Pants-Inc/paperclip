@@ -18,6 +18,8 @@ import {
 } from "@paperclipai/db";
 import type { ChatProvider } from "@paperclipai/shared";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { renderPublicationTransportText } from "../services/chat-publication-text-parts.js";
+import { publicChatInteractionTaskUrl } from "../services/chat-interaction-publications.js";
 import { OUTBOUND_FIELD_WITHHELD, OUTBOUND_TEXT_WITHHELD, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -270,13 +272,31 @@ describeEmbeddedPostgres("an agent's chat card masked by its run's registry", ()
     for (let size = 4; size <= value.length; size++) expect(shown).not.toContain(value.slice(0, size));
   });
 
+  const taskUrl = (fixture: Awaited<ReturnType<typeof seedBoundIssue>>) => publicChatInteractionTaskUrl(fixture.issueId);
+
+  // iMessage has no cards: it is sent the publication's text only, which must carry the task's link to answer there.
+  it("sends a withheld decision to iMessage as text with the task's link, and no answer code", async () => {
+    const fixture = await seedBoundIssue(["imessage-photon"]);
+    const { interaction, publications } = await confirmationFromRun(fixture, "Deploy with token: orchidmint now?", async runId => {
+      await createRunSecretRedactionRegistry(db).register(fixture.companyId, runId, "orchidmint");
+    });
+    expect(publications).toHaveLength(1);
+    // The text the transport sends (`renderPublicationTransportText`, as the iMessage delivery sends it).
+    const sent = renderPublicationTransportText(publications[0]!.payload);
+    expect(sent).toContain(taskUrl(fixture));
+    expect(sent).not.toContain("orchidmint");
+    expect(sent).not.toMatch(/\/answer|\/accept|\/reject/i);
+    expect(await db.select().from(chatActions).where(and(eq(chatActions.kind, "photon_interaction"),
+      eq(sql<string>`${chatActions.payload}->>'interactionId'`, interaction.id)))).toEqual([]);
+  });
+
   /** Each card is the withheld notice and a link to the task, with no buttons and no action issued for it. */
   async function expectBoardOnly(fixture: Awaited<ReturnType<typeof seedBoundIssue>>, publications: Array<typeof chatPublications.$inferSelect>) {
     for (const publication of publications) {
       const actions = publication.payload.card?.actions ?? [];
       expect(actions.filter(action => action.type === "callback")).toEqual([]);
       expect(actions).toEqual([expect.objectContaining({ type: "link" })]);
-      expect(publication.payload.text).toBe(OUTBOUND_FIELD_WITHHELD);
+      expect(publication.payload.text).toBe(`${OUTBOUND_FIELD_WITHHELD}\n\nOpen the task in Paperclip: ${taskUrl(fixture)}`);
     }
     const issued = await db.select({ kind: chatActions.kind }).from(chatActions).where(eq(chatActions.companyId, fixture.companyId));
     expect(issued.filter(action => action.kind !== "interaction_wakeup")).toEqual([]);
@@ -293,7 +313,7 @@ describeEmbeddedPostgres("an agent's chat card masked by its run's registry", ()
     });
     expect(publications).toHaveLength(1);
     const payload = publications[0]!.payload;
-    expect(payload.text).toBe(OUTBOUND_TEXT_WITHHELD);
+    expect(payload.text).toBe(`${OUTBOUND_TEXT_WITHHELD}\n\nOpen the task in Paperclip: ${taskUrl(fixture)}`);
     expect(payload.interactionId).toBe(interaction.id);
     expect((payload.card?.actions ?? []).filter(action => action.type === "callback")).toEqual([]);
     expect(await db.select().from(chatActions).where(eq(chatActions.companyId, fixture.companyId))).toEqual([]);

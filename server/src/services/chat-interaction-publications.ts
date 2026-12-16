@@ -517,7 +517,9 @@ export async function enqueueIssueInteractionChatPublications(
           // sent as a notice and a link: it keeps its interaction, so the board's answer still settles it and wakes the
           // agent, but it has no buttons.
           payload: answerable ? maskOutboundDisplayText(payload, outboundValues)
-            : projectSafeChatPublication({ classification: "external", source: "issue_interaction", text: withheldNotice,
+            // Its text carries the task's link too: a channel with no cards (iMessage) sends only the text.
+            : projectSafeChatPublication({ classification: "external", source: "issue_interaction",
+              text: taskUrl ? `${withheldNotice}\n\nOpen the task in Paperclip: ${taskUrl}` : withheldNotice,
               interaction: { id: interaction.id, card: { kind: "status", title: withheldNotice,
                 actions: taskUrl ? [{ type: "link", label: "Open in Paperclip", url: taskUrl }] : [] } } }),
           state: "pending",
