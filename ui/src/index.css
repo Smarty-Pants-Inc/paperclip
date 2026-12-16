@@ -2075,14 +2075,19 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   min-height: var(--task-chat-status-height, calc(var(--spacing) * 8));
   min-width: 0;
   padding-inline: calc(var(--spacing) * 4);
-  font-size: var(--text-sm);
-  line-height: var(--text-sm--line-height);
-  color: var(--foreground);
+  /* One ink, weight and size for the words and the clock: a quiet line, a step under the thread's text. */
+  --task-chat-status-ink: var(--foreground);
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  font-weight: 400;
+  color: var(--task-chat-status-ink);
 }
-.task-chat-status-label { font-weight: 500; white-space: nowrap; }
+.dark .task-chat-status-line { --task-chat-status-ink: var(--muted-foreground); }
+.task-chat-status-label { font-weight: inherit; white-space: nowrap; }
+.task-chat-status-clock { color: inherit; font-weight: inherit; font-size: inherit; }
 .task-chat-status-shimmer {
   --status-shimmer-highlight: oklch(0.5 0 0);
-  background: linear-gradient(90deg, var(--foreground) 0%, var(--foreground) 38%, var(--status-shimmer-highlight) 50%, var(--foreground) 62%, var(--foreground) 100%);
+  background: linear-gradient(90deg, var(--task-chat-status-ink) 0%, var(--task-chat-status-ink) 38%, var(--status-shimmer-highlight) 50%, var(--task-chat-status-ink) 62%, var(--task-chat-status-ink) 100%);
   background-size: 200% 100%;
   background-clip: text;
   -webkit-background-clip: text;
