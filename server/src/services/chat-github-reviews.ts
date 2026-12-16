@@ -28,6 +28,7 @@ import { z } from "zod";
 import {
   toolInvocations,
   agents,
+  agentWakeupRequests,
   chatActions,
   chatConversations,
   chatDeliveries,
@@ -42,6 +43,7 @@ import {
   projects,
   type Db,
 } from "@paperclipai/db";
+import { SUPERSEDED_REVIEW_REPLACEMENT_KEY } from "./superseded-review-replacement.js";
 import {
   githubCommitSchema,
   type GitHubAutomaticEventContext,
@@ -608,6 +610,12 @@ export function githubChatReviewService(
     }, deliveries.map(delivery => delivery.id));
     const newer = deliveries.length > 0;
     if (wakeId && stopSupersededRun) {
+      // Bind the exact replacement to the review it replaces before stopping it: recovery treats the stopped review as
+      // replaced only while this wake (or a run started from it) survives.
+      await db.update(agentWakeupRequests).set({
+        payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({
+          [SUPERSEDED_REVIEW_REPLACEMENT_KEY]: source.run.id })}::jsonb`,
+      }).where(and(eq(agentWakeupRequests.companyId, source.run.companyId), eq(agentWakeupRequests.id, wakeId)));
       const stopped = await stopSupersededRun(source.run.id).then(
         result => result?.status === "cancelled",
         () => {

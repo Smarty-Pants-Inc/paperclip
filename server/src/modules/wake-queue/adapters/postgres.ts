@@ -31,6 +31,8 @@ import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql, type SQL } from
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
+import { supersededReviewReplacedSql } from "../../../services/superseded-review-replacement.js";
+import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../../../services/workspace-restore-recovery-state.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
@@ -1017,6 +1019,21 @@ async function wakesWaitingOnSettledHold(tx: Db, input: { companyId: string; iss
   return owned;
 }
 
+/** A stopped run's files are not kept yet: the workspace it prepared is not settled (still `prepared`), no files hold is
+ * recorded on the run, and the run could change the task's files. The cancelled-workspace preservation decides it. */
+async function supersededReviewFilesPending(tx: Db, scope: { companyId: string; runId: string }): Promise<boolean> {
+  const [row] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, runtimeMode: heartbeatRuns.runtimeMode,
+    driverKind: heartbeatRuns.driverKind, runnerProfileJson: heartbeatRuns.runnerProfileJson, resultJson: heartbeatRuns.resultJson })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId)));
+  if (!row) return false;
+  const profile = row.runnerProfileJson ?? {};
+  const state = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>).state : undefined;
+  const prepared = state(profile.nativeWorkspaceSync) === "prepared" || state(profile.remoteWorkspace) === "prepared";
+  return prepared && !hasRequiredWorkspaceRecovery(row.resultJson) && !nativeRunHasNoWorkspaceAccess(row);
+}
+
 async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
   const applies =
     run.runtimeMode === "native" &&
@@ -1024,6 +1041,16 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
+  // The system stopped a GitHub review because a newer review of the current head is queued: while that replacement
+  // exists, the stop is intended and the replacement carries the task, so it is no incident that blocks the task again.
+  // With no replacement left, the stopped review's work is held like any stopped run's.
+  if (run.status === "cancelled" && run.errorCode === "github_review_superseded") {
+    const [stopped] = await tx.select({ replaced: supersededReviewReplacedSql({ id: sql`${heartbeatRuns.id}`,
+      companyId: sql`${heartbeatRuns.companyId}`, agentId: sql`${heartbeatRuns.agentId}`, status: sql`${heartbeatRuns.status}`,
+      errorCode: sql`${heartbeatRuns.errorCode}`, createdAt: sql`${heartbeatRuns.createdAt}` }, sql`${issue.id}`) })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, run.id)));
+    if (stopped?.replaced === true) return false;
+  }
   // A pause's stop is intentional: the task keeps its status and resuming
   // continues it. It is never a reconciliation incident with no control. A
   // termination that replaced the pause shares its stop reason, so the agent
@@ -1628,8 +1655,17 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (settledHoldWakeIds && !settledHoldWakeIds.length) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
+        // A GitHub review the system stopped as superseded stays terminal_failure too; the replacement review queued
+        // behind it is the task's next turn (the admission below still checks every hold).
+        const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
+        // That replacement starts only once the stopped review's files are kept. While the workspace the run prepared is
+        // not settled and no files hold is recorded on the run, they have not reached the task's workspace, so the
+        // replacement waits; once their hold is recorded, that hold holds it until the files are back.
+        if (supersededReview && await supersededReviewFilesPending(tx, { companyId: input.companyId, runId: run.id })) {
+          return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+        }
         if (input.resumeStrandedQueue && run.runtimeMode === "native" && !agentRunSupersededByFreshContinuation(run)
-          && !settledHoldRelease) {
+          && !settledHoldRelease && !supersededReview) {
           const [finalized] = contextIssueId && run.nativeIssueId === contextIssueId
             ? await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
                 eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id),

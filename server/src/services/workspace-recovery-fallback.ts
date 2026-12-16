@@ -10,6 +10,9 @@ import {
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
+import { supersededReviewReplacedSql } from "./superseded-review-replacement.js";
+import { liftInterruptionBlock } from "./interruption-block-release.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { logger } from "../middleware/logger.js";
 import { assertWorkspaceFilePathAllowed } from "./workspace-file-resources.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
@@ -295,13 +298,20 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   return settled && hasRemoteTerminationReceipt(settled) ? "stopped" : "unconfirmed";
 }
 
+/** The route a superseded review's task names when no replacement is left: only a person's message continues it. */
+export const SUPERSEDED_REVIEW_PERSON_ROUTE = "A newer review replaced this one, so it does not continue by itself. "
+  + "Send a message to continue the task from the last saved version.";
+
 /**
  * Settles a retained-file hold whose source can never be verified. In one
  * transaction it abandons the unverified workspace epoch, resolves the hold
  * with a named outcome, and hands the task to its normal continuation from the
  * last committed save. Waiting user input continues the task itself; otherwise
- * the recovery delivery starts one continuation. Bounded and idempotent: a
- * settled hold is never revisited, and a lost race leaves the hold unchanged.
+ * the recovery delivery starts one continuation. A GitHub review the system
+ * stopped as superseded is never continued: its replacement's block is lifted,
+ * or, with none left, the task waits for a person's message. Bounded and
+ * idempotent: a settled hold is never revisited, and a lost race leaves the
+ * hold unchanged.
  */
 export async function continueFromLastSavedWorkspace(input: Source & {
   db: Db; environmentRuntime: EnvironmentRuntimeService; ownership: Ownership;
@@ -347,12 +357,26 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // failure that nothing changed since) still names it. Otherwise a newer
     // decision owns the block: it is kept and no continuation is started.
     const ownsBlock = holdOwnsBlockedStatus(action, issue, run);
-    const dispatchable = issue.status !== "blocked" || ownsBlock;
+    // A GitHub review the system stopped as superseded is never continued automatically, with or without its
+    // replacement: a continuation could carry the old review's GitHub delivery to an old head. Its hold is settled
+    // with no continuation, and the task keeps its block; a person's message continues it.
+    const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
+    // Its replacement, while it still waits or runs, is the task's next review: the stopped review's own block is lifted
+    // for it (the superseded-review guard's rule and helpers).
+    const [replacement] = supersededReview ? await tx.select({ replaced: supersededReviewReplacedSql({ id: sql`${heartbeatRuns.id}`,
+      companyId: sql`${heartbeatRuns.companyId}`, agentId: sql`${heartbeatRuns.agentId}`, status: sql`${heartbeatRuns.status}`,
+      errorCode: sql`${heartbeatRuns.errorCode}`, createdAt: sql`${heartbeatRuns.createdAt}` }, sql`${issue.id}`) })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, run.id))) : [];
+    const replacedReview = replacement?.replaced === true;
+    const dispatchable = !supersededReview && (issue.status !== "blocked" || ownsBlock);
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
+    const continues = supersededReview
+      ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from the last saved version.`
+      : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version.`;
     const userText = quarantine.state === "captured"
-      ? `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version. Those files are attached to the task, unapplied.`
-      : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version. Those files could not be read.`;
+      ? `${continues} Those files are attached to the task, unapplied.`
+      : `${continues} Those files could not be read.`;
     const evidence = { ...action.evidence, automaticRecovery: undefined, [RETAINED_SOURCE_FALLBACK_CHECK_KEY]: undefined,
       retainedSourceFallback: { ...fallback, failureCode: current.system.failure?.code ?? null, recordedAt: now.toISOString() },
       workspaceRecovery: { ...(readWorkspaceRecovery(action.evidence) ?? {}), message: userText, retryable: false },
@@ -367,7 +391,23 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (ownsBlock) {
+    if (supersededReview && replacedReview) {
+      const [otherOpen] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+        inArray(issueRecoveryActions.status, ["active", "escalated"]), ne(issueRecoveryActions.id, action.id))).limit(1);
+      if (!otherOpen) {
+        const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
+          eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`));
+        // Register the replacement's saved wake before the write that frees it.
+        await notifyDeferredExecutionWork(tx as unknown as Db, { companyId: input.companyId });
+        await liftInterruptionBlock(tx as unknown as Db, issue, holds, [run], null, "superseded_run_replaced");
+      }
+    } else if (supersededReview && ownsBlock) {
+      // No replacement is left: the task waits for a person, and its block names the route.
+      await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: SUPERSEDED_REVIEW_PERSON_ROUTE }, updatedAt: now })
+        .where(and(eq(issues.companyId, input.companyId), eq(issues.id, issue.id), eq(issues.status, "blocked")));
+    }
+    if (ownsBlock && !supersededReview) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
     }
