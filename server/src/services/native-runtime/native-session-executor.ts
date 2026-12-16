@@ -23469,6 +23469,9 @@ export function createRemoteNativeArtifactPreparation(input: {
     }
   };
 
+  // Every later launch step runs Node, and a just-restored sandbox first reads it from its lazy disk
+  // (about 0.2-0.4 s). Start it now, detached, while the controller finishes preparing.
+  const pageInNode = 'if command -v node >/dev/null 2>&1; then if command -v setsid >/dev/null 2>&1; then (setsid node -e 0 </dev/null >/dev/null 2>&1 &); else (node -e 0 </dev/null >/dev/null 2>&1 &); fi; fi';
   const verifyFixedRunner = async (requiredMode: "dial_wss" | "listen_ws") => {
     const digest = (await cachedFileSha256(controllerRunnerBinary)).slice("sha256:".length);
     // Check the fixed install before running it. The workspace link preserves the
@@ -23477,6 +23480,7 @@ export function createRemoteNativeArtifactPreparation(input: {
       command: "/bin/sh",
       args: ["-c", [
         'set -eu; runner=/opt/paperclip-runner/bin/paperclip-runnerd; expected=$1; destination=$2; shift 2',
+        pageInNode,
         'test -f "$runner" && test -x "$runner" || exit 1',
         'for path in / /opt /opt/paperclip-runner /opt/paperclip-runner/bin "$runner"; do',
         '  test ! -L "$path" && test ! -w "$path" || exit 1',
@@ -23578,6 +23582,35 @@ export function createRemoteNativeArtifactPreparation(input: {
         return false;
       }
     };
+    // A retained runnerd is checked in ONE command: the controller's digest, then its build metadata
+    // with the provider-pack inventory. A digest mismatch says so (exit 86) and staging runs as
+    // before. Any other failure keeps the old two-command path.
+    const verifyRetainedRunner = async (): Promise<"verified" | "mismatch" | "unknown"> => {
+      const expected = (await cachedFileSha256(controllerRunnerBinary)).slice("sha256:".length);
+      const result = await remoteCommandRunner.execute({
+        command: "sh",
+        args: ["-c", [
+          'set -u; runner=$1; expected=$2; shift 2',
+          pageInNode,
+          'test -x "$runner" || exit 86',
+          'if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$runner") || exit 86; else sum=$(shasum -a 256 "$runner") || exit 86; fi',
+          'test "${sum%% *}" = "$expected" || exit 86',
+          'exec "$runner" --build-metadata "$@"',
+        ].join("\n"), "paperclip-retained-runner-artifact", remoteBinary, expected, ...packMetadataArgs()],
+        cwd: remoteTarget.remoteCwd,
+        bypassSession: true,
+        timeoutMs: 30_000,
+      }).catch(() => null);
+      if (!result || result.timedOut) return "unknown";
+      if (result.exitCode === 86) return "mismatch";
+      if (result.exitCode !== 0) return "unknown";
+      try {
+        acceptRunnerMetadata(result.stdout, requiredMode, true);
+      } catch {
+        return "unknown";
+      }
+      return "verified";
+    };
     const prepareRunner = async () => {
       input.assertStartupActive?.();
       const controllerArtifactAvailable = existsSync(controllerRunnerBinary);
@@ -23596,7 +23629,9 @@ export function createRemoteNativeArtifactPreparation(input: {
         input.reuseRetainedRunner === true &&
         existsSync(controllerRunnerBinary)
       ) {
-        runnerArtifactPrepared = await measureNativeRunnerSpan(
+        const retained = await measureNativeRunnerSpan(input.trace, "runner.artifact.verify_retained", verifyRetainedRunner);
+        if (retained === "verified") return;
+        runnerArtifactPrepared = retained === "unknown" && await measureNativeRunnerSpan(
           input.trace,
           "runner.artifact.verify_retained",
           () => matchesControllerRunnerArtifact(remoteBinary),
