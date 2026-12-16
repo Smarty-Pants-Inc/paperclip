@@ -330,7 +330,12 @@ const RETIRE_NOT_RUN = /^no_reply:(Boat sandbox lease is no longer active|Refuse
 async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRecord | null, maxEpoch: number,
   owner: PagesBoxRecord["owner"], box: string, lease8: string): Promise<PagesBoxRecord | string> {
   const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await store.save(rec).catch(() => undefined); };
-  if (record && record.unconfirmedRuns.length > 0) { await isolate(record, "records_unconfirmed"); return "box_isolated:records_unconfirmed"; }
+  if (record && record.unconfirmedRuns.length > 0) { // kept unwiped as evidence, but deselected: every generation private, none deleted
+    await isolate(record, "records_unconfirmed");
+    const rb = await guest.call("readback", [record.epoch]), all = Object.keys(rb.readback?.tree ?? {}).filter(name => GEN.test(name));
+    const hidden = rb.ok && rb.readback?.base ? await guest.call("recover", [record.epoch, rb.readback.selector_token ?? "-", "-", ...all]) : rb;
+    return `box_isolated:records_unconfirmed${hidden.ok ? "" : `;deselect:${hidden.error}`}`;
+  }
   let previous = record?.epoch ?? 0, epoch = Math.max(maxEpoch, previous) + 1;
   let retired = await guest.call("retire", [previous, epoch]);
   if (retired.error === "epoch_cas" && Number.isSafeInteger(retired.obj.epoch) && (retired.obj.epoch as number) >= 0
