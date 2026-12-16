@@ -212,7 +212,7 @@ export class RunSecretMaterialUnreadableError extends Error {
 }
 
 /** The record check of the local_encrypted provider (asLocalEncryptedMaterial), before any key or cipher is used. */
-function isMalformedMaterial(error: unknown): boolean {
+export function isMalformedMaterial(error: unknown): boolean {
   for (let depth = 0; depth < 5 && error && typeof error === "object"; depth += 1) {
     const { message, cause } = error as { message?: unknown; cause?: unknown };
     if (message === "Invalid local_encrypted secret material") return true;

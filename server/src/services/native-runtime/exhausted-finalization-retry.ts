@@ -1,7 +1,8 @@
-import { and, eq, sql, type SQL, type SQLWrapper } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { and, eq, notExists, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { nativeSha256 } from "./canonical.js";
+import { laterConversationTurn, laterTurns } from "./native-response-presentation-query.js";
 
 /**
  * A provider-succeeded native run whose accepted result could not be applied
@@ -186,7 +187,31 @@ export async function rearmExhaustedNativeFinalization(tx: Db, input: {
       finalizationPhase: phase, finalizationFailureCount: 0, failureCode: null, nextAttemptAt: nextAttemptAt.toISOString(),
     })}::jsonb`,
   }).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  await restoreConversationTurnForReply(tx, input);
   return { kind: "rearmed" };
+}
+
+/**
+ * Exhaustion moved the task to review. A finished Agent Chat turn posts its reply only while its task is in progress, so a
+ * Retry that commits the saved answer would show nothing. Put the same active turn back in progress, under the task lock the
+ * caller holds, and only when the turn still owns the conversation: the same agent and user, an active conversation of the
+ * same generation, no run of its own on the task, and no later turn. Any other state keeps the status it has.
+ */
+async function restoreConversationTurnForReply(tx: Db, input: { companyId: string; issueId: string; runId: string }) {
+  const [turn] = await tx.select({ status: issues.status, generation: issues.conversationSessionGeneration })
+    .from(heartbeatRuns).innerJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId)))
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(issues.id, input.issueId),
+      sql`${issues.status} = 'in_review'`, sql`${issues.conversationState} = 'active'`,
+      eq(issues.conversationAgentId, heartbeatRuns.agentId), sql`nullif(${issues.conversationUserId}, '') is not null`,
+      eq(issues.conversationUserId, heartbeatRuns.responsibleUserId),
+      sql`${issues.executionRunId} is null or ${issues.executionRunId} = ${heartbeatRuns.id}`,
+      sql`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration') = 'number'`,
+      sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
+      notExists(tx.select({ id: laterTurns.id }).from(laterTurns).where(laterConversationTurn(sql`${issues.id}::text`)))))
+    .for("update", { of: issues }).limit(1);
+  if (!turn) return;
+  const { issueService } = await import("../issues.js");
+  await issueService(tx).update(input.issueId, { status: "in_progress" }, tx);
 }
 
 /**

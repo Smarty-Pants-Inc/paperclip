@@ -152,7 +152,7 @@ describe.skipIf(!support.supported)("a native run whose registered secrets canno
    * accepted result (a unique marker as the summary) and the live settlement then reads the run's registered secrets,
    * which are made unreadable by `fault` just after the result was accepted.
    */
-  async function liveRun(fault: "key-file" | "malformed-record") {
+  async function liveRun(fault: "key-file" | "malformed-record" | "malformed-record-with-tool-copy") {
     const marker = `LIVE-SETTLEMENT-MARKER-${randomUUID()}`;
     const { input } = await fixture(true);
     const issue = input.task.issueRef!;
@@ -174,7 +174,7 @@ describe.skipIf(!support.supported)("a native run whose registered secrets canno
     input.runtime.nativeRunnerInstanceId = prepared.runnerInstanceId;
     postResultProvider.execute.mockReset().mockImplementationOnce(async (options: { controlPlane: ControlPlanePort }) => {
       await options.controlPlane.openRun({ identity: { companyId: run.companyId, issueId: issue.id, runId: run.id, agentId: run.agentId, sessionId: prepared.normalizedSessionId }, backendKind: "mock", sourceInstanceId: prepared.runnerInstanceId });
-      await options.controlPlane.completeRun({ result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: marker, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: completion.revision } },
+      await options.controlPlane.completeRun({ result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: `${marker} holds registered-value-${run.id}`, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: completion.revision } },
         terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: prepared.turnId });
       throw new NativeSessionCloseUnrecoverableError({ runnerSuspended: false, providerDrained: true }, true);
     });
@@ -189,8 +189,12 @@ describe.skipIf(!support.supported)("a native run whose registered secrets canno
         // The result was accepted. A tool then handed the run a secret, and settlement is about to read it.
         await createRunOutputSecretStore(db).registerAll(run.companyId, run.id, [`registered-value-${run.id}`]);
         if (fault === "key-file") process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = `/nonexistent-${run.id}/master.key`;
-        else await db.execute(sql`update heartbeat_runs set context_snapshot = jsonb_set(context_snapshot,
-          '{paperclipOutputSecretRedactions,0,material}', '{"corrupt": true}'::jsonb) where id = ${run.id}`);
+        else {
+          // The gateway registers a tool's value in two stores. Only the output copy is made malformed in the second case.
+          if (fault === "malformed-record-with-tool-copy") await createRunSecretRedactionRegistry(db).registerToolValues(run.companyId, run.id, [`registered-value-${run.id}`]);
+          await db.execute(sql`update heartbeat_runs set context_snapshot = jsonb_set(context_snapshot,
+            '{paperclipOutputSecretRedactions,0,material}', '{"corrupt": true}'::jsonb) where id = ${run.id}`);
+        }
       }
     });
     const outcome = await executeHeartbeatRuntime(db, input).then(value => ({ value, error: null }),
@@ -225,5 +229,16 @@ describe.skipIf(!support.supported)("a native run whose registered secrets canno
     expect(await finalizationOf(run.id)).toMatchObject({ phase: "terminal_failure", failureCode: "native_run_secret_protection_failed" });
     expect((await read(run.id)).status).toBe("failed");
     expect(JSON.stringify((await storedResultOf(run.id)).resultJson)).not.toContain(marker);
+  }, 60_000);
+
+  it("keeps the stored answer, masked by the tool registry's copy of the same values, when only the output copy is malformed", async () => {
+    const { run, marker, outcome } = await liveRun("malformed-record-with-tool-copy");
+    expect(outcome.error).toMatchObject({ name: "NativeWorkspaceFinalizeScheduledError", terminalFailure: true, reasonCode: "run_secret_protection_failed" });
+    expect(await finalizationOf(run.id)).toMatchObject({ phase: "terminal_failure", failureCode: "native_run_secret_protection_failed" });
+    expect((await read(run.id)).status).toBe("failed");
+    const stored = await storedResultOf(run.id);
+    expect(JSON.stringify(stored.resultJson)).toContain(marker);
+    expect(JSON.stringify(stored.resultJson)).not.toContain(`registered-value-${run.id}`);
+    expect(stored.resultJson).toHaveProperty("outputWithheldAt");
   }, 60_000);
 });

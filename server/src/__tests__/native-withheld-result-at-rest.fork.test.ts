@@ -7,9 +7,11 @@ import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import {
   agents,
+  authUsers,
   companies,
   completionContracts,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issues,
@@ -24,12 +26,15 @@ import {
 } from "../vendor/paperclip-runner/testing.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { withAcceptedNativeResult } from "../services/heartbeat/run-completion.js";
-import { finalizeNativeRun, recordNativeFinalizationFailure } from "../services/native-runtime/native-run-finalizer.js";
+import { finalizeNativeRun, readRegisteredSecrets, recordNativeFinalizationFailure } from "../services/native-runtime/native-run-finalizer.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { nativeResponsePresentationWork } from "../services/native-runtime/native-response-presentation-work.js";
 import { nativeResultCommitWork } from "../services/native-runtime/native-result-commit-work.js";
 import { exhaustedNativeFinalizationJoinedSql, refinalizeSavedNativeResult } from "../services/native-runtime/exhausted-finalization-retry.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { NativeRunCoordinatorStore } from "../services/native-runtime/native-run-coordinator-store.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import * as secretStore from "../services/run-secret-redaction.js";
 
@@ -60,13 +65,20 @@ describe("a withheld native run's stored result", () => {
   });
 
   /** A native run that posted its result (a unique marker as its summary) and is waiting for settlement. */
-  async function acceptedRun() {
+  async function acceptedRun(options: { conversation?: boolean; secretInSummary?: boolean } = {}) {
     const n = ++next;
     const id = (part: number) => `73000000-0000-4000-8000-${String(n * 10 + part).padStart(12, "0")}`;
     const [issueId, contractId, runId] = [id(3), id(4), id(5)];
     const marker = `WITHHELD-MARKER-${runId}`;
+    const userId = `withheld-user-${n}`;
+    if (options.conversation) {
+      await instanceSettingsService(db).updateExperimental({ enableAgentChat: true });
+      await db.insert(authUsers).values({ id: userId, name: "Conversation owner", email: `${userId}@example.test`,
+        createdAt: new Date("2020-01-01T00:00:00Z"), updatedAt: new Date("2020-01-01T00:00:00Z") });
+    }
     await db.insert(issues).values({
       id: issueId, companyId, title: `Withheld result ${n}`, status: "in_progress", assigneeAgentId: agentId, workMode: "standard",
+      ...(options.conversation ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", conversationSessionGeneration: 0 } : {}),
     });
     await db.insert(completionContracts).values({
       id: contractId, companyId, issueId, revision: 1,
@@ -75,12 +87,29 @@ describe("a withheld native run's stored result", () => {
       contractJson: { revision: "withheld-test", objective: "Withheld result", criteria: [{ id: "objective", requirement: "Keep it" }] },
       canonicalSha256: `withheld-contract-${n}`, createdByActorType: "system", createdByActorId: "test",
     });
+    if (options.conversation) {
+      await db.insert(issueComments).values({ id: id(6), companyId, issueId, authorUserId: userId, body: "Please answer.",
+        createdAt: new Date("2020-01-01T00:00:00Z") });
+    }
     await db.insert(heartbeatRuns).values({
       id: runId, companyId, agentId, status: "running", runtimeMode: "native",
       runtimeModeReason: "persisted_before_kill_switch", nativeIssueId: issueId, nativeSessionId: runId,
       runnerInstanceId: contractId, completionContractId: contractId,
-      completionContractSha256: `withheld-contract-${n}`, contextSnapshot: { issueId },
+      completionContractSha256: `withheld-contract-${n}`,
+      contextSnapshot: options.conversation ? { issueId, source: "issue.comment", wakeCommentId: id(6), conversationSessionGeneration: 0 } : { issueId },
+      ...(options.conversation ? { responsibleUserId: userId } : {}),
     });
+    if (options.conversation) await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    if (options.conversation) {
+      // A conversation turn is presented from the durable coordinator's own shape of the result, with its final message.
+      const store = new NativeRunCoordinatorStore(db, { companyId, issueId, runId, agentId, normalizedSessionId: runId,
+        runnerSourceInstanceId: contractId, completionContractId: contractId, completionContractSha256: `withheld-contract-${n}`,
+        completionContractRevision: "withheld-test", completionContractCriterionIds: [] });
+      await store.completeRun({ result: { schema: (CONTROL_PLANE_CONFORMANCE_RESULT as { schema: string }).schema, reportedWorkDisposition: "done",
+        summary: marker, completionClaim: { contractRevision: "withheld-test", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+        evidence: [], verification: [], attentionRequests: [], artifacts: [] },
+        terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: `withheld-turn-${n}` });
+    } else {
     const port = new PaperclipControlPlanePort(db, {
       companyId, issueId, runId, agentId, sessionId: runId, completionContractId: contractId,
       completionContractSha256: `withheld-contract-${n}`, sourceInstanceId: contractId,
@@ -92,15 +121,25 @@ describe("a withheld native run's stored result", () => {
       sourceInstanceId: contractId,
     });
     await port.completeRun({
-      result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: marker },
+      result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: options.secretInSummary ? `${marker} holds ${registeredValue(runId)}` : marker },
       terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
       callerResultId: `withheld-result-${n}`,
     });
+    }
     await db.insert(workspaceOperations).values({
       companyId, heartbeatRunId: runId, issueId, phase: "workspace_finalize", status: "succeeded",
     });
-    return { issueId, runId, marker };
+    if (options.conversation) {
+      // The turn's final message, as the runner reported it: it is the reply the conversation shows.
+      const [accepted] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runId));
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 170, eventType: "item.completed", payload: { prpEvent: {
+        runId, normalizedSessionId: runId, turnId: accepted.turnId, sourceEventId: `withheld-final-${n}`,
+        payload: { kind: "agentMessage", channel: "final", providerPhase: "final", text: marker } } } });
+    }
+    return { issueId, runId, marker, userId };
   }
+
+  const registeredValue = (runId: string) => `registered-value-${runId}`;
 
   /** The run's own registered secret value, stored by the real store. */
   async function registerSecret(runId: string) {
@@ -269,70 +308,10 @@ describe("a withheld native run's stored result", () => {
   });
 
   describe("when the registered-secret read fails for a reason that does not prove the material unprotectable", () => {
-    const dropped = () => Object.assign(new Error("fixture: connection closed"), { code: "CONNECTION_CLOSED" });
-    const sqlstate = (code: string) => () => Object.assign(new Error("fixture: the query failed"), { name: "PostgresError", code });
-
     /** The worker's own retry: the finalization is due again, and the worker picks it up. */
     async function dueAgain(runId: string) {
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
     }
-
-    function failReads(error: () => Error) {
-      const real = secretStore.createRunOutputSecretStore;
-      vi.spyOn(secretStore, "createRunOutputSecretStore").mockImplementation((database) => ({
-        ...real(database),
-        valuesForRun: async () => { throw error(); },
-      }));
-    }
-
-    it.each([
-      ["a dropped connection", dropped],
-      ["SQLSTATE 08006 (a connection failure)", sqlstate("08006")],
-      ["SQLSTATE 53300 (too many connections)", sqlstate("53300")],
-    ])("retries %s once and commits the accepted answer", async (_name, fault) => {
-      const { runId, marker } = await acceptedRun();
-      await registerSecret(runId);
-      const real = secretStore.createRunOutputSecretStore;
-      let calls = 0;
-      vi.spyOn(secretStore, "createRunOutputSecretStore").mockImplementation((database) => ({
-        ...real(database),
-        valuesForRun: async (company, run) => {
-          if (++calls === 1) throw fault();
-          return real(database).valuesForRun(company, run);
-        },
-      }));
-      const finalized = await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded" });
-      expect(calls).toBe(2);
-      expect(finalized.phase).toBe("committed");
-      expect(JSON.stringify((await storedResult(runId)).resultJson)).toContain(marker);
-    });
-
-    it("does not repeat a deterministic SQL error, and defers it", async () => {
-      const { runId, marker } = await acceptedRun();
-      await registerSecret(runId);
-      let calls = 0;
-      failReads(() => { calls += 1; return sqlstate("42P01")(); });
-      await expect(finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded" })).rejects.toThrow(/native_run_secrets_unavailable/);
-      expect(calls).toBe(1);
-      expect(JSON.stringify((await storedResult(runId)).resultJson)).toContain(marker);
-    });
-
-    it.each([["08006", "a connection failure"], ["53300", "too many connections"], ["57P01", "the server shutting down"]])(
-      "defers SQLSTATE %s (%s), keeps the answer, and the worker commits it on the next pickup", async (code) => {
-        const { issueId, runId, marker } = await acceptedRun();
-        await registerSecret(runId);
-        failReads(sqlstate(code));
-        await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([
-          expect.objectContaining({ phase: "retryable_failure", failureCode: "native_run_secrets_unavailable" }),
-        ]);
-        expect(JSON.stringify((await storedResult(runId)).resultJson)).toContain(marker);
-        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toEqual([expect.objectContaining({ status: "running" })]);
-        expect(JSON.stringify(await commentsOf(issueId))).not.toContain(marker);
-        vi.restoreAllMocks();
-        await dueAgain(runId);
-        await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([expect.objectContaining({ phase: "committed" })]);
-        expect(JSON.stringify((await storedResult(runId)).resultJson)).toContain(marker);
-      });
 
     it("defers a key file that cannot be opened (the real store, a missing key file), then commits when it can", async () => {
       const { runId, marker } = await acceptedRun();
@@ -349,16 +328,58 @@ describe("a withheld native run's stored result", () => {
       await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([expect.objectContaining({ phase: "committed" })]);
     });
 
-    it("keeps the result closed and does not fail the run for good while the connection stays down", async () => {
-      const { issueId, runId, marker } = await acceptedRun();
+    /**
+     * A real database fault, with no stand-in: a role that may open one connection. A second connection of the role is refused
+     * by the server with SQLSTATE 53300, as a pool under load is. The role may read only the table the secret read needs.
+     */
+    async function limitedRole(grant: boolean) {
+      const role = `gg_limited_${++next}_${Date.now()}`;
+      await db.execute(sql.raw(`create role ${role} login password 'limited-role-password' connection limit 1`));
+      if (grant) await db.execute(sql.raw(`grant select on heartbeat_runs to ${role}`));
+      const url = new URL(external ?? temporary.connectionString);
+      url.username = role;
+      url.password = "limited-role-password";
+      return { role, url: url.toString() };
+    }
+
+    it("repeats a refused connection (a real SQLSTATE 53300) and reads the registered values once it is accepted", async () => {
+      const { runId } = await acceptedRun();
       await registerSecret(runId);
-      failReads(dropped);
-      await expect(finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded" })).rejects.toThrow(/native_run_secrets_unavailable/);
-      expect(await finalization(runId)).not.toMatchObject({ phase: "terminal_failure" });
-      expect(await finalization(runId)).not.toMatchObject({ phase: "committed" });
-      expect(JSON.stringify((await storedResult(runId)).resultJson)).toContain(marker);
-      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toEqual([expect.objectContaining({ status: "running" })]);
-      expect(JSON.stringify(await commentsOf(issueId))).not.toContain(marker);
+      const { url } = await limitedRole(true);
+      const holder = createDb(url, { maxConnections: 1 } as never);
+      const limited = createDb(url, { maxConnections: 1 } as never);
+      try {
+        await holder.execute(sql`select 1`);
+        // The holder frees the role's only connection while the read is still repeating.
+        setTimeout(() => { void holder.$client.end({ timeout: 1 }); }, 80);
+        const started = Date.now();
+        await expect(readRegisteredSecrets(limited, { companyId, id: runId })).resolves.toEqual([registeredValue(runId)]);
+        expect(Date.now() - started).toBeGreaterThanOrEqual(50);
+      } finally {
+        await limited.$client.end({ timeout: 1 });
+        await holder.$client.end({ timeout: 1 }).catch(() => undefined);
+      }
+    });
+
+    it("stops after three refused attempts and does not repeat a deterministic refusal", async () => {
+      const { runId } = await acceptedRun();
+      await registerSecret(runId);
+      const busy = await limitedRole(true);
+      const holder = createDb(busy.url, { maxConnections: 1 } as never);
+      const limited = createDb(busy.url, { maxConnections: 1 } as never);
+      const noAccess = await limitedRole(false);
+      const denied = createDb(noAccess.url, { maxConnections: 1 } as never);
+      try {
+        await holder.execute(sql`select 1`);
+        const started = Date.now();
+        await expect(readRegisteredSecrets(limited, { companyId, id: runId })).rejects.toMatchObject({ cause: { code: "53300" } });
+        expect(Date.now() - started).toBeGreaterThanOrEqual(150); // 50 + 100 ms between the three attempts
+        const deniedAt = Date.now();
+        await expect(readRegisteredSecrets(denied, { companyId, id: runId })).rejects.toMatchObject({ cause: { code: "42501" } });
+        expect(Date.now() - deniedAt).toBeLessThan(150); // no pause: it was not repeated
+      } finally {
+        await Promise.all([limited, holder, denied].map((client) => client.$client.end({ timeout: 1 }).catch(() => undefined)));
+      }
     });
   });
 
@@ -375,7 +396,7 @@ describe("a withheld native run's stored result", () => {
     it("never reads as succeeded: it fails with a fixed message, keeps the answer closed, and Retry commits it once the key is back", async () => {
       const { issueId, runId, marker } = await acceptedRun();
       // The run's accepted terminal state is what a succeeded run's exhausted finalization used to project.
-      await db.update(heartbeatRuns).set({ resultJson: { prpRunTerminalState: "succeeded" } }).where(eq(heartbeatRuns.id, runId));
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"prpRunTerminalState":"succeeded"}'::jsonb` }).where(eq(heartbeatRuns.id, runId));
       await registerSecret(runId);
       const original = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
       vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", missingKeyFile(runId));
@@ -419,9 +440,42 @@ describe("a withheld native run's stored result", () => {
       expect((await storedResult(runId)).resultJson).not.toHaveProperty("outputWithheldAt");
     }, 60_000);
 
+    it("shows a conversation's answer exactly once after Retry, and again after presentation repair (the agent never goes silent)", async () => {
+      const { issueId, runId, marker, userId } = await acceptedRun({ conversation: true });
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"prpRunTerminalState":"succeeded"}'::jsonb` }).where(eq(heartbeatRuns.id, runId));
+      await registerSecret(runId);
+      const original = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", missingKeyFile(runId));
+      let row = await finalization(runId);
+      for (let pickup = 1; pickup <= 9 && row.phase !== "terminal_failure"; pickup += 1) {
+        [row] = await reconcileNativeFinalizations(db, [runId]);
+        if (row.phase !== "terminal_failure") await dueAgain(runId);
+      }
+      expect(row).toMatchObject({ phase: "terminal_failure" });
+      const replies = () => db.select().from(issueComments).where(eq(issueComments.createdByRunId, runId));
+      const task = () => db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+      expect(await replies()).toEqual([]);
+      expect(await task()).toMatchObject({ status: "in_review", conversationState: "active" });
+      await restoreKey(original);
+      const receipt = await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
+        idempotencyKey: `retry-${runId}`, observedRunId: runId });
+      expect(receipt).toMatchObject({ accepted: true, finalizeRunId: runId });
+      // The same turn is eligible for its reply again: the conversation is not left in review.
+      expect(await task()).toMatchObject({ status: "in_progress", conversationState: "active" });
+      await refinalizeSavedNativeResult(db, { companyId, runId });
+      expect(await finalization(runId)).toMatchObject({ phase: "committed" });
+      const work = nativeResponsePresentationWork(db);
+      for (const entry of await work.load({ companyId, issueId, runId })) await work.check(entry);
+      expect(await replies()).toEqual([expect.objectContaining({ body: marker, authorAgentId: agentId })]);
+      // Presentation repair, run again, posts nothing more.
+      await reconcileNativeFinalizations(db, [runId]);
+      for (const entry of await work.load({ companyId, issueId, runId })) await work.check(entry);
+      expect(await replies()).toHaveLength(1);
+    }, 60_000);
+
     it("recovers by itself when the key returns during a backoff, before the budget is used up", async () => {
       const { runId, marker } = await acceptedRun();
-      await db.update(heartbeatRuns).set({ resultJson: { prpRunTerminalState: "succeeded" } }).where(eq(heartbeatRuns.id, runId));
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"prpRunTerminalState":"succeeded"}'::jsonb` }).where(eq(heartbeatRuns.id, runId));
       await registerSecret(runId);
       const original = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
       vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", missingKeyFile(runId));
@@ -439,6 +493,71 @@ describe("a withheld native run's stored result", () => {
       await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([expect.objectContaining({ phase: "committed" })]);
       expect(JSON.stringify((await storedResult(runId)).resultJson)).toContain(marker);
     }, 60_000);
+  });
+
+  describe("when the output copy of the registered values is malformed and the tool registry holds the same values", () => {
+    const toolRegistry = () => secretStore.createRunSecretRedactionRegistry(db);
+    const corrupt = (runId: string, key: string) => db.execute(sql`update heartbeat_runs set context_snapshot = jsonb_set(context_snapshot,
+      ${sql.raw(`'{${key},0,material}'`)}, '{"corrupt": true}'::jsonb) where id = ${runId}`);
+    /** A tool handed the run a secret: the gateway registers it in both stores, with independent material. */
+    async function registerInBothStores(runId: string) {
+      await registerSecret(runId);
+      await toolRegistry().registerToolValues(companyId, runId, [registeredValue(runId)]);
+      expect(await toolRegistry().redactionValuesForRun(companyId, runId)).toEqual([registeredValue(runId)]);
+    }
+    const text = async (runId: string) => JSON.stringify((await storedResult(runId)).resultJson);
+
+    it("keeps the answer, masked by the values the tool registry supplies, and keeps publication closed", async () => {
+      const { issueId, runId, marker } = await acceptedRun({ secretInSummary: true });
+      await registerInBothStores(runId);
+      await corrupt(runId, "paperclipOutputSecretRedactions");
+      const before = await storedResult(runId);
+      expect(await text(runId)).toContain(registeredValue(runId));
+      await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([
+        expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD }),
+      ]);
+      const after = await storedResult(runId);
+      expect(await text(runId)).toContain(marker);
+      expect(await text(runId)).not.toContain(registeredValue(runId));
+      expect(after.resultJson).toHaveProperty("outputWithheldAt");
+      expect(after.canonicalSha256).toBe(before.canonicalSha256);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toEqual([expect.objectContaining({ status: "failed" })]);
+      expect(JSON.stringify(await commentsOf(issueId))).not.toContain(marker);
+    });
+
+    it("defers while the tool registry cannot be read for a reason that may pass, then withholds with the mask", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: true });
+      await registerInBothStores(runId);
+      await corrupt(runId, "paperclipOutputSecretRedactions");
+      const original = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", `/nonexistent-${runId}/master.key`);
+      await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([
+        expect.objectContaining({ phase: "retryable_failure", failureCode: "native_run_secrets_unavailable" }),
+      ]);
+      // Nothing is erased while the second store may still supply the mask.
+      expect(await text(runId)).toContain(marker);
+      expect((await storedResult(runId)).resultJson).not.toHaveProperty("outputWithheldAt");
+      vi.unstubAllEnvs();
+      if (original !== undefined) process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = original;
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+      await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([
+        expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD }),
+      ]);
+      expect(await text(runId)).toContain(marker);
+      expect(await text(runId)).not.toContain(registeredValue(runId));
+    });
+
+    it("replaces the text only when both copies are malformed, so that no registration can supply a mask", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: true });
+      await registerInBothStores(runId);
+      await corrupt(runId, "paperclipOutputSecretRedactions");
+      await corrupt(runId, "paperclipSecretRedactions");
+      await expect(reconcileNativeFinalizations(db, [runId])).resolves.toEqual([
+        expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD }),
+      ]);
+      expect(await text(runId)).not.toContain(marker);
+      expect(await text(runId)).not.toContain(registeredValue(runId));
+    });
   });
 
   it("never supplies a run's response from a result whose finalization was withheld, even before its text is rewritten", async () => {

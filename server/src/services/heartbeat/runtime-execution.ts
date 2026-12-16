@@ -103,7 +103,7 @@ import type { createHeartbeatQueue } from "./queue.js";
 import { secretOutputForms, type createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { holdRunProtectedText, registerStoredRunProtectedText } from "../run-protected-text.js";
 import { createRunOutputSecretStore, RunSecretMaterialUnreadableError } from "../run-secret-redaction.js";
-import { readRegisteredSecrets } from "../native-runtime/native-run-finalizer.js";
+import { readRegisteredSecrets, resolveMalformedSecretCause } from "../native-runtime/native-run-finalizer.js";
 import type { createAdapterExecutionControl } from "../adapter-execution-control.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import type { workspaceOperationService } from "../workspace-operations.js";
@@ -1386,12 +1386,15 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (proposedResult && runOutputWithheld.has(identityRedactor)) {
         // The run's secrets could not be read. Nothing is published either way. Only a record that is not a stored secret
         // fails the result for good; any other fault leaves the accepted answer as it is and the finalization retryable.
+        // The tool registry holds the same values: it may supply the mask, or its own fault may pass.
+        const malformed = registeredSecretsMalformed ? await resolveMalformedSecretCause(db, run) : { kind: "defer" as const };
+        const permanent = malformed.kind === "permanent";
         const failure = await recordNativeFinalizationFailure({ db, runId: run.id,
-          error: new Error(registeredSecretsMalformed ? "native_run_secret_protection_failed" : "native_run_secrets_unavailable"),
-          projectRunStatus: true, ...(registeredSecretsMalformed ? { permanent: true } : {}) });
+          error: new Error(permanent ? "native_run_secret_protection_failed" : "native_run_secrets_unavailable"),
+          projectRunStatus: true, ...(malformed.kind === "permanent" ? { permanent: true, withholdMask: malformed.mask } : {}) });
         input.effects.onNativeWorkspaceFinalizeScheduled();
         throw new NativeWorkspaceFinalizeScheduledError(adapterErr, failure.phase === "terminal_failure",
-          registeredSecretsMalformed ? "run_secret_protection_failed" : "run_secrets_unavailable");
+          permanent ? "run_secret_protection_failed" : "run_secrets_unavailable");
       }
       const runnerTaskWorkspaceOwner = persistedExecutionWorkspace?.metadata?.runnerTaskWorkspaceOwner;
       const usesPluginWorkspaceFinalization =

@@ -143,7 +143,7 @@ import { redactNativeResultText } from "../../redaction.js";
 import { isTransientDbConnectionError } from "../../database-retry.js";
 import { transientDatabaseFailure } from "../environment-provider-unavailable-error.js";
 import { WITHHELD_RUN_OUTPUT } from "../heartbeat/run-output.js";
-import { createRunOutputSecretStore, RunSecretMaterialUnreadableError } from "../run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, isMalformedMaterial, redactRegisteredSecretValues, RunSecretMaterialUnreadableError } from "../run-secret-redaction.js";
 import { withoutFreeText } from "../tool-access/connections/content-cleaning.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -514,17 +514,37 @@ export async function readRegisteredSecrets(db: Db, run: { companyId: string; id
 }
 
 /**
- * The accepted result is stored before settlement reads the run's secrets again, so a run whose secrets cannot be read
- * still holds its raw output there. Replace the stored result's free text in the transaction that fails the run; keep its
- * structure, its digest and its row (the finalization row and the replay check name it).
+ * The output copy of the run's registered values is malformed. A tool registers the same values in a second store (the
+ * redaction registry), with independent material, so that copy may still supply the mask. Decide what the malformed output
+ * copy proves: `defer` when the second store cannot be read for a reason that may pass (the answer is kept, closed, and the
+ * finalization retried); `permanent` with the values it supplied, or none when no registration can supply a mask.
  */
-async function withholdStoredNativeResult(tx: Db, run: { id: string; companyId: string }, resultId: string | null) {
+export async function resolveMalformedSecretCause(db: Db, run: { companyId: string; id: string }):
+  Promise<{ kind: "defer" } | { kind: "permanent"; mask: string[] }> {
+  try {
+    const mask = await createRunSecretRedactionRegistry(db).redactionValuesForRun(run.companyId, run.id);
+    return { kind: "permanent", mask };
+  } catch (error) {
+    // The second store is malformed as well: no registration can supply the mask. Any other failure may pass.
+    if (isMalformedMaterial(error)) return { kind: "permanent", mask: [] };
+    return { kind: "defer" };
+  }
+}
+
+/**
+ * The accepted result is stored before settlement reads the run's secrets again, so a run whose secrets cannot be read
+ * still holds its raw output there. In the transaction that fails the run for good, mask the stored result with the values
+ * a second registration supplied (the answer stays, protected); when none could, replace its free text. Keep its structure,
+ * its digest and its row (the finalization row and the replay check name it).
+ */
+async function withholdStoredNativeResult(tx: Db, run: { id: string; companyId: string }, resultId: string | null,
+  mask: readonly string[] = []) {
   if (!resultId) return;
   const [row] = await tx.select({ id: nativeRunResults.id, resultJson: nativeRunResults.resultJson }).from(nativeRunResults)
     .where(and(eq(nativeRunResults.id, resultId), eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id)))
     .for("update").limit(1);
   if (!row || NATIVE_RESULT_WITHHELD_MARKER in record(row.resultJson)) return;
-  const withheld = withoutFreeText(row.resultJson, "", WITHHELD_RUN_OUTPUT) as Record<string, unknown>;
+  const withheld = (mask.length > 0 ? redactRegisteredSecretValues(row.resultJson, [...mask]) : withoutFreeText(row.resultJson, "", WITHHELD_RUN_OUTPUT)) as Record<string, unknown>;
   await tx.update(nativeRunResults)
     .set({ resultJson: { ...withheld, [NATIVE_RESULT_WITHHELD_MARKER]: new Date().toISOString() } })
     .where(eq(nativeRunResults.id, row.id));
@@ -555,6 +575,8 @@ async function recordRetryableFailure(input: {
   projectRunStatus?: boolean;
   failureScope?: "provider" | "workspace";
   permanent?: boolean;
+  /** Values a second registration supplied, to mask the stored result instead of replacing its text (permanent failure only). */
+  withholdMask?: readonly string[];
   failureCause?: string | null;
 }) {
   const now = new Date();
@@ -770,7 +792,7 @@ async function recordRetryableFailure(input: {
     if (projectsTerminalStatus) await notifyUnsafeWorkspaceExportRunChange(tx, input.run);
     // The stored result held the raw output from before settlement: withhold it with the failure, or neither.
     if (input.failureCode === NATIVE_RUN_SECRET_PROTECTION_FAILED) {
-      await withholdStoredNativeResult(tx as unknown as Db, input.run, input.coordinator.resultId);
+      await withholdStoredNativeResult(tx as unknown as Db, input.run, input.coordinator.resultId, input.withholdMask);
     }
     // A withheld result never reads as done: the run fails and the task stays blocked for a person.
     const withheld = failureCode === NATIVE_RUN_SECRET_PROTECTION_FAILED;
@@ -921,6 +943,7 @@ export async function recordNativeFinalizationFailure(input: {
   projectRunStatus?: boolean;
   failureScope?: "provider" | "workspace";
   permanent?: boolean;
+  withholdMask?: readonly string[];
   failureCause?: string | null;
 }) {
   const [run, coordinator] = await Promise.all([
@@ -967,6 +990,7 @@ export async function recordNativeFinalizationFailure(input: {
     projectRunStatus: input.projectRunStatus,
     failureScope: input.failureScope,
     permanent: input.permanent,
+    withholdMask: input.withholdMask,
     failureCause: input.failureCause,
   });
 }
@@ -1822,17 +1846,22 @@ export async function finalizeNativeRun(input: {
   // nothing about the material: the result stays closed (nothing is committed or posted) and this finalization is retried
   // later, with a fixed reason, never failed for good: that would replace a person's answer for a fault that may pass.
   let secretsUnreadable = NATIVE_RESULT_WITHHELD_MARKER in envelope;
+  let withholdMask: string[] = [];
   if (!secretsUnreadable && !input.registeredSecretsRead) {
     try {
       await readRegisteredSecrets(input.db, run);
     } catch (error) {
       if (!(error instanceof RunSecretMaterialUnreadableError)) throw new Error(NATIVE_RUN_SECRETS_UNAVAILABLE);
+      // The output copy is malformed. The same values sit in the tool registry: it may still supply the mask.
+      const cause = await resolveMalformedSecretCause(input.db, run);
+      if (cause.kind === "defer") throw new Error(NATIVE_RUN_SECRETS_UNAVAILABLE);
+      withholdMask = cause.mask;
       secretsUnreadable = true;
     }
   }
   if (secretsUnreadable) {
     return recordNativeFinalizationFailure({ db: input.db, runId: input.runId, error: new Error(NATIVE_RUN_SECRET_PROTECTION_FAILED),
-      projectRunStatus: input.projectRunStatus, permanent: true });
+      projectRunStatus: input.projectRunStatus, permanent: true, withholdMask });
   }
 
   const readyForAssessment = await input.db
