@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
@@ -65,17 +65,17 @@ export function AgentChatDeliverySetting({ agent, companyId, steerUnavailable = 
     },
   });
   const readOnly = problem?.readOnly === true;
+  const selectId = useId();
+  // Stacked (label above a full-width select, like Model): the label is too long to sit beside a select in the popover.
   return <div className="mt-3 px-1 text-sm" data-testid="agent-chat-delivery-setting">
-    <label className="flex items-center gap-2">
-      <span className="flex-1 text-muted-foreground">While it works, a new message</span>
-      <select aria-label="While it works, a new message" value={value} disabled={readOnly || save.isPending}
-        onChange={event => save.mutate(event.target.value as AgentChatDelivery)}
-        className="rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-        <option value="steer" disabled={steerUnavailable && value !== "steer"}>Steer it in</option>
-        <option value="queue">Queue for after</option>
-        <option value="interrupt">Interrupt and answer now</option>
-      </select>
-    </label>
+    <label htmlFor={selectId} className="block text-muted-foreground">While it works, a new message</label>
+    <select id={selectId} aria-label="While it works, a new message" value={value} disabled={readOnly || save.isPending}
+      onChange={event => save.mutate(event.target.value as AgentChatDelivery)}
+      className="mt-1 w-full rounded-md border border-border bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <option value="steer" disabled={steerUnavailable && value !== "steer"}>Steer it in</option>
+      <option value="queue">Queue for after</option>
+      <option value="interrupt">Interrupt and answer now</option>
+    </select>
     <p className="mt-1 text-xs text-muted-foreground">
       {problem ? problem.text : steerUnavailable && value === "steer"
         ? `${agent.name}'s current reply can't take a steer, so a message waits for it to finish.`
