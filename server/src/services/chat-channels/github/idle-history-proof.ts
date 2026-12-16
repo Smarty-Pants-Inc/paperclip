@@ -36,7 +36,6 @@ export function completedGithubAction(a: string): string {
     OR (${a}.kind = 'github_webhook_ingress' AND (${completedIngress(a)}))
     OR (${a}.kind = 'github_review_check' AND (
       (${a}.status = 'processed' AND (${a}.result->>'state' IN ('manual_required', 'incomplete', 'error')
-        OR ${a}.result->>'code' = 'head_owned_by_other_pr'
         OR (${a}.result->>'code' = 'assessment_owns_check' AND EXISTS (
           SELECT 1 FROM chat_github_reviews review WHERE review.id::text = ${a}.result->>'reviewId'
             AND review.company_id = ${a}.company_id AND review.endpoint_id = ${a}.endpoint_id AND review.assessment IS NOT NULL))))
@@ -56,11 +55,7 @@ export function completedGithubAction(a: string): string {
             AND review.company_id = ${a}.company_id AND review.endpoint_id = ${a}.endpoint_id
             AND review.assessment IS NOT NULL AND review.check_url = ${a}.result->>'checkUrl'))))
       OR (${a}.status = 'cancelled' AND ${a}.result->>'retryable' = 'false'
-        AND ${a}.result->>'code' IN ('publication_binding_unavailable', 'stale_head', 'authorization_changed', 'head_owned_by_other_pr'))))
-    OR (${a}.kind = 'github_review_release' AND (${a}.status = 'processed'
-      OR (${a}.status = 'failed' AND ${a}.result->>'retryable' = 'false' AND EXISTS (
-        SELECT 1 FROM chat_github_release_alarms alarm WHERE alarm.endpoint_id = ${a}.endpoint_id
-          AND alarm.alarm_key = ${a}.result->>'alarm'))))
+        AND ${a}.result->>'code' IN ('publication_binding_unavailable', 'stale_head', 'authorization_changed'))))
     OR (${a}.kind = 'github_webhook_recovery' AND (
       (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('not_eligible_for_recovery', 'source_changed_or_unavailable'))
       OR (${a}.status = 'processed' AND EXISTS (SELECT 1 FROM chat_actions ingress
