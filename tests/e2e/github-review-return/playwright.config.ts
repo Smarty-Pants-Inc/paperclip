@@ -24,7 +24,6 @@ process.env.PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL ??= "https://grr-fixture.invalid";
 process.env.GRR_PORT ??= String(20000 + Math.floor(Math.random() * 20000));
 pinDisposableEnvironment({ port: Number(process.env.GRR_PORT) });
 process.env.PAPERCLIP_MIGRATION_AUTO_APPLY ??= "true";
-process.env.PAPERCLIP_DB_BACKUP_ENABLED ??= "false";
 process.env.PAPERCLIP_ANNOUNCEMENTS_ENABLED ??= "false";
 process.env.PAPERCLIP_TELEMETRY_ENABLED ??= "false";
 
