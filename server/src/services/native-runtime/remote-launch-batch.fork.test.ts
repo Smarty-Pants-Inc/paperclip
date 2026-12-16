@@ -60,7 +60,7 @@ function batchFixture() {
     stageLaunchBatch: batch => stageRemoteLaunchBatch({ runner: shell, ...batch }),
   };
   const contextSyncs = () => stageDirectory.mock.calls.map(([asset]) => asset.targetPath);
-  return { root, source, target, input, contextSyncs };
+  return { root, source, target, input, contextSyncs, shell };
 }
 
 describe("sandbox launch batch", () => {
@@ -78,15 +78,29 @@ describe("sandbox launch batch", () => {
     expect(readFileSync(join(f.root, "remote", "runtime-context.json"), "utf8")).toBe("{\"fresh\":true}");
   });
 
-  it("keeps a retained bundle whose paths and bytes match, and creates an absent one, without the provider sync", async () => {
+  it("keeps a matching bundle, creates an absent one, and returns a differing one untouched: receipts and tree", async () => {
+    // stageRemoteLaunchBatch alone, with real files and a real shell: no provider code in the path.
     const f = batchFixture();
-    const retained = f.target.skills[0]!.bundle.rootPath;
-    mkdirSync(dirname(retained), { recursive: true });
-    cpSync(f.source.skills[0]!.bundle.rootPath, retained, { recursive: true });
-    await stageRemoteLaunchAssets(f.input);
-    expect(f.contextSyncs()).toEqual([]);
-    expect(readFileSync(join(retained, "SKILL.md"), "utf8")).toContain("Selected skill");
-    expect(readFileSync(join(f.target.instructions.bundle.rootPath, "AGENTS.md"), "utf8")).toBe("Agent instructions\n");
-    expect(statSync(f.target.instructions.bundle.rootPath).mode & 0o777).toBe(0o555);
+    const skill = f.source.skills[0]!.bundle.rootPath, remote = join(f.root, "remote");
+    const kept = join(remote, "kept"), created = join(remote, "created"), differing = join(remote, "differing");
+    mkdirSync(remote, { recursive: true });
+    cpSync(skill, kept, { recursive: true });
+    mkdirSync(differing); writeFileSync(join(differing, "SKILL.md"), "an older skill"); writeFileSync(join(differing, "session.jsonl"), "kept trace\n");
+    const context = join(remote, "runtime-context.json");
+    const result = await stageRemoteLaunchBatch({ runner: f.shell,
+      directories: [{ sourcePath: skill, targetPath: kept, mode: 0o555 }, { sourcePath: skill, targetPath: created, mode: 0o555 },
+        { sourcePath: skill, targetPath: differing, mode: 0o555 }],
+      files: [{ sourcePath: join(f.root, "runtime-context.json"), targetPath: context, mode: 0o600 }] });
+    expect(result).toEqual({ kept: 1, replace: [{ sourcePath: skill, targetPath: differing, mode: 0o555 }] });
+    // Created: the same tree, every file and the root at the mapping mode.
+    expect(readFileSync(join(created, "scripts", "selected.sh"), "utf8")).toBe(readFileSync(join(skill, "scripts", "selected.sh"), "utf8"));
+    for (const path of [created, join(created, "SKILL.md"), join(created, "scripts", "selected.sh")]) expect(statSync(path).mode & 0o777).toBe(0o555);
+    // Kept and differing targets are left exactly as they were; nothing else is left behind in the parent.
+    expect(readFileSync(join(kept, "SKILL.md"), "utf8")).toBe(readFileSync(join(skill, "SKILL.md"), "utf8"));
+    expect(readFileSync(join(differing, "session.jsonl"), "utf8")).toBe("kept trace\n");
+    expect(readFileSync(join(differing, "SKILL.md"), "utf8")).toBe("an older skill");
+    expect(readFileSync(context, "utf8")).toBe("{\"fresh\":true}");
+    expect(statSync(context).mode & 0o777).toBe(0o600);
+    expect(readdirSync(remote).sort()).toEqual(["created", "differing", "kept", "runtime-context.json"]);
   });
 });
