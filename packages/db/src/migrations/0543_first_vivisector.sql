@@ -1,0 +1,1 @@
+ALTER TABLE "companies" ADD COLUMN "auto_accept_agent_secret_bindings" boolean DEFAULT false NOT NULL;

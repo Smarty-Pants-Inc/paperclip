@@ -31,6 +31,12 @@ export const companies = pgTable(
     requireBoardApprovalForNewAgents: boolean("require_board_approval_for_new_agents")
       .notNull()
       .default(false),
+    // When on, an agent's secret binding proposal is accepted at once if the
+    // proposer holds the direct agents:configure grant on the target. Off by
+    // default: every binding proposal waits for the board's confirmation.
+    autoAcceptAgentSecretBindings: boolean("auto_accept_agent_secret_bindings")
+      .notNull()
+      .default(false),
     // Board-owned text put first in every new agent's entry instructions file (null or empty = off).
     instructionsPrefix: text("instructions_prefix"),
     interactionResolverGovernance: jsonb("interaction_resolver_governance")
