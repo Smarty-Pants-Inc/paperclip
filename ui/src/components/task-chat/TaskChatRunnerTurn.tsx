@@ -25,6 +25,7 @@ import type {
 import { TaskChatAgentIdentity, TaskChatAnswerIdentity, TaskChatBubble } from "./TaskChatBubble";
 import { pendingRunWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerFooter, TaskChatSealedAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice, type TaskChatRunClock } from "./TaskChatAnswerFooter";
+import { taskChatLiveElapsed } from "./answer-clock";
 import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
@@ -102,13 +103,11 @@ function RunnerTurnStatus({
   const currentRunId = useTaskChatSessionRun();
   const clockInDock = !terminal && !!runId && clockRunId === runId;
   useSecondTick(!terminal && !clockInDock && startedAtMs != null);
+  // A running clock trails the browser (answer-clock.ts), so its end never steps back.
   const elapsedMs =
     startedAtMs == null
       ? null
-      : Math.max(
-          0,
-          (terminal ? (finishedAtMs ?? Date.now()) : Date.now()) - startedAtMs,
-        );
+      : terminal ? Math.max(0, (finishedAtMs ?? Date.now()) - startedAtMs) : taskChatLiveElapsed(startedAtMs);
   const elapsed = formatCompactDuration(elapsedMs);
 
   const failed = terminalStatusFailed(status);
