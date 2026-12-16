@@ -1204,6 +1204,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   ) {
     if (run.status !== "queued") return run;
     if (pluginWorkerWaits?.has(run.id)) return null;
+    const claimStartMs = Date.now();
+    const runCreatedAtMs = new Date(run.createdAt).getTime();
+    const runnableSinceMs = run.scheduledRetryAt
+      ? Math.max(runCreatedAtMs, new Date(run.scheduledRetryAt).getTime())
+      : runCreatedAtMs;
+    const queueWaitBeforeClaimMs = Math.max(0, claimStartMs - runnableSinceMs);
+    const runAgeBeforeClaimMs = Math.max(0, claimStartMs - runCreatedAtMs);
     // Every start path ends here (dispatch passes, executeRun of a queued run,
     // a delivered continuation). A server whose run admission is closed (it
     // received SIGTERM and is draining) or that yields new starts to a
@@ -1265,6 +1272,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const initialIssueId = readNonEmptyString(initialContext.issueId);
     const initialProjectId = readNonEmptyString(initialContext.projectId);
     const prefetchedAgent = prefetched?.agent ?? null;
+    const batch1StartMs = Date.now();
     const [
       interactionDeliveryResult,
       agentResult,
@@ -1449,6 +1457,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
 
+    const batch1Ms = Date.now() - batch1StartMs;
+    const batch2StartMs = Date.now();
     const [
       attemptResultOutcome,
       settlingOwnerOutcome,
@@ -1635,6 +1645,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     // Overlap stale-run verification (when issue-scoped) with responsible-user resolution;
     // check staleness first so cancelled/deferred runs never surface a responsible-user error.
+    const batch2Ms = Date.now() - batch2StartMs;
+    const stalenessStartMs = Date.now();
     const [stalenessResult, responsibleUserIdResult] = await Promise.allSettled([
       issueId
         ? runDispatch.cancelStaleQueuedRun({
@@ -1676,7 +1688,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     if (responsibleUserIdResult.status === "rejected") throw responsibleUserIdResult.reason;
     const responsibleUserId = responsibleUserIdResult.value;
+    const stalenessMs = Date.now() - stalenessStartMs;
     const claimedAt = new Date();
+    let hadPredecessorExecutionRun = false;
     // All ordinary and comment claims use the same company-scoped issue
     // lock. A batch may claim several runs before executeRun tracks any owner.
     async function lockIssueExecutionClaim(tx: Db) {
@@ -1710,6 +1724,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ? run.retryOfRunId : ownsIssue ? owner?.executionRunId : null;
       for (const previousRunId of new Set([executionOwnerId, ownsIssue ? run.retryOfRunId : null])) {
         if (!previousRunId || previousRunId === run.id) continue;
+        hadPredecessorExecutionRun = true;
         const [previous] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
           issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
           supersededByFreshContinuation: sql<boolean>`${heartbeatRuns.resultJson} ? 'freshContinuationSupersededAt'`,
@@ -1793,14 +1808,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         issueId,
         stage: "claim",
       });
+    const claimTxStartMs = Date.now();
     const queuedCommentClaim =
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
         ? await db
             .transaction(async (tx) => {
-              // Match the queue-edit lock order: issue, wake, then run. Once the
-              // run becomes running, a concurrent discard must observe the
-              // claimed wake and return an explicit conflict; if discard wins,
-              // this claim observes the cancelled queue and does no work.
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
               if (issueClaim.blocked) return { kind: "stale" as const, run: null };
               const wake = await tx
@@ -1816,19 +1828,39 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 .for("update")
                 .limit(1)
                 .then((rows) => rows[0] ?? null);
-              const lockedRun = await tx
-                .select()
-                .from(heartbeatRuns)
-                .where(
-                  and(
-                    eq(heartbeatRuns.id, run.id),
-                    eq(heartbeatRuns.companyId, run.companyId),
-                    eq(heartbeatRuns.agentId, run.agentId),
-                  ),
-                )
-                .for("update")
-                .limit(1)
-                .then((rows) => rows[0] ?? null);
+              const authoritativeIds = wake
+                ? queuedCommentIdsFromWakePayload(wake.payload)
+                : [];
+              const [lockedRun, commentRows] = await Promise.all([
+                tx
+                  .select()
+                  .from(heartbeatRuns)
+                  .where(
+                    and(
+                      eq(heartbeatRuns.id, run.id),
+                      eq(heartbeatRuns.companyId, run.companyId),
+                      eq(heartbeatRuns.agentId, run.agentId),
+                    ),
+                  )
+                  .for("update")
+                  .limit(1)
+                  .then((rows) => rows[0] ?? null),
+                wake && wake.status === "queued" && wake.runId === run.id && authoritativeIds.length > 0
+                  ? tx
+                      .select({
+                        id: issueComments.id,
+                        deletedAt: issueComments.deletedAt,
+                      })
+                      .from(issueComments)
+                      .where(
+                        and(
+                          eq(issueComments.companyId, run.companyId),
+                          eq(issueComments.issueId, issueId),
+                          inArray(issueComments.id, authoritativeIds),
+                        ),
+                      )
+                  : Promise.resolve([]),
+              ]);
               if (
                 !wake ||
                 (wake.status !== "queued" && !(wake.status === "claimed" &&
@@ -1932,18 +1964,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 ...chatControlProfilePatch,
                 adapterDispatch: { adapterType: agent.adapterType },
               });
-              const authoritativeIds = queuedCommentIdsFromWakePayload(
-                wake.payload,
-              );
               if (authoritativeIds.length === 0) {
-                // Legacy/direct comment wakes carry comment ids in their ordinary
-                // payload and context, not in the authoritative queued-message
-                // envelope. Preserve their established claim path; only an
-                // explicitly bound queued-message envelope is subject to the
-                // live-comment discard gate below.
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
-                  await assertNoExternalOverlap(tx, run.companyId, run.agentId);
-                  await assertAgentRunSlotFree(tx, run);
+                  await Promise.all([
+                    assertNoExternalOverlap(tx, run.companyId, run.agentId),
+                    assertAgentRunSlotFree(tx, run),
+                  ]);
                 });
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 const [claimedRun] = await tx
@@ -1970,19 +1996,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   ? { kind: "claimed" as const, run: claimedRun }
                   : { kind: "stale" as const, run: null };
               }
-              const commentRows = await tx
-                .select({
-                  id: issueComments.id,
-                  deletedAt: issueComments.deletedAt,
-                })
-                .from(issueComments)
-                .where(
-                  and(
-                    eq(issueComments.companyId, run.companyId),
-                    eq(issueComments.issueId, issueId),
-                    inArray(issueComments.id, authoritativeIds),
-                  ),
-                );
               const liveIds = authoritativeIds.filter((commentId) => {
                 const comment = commentRows.find((row) => row.id === commentId);
                 return Boolean(comment && !comment.deletedAt);
@@ -2042,39 +2055,54 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               }
 
               await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
-                await assertNoExternalOverlap(tx, run.companyId, run.agentId);
-                await assertAgentRunSlotFree(tx, run);
+                await Promise.all([
+                  assertNoExternalOverlap(tx, run.companyId, run.agentId),
+                  assertAgentRunSlotFree(tx, run),
+                ]);
               });
               await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
-              if (parseObject(lockedRun.resultJson?.configurationSupersession).state !== "ready") {
-                await tx.update(agentWakeupRequests).set({
-                  status: "claimed", claimedAt,
-                  payload: withQueuedCommentIdsInWakePayload(wake.payload, liveIds),
-                  updatedAt: claimedAt,
-                }).where(eq(agentWakeupRequests.id, wake.id));
-                wakeupAlreadyClaimedInTx = true;
-              }
-              const [claimedRun] = await tx
-                .update(heartbeatRuns)
-                .set({
-                  status: "running",
-                  runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${claimProfilePatchJson}::jsonb`,
-                    ...legacyControllerClaim(run.runtimeMode),
-                  responsibleUserId,
-                  startedAt: lockedRun.startedAt ?? claimedAt,
-                  contextSnapshot: withQueuedCommentIdsInRunContext(
-                    lockedRun.contextSnapshot,
-                    liveIds,
-                  ),
-                  updatedAt: claimedAt,
-                })
-                .where(
-                  and(
-                    eq(heartbeatRuns.id, lockedRun.id),
-                    eq(heartbeatRuns.status, "queued"),
-                  ),
-                )
-                .returning();
+              // Fork (7ba734e6, execution-configuration fence): a run held for a configuration supersession
+              // that is "ready" keeps its wakeup unclaimed here; it is claimed after the fence. Upstream: both
+              // writes run in parallel within the transaction.
+              const claimsWakeupInTx = parseObject(lockedRun.resultJson?.configurationSupersession).state !== "ready";
+              const [, [claimedRun]] = await Promise.all([
+                claimsWakeupInTx
+                  ? tx
+                    .update(agentWakeupRequests)
+                    .set({
+                      status: "claimed",
+                      claimedAt,
+                      payload: withQueuedCommentIdsInWakePayload(
+                        wake.payload,
+                        liveIds,
+                      ),
+                      updatedAt: claimedAt,
+                    })
+                    .where(eq(agentWakeupRequests.id, wake.id))
+                  : Promise.resolve(),
+                tx
+                  .update(heartbeatRuns)
+                  .set({
+                    status: "running",
+                    runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${claimProfilePatchJson}::jsonb`,
+                      ...legacyControllerClaim(run.runtimeMode),
+                    responsibleUserId,
+                    startedAt: lockedRun.startedAt ?? claimedAt,
+                    contextSnapshot: withQueuedCommentIdsInRunContext(
+                      lockedRun.contextSnapshot,
+                      liveIds,
+                    ),
+                    updatedAt: claimedAt,
+                  })
+                  .where(
+                    and(
+                      eq(heartbeatRuns.id, lockedRun.id),
+                      eq(heartbeatRuns.status, "queued"),
+                    ),
+                  )
+                  .returning(),
+              ]);
+              if (claimsWakeupInTx) wakeupAlreadyClaimedInTx = true;
               await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
               if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
               confirmRunAdmissionStillOpen(claimedRun, run.agentId);
@@ -2163,8 +2191,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             )).for("update");
             if (!lockedRun || lockedRun.status !== "queued") return null;
             await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
-              await assertNoExternalOverlap(claimTx, run.companyId, run.agentId);
-              await assertAgentRunSlotFree(claimTx, run);
+              await Promise.all([
+                assertNoExternalOverlap(claimTx, run.companyId, run.agentId),
+                assertAgentRunSlotFree(claimTx, run),
+              ]);
             });
             await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
             const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
@@ -2184,6 +2214,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           throw error;
         });
     if (!claimed) return null;
+    const claimTxMs = Date.now() - claimTxStartMs;
+    logger.info(
+      {
+        runId: claimed.id,
+        companyId: claimed.companyId,
+        agentId: claimed.agentId,
+        issueId: issueId ?? null,
+        claimPath: queuedCommentClaim ? "queued_comment" : nativeReviewContext ? "native_review" : "ordinary",
+        hadPredecessorExecutionRun,
+        queueWaitBeforeClaimMs,
+        runAgeBeforeClaimMs,
+        batch1Ms,
+        batch2Ms,
+        stalenessMs,
+        claimTxMs,
+        totalClaimMs: Date.now() - claimStartMs,
+      },
+      "claimQueuedRun timing",
+    );
 
     publishLiveEvent({
       companyId: claimed.companyId,

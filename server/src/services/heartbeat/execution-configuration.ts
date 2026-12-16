@@ -64,7 +64,9 @@ import {
   getWarmTurnPrepareCacheIneligibilityReason,
   readWarmTurnPrepareRevisionFingerprintDetailed,
   recordWarmPrepareCacheLookupTelemetry,
+  recordWarmPrepareCacheStoreTelemetry,
   resolveWarmPrepareCacheStoreSkipReason,
+  type WarmTurnObservabilityCacheMode,
   type WarmTurnPrepareCache,
   type WarmTurnPrepareCacheKey,
 } from "./warm-turn-prepare-cache.js";
@@ -368,7 +370,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       onIdentityRedactorPrepared(identityRedactor);
       onFailureSecretsResolved(() => collectRunFailureSecretValues(cached.resolvedConfig.env, secretKeys));
       let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
-      const observabilityPromise = cached.observabilityEnabled
+      const cachedObs = cached.observabilityCache;
+      const observabilityPromise = cachedObs.mode === "enabled"
         ? agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
             .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid"))
         : Promise.resolve(null);
@@ -444,12 +447,16 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       });
       const resolvedObsSnapshot = await observabilityPromise;
       const harness = agentHarnessType(agent.adapterType, cached.runtimeConfig);
-      let observability = cached.observability;
-      if (cached.observabilityEnabled && resolvedObsSnapshot) {
+      let observability = cachedObs.mode === "disabled" ? cachedObs.observability : undefined;
+      if (cachedObs.mode === "enabled" && resolvedObsSnapshot) {
         observability = unsupportedObservability !== "unsupported_home_mode" && observabilityKind(harness)
           ? agentObservabilityLaunch(resolvedObsSnapshot, { kind: observabilityKind(harness)!, companyId: agent.companyId, agentId: agent.id })
           : undefined;
         await reportUnavailableObservability(resolvedObsSnapshot);
+      } else if (cachedObs.mode === "unavailable_deterministic") {
+        await reportUnavailableObservability(
+          unavailableAgentObservability(agent.companyId, cachedObs.reason, cachedObs.revision),
+        );
       }
       if (observability) {
         identityRedactor.values.push(...observabilitySecretValues(observability));
@@ -908,6 +915,25 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     connectorSkillInstructions: connectorDelivery.instructions,
     mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
   };
+  const canStoreWarmCache = Boolean(
+    warmEligible &&
+    !hasStoredVersions &&
+    warmCacheKey &&
+    preAiResolvedConfig &&
+    preAiSecretKeys &&
+    preAiIdentityRedactorValues,
+  );
+  const storeStartedAtMs = Date.now();
+  const beforeFp = warmBeforeFingerprintResult.status === "fulfilled" ? warmBeforeFingerprintResult.value : null;
+  const afterFpPromise = canStoreWarmCache && warmCacheKey && beforeFp && beforeFp.ok && beforeFp.wakeCommentSkillMentions === 0
+    ? readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+        ...warmCacheKey,
+        selectedEnvironmentId,
+        wakeCommentIds,
+        prior: beforeFp?.ok ? { fingerprint: beforeFp.fingerprint, watermarks: beforeFp.watermarks } : undefined,
+      })
+    : Promise.resolve(null);
+  afterFpPromise.catch(() => null);
   let runtimeConfig = await prepareConnectionInstructionDelivery({
     resolve: async () => preparedInstructions.value.snapshot,
     leftOutForHealth: preparedInstructions.value.leftOutForHealth,
@@ -923,24 +949,26 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   await reportUnavailableObservability(observabilitySnapshot);
   onIdentityRedactorPrepared(identityRedactor);
   if (agentIdentity) secretKeys.add("PAPERCLIP_AGENT_PRIVATE_KEY");
-  const observabilityCacheable = observabilitySnapshot.state === "disabled" || observabilitySnapshot.state === "enabled";
+  const observabilityCache =
+    observabilitySnapshot.state === "disabled"
+      ? ({ mode: "disabled", observability } as const)
+      : observabilitySnapshot.state === "unavailable" &&
+          (observabilitySnapshot.reason === "unsupported_harness" || observabilitySnapshot.reason === "unsupported_home_mode")
+        ? ({
+            mode: "unavailable_deterministic",
+            reason: observabilitySnapshot.reason,
+            revision: observabilitySnapshot.revision,
+          } as const)
+        : ({ mode: "enabled" } as const);
+  const observabilityMode: WarmTurnObservabilityCacheMode = observabilityCache.mode;
   if (
-    warmEligible &&
-    !hasStoredVersions &&
+    canStoreWarmCache &&
     warmCacheKey &&
-    observabilityCacheable &&
     preAiResolvedConfig &&
     preAiSecretKeys &&
     preAiIdentityRedactorValues
   ) {
-    const beforeFp = warmBeforeFingerprintResult.status === "fulfilled" ? warmBeforeFingerprintResult.value : null;
-    const afterFp = beforeFp && beforeFp.ok && beforeFp.wakeCommentSkillMentions === 0
-      ? await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
-          ...warmCacheKey,
-          selectedEnvironmentId,
-          wakeCommentIds,
-        })
-      : null;
+    const afterFp = await afterFpPromise;
     const changedFields = beforeFp?.ok && afterFp?.ok
       ? diffFingerprints(beforeFp.fingerprint, afterFp.fingerprint)
       : undefined;
@@ -992,8 +1020,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         runtimeSkillEntries,
         runtimeConfig: cachedRuntimeConfig,
         agentIdentity,
-        observability: observabilitySnapshot.state === "disabled" ? observability : undefined,
-        observabilityEnabled: observabilitySnapshot.state === "enabled",
+        observabilityCache,
+        // Fork (eb8f5b54): instructions are read with connection health; only the snapshot is cached.
         connectionInstructions: preparedInstructions.value.snapshot,
         connectorSkillInstructions: connectorDelivery.instructions ?? null,
         mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
@@ -1002,28 +1030,32 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         shadowedSkills: resolvedShadowedSkills,
         identityRedactorValues: cachedRedactorValues,
         hasAiBinding: Boolean(aiBinding),
-      });
-      logger.info(
-        { runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId, outcome: "stored", observabilityEnabled: observabilitySnapshot.state === "enabled" },
-        "WarmTurnPrepareCache stored",
-      );
-    } else {
-      logger.info(
-        {
-          runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
-          outcome: "skipped", reason: resolveWarmPrepareCacheStoreSkipReason(beforeFp, afterFp), changedFields,
-        },
-        "WarmTurnPrepareCache store skipped",
-      );
-    }
-  } else if (warmEligible && warmCacheKey) {
-    logger.info(
-      {
+      }, fp.watermarks);
+      nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
         runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
-        outcome: "skipped", reason: !observabilityCacheable ? `observability_state:${observabilitySnapshot.state}` : hasStoredVersions ? "stored_skill_versions" : "missing_pre_ai_snapshot",
-      },
-      "WarmTurnPrepareCache store skipped",
-    );
+        startedAtMs: storeStartedAtMs, endedAtMs: Date.now(),
+        stored: true, reason: "stored", observabilityMode,
+      }));
+    } else {
+      const skip = resolveWarmPrepareCacheStoreSkipReason(beforeFp, afterFp);
+      nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
+        runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
+        startedAtMs: storeStartedAtMs, endedAtMs: Date.now(),
+        stored: false, reason: skip.reason, changedFields, detail: skip.detail, observabilityMode,
+      }));
+    }
+  } else {
+    const nowMs = Date.now();
+    const skipReason = !warmEligible
+      ? `ineligible:${warmIneligibilityReason ?? "unknown"}`
+      : hasStoredVersions
+        ? "stored_skill_versions"
+        : "missing_pre_ai_snapshot";
+    nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
+      runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
+      startedAtMs: nowMs, endedAtMs: nowMs,
+      stored: false, reason: skipReason, observabilityMode,
+    }));
   }
   return {
     prepared: true as const,

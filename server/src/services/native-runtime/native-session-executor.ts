@@ -1064,6 +1064,30 @@ export function computeWarmPluginCredentialKey(input: {
   });
 }
 
+function createRemoteWorkspaceBindings(
+  remoteCwd: string,
+  runner: CommandManagedRuntimeRunner,
+) {
+  return {
+    installRemoteArtifact: createArtifactInstaller(remoteCwd, runner),
+    readRemoteWorkspaceFile: (
+      file: Parameters<typeof readVerifiedRemoteWorkspaceFile>[0] extends infer P
+        ? Omit<P, "runner" | "workspaceRoot">
+        : never,
+    ) => readVerifiedRemoteWorkspaceFile({ runner, workspaceRoot: remoteCwd, ...file }),
+    readRemoteApiFile: (filePath: string, maxBytes: number) =>
+      readRemoteWorkspaceApiFile({ runner, workspaceRoot: remoteCwd, filePath, maxBytes }),
+    streamRemoteApiFile: (filePath: string, maxBytes: number, onBytesWritten?: (bytes: number) => void) =>
+      streamRemoteWorkspaceFileToTemp({
+        runner,
+        workspaceRoot: remoteCwd,
+        filePath,
+        maxBytes,
+        onBytesWritten,
+      }),
+  };
+}
+
 type WarmAttachReusableState = {
   assignedMcpKey: string;
   assignedMcpTokenDigest?: string | null;
@@ -1085,6 +1109,24 @@ type WarmAttachReusableState = {
     installRemoteArtifact?: PaperclipRunnerToolAuthority["binding"]["installRemoteArtifact"];
   };
   remoteCwd?: string;
+  remoteTransport?: "ssh" | "sandbox";
+  remoteEnvironmentId?: string | null;
+  remoteProviderKey?: string;
+  remoteLeaseId?: string;
+  remoteProviderLeaseId?: string;
+  createRemoteCheckpoint?: (runCtx: {
+    execution: NativeExecutionInput;
+    runnerInstanceId: string;
+    remoteLeaseId?: string;
+    remoteProviderLeaseId?: string;
+    reusableLeaseConfigured?: boolean;
+    remoteCommandRunner?: CommandManagedRuntimeRunner;
+    trace?: NativeRunnerAttachmentContext["trace"];
+    onLog?: NativeRunnerAttachmentContext["onLog"];
+  }) => (settlement: "settled" | "unsettled") => Promise<void>;
+  remoteCredentialTarget?: { root: string; runner: Pick<CommandManagedRuntimeRunner, "execute"> };
+  preconfiguredHome?: boolean;
+  hasAntigravityOrGrokOrCursorCloud?: boolean;
   remoteWorkspaceBindings?: {
     installRemoteArtifact?: PaperclipRunnerToolAuthority["binding"]["installRemoteArtifact"];
     readRemoteWorkspaceFile?: PaperclipRunnerToolAuthority["binding"]["readRemoteWorkspaceFile"];
@@ -1093,13 +1135,16 @@ type WarmAttachReusableState = {
   };
   remoteCleanupLease?: { leaseId: string; provider: string | null; providerLeaseId: string | null } | null;
   managedAiCredentialHome?: string;
+  managedAiAccountIdentity?: string;
+  managedAiCredentialIdentity?: string;
+  hasManagedAiCredentialWriteback?: boolean;
   isNativeReview: boolean;
   isReleased: () => boolean;
   claim: () => boolean;
   release: () => void;
 };
 
-export function canFastPathWarmSessionAttach(input: {
+export function explainFastPathWarmSessionAttach(input: {
   useRunnerd: boolean;
   hasCustomBackend: boolean;
   hasExistingWarmSession: boolean;
@@ -1119,8 +1164,15 @@ export function canFastPathWarmSessionAttach(input: {
   currentRetainedPluginTaskOwner?: unknown;
   currentPluginCredentialKey?: string;
   currentRemoteCwd?: string;
+  currentRemoteTransport?: "ssh" | "sandbox";
+  currentRemoteEnvironmentId?: string | null;
+  currentRemoteProviderKey?: string;
+  currentRemoteLeaseId?: string;
+  currentRemoteProviderLeaseId?: string;
   requiresRemoteOpencodeArtifactStorage: boolean;
   managedAiCredentialHome?: string;
+  managedAiAccountIdentity?: string;
+  managedAiCredentialIdentity?: string;
   hasManagedAiCredentialWriteback?: boolean;
   warmAttachState?: {
     assignedMcpKey: string;
@@ -1133,57 +1185,100 @@ export function canFastPathWarmSessionAttach(input: {
     pluginTaskOwner?: unknown;
     pluginTaskCredentialKey?: string;
     remoteCwd?: string;
+    remoteTransport?: "ssh" | "sandbox";
+    remoteEnvironmentId?: string | null;
+    remoteProviderKey?: string;
+    remoteLeaseId?: string;
+    remoteProviderLeaseId?: string;
+    hasRemoteCheckpoint?: boolean;
+    hasRemoteCredentialTarget?: boolean;
+    hasAntigravityOrGrokOrCursorCloud?: boolean;
     managedAiCredentialHome?: string;
+    managedAiAccountIdentity?: string;
+    managedAiCredentialIdentity?: string;
+    hasManagedAiCredentialWriteback?: boolean;
     isNativeReview: boolean;
     isReleased: () => boolean;
   };
-}): boolean {
-  if (
-    !input.useRunnerd ||
-    input.hasCustomBackend ||
-    !input.hasExistingWarmSession ||
-    input.reusingReleasedRunner ||
-    input.hasRelaunchReleased ||
-    input.hasRemoteWarmRecovery ||
-    input.hasRestartRecovery ||
-    input.refreshTools === true ||
-    input.toolRefreshOnResume === true ||
-    input.executionSchema === "paperclip.native-execution-input.v6" ||
-    input.executionSchema === "paperclip.native-execution-input.v8"
-  ) {
-    return false;
+}): string | null {
+  if (!input.useRunnerd) return "not_runnerd";
+  if (input.hasCustomBackend) return "custom_backend";
+  if (!input.hasExistingWarmSession) return "no_existing_warm_session";
+  if (input.reusingReleasedRunner) return "reusing_released_runner";
+  if (input.hasRelaunchReleased) return "relaunch_released";
+  if (input.hasRemoteWarmRecovery) return "remote_warm_recovery";
+  if (input.hasRestartRecovery) return "restart_recovery";
+  if (input.refreshTools === true) return "refresh_tools";
+  // Note: `toolRefreshOnResume` is a static harness capability flag (true for
+  // Codex/Claude), not a per-run refresh request. Explicit refresh requests are
+  // gated by `input.refreshTools === true` above, and any actual MCP/assignment
+  // change between turns is gated by `state.assignedMcpKey !== input.currentAssignedMcpKey`
+  // below (plus generation-fenced `rebindForRun` + live `validateNamedGatewayToken`).
+  if (input.executionSchema === "paperclip.native-execution-input.v6" || input.executionSchema === "paperclip.native-execution-input.v8") {
+    return "unsupported_execution_schema";
   }
   const state = input.warmAttachState;
-  if (!state || state.isReleased() || state.isNativeReview) return false;
-  if (state.assignedMcpKey !== input.currentAssignedMcpKey) return false;
+  if (!state) return "no_warm_attach_state";
+  if (state.isReleased()) return "warm_state_released";
+  if (state.isNativeReview) return "native_review";
+  if (state.assignedMcpKey !== input.currentAssignedMcpKey) return "assigned_mcp_key_mismatch";
   if (state.providerKind !== input.currentProviderKind || state.providerAgent !== input.currentProviderAgent) {
-    return false;
+    return "provider_mismatch";
   }
   if (state.targetKind !== input.currentTargetKind || state.usesPluginTask !== input.currentUsesPluginTask) {
-    return false;
+    return "target_kind_mismatch";
   }
   if (input.currentUsesPluginTask) {
-    if (
-      !input.currentPluginTaskId ||
-      state.pluginTaskId !== input.currentPluginTaskId ||
-      state.pluginTaskDescription?.taskId !== input.currentPluginTaskId ||
-      !state.pluginTaskOwner ||
-      state.pluginTaskOwner !== input.currentRetainedPluginTaskOwner ||
-      !input.currentPluginCredentialKey ||
-      state.pluginTaskCredentialKey !== input.currentPluginCredentialKey
-    ) {
-      return false;
-    }
+    if (!input.currentPluginTaskId || state.pluginTaskId !== input.currentPluginTaskId) return "plugin_task_id_mismatch";
+    if (state.pluginTaskDescription?.taskId !== input.currentPluginTaskId) return "plugin_task_description_mismatch";
+    if (!state.pluginTaskOwner || state.pluginTaskOwner !== input.currentRetainedPluginTaskOwner) return "plugin_task_owner_mismatch";
+    if (!input.currentPluginCredentialKey || state.pluginTaskCredentialKey !== input.currentPluginCredentialKey) return "plugin_credential_key_mismatch";
   } else if (input.currentTargetKind === "remote") {
-    // Non-plugin remote warm sessions register per-run backup owners,
-    // attachment contexts, and provider-artifact admission callbacks in
-    // createRunnerdBackendWithinSessionClaim; fail closed to full setup.
-    return false;
+    if (input.requiresRemoteOpencodeArtifactStorage) return "remote_opencode_artifact_storage";
+    if (state.hasAntigravityOrGrokOrCursorCloud) return "remote_antigravity_grok_or_cursor_cloud";
+    if (!input.currentRemoteCwd || state.remoteCwd !== input.currentRemoteCwd) return "remote_cwd_mismatch";
+    if (state.remoteTransport !== input.currentRemoteTransport) return "remote_transport_mismatch";
+    if (state.remoteEnvironmentId !== input.currentRemoteEnvironmentId) return "remote_environment_mismatch";
+    if (state.remoteProviderKey !== input.currentRemoteProviderKey) return "remote_provider_key_mismatch";
+    if (!state.hasRemoteCheckpoint) return "remote_checkpoint_missing";
+    const priorProviderLeaseId = state.remoteProviderLeaseId?.trim() || undefined;
+    const currentProviderLeaseId = input.currentRemoteProviderLeaseId?.trim() || undefined;
+    const priorLeaseId = state.remoteLeaseId?.trim() || undefined;
+    const currentLeaseId = input.currentRemoteLeaseId?.trim() || undefined;
+    if (priorProviderLeaseId || currentProviderLeaseId) {
+      if (!priorProviderLeaseId || !currentProviderLeaseId || priorProviderLeaseId !== currentProviderLeaseId) {
+        return "remote_provider_lease_mismatch";
+      }
+      if (!priorLeaseId || !currentLeaseId) {
+        return "remote_lease_mismatch";
+      }
+    } else if (priorLeaseId !== currentLeaseId) {
+      return "remote_lease_mismatch";
+    }
+    if (
+      (input.managedAiCredentialHome !== undefined || input.hasManagedAiCredentialWriteback === true) &&
+      !state.hasRemoteCredentialTarget
+    ) {
+      return "remote_credential_target_missing";
+    }
   }
-  if (!input.currentUsesPluginTask && (input.managedAiCredentialHome !== undefined || input.hasManagedAiCredentialWriteback === true)) {
-    return false;
+  if (!input.currentUsesPluginTask) {
+    if (state.hasAntigravityOrGrokOrCursorCloud) return "antigravity_grok_or_cursor_cloud";
+    const hasWriteback = Boolean(input.hasManagedAiCredentialWriteback);
+    if (
+      Boolean(state.hasManagedAiCredentialWriteback) !== hasWriteback ||
+      state.managedAiAccountIdentity !== input.managedAiAccountIdentity ||
+      state.managedAiCredentialIdentity !== input.managedAiCredentialIdentity ||
+      (!hasWriteback && state.managedAiCredentialHome !== input.managedAiCredentialHome)
+    ) {
+      return "managed_ai_credential_mismatch";
+    }
   }
-  return true;
+  return null;
+}
+
+export function canFastPathWarmSessionAttach(input: Parameters<typeof explainFastPathWarmSessionAttach>[0]): boolean {
+  return explainFastPathWarmSessionAttach(input) === null;
 }
 
 type WarmNativeSession = {
@@ -11215,6 +11310,7 @@ function classifyNativeSessionFailure(
     if (error.providerCode === "notification_transport_failed"
       && /^Notification transport failed closed: native_runner_process_exited: /.test(error.message))
       return "native_runner_process_exited";
+    if (isNativeRunPayloadTooLarge(error)) return NATIVE_RUN_PAYLOAD_TOO_LARGE;
     return "native_provider_terminal_failed";
   }
   if (error instanceof NativeSessionProtocolIntegrityError)
@@ -13370,12 +13466,14 @@ async function executePaperclipNativeSessionAttempt(
     ? await verifyStagedAttachmentRestart(input) : null;
   const rawTimeController = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   let activeControllerTrace: NativeRunTrace | null = null;
+  let lastFastPathOutcome: { hit: boolean; missReason?: string } | null = null;
   const pendingControllerSpans: Array<{
     name: string;
     parentName: string;
     startedAtMs: number;
     endedAtMs: number;
     outcome?: "ok" | "failed";
+    attributes?: Record<string, string | number | boolean>;
   }> = [];
   const recordControllerSpan = (
     phase: Parameters<typeof rawTimeController>[0],
@@ -13383,6 +13481,7 @@ async function executePaperclipNativeSessionAttempt(
     startedAtMs: number,
     endedAtMs: number,
     outcome: "ok" | "failed",
+    attributes?: Record<string, string | number | boolean>,
   ) => {
     // Keep pre-trace and post-trace controller timings visible in run.performance.span
     // without blocking execution (deferRunLog writes run-log rows asynchronously).
@@ -13393,6 +13492,7 @@ async function executePaperclipNativeSessionAttempt(
       startedAtMs,
       endedAtMs,
       ...(outcome === "failed" ? { outcome: "failed" as const } : {}),
+      ...(attributes ? { attributes } : {}),
     };
     if (activeControllerTrace) {
       void activeControllerTrace.record(span, { deferRunLog: true }).catch(() => undefined);
@@ -13407,16 +13507,46 @@ async function executePaperclipNativeSessionAttempt(
       const startedAtMs = Date.now();
       const scope = activeControllerTrace?.start(spanName, { parentName, startedAtMs }) ?? null;
       let outcome: "ok" | "failed" = "failed";
+      let attributes: Record<string, string | number | boolean> | undefined;
       try {
         const result = await rawTimeController(phase, work);
         outcome = "ok";
+        if (phase === "assigned_mcp" && result && typeof result === "object" && "cacheMeta" in result) {
+          const meta = (
+            result as {
+              cacheMeta?: {
+                cacheHit: boolean;
+                missReason?: string;
+                lastInvalidatedBy?: string;
+                lastInvalidatedAgoMs?: number;
+                digestEntriesForCompany?: number;
+              };
+            }
+          ).cacheMeta;
+          if (meta) {
+            attributes = {
+              cacheHit: meta.cacheHit,
+              ...(meta.missReason ? { missReason: meta.missReason } : {}),
+              ...(meta.lastInvalidatedBy ? { lastInvalidatedBy: meta.lastInvalidatedBy } : {}),
+              ...(meta.lastInvalidatedAgoMs !== undefined ? { lastInvalidatedAgoMs: meta.lastInvalidatedAgoMs } : {}),
+              ...(meta.digestEntriesForCompany !== undefined
+                ? { digestEntriesForCompany: meta.digestEntriesForCompany }
+                : {}),
+            };
+          }
+        } else if (phase === "backend_setup" && lastFastPathOutcome) {
+          attributes = {
+            fastPathHit: lastFastPathOutcome.hit,
+            ...(lastFastPathOutcome.missReason ? { fastPathMissReason: lastFastPathOutcome.missReason } : {}),
+          };
+        }
         return result;
       } finally {
         const endedAtMs = Date.now();
         if (scope && activeControllerTrace) {
-          void activeControllerTrace.end(scope, { endedAtMs, outcome, deferRunLog: true }).catch(() => undefined);
+          void activeControllerTrace.end(scope, { endedAtMs, outcome, ...(attributes ? { attributes } : {}), deferRunLog: true }).catch(() => undefined);
         } else {
-          recordControllerSpan(phase, parentName, startedAtMs, endedAtMs, outcome);
+          recordControllerSpan(phase, parentName, startedAtMs, endedAtMs, outcome, attributes);
         }
       }
     };
@@ -13696,6 +13826,8 @@ async function executePaperclipNativeSessionAttempt(
   }
   const cachedReleasedOwner = warmNativeSessions.get(nativeSessionScopeKey(input.execution));
   if (cachedReleasedOwner?.released) {
+    // A task kept warm may continue one turn at a time; its saved source must be back before the owner is let go.
+    await restorePerTurnRunnerdController(input);
     const identity = readRunnerdDurableIdentity(scopedRunnerdStateRoot(input.execution));
     const durable = portableSource ? undefined : releasedDurableIdentity(identity);
     const target = input.runnerExecutionTarget;
@@ -15347,34 +15479,46 @@ async function executePaperclipNativeSessionAttempt(
           input.execution.provider.kind === "opencode" &&
           durableNativeHarnessStorage(),
       );
-      if (
-        !canFastPathWarmSessionAttach({
-          useRunnerd: input.useRunnerd === true,
-          hasCustomBackend: input.backend !== undefined,
-          hasExistingWarmSession: existingWarmSession !== undefined,
-          reusingReleasedRunner,
-          hasRelaunchReleased: relaunchReleased !== undefined,
-          hasRemoteWarmRecovery: remoteWarmRecovery !== undefined,
-          hasRestartRecovery: input.restartRecovery !== undefined,
-          refreshTools: input.refreshTools,
-          toolRefreshOnResume: input.toolRefreshOnResume,
-          executionSchema: input.execution.schema,
-          currentAssignedMcpKey,
-          currentProviderKind: input.execution.provider.kind,
-          currentProviderAgent: input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined,
-          currentTargetKind: target.kind,
-          currentUsesPluginTask: usesPluginTask,
-          currentPluginTaskId,
-          currentRetainedPluginTaskOwner: existingWarmSession ? pluginTaskSessionOwners.get(existingWarmSession) : undefined,
-          currentPluginCredentialKey,
-          currentRemoteCwd: remoteTarget?.remoteCwd,
-          requiresRemoteOpencodeArtifactStorage,
-          managedAiCredentialHome: input.managedAiCredentialHome,
-          hasManagedAiCredentialWriteback: Boolean(input.managedAiCredentialWriteback),
-          warmAttachState: warmState,
-        }) ||
-        !warmState
-      ) {
+      const fastPathMissReason = explainFastPathWarmSessionAttach({
+        useRunnerd: input.useRunnerd === true,
+        hasCustomBackend: input.backend !== undefined,
+        hasExistingWarmSession: existingWarmSession !== undefined,
+        reusingReleasedRunner,
+        hasRelaunchReleased: relaunchReleased !== undefined,
+        hasRemoteWarmRecovery: remoteWarmRecovery !== undefined,
+        hasRestartRecovery: input.restartRecovery !== undefined,
+        refreshTools: input.refreshTools,
+        toolRefreshOnResume: input.toolRefreshOnResume,
+        executionSchema: input.execution.schema,
+        currentAssignedMcpKey,
+        currentProviderKind: input.execution.provider.kind,
+        currentProviderAgent: input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined,
+        currentTargetKind: target.kind,
+        currentUsesPluginTask: usesPluginTask,
+        currentPluginTaskId,
+        currentRetainedPluginTaskOwner: existingWarmSession ? pluginTaskSessionOwners.get(existingWarmSession) : undefined,
+        currentPluginCredentialKey,
+        currentRemoteCwd: remoteTarget?.remoteCwd,
+        currentRemoteTransport: remoteTarget?.transport,
+        currentRemoteEnvironmentId: remoteTarget?.environmentId ?? null,
+        currentRemoteProviderKey: !usesPluginTask && remoteTarget?.transport === "sandbox" ? (remoteTarget.providerKey ?? undefined) : undefined,
+        currentRemoteLeaseId: !usesPluginTask && remoteTarget?.transport === "sandbox" ? (remoteTarget.leaseId ?? undefined) : undefined,
+        currentRemoteProviderLeaseId: !usesPluginTask && remoteTarget?.transport === "sandbox" ? (remoteTarget.sandboxLeaseAcquisition?.providerLeaseId ?? undefined) : undefined,
+        requiresRemoteOpencodeArtifactStorage,
+        managedAiCredentialHome: input.managedAiCredentialHome,
+        managedAiAccountIdentity: input.managedAiAccountIdentity,
+        managedAiCredentialIdentity: input.managedAiCredentialIdentity,
+        hasManagedAiCredentialWriteback: Boolean(input.managedAiCredentialWriteback),
+        warmAttachState: warmState
+          ? {
+              ...warmState,
+              hasRemoteCheckpoint: Boolean(warmState.createRemoteCheckpoint),
+              hasRemoteCredentialTarget: Boolean(warmState.remoteCredentialTarget),
+            }
+          : undefined,
+      });
+      if (fastPathMissReason !== null || !warmState) {
+        lastFastPathOutcome = { hit: false, missReason: fastPathMissReason ?? "no_warm_attach_state" };
         return null;
       }
       const assignedMcpUrl = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL;
@@ -15390,22 +15534,26 @@ async function executePaperclipNativeSessionAttempt(
         !museRuntime &&
         currentAssignedMcpTokenDigest !== warmState.assignedMcpTokenDigest;
       let assignedGatewayPublicId: string | undefined;
+      const missFastPath = (reason: string): null => {
+        lastFastPathOutcome = { hit: false, missReason: reason };
+        return null;
+      };
       if (needsAssignedMcpRebind) {
         if (!assignedMcpName?.trim() || !assignedMcpUrl?.trim() || !assignedMcpToken?.trim()) {
-          return null;
+          return missFastPath("assigned_mcp_env_incomplete");
         }
         try {
           assignedGatewayPublicId = new URL(assignedMcpUrl).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1];
         } catch {
-          return null;
+          return missFastPath("assigned_mcp_url_invalid");
         }
-        if (!assignedGatewayPublicId) return null;
+        if (!assignedGatewayPublicId) return missFastPath("assigned_mcp_gateway_id_missing");
       }
       const pinnedMcpDigest = "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined;
       if (needsAssignedMcpRebind && !pinnedMcpDigest?.trim()) {
-        return null;
+        return missFastPath("assigned_mcp_digest_missing");
       }
-      const [[reviewRun], reboundAssignedMcp] = await Promise.all([
+      const [[reviewRun], reboundAssignedMcp, remoteBackupOwner] = await Promise.all([
         input.db
           .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
           .from(heartbeatRuns)
@@ -15425,12 +15573,18 @@ async function executePaperclipNativeSessionAttempt(
               }),
             )
           : Promise.resolve(warmState.assignedMcpHandle.borrow() ?? null),
+        !usesPluginTask && remoteTarget && durableNativeHarnessStorage()
+          ? nativeHarnessBackupOwner(input.db, {
+              ...input.execution.binding,
+              bootId: controller.bootId,
+            })
+          : Promise.resolve(null),
       ]);
       if (readNativeReviewAssignmentContext(reviewRun?.contextSnapshot)) {
-        return null;
+        return missFastPath("native_review_run");
       }
       if (needsAssignedMcpRebind && !reboundAssignedMcp) {
-        return null;
+        return missFastPath("assigned_mcp_rebind_declined");
       }
       executionContext?.assertOpen();
       const sessionScopeId = nativeSessionScopeKey(input.execution);
@@ -15447,7 +15601,7 @@ async function executePaperclipNativeSessionAttempt(
         : rawPluginTask;
       if (usesPluginTask) {
         if (!pluginTask || remoteTarget?.transport !== "sandbox" || !warmState.pluginTaskOwner || !warmState.pluginTaskOwnerInputBase || !warmState.pluginTaskDescription) {
-          return null;
+          return missFastPath("plugin_task_state_incomplete");
         }
         if (input.runnerIngressAuthorized !== true) throw new Error("runner_ingress_unavailable");
         const description = warmState.pluginTaskDescription;
@@ -15527,6 +15681,17 @@ async function executePaperclipNativeSessionAttempt(
       const cloudArtifactRoot = input.execution.provider.kind === "cursor_cloud"
         ? join(runnerdStateRoot(input.execution), "cursor-cloud", "artifacts")
         : undefined;
+      if (!usesPluginTask && remoteTarget?.transport === "sandbox" && !remoteTarget.runner) {
+        return missFastPath("remote_runner_missing");
+      }
+      const activeRemoteCommandRunner =
+        !usesPluginTask && remoteTarget?.transport === "sandbox" && remoteTarget.runner
+          ? remoteTarget.runner
+          : undefined;
+      const activeRemoteWorkspaceBindings =
+        !usesPluginTask && remoteTarget?.remoteCwd && activeRemoteCommandRunner
+          ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, activeRemoteCommandRunner)
+          : warmState.remoteWorkspaceBindings;
       const authority = new PaperclipRunnerToolAuthority(input.db, {
         apiUrl: resolveLocalRuntimeApiUrl(),
         runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
@@ -15552,16 +15717,16 @@ async function executePaperclipNativeSessionAttempt(
         executionTargetKind: target.kind,
         installRemoteArtifact: usesPluginTask
           ? warmState.pluginWorkspaceBindings?.installRemoteArtifact
-          : warmState.remoteWorkspaceBindings?.installRemoteArtifact,
+          : activeRemoteWorkspaceBindings?.installRemoteArtifact,
         imageGeneration: usesPluginTask
           ? undefined
           : imageGenerationBindingForRun({ providerKind: input.execution.provider.kind, contextSnapshot: reviewRun?.contextSnapshot }),
-        readRemoteWorkspaceFile: usesPluginTask ? undefined : warmState.remoteWorkspaceBindings?.readRemoteWorkspaceFile,
+        readRemoteWorkspaceFile: usesPluginTask ? undefined : activeRemoteWorkspaceBindings?.readRemoteWorkspaceFile,
         readRemoteApiFile: usesPluginTask
           ? warmState.pluginWorkspaceBindings?.readRemoteApiFile
-          : warmState.remoteWorkspaceBindings?.readRemoteApiFile,
+          : activeRemoteWorkspaceBindings?.readRemoteApiFile,
         readRemoteTaskFile: usesPluginTask ? warmState.pluginWorkspaceBindings?.readRemoteTaskFile : undefined,
-        streamRemoteApiFile: usesPluginTask ? undefined : warmState.remoteWorkspaceBindings?.streamRemoteApiFile,
+        streamRemoteApiFile: usesPluginTask ? undefined : activeRemoteWorkspaceBindings?.streamRemoteApiFile,
         currentWakeComments: expectedCurrentWakeComments ?? undefined,
         chatAttachmentReadScope: input.chatAttachmentReadScope,
         stopTaskForReassignment: input.stopTaskForReassignment,
@@ -15591,6 +15756,61 @@ async function executePaperclipNativeSessionAttempt(
         priorAuthorityEpoch.revoke();
       }
       sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
+      if (remoteBackupOwner) {
+        sessionHarnessBackupOwners.set(authorityEpoch, remoteBackupOwner);
+      }
+      if (!usesPluginTask && target.kind === "remote" && warmState.createRemoteCheckpoint) {
+        sessionAttachmentRegistrationContexts.set(sessionScopeId, input.execution.binding.runId, {
+          checkpoint: warmState.createRemoteCheckpoint({
+            execution: input.execution,
+            runnerInstanceId: effectiveRunnerInstanceId,
+            remoteLeaseId: remoteTarget?.transport === "sandbox" ? (remoteTarget.leaseId ?? undefined) : undefined,
+            remoteProviderLeaseId:
+              remoteTarget?.transport === "sandbox"
+                ? (remoteTarget.sandboxLeaseAcquisition?.providerLeaseId ?? undefined)
+                : undefined,
+            reusableLeaseConfigured:
+              remoteTarget?.transport === "sandbox" ? remoteTarget.reusableLeaseConfigured : undefined,
+            remoteCommandRunner: activeRemoteCommandRunner,
+            trace,
+            onLog: input.onLog,
+          }),
+          trace,
+          onLog: input.onLog,
+        });
+      }
+      const fastPathRemoteCredentialTarget = warmState.remoteCredentialTarget
+        ? {
+            root: warmState.remoteCredentialTarget.root,
+            runner: activeRemoteCommandRunner ?? warmState.remoteCredentialTarget.runner,
+          }
+        : undefined;
+      const fastPathCredentials = !usesPluginTask
+        ? prepareNativeCredentialWriteback({
+            runId: input.execution.binding.runId,
+            db: input.db,
+            companyId: input.execution.binding.companyId,
+            binding: input.managedAiCredentialWriteback,
+            provider: input.execution.provider,
+            sessionId: nativeSessionKey(input.execution),
+            root: runnerdStateRoot(input.execution),
+            preconfiguredHome: warmState.preconfiguredHome === true,
+            destinationHome: input.managedAiCredentialHome,
+            remote: fastPathRemoteCredentialTarget,
+          })
+        : undefined;
+      const fastPathCredentialUpdates = fastPathCredentials
+        ? createNativeCredentialUpdateOwner(event => appendNativeCredentialUpdate(input.db, {
+            companyId: input.execution.binding.companyId,
+            agentId: input.execution.binding.agentId,
+            normalizedSessionId: nativeSessionKey(input.execution),
+            runnerInstanceId: effectiveRunnerInstanceId,
+            event,
+            liveWriteback: fastPathCredentials.liveWriteback,
+          }))
+        : undefined;
+      const fastPathBoundSessions = new WeakSet<NativeSession>();
+      lastFastPathOutcome = { hit: true };
       return {
         descriptor: () => warmState.descriptor(),
         openSession: () => Promise.reject(new Error("native_warm_direct_attach_cannot_open_session")),
@@ -15598,6 +15818,11 @@ async function executePaperclipNativeSessionAttempt(
         bindManagedSession: (session, options) => {
           if (usesPluginTask && warmState.pluginTaskOwner && (!options?.releaseResumeOnly || warmState.pluginTaskDescription?.releaseResumeVersion === 1)) {
             pluginTaskSessionOwners.set(session, warmState.pluginTaskOwner);
+          }
+          fastPathCredentialUpdates?.bindSession(session);
+          if (fastPathCredentials?.bindTurn && !fastPathBoundSessions.has(session)) {
+            fastPathBoundSessions.add(session);
+            return fastPathCredentials.bindTurn(session);
           }
           return session;
         },
@@ -20717,6 +20942,7 @@ export function remoteCheckpointIncompleteFailure(
 export async function createRunnerdBackend(input: {
   executionContext?: NativeExecutionContext;
   responsibilitiesEnabled?: boolean;
+  refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
@@ -21131,6 +21357,10 @@ async function createRunnerdBackendWithinSessionClaim(
           gatewayPublicId: assignedGatewayPublicId!,
           bearerToken: assignedMcpToken,
           companyId: input.execution.binding.companyId,
+          agentId: input.execution.binding.agentId,
+          issueId: input.execution.binding.issueId,
+          expectedAssignmentDigest: "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined,
+          refreshTools: input.refreshTools === true,
           workMode: input.execution.task.workMode,
           ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
           // Bootstraps, including reattaches after a controller restart, wait for
@@ -21192,21 +21422,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const museAuthorizingUserId = preparedMuseAuthorizingUserId.value;
   input.executionContext?.signal.throwIfAborted();
   const remoteWorkspaceBindings = !pluginTask && remoteTarget && remoteCommandRunner
-    ? {
-        installRemoteArtifact: createArtifactInstaller(remoteTarget.remoteCwd, remoteCommandRunner),
-        readRemoteWorkspaceFile: (file: Parameters<typeof readVerifiedRemoteWorkspaceFile>[0] extends infer P ? Omit<P, "runner" | "workspaceRoot"> : never) =>
-          readVerifiedRemoteWorkspaceFile({ runner: remoteCommandRunner, workspaceRoot: remoteTarget.remoteCwd, ...file }),
-        readRemoteApiFile: (filePath: string, maxBytes: number) =>
-          readRemoteWorkspaceApiFile({ runner: remoteCommandRunner, workspaceRoot: remoteTarget.remoteCwd, filePath, maxBytes }),
-        streamRemoteApiFile: (filePath: string, maxBytes: number, onBytesWritten?: (bytes: number) => void) =>
-          streamRemoteWorkspaceFileToTemp({
-            runner: remoteCommandRunner,
-            workspaceRoot: remoteTarget.remoteCwd,
-            filePath,
-            maxBytes,
-            onBytesWritten,
-          }),
-      }
+    ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, remoteCommandRunner)
     : undefined;
   const authority = new PaperclipRunnerToolAuthority(input.db, {
     // Hiring follows the saved configuration, not a pool's runtime override.
@@ -22305,6 +22521,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
     accept: "suspended" | "idle_ready" | "idle_suspended" = "suspended",
+    runnerOverride?: CommandManagedRuntimeRunner,
   ): Promise<{
     complete: boolean;
     runnerState: Record<string, unknown> | null;
@@ -22314,7 +22531,8 @@ async function createRunnerdBackendWithinSessionClaim(
     runnerBytes?: string;
     providerBytes?: string;
   }> => {
-    if (!remoteCommandRunner || !remoteStateDirectory) {
+    const activeRemoteCommandRunner = runnerOverride ?? remoteCommandRunner;
+    if (!activeRemoteCommandRunner || !remoteStateDirectory) {
       return {
         complete: false,
         runnerState: null,
@@ -22339,7 +22557,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const escapedProviderState = posix
       .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
       .replaceAll("'", "'\\''");
-    const inspect = () => remoteCommandRunner.execute({
+    const inspect = () => activeRemoteCommandRunner.execute({
       command: "sh",
       args: [
         "-c",
@@ -22443,7 +22661,7 @@ async function createRunnerdBackendWithinSessionClaim(
     let transientReadRefused = false;
     const providerBytes = warmBytes ? Buffer.from(warmBytes[1] ?? "", "base64").toString("utf8") : undefined;
     const readProviderState = async () => providerBytes !== undefined ? record(JSON.parse(providerBytes)) : readRemoteRunnerProviderState({
-      runner: remoteCommandRunner,
+      runner: activeRemoteCommandRunner,
       stateDirectory: remoteStateDirectory,
       execution: input.execution,
     });
@@ -22748,15 +22966,18 @@ async function createRunnerdBackendWithinSessionClaim(
   const recordHarnessBackupStampForCurrentLease = async (
     backup: VerifiedHarnessBackup,
     alsoTip = false,
+    overrideLeaseId?: string,
   ) => {
-    if (remoteTarget?.transport !== "sandbox" || !remoteTarget.leaseId) {
+    const leaseId = overrideLeaseId ?? remoteTarget?.leaseId;
+    if (remoteTarget?.transport !== "sandbox" || !leaseId) {
       return;
     }
     // #24487 part (1): a relaunched gone predecessor saves the predecessor's turn. Stamp its own lease row (expired or
     // released after its run), never this run's row or the sandbox tip: those would read as this run's turn saved
     // before it ran, and #873 would stop keeping the box for it.
-    const predecessor = exitedIdlePredecessor;
-    const stampedLeaseId = predecessor?.leaseId ?? remoteTarget.leaseId;
+    // A later run's direct-attach checkpoint (overrideLeaseId) stamps its own lease: it received a turn.
+    const predecessor = overrideLeaseId ? null : exitedIdlePredecessor;
+    const stampedLeaseId = predecessor?.leaseId ?? leaseId;
     const leaseRow = await input.db
       .select({
         metadata: environmentLeases.metadata,
@@ -22797,7 +23018,6 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerInstanceId: backup.manifest.runnerInstanceId,
       completedAt: backup.manifest.completedAt,
     });
-    const leaseId = stampedLeaseId;
     const updated = await writeEnvironmentCleanup(input.db, tx => tx
       .update(environmentLeases)
       // Smarty seam: merge the stamp into the CURRENT metadata; a whole-object write could erase a concurrent handoff.
@@ -22806,18 +23026,18 @@ async function createRunnerdBackendWithinSessionClaim(
         updatedAt: new Date(),
       })
       .where(predecessor
-        ? and(eq(environmentLeases.id, leaseId), eq(environmentLeases.heartbeatRunId, predecessor.runId),
+        ? and(eq(environmentLeases.id, stampedLeaseId), eq(environmentLeases.heartbeatRunId, predecessor.runId),
           inArray(environmentLeases.status, ["released", "expired"]))
-        : eq(environmentLeases.id, leaseId))
+        : eq(environmentLeases.id, stampedLeaseId))
       .returning({ id: environmentLeases.id })
-      .then((rows) => rows[0] ?? null), { companyId: leaseRow.companyId, runId: leaseRow.heartbeatRunId ?? undefined, leaseId });
+      .then((rows) => rows[0] ?? null), { companyId: leaseRow.companyId, runId: leaseRow.heartbeatRunId ?? undefined, leaseId: stampedLeaseId });
     if (!updated) throw new Error(predecessor ? "runner_harness_backup_predecessor_lease_mismatch" : "runner_harness_backup_lease_missing");
     if (predecessor) return;
     // Smarty seam: a later run that reused this runner owns the sandbox's tip row, which the restore roads read.
     // The launch row's stamp above is the save; a failed tip write leaves today's state and is logged, not thrown.
     if (!alsoTip) return;
     try {
-      const tip = await nativeBackupTipLease(input.db, { stampedLeaseId: leaseId, companyId: leaseRow.companyId,
+      const tip = await nativeBackupTipLease(input.db, { stampedLeaseId, companyId: leaseRow.companyId,
         providerLeaseId: leaseRow.providerLeaseId, executionWorkspaceId: leaseRow.executionWorkspaceId,
         normalizedSessionId: backup.manifest.normalizedSessionId, completedAt: backup.manifest.completedAt,
         currentRunId: input.execution.binding.runId });
@@ -23242,59 +23462,92 @@ async function createRunnerdBackendWithinSessionClaim(
   // accepted, mark the checkpoint not resumable: the next run starts a fresh
   // provider session instead of failing once on the missing state. A retained
   // sandbox or SSH host keeps the live state, so it keeps the resume path.
-  let providerStateUnsavedMarked = false;
-  // Set once the durable backup is stored. A later local publication, stamp,
-  // or cleanup failure leaves that backup restorable, so it is not marked.
-  let checkpointBackupStored = false;
-  const checkpointRemoteRunner = async (
-    settlement: "settled" | "unsettled",
-  ) => {
-    // The recovered predecessor received no turn. Keep its verified save current rather than
-    // repeat a failing archive after switching the on-box journals to suspended. The next backend
-    // resumes in place and must prove the complete history before it can replace this save.
-    if (savedIdleProof) {
-      if (settlement !== "settled") throw new Error("runner_harness_state_mismatch: exited_idle_suspension_unsettled");
-      await savedIdleProof.verifySuspension();
-      await input.onLog?.("stdout", "[paperclip-runner] Verified the suspended Runner and kept its saved idle turn.\n");
-      return;
-    }
-    let saved: boolean;
-    checkpointBackupStored = false;
-    try {
-      saved = await persistRemoteRunnerCheckpoint(settlement);
-    } catch (error) {
-      if (!checkpointBackupStored && remoteTarget?.transport === "sandbox" && remoteTarget.reusableLeaseConfigured !== true) {
-        providerStateUnsavedMarked = await markAcceptedRunProviderStateUnsaved(input.db, input.execution.binding)
-          .catch(() => false) || providerStateUnsavedMarked;
-        // A log failure cannot replace the checkpoint error.
-        if (providerStateUnsavedMarked) await Promise.resolve(input.onLog?.(
-          "stderr",
-          "[paperclip-runner] provider state was not saved after the accepted result; the next run starts a fresh provider session\n",
-        )).catch(() => undefined);
+  // Fork: only this acquisition's own checkpoint (keepsSavedIdleTurn) may keep the recovered predecessor's
+  // verified idle save; a later run that direct-attaches to the warm runner received a turn and must save it.
+  const createRunCheckpointRemoteRunner = (runCtx: {
+    execution: NativeExecutionInput;
+    runnerInstanceId: string;
+    remoteLeaseId?: string;
+    remoteProviderLeaseId?: string;
+    reusableLeaseConfigured?: boolean;
+    remoteCommandRunner?: CommandManagedRuntimeRunner;
+    trace?: NativeRunnerAttachmentContext["trace"];
+    onLog?: NativeRunnerAttachmentContext["onLog"];
+  }, keepsSavedIdleTurn = false) => {
+    let providerStateUnsavedMarked = false;
+    return async (settlement: "settled" | "unsettled") => {
+      // The recovered predecessor received no turn. Keep its verified save current rather than
+      // repeat a failing archive after switching the on-box journals to suspended. The next backend
+      // resumes in place and must prove the complete history before it can replace this save.
+      if (keepsSavedIdleTurn && savedIdleProof) {
+        if (settlement !== "settled") throw new Error("runner_harness_state_mismatch: exited_idle_suspension_unsettled");
+        await savedIdleProof.verifySuspension();
+        await runCtx.onLog?.("stdout", "[paperclip-runner] Verified the suspended Runner and kept its saved idle turn.\n");
+        return;
       }
-      throw error;
-    }
-    // A later save of this run's state restores the resume path. If clearing
-    // fails, the next run still starts fresh, which is safe.
-    if (saved && providerStateUnsavedMarked) {
-      await clearRunProviderStateUnsaved(input.db, input.execution.binding).catch(() => undefined);
-      providerStateUnsavedMarked = false;
-    }
+      let saved: boolean;
+      let checkpointBackupStored = false;
+      try {
+        saved = await persistRemoteRunnerCheckpoint(settlement, runCtx, () => {
+          checkpointBackupStored = true;
+        });
+      } catch (error) {
+        const reusableLeaseConfigured = runCtx.reusableLeaseConfigured ?? (
+          remoteTarget?.transport === "sandbox" ? remoteTarget.reusableLeaseConfigured : undefined
+        );
+        if (!checkpointBackupStored && remoteTarget?.transport === "sandbox" && reusableLeaseConfigured !== true) {
+          providerStateUnsavedMarked = await markAcceptedRunProviderStateUnsaved(input.db, runCtx.execution.binding)
+            .catch(() => false) || providerStateUnsavedMarked;
+          // A log failure cannot replace the checkpoint error.
+          if (providerStateUnsavedMarked) await Promise.resolve(runCtx.onLog?.(
+            "stderr",
+            "[paperclip-runner] provider state was not saved after the accepted result; the next run starts a fresh provider session\n",
+          )).catch(() => undefined);
+        }
+        throw error;
+      }
+      // A later save of this run's state restores the resume path. If clearing
+      // fails, the next run still starts fresh, which is safe.
+      if (saved && providerStateUnsavedMarked) {
+        await clearRunProviderStateUnsaved(input.db, runCtx.execution.binding).catch(() => undefined);
+        providerStateUnsavedMarked = false;
+      }
+    };
   };
+  // Fork: this acquisition's own run context, shared by its checkpoint and its warm captures.
+  const ownCheckpointRunCtx = {
+    execution: input.execution,
+    runnerInstanceId: input.runnerInstanceId,
+    trace: input.trace,
+    onLog: input.onLog,
+  };
+  const checkpointRemoteRunner = createRunCheckpointRemoteRunner(ownCheckpointRunCtx, true);
   const persistRemoteRunnerCheckpoint = async (
     settlement: "settled" | "unsettled",
+    runCtx: {
+      execution: NativeExecutionInput;
+      runnerInstanceId: string;
+      remoteLeaseId?: string;
+      remoteProviderLeaseId?: string;
+      reusableLeaseConfigured?: boolean;
+      remoteCommandRunner?: CommandManagedRuntimeRunner;
+      trace?: NativeRunnerAttachmentContext["trace"];
+      onLog?: NativeRunnerAttachmentContext["onLog"];
+    },
+    onBackupStored: () => void,
     // custody: only the flag-gated warm release capture saves custody. The exited-predecessor proof never does:
     // it runs before exitedIdlePredecessor is known, so its stamp would land on this run's lease.
     warm?: { runId: string; isIdle: () => boolean; custody: boolean },
   ): Promise<boolean> => {
+    const activeRemoteRunner = runCtx.remoteCommandRunner ?? remoteCommandRunner;
     if (
-      !remoteCommandRunner ||
+      !activeRemoteRunner ||
       !remoteStateDirectory ||
       !remoteRunnerFilesystemRoot
     )
       return false;
     if (warm && !warm.isIdle()) return false;
-    const inspectCheckpointState = () => inspectRemoteHarnessState("live", warm ? "idle_ready" : "suspended");
+    const inspectCheckpointState = () => inspectRemoteHarnessState("live", warm ? "idle_ready" : "suspended", activeRemoteRunner);
     const durableStorage = warm ? null : durableNativeHarnessStorage();
     const currentAuthority = sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch;
     const backupOwner = durableStorage
@@ -23312,8 +23565,8 @@ async function createRunnerdBackendWithinSessionClaim(
     // A dropped sandbox connection repeats the read (bounded) instead of
     // losing the only backup of the provider session.
     const inspectForCheckpoint = () => retryTransientRemoteCheckpointRead(
-      () => measureNativeRunnerSpan(input.trace, "harness_state.inspect", inspectCheckpointState),
-      (attempt, attempts) => input.onLog?.(
+      () => measureNativeRunnerSpan(runCtx.trace, "harness_state.inspect", inspectCheckpointState),
+      (attempt, attempts) => runCtx.onLog?.(
         "stderr",
         `[paperclip-runner] remote checkpoint inspection interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
       ),
@@ -23333,7 +23586,7 @@ async function createRunnerdBackendWithinSessionClaim(
         settlement,
         checkpointable.incompleteReason,
       );
-      await input.onLog?.(
+      await runCtx.onLog?.(
         "stderr",
         `[paperclip-runner] remote checkpoint ${incompleteFailure ? "failed" : "skipped"}: exact suspended harness state unavailable (process=${settlement} reason=${checkpointable.incompleteReason})\n`,
       );
@@ -23341,19 +23594,19 @@ async function createRunnerdBackendWithinSessionClaim(
       return false;
     }
     const backupSpanAttributes = {
-      provider: input.execution.provider.kind,
-      harness: input.execution.session.driverKind,
-      lifecycleMode: input.execution.session.lifecyclePolicy.mode,
+      provider: runCtx.execution.provider.kind,
+      harness: runCtx.execution.session.driverKind,
+      lifecycleMode: runCtx.execution.session.lifecyclePolicy.mode,
       stateSource: "sandbox_filesystem",
       bytesTransferred: 0,
     };
     try {
       await measureNativeRunnerSpan(
-        input.trace,
+        runCtx.trace,
         "session.checkpoint.persist",
         () =>
           measureNativeRunnerSpan(
-            input.trace,
+            runCtx.trace,
             "harness_state.backup.persist",
             async () => {
               const backupRoot = warm ? resolve(harnessBackupRoot(root), "warm") : harnessBackupRoot(root);
@@ -23373,7 +23626,7 @@ async function createRunnerdBackendWithinSessionClaim(
                 failedTransfer = undefined;
                 if (warm && !warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                 rmSync(pendingRoot, { recursive: true, force: true });
-                const verified = await measureNativeRunnerSpan(input.trace, "harness_state.inspect", inspectCheckpointState);
+                const verified = await measureNativeRunnerSpan(runCtx.trace, "harness_state.inspect", inspectCheckpointState);
                 if (
                   !verified.complete ||
                   !verified.runnerState ||
@@ -23393,7 +23646,7 @@ async function createRunnerdBackendWithinSessionClaim(
                       if (warm && !warm.custody && checkpointable.runnerBytes === verified.runnerBytes &&
                           checkpointable.providerBytes === verified.providerBytes) failedTransfer = { error, state: verified };
                     },
-                    runner: remoteCommandRunner,
+                    runner: activeRemoteRunner,
                     sourcePath,
                     targetPath,
                     mode: 0o700,
@@ -23422,20 +23675,22 @@ async function createRunnerdBackendWithinSessionClaim(
               try {
                 const providerSessionIdentity = await retryTransientRemoteCheckpointRead(
                   captureSettledState,
-                  (attempt, attempts) => input.onLog?.(
+                  (attempt, attempts) => runCtx.onLog?.(
                     "stderr",
                     `[paperclip-runner] remote checkpoint read interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
                   ),
                 );
+                const effectiveCheckpointLeaseId = runCtx.remoteLeaseId ?? remoteTarget?.leaseId;
                 const manifest = await buildNativeHarnessBackupManifestStreamed({
                   backupRoot: pendingRoot,
-                  execution: input.execution,
-                  runnerInstanceId: input.runnerInstanceId,
+                  execution: runCtx.execution,
+                  runnerInstanceId: runCtx.runnerInstanceId,
                   providerSessionIdentity,
                   completedAt,
                   sourceProviderLeaseId:
+                    runCtx.remoteProviderLeaseId ??
                     sandboxLeaseAcquisition?.providerLeaseId ??
-                    remoteTarget?.leaseId ??
+                    effectiveCheckpointLeaseId ??
                     input.durableEnvironmentLeaseId ??
                     "unknown",
                 });
@@ -23482,14 +23737,14 @@ async function createRunnerdBackendWithinSessionClaim(
                 // Without durable storage the local publication below is the
                 // save; its result is uncertain once it starts, so keep the
                 // resume path rather than discard a backup that may exist.
-                if (!warm) checkpointBackupStored = true;
+                if (!warm) onBackupStored();
                 await publishNativeHarnessBackup({
-                  db: input.db, companyId: input.execution.binding.companyId,
+                  db: input.db, companyId: runCtx.execution.binding.companyId,
                   scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), backupRoot, pendingRoot,
-                  stamp: !warm && remoteTarget?.transport === "sandbox" && remoteTarget.leaseId ? async currentRoot => {
+                  stamp: !warm && remoteTarget?.transport === "sandbox" && effectiveCheckpointLeaseId ? async currentRoot => {
                     await recordHarnessBackupStampForCurrentLease({
                       root: currentRoot, manifest, bytes: backupSpanAttributes.bytesTransferred,
-                    }, true);
+                    }, true, runCtx.remoteLeaseId);
                   } : undefined,
                 });
                 if (!warm) await removeNativeHarnessBackup(resolve(harnessBackupRoot(root), "warm"));
@@ -23534,7 +23789,7 @@ async function createRunnerdBackendWithinSessionClaim(
       )
         .replace(/[\r\n]+/g, " ")
         .slice(0, 512);
-      await input.onLog?.(
+      await runCtx.onLog?.(
         "stderr",
         `[paperclip-runner] remote checkpoint failed: ${detail || "unknown failure"}\n`,
       );
@@ -23834,7 +24089,7 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       // The warm capture reads both journals, accepts only idle_ready state that is settled at the acknowledged
       // cut (idleReadyHarnessStateIsSettled) for this exact run, and keeps a private copy of the owed checkpoint.
-      if (!await persistRemoteRunnerCheckpoint("settled", { runId: identity.runId, isIdle: () => true, custody: false })) {
+      if (!await persistRemoteRunnerCheckpoint("settled", ownCheckpointRunCtx, () => undefined, { runId: identity.runId, isIdle: () => true, custody: false })) {
         return await refuse("journals_not_idle_settled");
       }
       return leases[0]!.id;
@@ -24413,8 +24668,22 @@ async function createRunnerdBackendWithinSessionClaim(
     targetKind: target.kind,
     usesPluginTask: false,
     remoteCwd: remoteTarget?.remoteCwd,
+    remoteTransport: remoteTarget?.transport,
+    remoteEnvironmentId: remoteTarget?.environmentId ?? null,
+    remoteProviderKey: remoteTarget?.transport === "sandbox" ? (remoteTarget.providerKey ?? undefined) : undefined,
+    remoteLeaseId: remoteTarget?.transport === "sandbox" ? (remoteTarget.leaseId ?? undefined) : undefined,
+    remoteProviderLeaseId: remoteTarget?.transport === "sandbox" ? (remoteTarget.sandboxLeaseAcquisition?.providerLeaseId ?? undefined) : undefined,
+    createRemoteCheckpoint: remoteTarget && remoteCommandRunner ? createRunCheckpointRemoteRunner : undefined,
+    remoteCredentialTarget: remoteRunnerFilesystemRoot && remoteCommandRunner
+      ? { root: remoteRunnerFilesystemRoot, runner: remoteCommandRunner }
+      : undefined,
+    preconfiguredHome,
+    hasAntigravityOrGrokOrCursorCloud: Boolean(antigravityCredential || grokCredential || cursorCloudRuntime),
     remoteWorkspaceBindings,
     managedAiCredentialHome: input.managedAiCredentialHome,
+    managedAiAccountIdentity: input.managedAiAccountIdentity,
+    managedAiCredentialIdentity: input.managedAiCredentialIdentity,
+    hasManagedAiCredentialWriteback: Boolean(input.managedAiCredentialWriteback),
     isNativeReview: Boolean(nativeReview),
     isReleased: () => assignedMcpHandle.isClosed(),
     claim: () => assignedMcpHandle.claimForWarmSession(),
@@ -24471,7 +24740,7 @@ async function createRunnerdBackendWithinSessionClaim(
     checkpointWarm: warmHarnessCheckpointEnabled(input.execution, input.runnerExecutionTarget)
       ? async (runId, isIdle) => replacementBackend?.checkpointWarm
         ? replacementBackend.checkpointWarm(runId, isIdle)
-        : persistRemoteRunnerCheckpoint("settled", { runId, isIdle, custody: true })
+        : persistRemoteRunnerCheckpoint("settled", ownCheckpointRunCtx, () => undefined, { runId, isIdle, custody: true })
       : undefined,
     sessionCheckpointPersisted: snapshot => {
       if (replacementBackend) return replacementBackend.sessionCheckpointPersisted?.(snapshot);
