@@ -1,7 +1,14 @@
 import { preparePhotonCompanyDeletion } from "./chat-channels/imessage-photon/company-retirement.js";
 import { mcpCompanyDeletion } from "./public-mcp/company-deletion.js";
-import { conflict } from "../errors.js";
-import { COMPANY_DELETING_STATUS } from "./company-deletion-fence.js";
+import { HttpError, conflict } from "../errors.js";
+import {
+  COMPANY_DELETING_STATUS,
+  irreversibleChangeSince,
+  takeDeletionSnapshot,
+  withCompanyDeletionOwnership,
+  type DeletionOwnership,
+  type DeletionSnapshot,
+} from "./company-deletion-fence.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -22,7 +29,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { agentObservabilityService } from "./agent-observability.js";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import type { Db } from "@paperclipai/db";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
@@ -115,32 +122,87 @@ function runHistoryRetained() {
 async function refuseWhileRunHistoryRetained(db: Pick<Db, "select">, companyId: string) {
   const [retained] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).limit(1);
   if (retained) throw runHistoryRetained();
+  // An event can name a run of another company: the events are history as well, and the final transaction would refuse them
+  // after the external steps had run.
+  const [retainedEvent] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+    .where(eq(heartbeatRunEvents.companyId, companyId)).limit(1);
+  if (retainedEvent) throw runHistoryRetained();
 }
+
+type DeletionClaim = { previousStatus: string; snapshot: DeletionSnapshot };
 
 /**
  * Admits no first run for the company from now on, after checking that it has none. The check and the status are one
  * transaction on the company row held FOR UPDATE: a run that was admitted before has its own KEY SHARE on that row, so this
  * waits for it and then sees it; a run admitted after reads the status under the same row (see `companyIsBeingDeleted`).
- * Returns false when the company does not exist. It throws, changing nothing, when the company has a run.
+ * Returns null when the company does not exist. It throws, changing nothing, when the company has a run or an event of one.
+ * The snapshot is what the deletion compares against to tell whether it can still be undone.
  */
-export async function fenceCompanyAgainstFirstRuns(db: Db, companyId: string): Promise<boolean> {
+export async function claimCompanyForDeletion(db: Db, companyId: string): Promise<DeletionClaim | null> {
   return db.transaction(async (tx) => {
     const [company] = await tx.select({ id: companies.id, status: companies.status }).from(companies)
       .where(eq(companies.id, companyId)).for("update");
-    if (!company) return false;
+    if (!company) return null;
     await refuseWhileRunHistoryRetained(tx, companyId);
     if (company.status !== COMPANY_DELETING_STATUS) {
       await tx.update(companies).set({ status: COMPANY_DELETING_STATUS, updatedAt: new Date() }).where(eq(companies.id, companyId));
     }
-    return true;
+    return { previousStatus: company.status, snapshot: await takeDeletionSnapshot(tx, companyId) };
   });
 }
 
+/** The claim without the snapshot, for callers that only need the fence. */
+export async function fenceCompanyAgainstFirstRuns(db: Db, companyId: string): Promise<boolean> {
+  return (await claimCompanyForDeletion(db, companyId)) !== null;
+}
+
+/**
+ * A deletion failed. If nothing it cannot take back has happened (no Photon endpoint retired, no agent's termination begun),
+ * the company goes back to the status it had and its work is dispatched again as when a pause is lifted; the original error
+ * is the answer. Otherwise it stays `deleting`: the only way forward is to delete again, which resumes, and the answer says so.
+ */
+async function settleFailedDeletion(
+  db: Db, companyId: string, claim: DeletionClaim, ownership: DeletionOwnership, error: unknown,
+): Promise<unknown> {
+  try {
+    const changed = await irreversibleChangeSince(db, companyId, claim.snapshot);
+    if (changed) {
+      return conflict("Part of this organization's deletion cannot be undone. Delete it again to finish.", {
+        code: "company_deletion_incomplete",
+        // What a person may be told: the reason of a refusal the service itself raised, never an internal error.
+        ...(error instanceof HttpError ? { reason: error.message } : {}),
+      });
+    }
+    // A deletion that resumed an earlier one does not know the status before it, and one that lost its lock may no longer be alone.
+    if (claim.previousStatus === COMPANY_DELETING_STATUS || !(await ownership.stillHeld())) return error;
+    if (claim.previousStatus === "active" || claim.previousStatus === "paused") {
+      const { companyService } = await import("./companies.js");
+      await companyService(db).update(companyId, { status: claim.previousStatus }, undefined, { deletionOwner: true });
+    } else {
+      await db.update(companies).set({ status: claim.previousStatus, updatedAt: new Date() })
+        .where(and(eq(companies.id, companyId), eq(companies.status, COMPANY_DELETING_STATUS)));
+    }
+  } catch {
+    // The company stays as it is: `deleting`, and the original error is what the person is told.
+  }
+  return error;
+}
+
 export async function deleteCompany(db: Db, id: string, actorUserId?: string | null) {
-  // First of all, before the Photon endpoints are retired and before the agents are terminated or anything is removed:
-  // check that the company has no run and keep it that way. A refused deletion changes nothing. Once the fence is set it
-  // stays set through a failure and a retry, because the steps below do not roll back.
-  if (!(await fenceCompanyAgainstFirstRuns(db, id))) return null;
+  return withCompanyDeletionOwnership(db, id, async (ownership) => {
+    // First of all, before the Photon endpoints are retired and before the agents are terminated or anything is removed:
+    // check that the company has no run and keep it that way. A refused deletion changes nothing.
+    const claim = await claimCompanyForDeletion(db, id);
+    if (!claim) return null;
+    try {
+      return await tearDownAndDeleteCompany(db, id, actorUserId);
+    } catch (error) {
+      throw await settleFailedDeletion(db, id, claim, ownership, error);
+    }
+  });
+}
+
+async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string | null) {
   await preparePhotonCompanyDeletion(db, id, actorUserId);
   const tailscaleDeletion = createTailscaleCompanyDeletion();
   const lifecycle = createAgentLifecycle(db);

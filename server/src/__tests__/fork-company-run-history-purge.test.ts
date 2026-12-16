@@ -48,9 +48,10 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId!))).not.toHaveLength(0);
   });
 
-  // A run committed while the agents are still being terminated (the deletion waits on the agent the writer holds, after
-  // its first check) is found by the check inside the deletion's own transaction. Waiting is detected from the database.
-  it("refuses and keeps a run that is committed while the agents are being terminated", async () => {
+  // A writer that has inserted a run and not yet committed holds a lock on the company row through the run's foreign key. The
+  // deletion's claim waits for it, then sees the run and refuses: there is no window after the claim for a first run (see
+  // fork-company-delete-first-run-fence.test.ts). Waiting is detected from the database.
+  it("waits for a writer whose run is not committed yet, then refuses and keeps the run", async () => {
     const f = await company(false, true);
     const runId = randomUUID();
     let release!: () => void;
@@ -81,9 +82,10 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toHaveLength(1);
   });
 
-  // The deletion's own transaction must never sweep a run that appeared after both checks. A writer holds a cost event of
-  // the company (the deletion removes those before its sweeps, so it waits there), creates a run and commits only then.
-  it("refuses and keeps a run that is committed after the checks and before the sweeps, instead of erasing it", async () => {
+  // The same for a writer that holds an unrelated row of the company, creates a run for an agent of another company and
+  // commits only when released: the claim waits for it through the run's company foreign key, sees the run and refuses, and the
+  // run is never swept. The sweeps' own fail-closed refusals stay as a last guard behind the claim.
+  it("waits for a writer that holds another row of the company and commits a run, then refuses and keeps it", async () => {
     const f = await company(false, true);
     // The writer's run names an agent of another company, so that insert does not lock the agents being terminated.
     const other = await company(false, true);

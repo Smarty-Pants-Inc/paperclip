@@ -15534,7 +15534,8 @@ export function issueService(db: Db) {
           ...(currentInsertTimestamp
             ? { updatedAt: currentInsertTimestamp }
             : {}),
-        }));
+        // A person's message is refused, visibly, while the company is being deleted: it could never run and would be erased.
+        }, { acceptsWork: authorType === "user" }));
       }
       if (!comment) throw new Error("Failed to create issue comment");
       if (insertedNewComment && authorType === "user" && issue.conversationAgentId) {

@@ -310,7 +310,8 @@ describeEmbeddedPostgres("cleanup removal services, with no saved run history", 
       expect(await tx.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpoint.id))).toEqual([]);
       throw new Error("agent deletion failed");
     });
-    await expect(companyService(db).remove(f.companyId)).rejects.toThrow("agent deletion failed");
+    // The deletion terminated the agent before it failed, which cannot be undone: the answer says to delete again to finish.
+    await expect(companyService(db).remove(f.companyId)).rejects.toMatchObject({ status: 409, details: { code: "company_deletion_incomplete" } });
     expect(await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpoint.id))).toEqual([endpoint]);
     expect(await db.select().from(chatConversations).where(eq(chatConversations.endpointId, endpoint.id))).toHaveLength(1);
     expect(await db.select().from(chatPublications).where(eq(chatPublications.endpointId, endpoint.id))).toHaveLength(1);
