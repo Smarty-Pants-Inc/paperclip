@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNotNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, eq, gt, lt, ne, sql } from "drizzle-orm";
 import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
@@ -23,6 +23,16 @@ const RUNNER_PROCESS_LOST_CODES = new Set(["native_runner_process_exited", "proc
 /** The Pi driver's own failed turn when its Pi process died on a signal (paperclip-pi-driver pi-rpc-driver.ts). An
  * exit code is not process loss: Pi can exit on its own for a session or provider error. */
 const PI_KILLED_ON_SIGNAL = "^Pi exited unexpectedly \\(SIG[A-Z0-9]+\\)$";
+
+/** A run that ends the use of its session. ONE list, used for the source of a keep and for every run between it and the checkpoint's owner:
+ * a code that says the session can never be loaded, a refused exact resume (`error` then holds a composite text; the refusal is kept apart), a missing retained
+ * sandbox binding, and a turn the provider refused at startup for its model (which rotated the Runner's authority, and no resume takes a refused attach back). */
+async function sessionVetoed(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  return SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? "")
+    || record(run.resultJson).nativeExactResumeRefusal !== undefined
+    || currentRunFailureText(run)?.trim() === RETAINED_BINDING_MISSING
+    || isPiChatStartupModelRejection(run, run.driverKind, await readPiChatTerminalAttempt(tx, run));
+}
 
 /** The kept-session stamp counts only on a context that did not also ask for a fresh session: a run that starts fresh did not resume, so it spent nothing. One
  * reading for every writer of the context (startup requeue, scheduled retries, saved-input promotion, any later path). */
@@ -108,10 +118,9 @@ export async function retryKeepsSession(tx: Db, input: {
   const sessionId = source?.nativeSessionId;
   if (!source || !sessionId || source.status !== "failed" || source.driverKind !== "pi_rpc"
       || (source.nativeIssueId ?? source.issueId) !== input.issueId
-      || SESSION_CANNOT_CONTINUE_CODES.has(source.errorCode ?? "")
-      // An exact resume of this session was already refused; `error` then holds a composite text, the refusal is kept apart.
-      || record(source.resultJson).nativeExactResumeRefusal !== undefined
-      || currentRunFailureText(source)?.trim() === RETAINED_BINDING_MISSING
+      // Every run that ends the session's use (a session that cannot be loaded, a refused exact resume, a retained binding that is missing, a refused Pi startup
+      // model) is vetoed by ONE function, applied to the source and to every run between it and the checkpoint's owner.
+      || await sessionVetoed(tx, source)
       // A workspace reconstruction chain stays fresh for every path (its dispatch requires it).
       || typeof record(source.contextSnapshot).workspaceReconstructionActionId === "string") return false;
   const checkpoint = record(record(record(source.runnerProfileJson).sessionCheckpoint).identity);
@@ -129,7 +138,6 @@ export async function retryKeepsSession(tx: Db, input: {
   // A turn the provider refused at startup for its model left its own failure as the session pointer's run
   // (run-completion's failure upsert), but its reopen had already rotated the Runner's authority to it, and no resume
   // takes a refused attach back. Its model Retry starts a fresh session, as the next message and recovery do.
-  if (isPiChatStartupModelRejection(source, source.driverKind, await readPiChatTerminalAttempt(tx, source))) return false;
   // One resume per failed chain: stock's own continuation, or an earlier Retry that kept the session (or a bounded
   // retry that copied that Retry's context), already tried it. Stock's own Retry context always asks for fresh.
   // One exception (smarty-dev#23133): this person's Retry may resume after the automatic continuation when that
@@ -155,21 +163,22 @@ export async function retryKeepsSession(tx: Db, input: {
   // "Settled": strictly EARLIER than the source, succeeded, unrefused, and no run of the session between it and the source made provider progress (a
   // cancelled or unstarted attempt that never took a turn changes nothing).
   const settled = async (runId: string) => {
-    const [owner] = await tx.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson,
-      createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId))).limit(1);
-    if (!owner || owner.createdAt >= source.createdAt || owner.status !== "succeeded" || SESSION_CANNOT_CONTINUE_CODES.has(owner.errorCode ?? "")
-        || record(owner.resultJson).nativeExactResumeRefusal !== undefined) return false;
-    const [progressed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    const [owner] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId))).limit(1);
+    if (!owner || owner.createdAt >= source.createdAt || owner.status !== "succeeded" || await sessionVetoed(tx, owner)) return false;
+    const between = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
       ne(heartbeatRuns.id, runId), ne(heartbeatRuns.id, source.id),
-      gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt),
-      // A run in between VETOES when it made progress, or carries any refusal or cannot-continue code (with or without progress: an unstarted admission refusal
-      // is skipped by session selection like a workspace-busy cancellation, but it refused this session).
-      or(isNotNull(heartbeatRuns.sessionIdAfter), inArray(heartbeatRuns.errorCode, [...SESSION_CANNOT_CONTINUE_CODES]),
-        sql`${heartbeatRuns.resultJson}->'nativeExactResumeRefusal' is not null`, sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
-        and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
-        and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`))).limit(1);
-    return progressed === undefined;
+      gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt))).limit(64);
+    for (const run of between) {
+      // A run in between VETOES when it made provider progress, or when it carries any veto of the source (with or without progress: session selection skips an
+      // unstarted failed attempt like a workspace-busy cancellation, but that run may have refused this session).
+      if (run.sessionIdAfter !== null || await sessionVetoed(tx, run)) return false;
+      const [progressed] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, input.companyId),
+        eq(heartbeatRunEvents.runId, run.id),
+        sql`(${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%')`)).limit(1);
+      if (progressed) return false;
+    }
+    return true;
   };
   if (checkpointOwner !== null && !await settled(checkpointOwner)) return false;
   if (savedRunId === source.id || savedRunId === checkpointOwner) return true;
