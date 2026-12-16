@@ -41,6 +41,10 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
 ].join("\n");
 
 const RETIRABLE_HOLDER_RUN_STATUSES = new Set(["succeeded", "cancelled"]);
+// A run that ENDED failed or timed out has no re-attach left, so its Runner has no owner to deliver to: whatever it
+// still holds (an outbox, a pending terminal), it only blocks the sandbox's Runner port. On a resumed stopped box this
+// Runner is the lost hop's, and every later run was refused (runner_port_holder_owner_not_settled).
+const ENDED_HOLDER_RUN_STATUSES = new Set(["failed", "timed_out"]);
 const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type SandboxRunnerHolder = {
@@ -277,7 +281,8 @@ export async function retireSandboxRunnerPortHolders(input: {
     const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, holder.runId))).limit(1);
     if (!owner) throw unproven("unknown_owner");
-    if (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle) {
+    if (owner.agentId !== input.agentId
+      || !(ENDED_HOLDER_RUN_STATUSES.has(owner.status) || (RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) && holder.idle))) {
       throw unproven("owner_not_settled");
     }
     let outcome: "stopped" | "killed" = "stopped";
