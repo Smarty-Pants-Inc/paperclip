@@ -16,6 +16,7 @@ const RUNNER_PROCESS_LOST_CODES = new Set(["native_runner_process_exited", "proc
 const PI_KILLED_ON_SIGNAL = "^Pi exited unexpectedly \\(SIG[A-Z0-9]+\\)$";
 
 const INTERVAL_PAGE_SIZE = 64;
+
 const INTERVAL_PAGE_LIMIT = 200;
 
 /** A run that ends the use of its session. ONE list, used for the source of a keep and for every run between it and the checkpoint's owner:
@@ -135,7 +136,7 @@ export async function retryKeepsSession(tx: Db, input: {
   // here is the run executed). It skips unstarted failed follow-ups back to their source, however many there are. When it returns no earlier run (none, the
   // follow-up itself, or a barrier that is not a succeeded run) the ancestry is unproven and the keep is declined.
   const noWork = checkpoint.sessionId === sessionId && await nativeRunHasNoProviderWork(tx,
-    { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId }, source.id, { allowDispatchHandoff: true, allowProcessStartup: true, allowRetryableFailure: true });
+    { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId }, source.id, { allowDispatchHandoff: true, allowProcessStartup: true });
   // The search starts strictly OLDER than the source: a later run is never taken for its owner, and the source needs no skipping to be passed.
   const selected = noWork ? await findNativeSessionResumeRun(tx, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId,
     normalizedSessionId: sessionId, beforeCreatedAt: new Date(Date.now() + 60_000), olderThanRunId: source.id }) : null;

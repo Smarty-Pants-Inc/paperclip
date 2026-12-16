@@ -154,7 +154,8 @@ export const SESSION_CANNOT_CONTINUE_CODES: ReadonlySet<string> = new Set(["nati
  *  - the coordinator's recoveryMode is `exact_checkpoint_resume` (the executor's own verdict that the saved checkpoint is exactly resumable);
  *  - every remote lease of the run carries the bound stop receipt Paperclip wrote (`hasBoundRemoteStopReceipt`) confirmed no later than the follow-up's creation (the lease
  *    STATUS column lags the receipt and is not read; the receipt has no stop reason and may follow the failure by seconds, so its order against the failure is not used);
- *  - a Pi provider session was established and no failed run terminal was recorded.
+ *  - a Pi provider session was established and no failed run terminal was recorded;
+ *  - no provider-ended evidence on the run (no session.failed event, no provider_process_exited / provider_exited diagnostic).
  * ONE predicate: the builder (rebindNativeSessionCheckpoint) and the keep rule both call it, on a run read through `withLostBoxEvidence`. Known gap: a follow-up created
  * BEFORE the receipt lands starts a new session. */
 export const NATIVE_TRANSPORT_LOSS_CODE = "notification_transport_failed";
@@ -175,6 +176,12 @@ export async function withLostBoxEvidence<T extends { id: string; companyId: str
     recoveryMode: sql<string | null>`${nativeRunFinalizations.failureDetail}->>'recoveryMode'` }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
   if (coordinator?.originalFailureCode !== NATIVE_TRANSPORT_LOSS_CODE || coordinator.recoveryMode !== "exact_checkpoint_resume") return { ...run, lostBoxEvidence: false };
+  // A provider that already exited or reported its session failed is not a lost box, whatever stream loss and teardown followed: the Rust facade records the exit as a
+  // harness diagnostic and the failure as session.failed, and a later loss of the stream is classified as notification_transport_failed.
+  const [providerEnded] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId),
+    eq(heartbeatRunEvents.runId, run.id), or(eq(heartbeatRunEvents.eventType, "session.failed"),
+      and(eq(heartbeatRunEvents.eventType, "harness.diagnostic"), sql`${heartbeatRunEvents.payload}::text ~ 'provider_(process_)?exited'`)))).limit(1);
+  if (providerEnded) return { ...run, lostBoxEvidence: false };
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
   const remote = leases.filter(lease => lease.provider !== "local");
   const confirmed = (lease: typeof leases[number]) => {
@@ -444,7 +451,7 @@ async function isUnstartedInheritedFollowUp(
  * still prove no handoff or process/controller ownership. Neither may skip a turn. */
 export async function nativeRunHasNoProviderWork(db: Db,
   input: Pick<NativeSessionResumeSelection, "companyId" | "agentId" | "issueId">, runId: string,
-  options: { allowDispatchHandoff?: boolean; allowProcessStartup?: boolean; allowRetryableFailure?: boolean } = {}): Promise<boolean> {
+  options: { allowDispatchHandoff?: boolean; allowProcessStartup?: boolean } = {}): Promise<boolean> {
   const [evidence] = await db.select({
     processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
     processStartedAt: heartbeatRuns.processStartedAt, profile: heartbeatRuns.runnerProfileJson,
@@ -459,7 +466,6 @@ export async function nativeRunHasNoProviderWork(db: Db,
     sessionIdAfter: heartbeatRuns.sessionIdAfter,
     errorCode: heartbeatRuns.errorCode,
     phase: nativeRunFinalizations.phase,
-    recoveryMode: sql<string | null>`${nativeRunFinalizations.failureDetail}->>'recoveryMode'`,
     failureCode: nativeRunFinalizations.failureCode,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
@@ -510,9 +516,7 @@ export async function nativeRunHasNoProviderWork(db: Db,
     checkpoint.activeTurnId == null &&
     (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length === 0) &&
     recovery.providerWorkStarted !== true &&
-    (evidence.phase === null || ["observed", "terminal_failure"].includes(evidence.phase)
-      // An unattempted resume (a carried checkpoint, no provider work: the executor's bootstrap_retry) whose same-run retry is unclaimed: only for the keep rule.
-      || options.allowRetryableFailure === true && evidence.phase === "retryable_failure" && evidence.recoveryMode === "bootstrap_retry" && evidence.leaseOwner === null) &&
+    (evidence.phase === null || ["observed", "terminal_failure"].includes(evidence.phase)) &&
     evidence.resultId === null && !evidence.committedTurn && !evidence.controllerCheckpoint && !evidence.result;
   if (!noProviderWork) return false;
   // A failure classified as pre-turn must prove that classification; it cannot
