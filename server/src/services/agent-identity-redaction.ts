@@ -504,15 +504,21 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     },
     // An interrupted partial secret must not be flushed as plaintext.
     finish(stream: string): string {
-      const held = pending.get(stream);
-      const heldMasked = maskedPending.has(stream);
-      const knownAt = knownPending.get(stream);
+      const whole = pending.get(stream);
+      const maskedLength = maskedPending.get(stream);
       const shaped = shapeContext.has(stream);
       pending.delete(stream);
       maskedPending.delete(stream);
-      knownPending.delete(stream);
       overflowing.delete(stream);
-      if (held && heldMasked) return REDACTED_EVENT_VALUE;
+      // A held text that starts with a value's masked rest: the rest is the marker, and the text after it is released as
+      // any held text is.
+      const maskedRest = whole && maskedLength !== undefined ? Math.min(maskedLength, whole.length) : 0;
+      const held = whole?.slice(maskedRest);
+      const knownPosition = knownPending.get(stream);
+      const knownAt = knownPosition === undefined ? undefined : Math.max(0, knownPosition - maskedRest);
+      knownPending.delete(stream);
+      const marker = maskedRest > 0 ? REDACTED_EVENT_VALUE : "";
+      if (marker && !held) return marker;
       // A pattern-mask hold is ordinary text at the item's end: released, pattern-masked with its context. Known values
       // in it (a registered value as its last word) are masked first, and a value cut off after a sensitive name's
       // opening quote is masked. A known value's start at its end follows the known-value rule on its own.
@@ -523,12 +529,12 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
           `${head}${REDACTED_EVENT_VALUE}`), replaceValues(text, knownForms()));
         const released = shapeMask(stream, masked) + (start.length < 8 ? start : REDACTED_EVENT_VALUE);
         shapeContext.delete(stream);
-        return released;
+        return marker + released;
       }
       shapeContext.delete(stream);
       // Ed25519 PEM/PKCS#8 values begin with fixed structural bytes. Preserve
       // ordinary endings such as a dash; longer interrupted fragments stay hidden.
-      return held ? (held.length < 8 ? held : REDACTED_EVENT_VALUE) : "";
+      return marker + (held ? (held.length < 8 ? held : REDACTED_EVENT_VALUE) : "");
     },
     /** Delta payloads can repeat output under text and provider-specific fields. */
     delta<T>(stream: string, value: T, itemId?: string): T {

@@ -1,6 +1,7 @@
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { canonicalProviderEventsFromAcpxRuntimeEvent, canonicalProviderEventsFromCodex, canonicalProviderEventsFromOpenCodePart }
   from "@paperclipai/paperclip-runner";
+import { openCodeProxyToolNotification } from "../../../../packages/paperclip-runner/src/cli/opencode-proxy-events.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
@@ -610,21 +611,23 @@ suite("streamed output split across deltas", () => {
   // mark: its rest at the start of what is kept is masked, whatever the mark says.
   const cutValue = "alpha bravocharlie";
   const longOutput = `${cutValue}\n${"line of ordinary output\n".repeat(2_800)}`.slice(0, 65_542);
+  /** The Rust runner's `bounded_output` (runner-core): the first 4,096 bytes and its mark, marked cut. Built here. */
+  const rustBounded = (executionId: string, transport: string, output: string) => ({ eventType: "tool.execution.completed",
+    payload: { schema: "paperclip.tool.execution.v1", executionId, transport, operation: "execute", name: "Terminal",
+      status: "completed", output: output.length > 4_096 ? `${output.slice(0, 4_096)}…[truncated]` : output,
+      outputBytes: Buffer.byteLength(output), outputTruncated: output.length > 4_096, outputDigest: null } });
   const composed = (): Array<[string, { eventType: string; payload: Record<string, unknown> }]> => {
-    // OpenCode keeps the end (64 KiB); its proxy forwards the first 16 KiB of that as an item, which the Codex
-    // normalizer reads as uncut (opencode-proxy-events.ts).
+    // OpenCode keeps the end (64 KiB); its proxy forwards the first 16 KiB of that to the Rust runner as an item, which
+    // keeps the first 4,096 bytes (the normalizer and the proxy are the real ones; the runner's step is built here).
     const opencode = (canonicalProviderEventsFromOpenCodePart({ type: "tool", id: "part-2", callID: "exec-oc2", tool: "bash",
       state: { status: "completed", output: longOutput } }) as Array<{ eventType: string; payload: Record<string, unknown> }>)
       .find(event => event.eventType === "tool.execution.completed")!;
-    const forwarded = (canonicalProviderEventsFromCodex("item/completed", { itemId: "exec-oc2", item: { id: "exec-oc2",
-      type: "commandExecution", output: String(opencode.payload.output).slice(0, 16_384), status: "completed" } }) as
-      Array<{ eventType: string; payload: Record<string, unknown> }>).find(event => event.eventType === "tool.execution.completed")!;
-    // The ACP sidecar keeps the end; the Rust runner keeps the first 4,096 bytes of that and adds its mark.
-    const tail = longOutput.slice(-65_536);
-    const rust = { eventType: "tool.execution.completed", payload: { schema: "paperclip.tool.execution.v1", executionId: "exec-acp2",
-      transport: "builtin", operation: "execute", name: "Terminal", status: "completed", output: `${tail.slice(0, 4_096)}…[truncated]`,
-      outputBytes: 65_536, outputTruncated: true, outputDigest: null } };
-    return [["OpenCode through its proxy", forwarded], ["ACP through the Rust runner", rust]];
+    const notification = openCodeProxyToolNotification({ eventType: "tool.execution.completed", threadId: "thread-1", turnId: "turn-1",
+      payload: opencode.payload })!;
+    const item = notification.params.item as { output: string };
+    // The ACP sidecar keeps the end (64 KiB); the Rust runner keeps the first 4,096 bytes of that (both built here).
+    return [["OpenCode through its proxy and the Rust runner", rustBounded("exec-oc2", "builtin", item.output)],
+      ["ACP through the Rust runner", rustBounded("exec-acp2", "builtin", longOutput.slice(-65_536))]];
   };
   it.each(composed())("masks a registered value's rest at the start of a long output cut by %s", async (_case, provider) => {
     expect(String(provider.payload.output).startsWith("bravocharlie")).toBe(true);
@@ -640,5 +643,25 @@ suite("streamed output split across deltas", () => {
     const rest = ` done ${"x".repeat(17_000)}`;
     const read = await stream([{ toolOutput: `API_TOKEN=xyz${rest}`, execution: "exec-long", done: true }], ["alpha done"], "none");
     expect(completedOutput(read)).toBe(`API_TOKEN=***REDACTED***${rest}`);
+  }, 60_000);
+
+  // Every rest of 6 or more characters of a registered value at the start of an output that may have been cut is
+  // masked: all 12 of `alpha bravocharlie`'s.
+  it.each(Array.from({ length: cutValue.length - 6 }, (_, index) => cutValue.length - 1 - index))(
+    "masks a registered value's last %i characters at the start of a cut output", async (size) => {
+      const read = await stream([{ toolOutput: `${cutValue.slice(-size)}\nnext line\n`, execution: `exec-rest-${size}`, done: true,
+        truncated: true }], [cutValue], "none");
+      expect(completedOutput(read)).toBe("***REDACTED***\nnext line\n");
+    }, 60_000);
+
+  // A registered database URL ending `/postgres`, and an image listing that starts with `postgres:`: uncut, it is kept as
+  // written; cut, only the value's rest is masked and the text after it is kept.
+  const databaseUrl = "postgresql://synth:SYNTHpw7@db.example:5432/postgres";
+  it.each([
+    ["an uncut", false, "postgres:17-alpine\n"],
+    ["a marked-cut", true, "***REDACTED***:17-alpine\n"],
+  ] as const)("keeps the text after a value's rest at the start of %s output", async (_case, truncated, expected) => {
+    const read = await stream([{ toolOutput: "postgres:17-alpine\n", execution: "exec-db", done: true, truncated }], [databaseUrl], "none");
+    expect(completedOutput(read)).toBe(expected);
   }, 60_000);
 });

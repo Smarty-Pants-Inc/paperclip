@@ -167,8 +167,19 @@ const TOOL_OUTPUT_MAX = 65_536;
  */
 export const TOOL_PROGRESS_OUTPUT_WITHHELD = "Output is shown when the tool call ends.";
 
-/** The shortest known value's rest masked at the start of a tool call's output (the edge rule of `redactRegisteredSecretValues`). */
-const TOOL_OUTPUT_RESUMED_MIN = 8;
+/** The shortest known value's rest masked at the start of a tool call's output that may have been cut. */
+const TOOL_OUTPUT_RESUMED_MIN = 6;
+
+/**
+ * Whether a tool call's output may have been cut, at either end: marked cut, ending in the Rust runner's mark, or at a
+ * producer's length cap (64 KiB: the TypeScript runner and the ACP sidecar; 16,384 characters: OpenCode's proxy, which
+ * drops the mark).
+ */
+function toolOutputMayBeCut(raw: Record<string, unknown>): boolean {
+  const output = String(raw.output);
+  return raw.outputTruncated === true || output.endsWith("…[truncated]") || output.length === 16_384
+    || Buffer.byteLength(output) >= 64 * 1024 - 3;
+}
 
 /**
  * A running tool call's progress event without its output, and without its progress text, which providers build from
@@ -979,10 +990,12 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (typeof raw.output !== "string") return event.payload;
     const key = `${event.sourceInstanceId}:tool:${String(raw.executionId)}:completed`;
     this.#identityRedactor.finish(key);
-    // Providers cut long output at its start or its end, and a later step can lose the mark: any end can start inside a
-    // value. A known value's rest at its start is masked when it is 8 or more characters, the edge rule of masking one
-    // text (a heading's dashes are not read as the end of a key).
-    const output = this.#identityRedactor.chunk(key, raw.output, true, TOOL_OUTPUT_RESUMED_MIN) + this.#identityRedactor.finish(key);
+    // Providers cut long output at its start or its end, and a later step can lose the mark, so an output that may have
+    // been cut anywhere can start inside a value: a known value's rest of 6 or more characters at its start is masked (a
+    // heading's dashes, at most 5, are not). An output that cannot have been cut starts with its own text: only whole
+    // values are masked there.
+    const output = this.#identityRedactor.chunk(key, raw.output, true, toolOutputMayBeCut(raw) ? TOOL_OUTPUT_RESUMED_MIN : false)
+      + this.#identityRedactor.finish(key);
     if (output.length <= TOOL_OUTPUT_MAX) return { ...event.payload, output };
     // Masked text grown past the limit: its end is cut to fit (the text is masked; only length is lost), and the
     // event is marked cut.
