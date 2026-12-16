@@ -49,7 +49,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
 
   /** A Pi run that ended on a transient failure, the way staging leaves it, with its own sealed checkpoint and the task's saved session pointing at it. */
   async function failedPiRun(options: { driverKind?: string | null; errorCode?: string; context?: Record<string, unknown>; resultJson?: Record<string, unknown>;
-    pointer?: boolean; retryable?: boolean } = {}) {
+    pointer?: boolean; retryable?: boolean; chain?: boolean } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
     const errorCode = options.errorCode ?? "native_session_interrupted";
@@ -66,8 +66,24 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
       ? { runId, companyId, issueId, phase: "retryable_failure", attempt: 1, recoveryState: "resuming_session", nextAttemptAt: new Date(Date.now() - 120_000),
         failureCode: "native_session_interrupted", failureDetail: { recoveryMode: "exact_checkpoint_resume", recoverable: true, providerSessionEstablished: true, checkpointExists: true }, leaseOwner: null }
       : { runId, companyId, issueId, phase: "terminal_failure", recoveryState: "blocked", failureCode: "native_continuation_requires_reconciliation", leaseOwner: null });
+    let pointerRunId = runId;
+    if (options.chain) {
+      // A real chain: A settled the earlier turns; a later attempt was cancelled before any work (workspace busy); the failed run took no turn and carries a
+      // checkpoint Paperclip rebound to it; the saved pointer still names A.
+      const earlier = randomUUID(), cancelled = randomUUID();
+      const checkpoint = (id: string) => ({ sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId, providerSessionId: "provider-session", cursor: null,
+        identity: { companyId, agentId, issueId, runId: id, sessionId } } });
+      await db.insert(heartbeatRuns).values({ id: earlier, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded", driverKind: "pi_rpc",
+        nativeSessionId: sessionId, createdAt: new Date(finishedAt.getTime() - 31 * 60_000), startedAt: new Date(finishedAt.getTime() - 30 * 60_000),
+        finishedAt: new Date(finishedAt.getTime() - 20 * 60_000), contextSnapshot: { issueId }, runnerProfileJson: checkpoint(earlier) });
+      await db.insert(heartbeatRuns).values({ id: cancelled, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "cancelled", driverKind: "pi_rpc",
+        nativeSessionId: sessionId, errorCode: "workspace_busy", createdAt: new Date(finishedAt.getTime() - 15 * 60_000), finishedAt: new Date(finishedAt.getTime() - 14 * 60_000),
+        contextSnapshot: { issueId }, runnerProfileJson: checkpoint(cancelled) });
+      await db.update(heartbeatRuns).set({ runnerProfileJson: checkpoint(runId) }).where(eq(heartbeatRuns.id, runId));
+      pointerRunId = earlier;
+    }
     if (options.pointer !== false)
-      await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: { sessionId }, lastRunId: runId });
+      await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: { sessionId }, lastRunId: pointerRunId });
     await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active", ownerType: "board", returnOwnerAgentId: agentId,
       cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${runId}`,
       nextAction: "Inspect the original failure and reconcile the previous execution before continuing. Automatic recovery cannot start another incident.",
@@ -92,6 +108,13 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
   it("keeps the session: the continuation of a failed Pi run does not ask for a fresh one, and is stamped as the chain's one kept resume", async () => {
     const context = await continuationOf(await failedPiRun());
     expect(context).toMatchObject({ wakeReason: "issue_recovery_action_restored", source: "execution.reconciled", [KEPT_SESSION_CONTINUATION_KEY]: true });
+    expect(context.forceFreshSession).toBeUndefined();
+  }, 60_000);
+
+  // A real case (a recovery wake after workspace-busy attempts): the run in between did no provider work and must not block the keep.
+  it("keeps the session through a no-work cancelled attempt between the settled run and the failed follow-up", async () => {
+    const context = await continuationOf(await failedPiRun({ chain: true, errorCode: "native_continuation_requires_reconciliation" }));
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
     expect(context.forceFreshSession).toBeUndefined();
   }, 60_000);
 
