@@ -61,9 +61,13 @@ export function agentChatHoldsMessages(agent: ChatDeliveryAgent): boolean {
  * a person's message unless it is 'false'; another agent's message in a chat goes in without an announced turn only
  * when it is 'true'; an external chat's message always. A person's choice for one message wins over all of this.
  */
-export function chatMessageSteers(input: { agent: ChatDeliveryAgent; inChat: boolean; source: ChatMessageSource }): boolean {
+export function chatMessageSteers(input: {
+  agent: ChatDeliveryAgent; inChat: boolean; source: ChatMessageSource;
+  /** Parked input (left out of a run's opening, with no other route) or a person's explicit Steer for this run: 'queue' does not hold it. */
+  exempt?: boolean;
+}): boolean {
   const own = input.inChat ? ownChatDelivery(input.agent) : null;
-  if (own) return own !== "queue";
+  if (own) return own !== "queue" || input.exempt === true;
   const instance = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
   if (input.source === "person") return instance !== "false";
   if (input.source === "agent") return !input.inChat || instance === "true";
@@ -77,4 +81,21 @@ export function chatMessageSteers(input: { agent: ChatDeliveryAgent; inChat: boo
 export function chatManualSteeringAllowed(input: { agent: ChatDeliveryAgent; inChat: boolean }): boolean {
   if (input.inChat && ownChatDelivery(input.agent) !== null) return true;
   return process.env.PAPERCLIP_AGENT_CHAT_STEERING !== "false";
+}
+
+/**
+ * A person's explicit Steer of one chat message, chosen at Send: it is carried on that message's own wake, for the run it
+ * was sent into, so the selection under lock steers it even when the agent's default is 'queue'.
+ */
+export const CHAT_EXPLICIT_STEER_KEY = "chatExplicitSteer" as const;
+
+export function chatExplicitSteerPayload(runId: string): Record<string, unknown> {
+  return { [CHAT_EXPLICIT_STEER_KEY]: { runId } };
+}
+
+/** Whether a wake carries a person's explicit Steer for this run. */
+export function wakeCarriesExplicitSteer(payload: unknown, runId: string): boolean {
+  const record = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+  const steer = record[CHAT_EXPLICIT_STEER_KEY];
+  return Boolean(steer && typeof steer === "object" && (steer as Record<string, unknown>).runId === runId);
 }

@@ -3,7 +3,7 @@ import { agents, agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, is
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { logger } from "../../../middleware/logger.js";
 import { isConversationReset } from "../../../services/agent-conversations.js";
-import { chatMessageSteers } from "../../../services/agent-chat-delivery.js";
+import { chatMessageSteers, wakeCarriesExplicitSteer } from "../../../services/agent-chat-delivery.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
@@ -104,7 +104,9 @@ export async function steerCommittedQueuedComment(
   const [receiver] = await db.select({ adapterType: agents.adapterType, runtimeConfig: agents.runtimeConfig }).from(agents)
     .where(and(eq(agents.id, scope.agentId), eq(agents.companyId, scope.companyId))).limit(1);
   const inChat = Boolean(row.issue.conversationAgentId);
-  if (!comment?.authorAgentId && !chatMessageSteers({ agent: receiver, inChat, source: "person" })) return;
+  // Parked input and a person's explicit Steer for this run are not held by a 'queue' default (findAutomaticSteeringHead).
+  const exempt = wake.payload?.preDispatchInputOnly === true || wakeCarriesExplicitSteer(wake.payload, row.run.id);
+  if (!comment?.authorAgentId && !chatMessageSteers({ agent: receiver, inChat, source: "person", exempt })) return;
   if (comment && (comment.chatDeliveryIntent?.mode || comment.chatDeliveryIntent?.state === "withdrawn" ||
       isConversationReset(comment.body))) return;
   const userId = answeredByUserId ?? comment?.authorUserId;
@@ -118,7 +120,7 @@ export async function steerCommittedQueuedComment(
   const allowLegacyAgentTurn = !split && comment?.authorType === "agent" &&
     Boolean(comment.authorAgentId) && actor.actorType === "agent" && actor.agentId === comment.authorAgentId &&
     comment.authorAgentId !== row.issue.assigneeAgentId &&
-    chatMessageSteers({ agent: receiver, inChat, source: "agent" });
+    chatMessageSteers({ agent: receiver, inChat, source: "agent", exempt });
   const queueState = { wake, state: "deferred" as const, queueRun: null };
   const board = await readBoardQueuedComments({ executor: db, issue: row.issue, activeRun: row.run, actor, queueState });
   const entry = board.entries.find(entry => entry.comment.id === head.commentId);

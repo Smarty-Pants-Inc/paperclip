@@ -21340,7 +21340,12 @@ export function issueRoutes(
           let deliveryRefused = false;
           try {
             await issueReferencesSvc.syncComment(comment.id);
-            await deliverConversationComments(db, issue, heartbeat.wakeup);
+            // A person's explicit Steer of this message beats the agent's 'queue' default: carried on its own wake for the run it was sent into.
+            const steerRunId = req.body.chatDelivery?.mode === "steer" ? req.body.chatDelivery.runId
+              ?? (await db.select({ runId: issueRows.executionRunId }).from(issueRows).where(and(eq(issueRows.id, issue.id),
+                eq(issueRows.companyId, issue.companyId))))[0]?.runId ?? null : null;
+            await deliverConversationComments(db, issue, heartbeat.wakeup,
+              steerRunId ? { explicitSteer: { commentId: comment.id, runId: steerRunId } } : {});
           } catch (error) {
             reportRefusal(error, "delivery");
             deliveryRefused = true;
