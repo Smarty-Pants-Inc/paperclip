@@ -137,6 +137,8 @@ describe("low-trust warm agent files", () => {
     const next = await warmRemoteRun(refusedRun.copy.runId);
     expect(next.copy.executionRoot).toBe(refusedRun.copy.executionRoot);
     expect(next.copy.receipt?.refusedSave).toBeUndefined();
+    // What the heartbeat reads to tell this turn once that the previous change was refused and put back.
+    expect(next.copy.receipt?.checkpointState).toBe("refused");
     // It makes its own, allowed change, which is saved; the refused edit is not part of it.
     await fs.writeFile(path.join(next.copy.executionRoot, "owner-notes.md"), "allowed change\n");
     expect(await next.copies.checkpointWarm({ companyId, runId: next.copy.runId, target: next.executionTarget }))

@@ -955,7 +955,18 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
         }
         state.lifecycle = "ready".to_owned();
         state.recoverable_failure = None;
-        store.save(&state)?;
+        // When the welcome carries a new contiguous pending command, its
+        // pre-effect `begin_command` fence saves both `lifecycle = "ready"`
+        // and the pending command marker in one atomic write.
+        let ready_saved_by_first_command = welcome.pending_commands.first().is_some_and(|first| {
+            state.pending_provider_cleanup.is_none()
+                && !state.processed_commands.contains_key(&first.command_id)
+                && first.controller_seq > state.compacted_through_controller_seq
+                && state.last_controller_command_seq.checked_add(1) == Some(first.controller_seq)
+        });
+        if !ready_saved_by_first_command {
+            store.save(&state)?;
+        }
         #[cfg(unix)]
         if let Some(notifications) = notifications.as_mut() {
             notifications.poll(&config, &mut state, &store);

@@ -389,9 +389,11 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
         and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
         desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-    // A click on the scheduled run itself coalesces into it. Stop commits its fence before it settles the run.
-    const stoppingScheduled = latest?.status === "scheduled_retry" && ["startupCancellation", "cancellation", "executionCancellation"]
-      .some(key => Object.hasOwn(latest.resultJson ?? {}, key));
+    // A click on the scheduled run itself coalesces into it. Once Stop's startupCancellation fence commits,
+    // promotion refuses the run (run-dispatch postgres adapter), so the click is stale. Same predicate as that guard.
+    const startupFence = latest?.resultJson?.startupCancellation;
+    const stoppingScheduled = latest?.status === "scheduled_retry" &&
+      typeof startupFence === "object" && startupFence !== null && !Array.isArray(startupFence);
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };

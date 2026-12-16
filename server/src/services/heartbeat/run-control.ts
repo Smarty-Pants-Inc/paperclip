@@ -1586,13 +1586,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           if (caseHandoffRetryClaimed) cancellableStatuses.push("failed");
         }
         const requestedAt = new Date().toISOString();
-        const guardedCancellation = options.expectedStatus ? {
+        // A Retry joins a scheduled run unless the promotion fence is on it. Stop's later fence write follows unless the Stop
+        // carries a request id, or a legacy run's runtime is already set; then this first write's fence is the one that holds.
+        // Either way the first write carries the fence too: no click can join between the two.
+        const guardedCancellation = options.expectedStatus || currentRun.status === "scheduled_retry" ? {
           cancellation: (currentRun.resultJson?.startupCancellation ? readRunCancellation(currentRun.resultJson) : null)
             ?? requestedRunCancellation(options.resultJson ?? {}, reason),
           // Promotion must remain fenced after this transaction releases the
           // run lock, before the ordinary Stop path performs its settlement.
+          // The locked run's own fence stays whole (a budget Stop, a claimed request): this adds only what is absent.
           startupCancellation: { requestedAt, beforeNativeSelection: currentRun.runtimeMode === "legacy" && !currentRun.runtimeModeResolvedAt
-            && currentRun.executionStage === "preparing" && parseObject(currentRun.runnerProfileJson?.adapterDispatch).adapterType === "paperclip_runner" },
+            && currentRun.executionStage === "preparing" && parseObject(currentRun.runnerProfileJson?.adapterDispatch).adapterType === "paperclip_runner",
+            ...parseObject(currentRun.resultJson?.startupCancellation) },
         } : {};
         await notifyScheduledRetryCancellation(tx, { companyId: run!.companyId, runId });
         const [fenced] = await tx.update(heartbeatRuns).set({
