@@ -2884,6 +2884,13 @@ impl CodexProvider {
     /// exit, read the lines still queued (bounded wait, ends at stderr close).
     pub(crate) fn recent_stderr_tail(&mut self) -> String {
         self.drain_provider_diagnostics(Duration::from_millis(200));
+        // Ours: the reader's note for a frame cut off at EOF was consumed by the
+        // stdout poll; keep it in the exit diagnostic.
+        for line in self.process.recent_stderr() {
+            if line.starts_with(crate::process_supervisor::UNTERMINATED_STDOUT_FRAME_NOTE) {
+                self.stderr_tail.push(redact_text(&line));
+            }
+        }
         let joined = self.stderr_tail.snapshot().lines.join("\n");
         let mut start = joined.len().saturating_sub(4096);
         while !joined.is_char_boundary(start) {
@@ -3091,19 +3098,30 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = parse_provider_message(&line).map_err(|error| {
-                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                    trace.interpretation(
-                        frame_id,
-                        "rust_jsonrpc_parse",
-                        "codex.jsonrpc.invalid",
-                        "rejected",
-                        Vec::new(),
-                        "Provider frame was not valid JSON-RPC",
-                    );
+            let message = match parse_provider_message(&line) {
+                Ok(message) => message,
+                Err(error) => {
+                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                        trace.interpretation(
+                            frame_id,
+                            "rust_jsonrpc_parse",
+                            "codex.jsonrpc.invalid",
+                            "rejected",
+                            Vec::new(),
+                            "Provider frame was not valid JSON-RPC",
+                        );
+                    }
+                    // Ours: a malformed frame fails this provider, not the runner.
+                    // Stop it and report an unclean exit; the exit diagnostic names
+                    // the frame, and the session stays restorable.
+                    self.stderr_tail.push(redact_text(&format!(
+                        "[harness stdout frame of {} bytes was not valid JSON-RPC: {error}]",
+                        line.len()
+                    )));
+                    let exit = self.process.terminate_group()?;
+                    return Ok(Some(self.exit_event(exit, true)));
                 }
-                error
-            })?;
+            };
             (message, trace_frame_id)
         };
         if !allow_control && !self.disconnected_message_is_passive(&message) {

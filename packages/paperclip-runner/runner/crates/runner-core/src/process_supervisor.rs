@@ -780,6 +780,27 @@ pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> io::Result<BoundedLine> {
+    match read_bounded_frame(reader, max_bytes)? {
+        BoundedFrame::Line(line) => Ok(BoundedLine::Line(line)),
+        BoundedFrame::Unterminated(bytes) => String::from_utf8(bytes)
+            .map(BoundedLine::Line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        BoundedFrame::TooLong => Ok(BoundedLine::TooLong),
+        BoundedFrame::Eof => Ok(BoundedLine::Eof),
+    }
+}
+
+/// Ours: [`read_bounded_line`] that keeps a last line which ended at EOF
+/// without a newline apart (as its raw bytes), so a caller can tell a complete
+/// frame from a write its producer never finished.
+enum BoundedFrame {
+    Line(String),
+    Unterminated(Vec<u8>),
+    TooLong,
+    Eof,
+}
+
+fn read_bounded_frame<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedFrame> {
     let max_bytes = max_bytes.max(1);
     let mut bytes = Vec::with_capacity(max_bytes.min(8 * 1024));
     let mut too_long = false;
@@ -788,14 +809,12 @@ pub(crate) fn read_bounded_line<R: BufRead>(
         let buffer = reader.fill_buf()?;
         if buffer.is_empty() {
             if too_long {
-                return Ok(BoundedLine::TooLong);
+                return Ok(BoundedFrame::TooLong);
             }
             if bytes.is_empty() {
-                return Ok(BoundedLine::Eof);
+                return Ok(BoundedFrame::Eof);
             }
-            return String::from_utf8(bytes)
-                .map(BoundedLine::Line)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+            return Ok(BoundedFrame::Unterminated(bytes));
         }
 
         let newline = buffer.iter().position(|byte| *byte == b'\n');
@@ -814,13 +833,13 @@ pub(crate) fn read_bounded_line<R: BufRead>(
 
         if newline.is_some() {
             if too_long {
-                return Ok(BoundedLine::TooLong);
+                return Ok(BoundedFrame::TooLong);
             }
             if bytes.last() == Some(&b'\r') {
                 bytes.pop();
             }
             return String::from_utf8(bytes)
-                .map(BoundedLine::Line)
+                .map(BoundedFrame::Line)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
         }
     }
@@ -858,6 +877,15 @@ fn notify_output(mut wake: &UnixStream) {
     }
 }
 
+/// Ours: the start of the stderr note for a provider frame cut off at EOF.
+pub(crate) const UNTERMINATED_STDOUT_FRAME_NOTE: &str = "[harness stdout ended mid-frame";
+
+fn unterminated_stdout_frame(bytes: usize) -> ProcessOutput {
+    ProcessOutput::Stderr(format!(
+        "{UNTERMINATED_STDOUT_FRAME_NOTE} after {bytes} bytes; the partial frame was dropped]"
+    ))
+}
+
 fn forward_bounded_output<R: io::Read + Send + 'static>(
     reader: R,
     sender: SyncSender<ProcessOutput>,
@@ -868,16 +896,35 @@ fn forward_bounded_output<R: io::Read + Send + 'static>(
     thread::spawn(move || {
         let mut reader = BufReader::new(reader);
         loop {
-            let output = match read_bounded_line(&mut reader, max_line_bytes) {
-                Ok(BoundedLine::Line(line)) if stdout => ProcessOutput::Stdout(line),
-                Ok(BoundedLine::Line(line)) => ProcessOutput::Stderr(line),
-                Ok(BoundedLine::TooLong) if stdout => ProcessOutput::StdoutError(format!(
+            let output = match read_bounded_frame(&mut reader, max_line_bytes) {
+                Ok(BoundedFrame::Line(line)) if stdout => ProcessOutput::Stdout(line),
+                Ok(BoundedFrame::Line(line)) => ProcessOutput::Stderr(line),
+                // Ours: a provider that exits while writing a frame larger than
+                // the pipe buffer leaves an unterminated partial frame. A
+                // complete JSON frame without a final newline is still a frame;
+                // anything else is dropped and named on stderr, so the
+                // provider's exit, not a parse failure, ends the turn.
+                Ok(BoundedFrame::Unterminated(bytes)) if stdout => match String::from_utf8(bytes) {
+                    Ok(line) if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_ok() => {
+                        ProcessOutput::Stdout(line)
+                    }
+                    Ok(line) => unterminated_stdout_frame(line.len()),
+                    Err(error) => unterminated_stdout_frame(error.into_bytes().len()),
+                },
+                Ok(BoundedFrame::Unterminated(bytes)) => match String::from_utf8(bytes) {
+                    Ok(line) => ProcessOutput::Stderr(line),
+                    Err(error) => ProcessOutput::Stderr(format!(
+                        "[failed to read harness stderr: {}]",
+                        io::Error::new(io::ErrorKind::InvalidData, error.utf8_error())
+                    )),
+                },
+                Ok(BoundedFrame::TooLong) if stdout => ProcessOutput::StdoutError(format!(
                     "harness stdout frame exceeded {max_line_bytes} bytes"
                 )),
-                Ok(BoundedLine::TooLong) => ProcessOutput::Stderr(format!(
+                Ok(BoundedFrame::TooLong) => ProcessOutput::Stderr(format!(
                     "[harness stderr frame exceeded {max_line_bytes} bytes]"
                 )),
-                Ok(BoundedLine::Eof) => break,
+                Ok(BoundedFrame::Eof) => break,
                 Err(error) if stdout => {
                     ProcessOutput::StdoutError(format!("failed to read harness stdout: {error}"))
                 }
