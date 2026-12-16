@@ -57,6 +57,23 @@ describeEmbeddedPostgres("chat channels: a stopped owner-wait run and automatic 
     expect((b!.payload as { text: string }).text).toContain("stopped before completing this turn");
   }, 120_000);
 
+  // A person's Stop that meets a controller restart settles a FAILED run the same way: the outside hears the Stop's words, not a failure notice.
+  it("a failed run a restart settled for a person's Stop is told with the Stop words", async () => {
+    const c = await connectedConversation();
+    const stopped = { personStop: { requestedAt: new Date().toISOString() } };
+    const ordinary = await endedRun(c, stopped);
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: c.fixture.companyId, agentId: c.fixture.assignedAgentId, status: "failed",
+      errorCode: "native_session_interrupted", resultJson: { ...stopped, stoppedWhileWaitingForOwner: new Date().toISOString() }, finishedAt: new Date(),
+      contextSnapshot: await chatWakeContext({ endpointId: c.endpoint.id, issueId: c.conversation.issueId, provider: "discord", providerMessageId: c.rootMessageId }) });
+    await enqueueChatRunMilestones(db);
+    await c.service.processPendingPublications(1_000);
+    const [a] = await publications(ordinary, c.endpoint.id), [b] = await publications(runId, c.endpoint.id);
+    expect(b).toBeDefined();
+    expect((b!.payload as { text: string }).text).toBe((a!.payload as { text: string }).text);
+    expect((b!.payload as { text: string }).text).toContain("stopped before completing this turn");
+  }, 120_000);
+
   it("a run a person stopped in the ordinary way is still told at once (unchanged)", async () => {
     const c = await connectedConversation();
     const runId = await endedRun(c, { personStop: { requestedAt: new Date().toISOString() } });

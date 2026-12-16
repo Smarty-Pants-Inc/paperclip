@@ -1,3 +1,5 @@
+import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { runStoppedByPerson } from "../person-stop-result.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
@@ -1190,10 +1192,15 @@ function namespaceWaitStartedAt(history: unknown, reason: string): number | null
 
 /** `rootDb` is the root handle that wakes the run's workspace-busy waiters after commit. */
 async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">, rootDb: Db,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status">, now: Date, reason: string) {
-  const [updated] = await tx.update(heartbeatRuns).set({ status: "failed", nativePhase: "terminal_failure",
-    nativePhaseUpdatedAt: now, executionStatusDeliveryId: randomUUID(), finishedAt: now,
-    errorCode: "native_restart_recovery_blocked", error: reason, updatedAt: now,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status">, now: Date, reason: string, stoppedByPerson = false) {
+  // A person's Stop ends the run as the Stop ends any run: cancelled (a failed run keeps its failure), marked as settled for good so the input saved
+  // behind it is the task's next turn. Everything else is the lane's blocked failure.
+  const ended = stoppedByPerson
+    ? { ...(run.status === "failed" ? {} : { status: "cancelled" as const, errorCode: "cancelled" }),
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ stoppedWhileWaitingForOwner: now.toISOString() })}::jsonb` }
+    : { status: "failed" as const, errorCode: "native_restart_recovery_blocked", error: reason };
+  const [updated] = await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure",
+    nativePhaseUpdatedAt: now, executionStatusDeliveryId: randomUUID(), finishedAt: now, updatedAt: now, ...ended,
   }).where(and(
     eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
     eq(heartbeatRuns.runtimeMode, "native"),
@@ -1210,7 +1217,8 @@ async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">, r
             eq(nativeRunFinalizations.runId, heartbeatRuns.id),
             eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
             eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId),
-            eq(nativeRunFinalizations.phase, "retryable_failure"),
+            // A person's Stop also settles a failed run whose owner is still `observed`: it failed outside the executor and kept its claim.
+            stoppedByPerson ? inArray(nativeRunFinalizations.phase, ["observed", "retryable_failure"]) : eq(nativeRunFinalizations.phase, "retryable_failure"),
             isNull(nativeRunFinalizations.resultId),
           ))),
         ),
@@ -2173,12 +2181,14 @@ export async function claimNativeRestartRecoveries(input: {
         }
       }
 
-      const hold = admission.exhausted;
-      const preserveExecutionBinding = hold !== null;
       // A run a person stopped is the person's move: a restart never launches its runner again (resume or bootstrap), whatever the evidence says. A runner
-      // that survived is still reattached below: that supervises the live run to its own end and starts no turn.
+      // that survived is still reattached below: that supervises the live run to its own end and starts no turn. The Stop settles the run as it settles any
+      // other (cancelled, the task released, no hold for a person to restore): a hold is for a run the SYSTEM could not recover, and this one was not
+      // the system's to recover.
       const stoppedByPerson = runStoppedByPerson(row.run)
         && (classification.claimKind === "resume_dead_runner" || classification.claimKind === "bootstrap_incomplete");
+      const hold = stoppedByPerson ? null : admission.exhausted;
+      const preserveExecutionBinding = hold !== null;
       const claimKind = hold || ownershipChanged || exhaustedRemoteRetry || interruptionExpired || stoppedByPerson ? null : classification.claimKind;
       const reason = hold?.reason ?? (ownershipChanged
         ? "task_ownership_or_status_changed"
@@ -2213,10 +2223,16 @@ export async function claimNativeRestartRecoveries(input: {
           recycledProviderPids: providerProcesses.recycledPids,
           stderrTail: row.run.stderrExcerpt,
         });
-        const updatedRun = await writeBlockedNativeRestartRun(tx, input.db, row.run, now, reason);
+        const updatedRun = await writeBlockedNativeRestartRun(tx, input.db, row.run, now, reason, stoppedByPerson);
         // Discard any legacy takeover proof audit recorded earlier in this transaction.
         if (!updatedRun) throw blockedWriteMiss;
         await notifyExecutionRunWork(tx, { companyId: row.run.companyId, runId: row.run.id });
+        if (stoppedByPerson) {
+          // The Stop's settle is a run end like any other: a connected conversation hears it (as an ordinary Stop), and a message the person sent behind
+          // the run is promoted as the task's next turn.
+          await notifyChatRunMilestones(tx, { companyId: row.run.companyId, issueId: row.coordinator.issueId, runId: row.run.id });
+          await notifyDeferredWakesForIssue(tx, { companyId: row.run.companyId, issueId: row.coordinator.issueId });
+        }
         const [updatedCoordinator] = await tx
           .update(nativeRunFinalizations)
           .set({
@@ -2254,7 +2270,7 @@ export async function claimNativeRestartRecoveries(input: {
           await notifyCancelledWorkspacePreservation(tx, { companyId: row.run.companyId, runId: row.run.id });
           await notifyUnsafeWorkspaceExportRunChange(tx, row.run);
         }
-        if (isNewTerminalRunFailure(row.run, updatedRun)) {
+        if (!stoppedByPerson && isNewTerminalRunFailure(row.run, updatedRun)) {
           terminalRunToReport = updatedRun;
         }
         await notifyNativeStatusReassessment(tx, { companyId: row.run.companyId, issueId: row.coordinator.issueId });
@@ -2279,8 +2295,8 @@ export async function claimNativeRestartRecoveries(input: {
             ),
           );
         if (
-          preserveExecutionBinding || (row.issueAssigneeAgentId === row.run.agentId &&
-          !["done", "cancelled"].includes(row.issueStatus))
+          !stoppedByPerson && (preserveExecutionBinding || (row.issueAssigneeAgentId === row.run.agentId &&
+          !["done", "cancelled"].includes(row.issueStatus)))
         )
           await issueRecoveryActionService(
             tx as unknown as Db,

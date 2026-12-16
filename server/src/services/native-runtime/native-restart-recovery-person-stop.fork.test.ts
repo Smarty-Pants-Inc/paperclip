@@ -4,7 +4,8 @@ import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { eq } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
-import { heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { heartbeatService } from "../heartbeat.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
@@ -30,11 +31,11 @@ describeEmbeddedPostgres("native restart recovery and a person's Stop", () => {
   } as const;
 
   /** A run whose controller died holding its lease and whose provider session is saved: the shape the restart lane resumes. */
-  async function deadControllerRun(label: string, status: "running" | "failed", resultJson?: Record<string, unknown>) {
+  async function deadControllerRun(label: string, status: "running" | "failed", resultJson?: Record<string, unknown>, observedOwner = false) {
     const fixture = await seedRun(label);
     await fixture.db.update(heartbeatRuns).set({
       status,
-      ...(status === "failed" ? { finishedAt: new Date(), errorCode: "native_session_interrupted" } : {}),
+      ...(status === "failed" ? { finishedAt: new Date(), errorCode: "native_session_interrupted", ...(observedOwner ? {} : { nativePhase: "retryable_failure" }) } : {}),
       ...(resultJson ? { resultJson } : {}),
       runnerProfileJson: { sessionCheckpoint: { sessionId: fixture.native.normalizedSessionId,
         identity: { companyId, issueId: fixture.issueId, runId: fixture.runId, agentId, sessionId: fixture.native.normalizedSessionId },
@@ -43,6 +44,8 @@ describeEmbeddedPostgres("native restart recovery and a person's Stop", () => {
     await fixture.db.update(nativeRunFinalizations).set({
       leaseOwner: "dead-controller", leaseExpiresAt: new Date(Date.now() + 60_000), controllerBootId: "dead-controller-boot", controllerHostHash: (await currentControllerProcess()).hostHash,
       controllerPid: 2_000_000_002, controllerProcessStartedAt: new Date("2026-09-04T10:00:00.000Z"), controllerGeneration: 4,
+      // A failed run that waits for its resume is a retryable failure on both rows; one that failed outside the executor keeps its observed owner.
+      ...(status === "failed" && !observedOwner ? { phase: "retryable_failure" as const, nextAttemptAt: new Date(0) } : {}),
     }).where(eq(nativeRunFinalizations.runId, fixture.runId));
     return fixture;
   }
@@ -68,6 +71,38 @@ describeEmbeddedPostgres("native restart recovery and a person's Stop", () => {
       expect(dispositions.map(entry => entry.kind)).not.toContain("reattach_remote_runner");
       expect(await attempt(fixture)).toEqual(before);
     });
+  }
+
+  // A Stop that meets a restart is settled like any Stop: the run ends as the Stop ends it, the task is released, and NO hold waits for a person to restore:
+  // a hold is board-owned and company-scoped, so the person who pressed Stop could not see it and his next message would wait behind it.
+  for (const [shape, status, observed] of [["running", "running", false], ["failed", "failed", false], ["failed, owner still observed", "failed", true]] as const) {
+    it.each(Object.entries(stops))(`after a restart, %s on a ${shape} run is settled as a Stop: blocked, terminal, released, no hold, and the person's next message runs`, async (_name, resultJson) => {
+      const fixture = await deadControllerRun(`HOLD-${status}-${randomUUID()}`, status, resultJson as Record<string, unknown>, observed);
+      await fixture.db.update(issues).set({ responsibleUserId: "owner-user", executionAgentNameKey: "restart agent", executionLockedAt: new Date() })
+        .where(eq(issues.id, fixture.issueId));
+      const settled = await claim(fixture);
+      expect(settled).toEqual([expect.objectContaining({ kind: "blocked", reason: "stopped_by_person", runId: fixture.runId })]);
+      const [coordinator] = await fixture.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(coordinator).toMatchObject({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null, recoveryState: "blocked" });
+      expect(coordinator!.failureDetail).toMatchObject({ reason: "stopped_by_person" });
+      expect(await fixture.db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(0);
+      const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      expect(run!.status).toBe(status === "running" ? "cancelled" : "failed");
+      expect((run!.resultJson as Record<string, unknown>).stoppedWhileWaitingForOwner).toEqual(expect.any(String));
+      const [issue] = await fixture.db.select().from(issues).where(eq(issues.id, fixture.issueId));
+      expect(issue!.executionRunId).toBeNull();
+      expect(issue!.checkoutRunId).toBeNull();
+      const heartbeat = heartbeatService(fixture.db);
+      try {
+        const wake = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: "owner-user", payload: { issueId: fixture.issueId },
+          contextSnapshot: { source: "issue.comment", issueId: fixture.issueId, taskId: fixture.issueId } });
+        expect(wake).not.toBeNull();
+        const all = await fixture.db.select({ id: heartbeatRuns.id, ctx: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+        expect(all.some(row => row.id !== fixture.runId && (row.ctx as { issueId?: string } | null)?.issueId === fixture.issueId)).toBe(true);
+      } finally { await heartbeat.drainActiveRunExecutions(); }
+    }, 120_000);
   }
 
   // A surviving runner: its live process still matches the saved identity, so the lane reattaches to it. That supervises the run to its end (the Stop's
