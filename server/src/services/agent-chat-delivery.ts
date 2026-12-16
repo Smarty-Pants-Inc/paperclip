@@ -33,3 +33,48 @@ export function chatDeliveryForSend(input: {
   }
   return undefined;
 }
+
+/** Who wrote a message into an agent's chat: a person, another agent, or an external chat (GitHub). */
+export type ChatMessageSource = "person" | "agent" | "external";
+
+/** The receiving agent as the resolver reads it. Only a Runner agent carries the default, as for a person's Send. */
+export type ChatDeliveryAgent = { adapterType?: string | null; runtimeConfig?: unknown } | null | undefined;
+
+function ownChatDelivery(agent: ChatDeliveryAgent): AgentChatDelivery | null {
+  return agent?.adapterType === "paperclip_runner" ? readAgentChatDelivery(agent.runtimeConfig) : null;
+}
+
+/** The agent's own default holds every message into its chat for its next run: people's, other agents' and GitHub's. */
+export function agentChatHoldsMessages(agent: ChatDeliveryAgent): boolean {
+  return ownChatDelivery(agent) === "queue";
+}
+
+/**
+ * Whether a message into an agent's chat may be steered into the agent's live turn. The agent's own default decides
+ * first, for every message into its chat:
+ * - 'steer' steers people's, other agents' and GitHub's messages;
+ * - 'queue' holds them all for the next run;
+ * - 'interrupt' ends the running reply for a PERSON's message only (the person's send saves that intent); any other
+ *   message is steered, so an automated stream cannot cancel every reply.
+ * Only a Runner agent carries the default (a person's Send reads it for Runner agents only). With no default, for any
+ * other agent, or outside a chat, the instance setting PAPERCLIP_AGENT_CHAT_STEERING decides, exactly as before:
+ * a person's message unless it is 'false'; another agent's message in a chat goes in without an announced turn only
+ * when it is 'true'; an external chat's message always. A person's choice for one message wins over all of this.
+ */
+export function chatMessageSteers(input: { agent: ChatDeliveryAgent; inChat: boolean; source: ChatMessageSource }): boolean {
+  const own = input.inChat ? ownChatDelivery(input.agent) : null;
+  if (own) return own !== "queue";
+  const instance = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+  if (input.source === "person") return instance !== "false";
+  if (input.source === "agent") return !input.inChat || instance === "true";
+  return true;
+}
+
+/**
+ * Whether a person may Steer a message into the agent's chat by hand. Any default of the agent's own allows it (the
+ * person's choice for one message wins over 'queue' too); with none, the instance setting decides, as before.
+ */
+export function chatManualSteeringAllowed(input: { agent: ChatDeliveryAgent; inChat: boolean }): boolean {
+  if (input.inChat && ownChatDelivery(input.agent) !== null) return true;
+  return process.env.PAPERCLIP_AGENT_CHAT_STEERING !== "false";
+}
