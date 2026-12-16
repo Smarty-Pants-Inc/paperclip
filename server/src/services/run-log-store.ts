@@ -649,13 +649,17 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
 
 let cachedStore: RunLogStore | null = null;
 
+/** How often the object run-log store uploads a run's pending tail. Longer than the store's own default (1 s): far
+ * fewer small uploads per run. The graceful-shutdown hook below still flushes every in-flight tail at once. */
+export const OBJECT_RUN_LOG_FLUSH_MS = 10_000;
+
 export function getRunLogStore() {
   if (cachedStore) return cachedStore;
   const basePath = process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
   const local = createDurableRunLogStore({ basePath, s3: resolveRunLogS3() });
   const s3 = resolveRunEvidenceStorage();
   const external = s3 ? createObjectRunLogStore({
-    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
+    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs", flushMs: OBJECT_RUN_LOG_FLUSH_MS,
     assertWriterAuthority: async input => {
       if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
       await input.assertWriterAuthority();
