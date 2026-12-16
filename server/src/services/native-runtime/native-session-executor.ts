@@ -22617,9 +22617,14 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerProcessReconnectGraceMs: remoteTarget ? null : localRunnerProcessReconnectGraceMs(input.execution.session.lifecyclePolicy),
         environment: effectiveRunnerEnvironment,
         observability: input.observability,
-        onDiagnostic: message => diagnostics.record(
-          `[paperclip-runner] runnerd diagnostic: ${redactSensitiveText(message).slice(-4_096)}\n`,
-        ),
+        onDiagnostic: message => {
+          const redacted = redactSensitiveText(message).slice(-4_096);
+          diagnostics.record(`[paperclip-runner] runnerd diagnostic: ${redacted}\n`);
+          // A recovered runnerd's predecessor's end reaches no other log (runnerd-codex-transport.ts).
+          if (redacted.startsWith("the runnerd this recovery replaced ")) {
+            logger.warn({ runId: input.execution.binding.runId, issueId: input.execution.binding.issueId }, redacted);
+          }
+        },
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
         runtimeContext:
           "runtimeContext" in input.execution

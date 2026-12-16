@@ -613,6 +613,8 @@ it("retries a replacement whose staging failed before any process launched", asy
       () => expect(bundle.evidence().diagnostics).toContain("runner process restored its durable PRP session"),
       { timeout: 4_000 },
     );
+    // A successful recovery names how the replaced runnerd ended; nothing else reports it.
+    expect(bundle.evidence().diagnostics).toContain("the runnerd this recovery replaced exited (signal SIGKILL), with no output");
     expect(launch).toHaveBeenCalledTimes(3);
     expect(children).toHaveLength(2);
     expect(bundle.evidence().runnerPid).toBe(children[1]!.pid);

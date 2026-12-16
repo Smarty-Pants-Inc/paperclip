@@ -4501,6 +4501,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #failureSignal: Promise<never>;
   #rejectFailureSignal!: (error: Error) => void;
   #runnerRecoveryInProgress = false;
+  /** How the last runnerd ended; a successful in-run recovery reports it once, since nothing else will. */
+  #lastRunnerExit: string | null = null;
   /** Controller commands journaled before this attempt queued any. */
   #carriedCommandCount: number | null = null;
   /** Each runner exit's carried-suspend classification, read once after exit. */
@@ -10088,6 +10090,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
         const detail = result.stderr.trim() || result.stdout.trim();
         if (detail) this.#diagnostic(detail.slice(-4_096));
+        this.#lastRunnerExit = `exited${result.code === null ? "" : ` with code ${result.code}`}`
+          + `${result.signal ? ` (signal ${result.signal})` : ""}${detail ? `: ${detail.slice(-1_000)}` : ", with no output"}`;
         this.#publish();
         // runnerd exited on its own while the session was still open, without
         // a clean suspend: it was lost (killed or crashed). Close may reap its
@@ -10145,6 +10149,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         );
       },
       (error) => {
+        this.#lastRunnerExit = `failed: ${(error instanceof Error ? error.message : String(error)).slice(-1_000)}`;
         if (this.#closed || this.#failure !== null || this.#handle !== handle)
           return;
         if (
@@ -10317,6 +10322,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         })();
         if (await Promise.race([completion, authenticated])) {
           this.#diagnostic("runner process restored its durable PRP session");
+          // The replaced runnerd's end is otherwise printed only when recovery fails.
+          if (this.#lastRunnerExit) this.#diagnostic(`the runnerd this recovery replaced ${this.#lastRunnerExit}`);
+          this.#lastRunnerExit = null;
           this.#lastRunnerRestoreAt = Date.now();
           this.#watchRunner(recoveredHandle);
           return;
