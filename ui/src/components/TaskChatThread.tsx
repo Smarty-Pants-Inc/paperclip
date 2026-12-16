@@ -2475,11 +2475,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds,
     rawTranscriptByRun, nativeTranscriptByRun, replyCommentsByRun]);
 
-  const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringSlotAtMsByCommentId } = useMemo(() => {
+  const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringOpeningSlotByCommentId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
     const steeringSlotsByRun = new Map<string, Slot[]>();
     const steeringAnchorByCommentId = new Map<string, number>();
-    const steeringSlotAtMsByCommentId = new Map<string, number>();
+    const steeringOpeningSlotByCommentId = new Map<string, { ms: number; rank: number }>();
+    const sentBeforeOpeningByRun = new Map<string, { id: string; sentMs: number; openingMs: number }[]>();
     const steeringSlotByQuestionId = new Map<string, number>();
     const receiptsByCommentId = new Map([...inputRunIds].map(([id, runId]) => [id, { runId }]));
     for (const comment of comments) {
@@ -2522,14 +2523,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const readMs = read?.atMs ?? Infinity;
       const interaction = interactionsById.get(commentId);
       const sentMs = toMs(commentsById.get(commentId)?.createdAt ?? interaction?.resolvedAt ?? interaction?.createdAt) || read?.atMs;
-      // A steered input follows its run's opening: the opening's work starts where the session read the opening
-      // message, so an input sent before that read still sits after it (and keeps send order among such inputs).
+      const atMs = sentMs;
+      // A steered input sent before the session read the run's opening message still follows the opening's work.
       const opening = openingInputsByRun.get(runId);
       const openingMs = opening && !opening.questionIds.has(commentId) ? opening.placementMs : undefined;
-      const atMs = sentMs !== undefined && openingMs !== undefined && Number.isFinite(openingMs) && sentMs <= openingMs
-        ? openingMs + 1 / (1 + openingMs - sentMs) : sentMs;
+      if (sentMs !== undefined && openingMs !== undefined && Number.isFinite(openingMs) && sentMs <= openingMs) {
+        sentBeforeOpeningByRun.set(runId, [...(sentBeforeOpeningByRun.get(runId) ?? []), { id: commentId, sentMs, openingMs }]);
+      }
       steeringAnchorByCommentId.set(commentId, readMs);
-      if (atMs !== undefined && Number.isFinite(atMs)) steeringSlotAtMsByCommentId.set(commentId, atMs);
       const slots = steeringSlotsByRun.get(runId) ?? [];
       slots.push({ id: commentId, atMs, readMs, afterEventSeq: read?.afterEventSeq });
       steeringSlotsByRun.set(runId, slots);
@@ -2541,7 +2542,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       slots.forEach((slot, index) => steeringSlotByQuestionId.set(`${runId}:${slot.id}`, index + 1));
       steeringAnchorsByRun.set(runId, slots.map(slot => slot.readMs));
     }
-    return { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringSlotAtMsByCommentId };
+    // Explicit slot order at the opening (no clock arithmetic): the opening's work, then each such input in send
+    // order, each followed by its own slot's work. Inputs take even ranks; their slots' work takes the next odd rank.
+    for (const inputs of sentBeforeOpeningByRun.values()) {
+      inputs.sort((a, b) => a.sentMs - b.sentMs || a.id.localeCompare(b.id))
+        .forEach(({ id, openingMs }, index) => steeringOpeningSlotByCommentId.set(id, { ms: openingMs, rank: 2 * (index + 1) }));
+    }
+    return { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringOpeningSlotByCommentId };
   }, [comments, commentsById, runs, linkedRuns, linkedRunMetaById, openingInputsByRun, nativeReplyKeysByCommentId, deliveryPointsByRun, inputHeardPoints, inputRunIds, replyQuestions, interactions]);
   const runnerSegmentId = useCallback((runId: string, index: number) => {
     const slot = steeringSlotsByRun.get(runId)?.[index - 1];
@@ -2863,6 +2870,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const entries: {
       ms: number;
       order: number;
+      /** Explicit order within one instant, after the turns there with a lower rank (see assembleThreadItems). */
+      rank?: number;
       id: string;
       item: TaskChatItem;
     }[] = [];
@@ -2890,8 +2899,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? replyPlacementByCommentId.get(comment.id)!.atMs
           : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
             ? toMs(comment.conversationAnchorAt)
-            // A steered input sits at its slot in the run, never above the run's opening work.
-            : steeringSlotAtMsByCommentId.get(comment.id) ?? toMs(comment.createdAt),
+            // A steered input sent before the opening read sits at the opening, after its work (rank).
+            : steeringOpeningSlotByCommentId.get(comment.id)?.ms ?? toMs(comment.createdAt),
+        rank: isInput ? steeringOpeningSlotByCommentId.get(comment.id)?.rank ?? 0 : 0,
         // A standalone opening reply can share its request's exact send time.
         // Input wins that tie even when the saved reply has no sequence yet.
         order: 1 + Math.min(isInput ? 0 : Math.max(comment.conversationAnchorSequence ?? 0,
@@ -2900,7 +2910,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     };
     const sourceAnchorByCommentId = new Map<
       string,
-      { ms: number; order: number }
+      { ms: number; order: number; rank: number }
     >();
     visibleComments.forEach((comment, index) => {
       if (comment.origin === "fast_response" || queuedCommentIds.has(comment.id)) return;
@@ -2940,6 +2950,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // Otherwise: steering input keeps send order. Session reads split output only.
         ms: sourceAnchor ? sourceAnchor.ms : anchor.ms,
         order: sourceAnchor ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET : anchor.order,
+        rank: sourceAnchor ? sourceAnchor.rank : anchor.rank,
         id: comment.clientId ?? item.id,
         item,
       });
@@ -3123,7 +3134,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
     }
     return entries.sort(
-      (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
+      (a, b) => a.ms - b.ms || (a.rank ?? 0) - (b.rank ?? 0) || a.order - b.order || a.id.localeCompare(b.id),
     );
   }, [
     conversationMode,
@@ -3146,7 +3157,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     planDocumentSourceRunId,
     queuedCommentIds,
     steeringAnchorByCommentId,
-    steeringSlotAtMsByCommentId,
+    steeringOpeningSlotByCommentId,
     replyPlacementByCommentId,
     returnedCommentIds,
     heldPaperclipRunnerRunId,
@@ -3355,6 +3366,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       sourceRunId: string;
       anchorCommentId: string | null;
       startMs: number;
+      rank?: number;
     }[] = [];
     // Raw summary inputs per turn id, so back-to-back same-agent runs can
     // coalesce into one "Worked" row in the final pass (PAP-362).
@@ -4396,6 +4408,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // by its loaded request. Later slots cannot sort above that opening,
           // even when saved send clocks are ahead of retained session reads.
           anchorCommentId,
+          // The work of a slot whose input was sent before the opening read follows that input at the opening.
+          rank: sourceIsPaperclipRunner && questionSlot
+            ? (steeringOpeningSlotByCommentId.get(questionSlot.id)?.rank ?? -1) + 1 : 0,
           // Provider startup must not move an admitted slot past newer input.
           // Later slots follow the question's send, independently of late ACKs.
           startMs: sourceIsPaperclipRunner
@@ -4435,15 +4450,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     );
 
     const turnsByAnchor = new Map<string, TaskChatTurnItem[]>();
-    const unanchored: { turn: TaskChatTurnItem; startMs: number }[] = [];
-    for (const { turn, sourceRunId, anchorCommentId, startMs } of settledTurns) {
+    const unanchored: { turn: TaskChatTurnItem; startMs: number; rank?: number }[] = [];
+    for (const { turn, sourceRunId, anchorCommentId, startMs, rank } of settledTurns) {
       sourceRunByItemId.set(turn.id, sourceRunId);
       if (anchorCommentId) {
         const list = turnsByAnchor.get(anchorCommentId) ?? [];
         list.push(turn);
         turnsByAnchor.set(anchorCommentId, list);
       } else {
-        unanchored.push({ turn, startMs });
+        unanchored.push({ turn, startMs, rank });
       }
     }
 
@@ -4452,7 +4467,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // their run's start time instead of piling up under the newest message
     // (PAP-367).
     entriesWithFailures.sort(
-      (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
+      (a, b) => a.ms - b.ms || (a.rank ?? 0) - (b.rank ?? 0) || a.order - b.order || a.id.localeCompare(b.id),
     );
     const responseIds = new Set(settledTurns.flatMap(({ turn }) => turn.finalResponse ? [turn.finalResponse.id] : []));
     // A compaction divider is drawn once, in the turn where it happened: a run's turn that already
