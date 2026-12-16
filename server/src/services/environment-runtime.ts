@@ -5542,10 +5542,14 @@ export function environmentRuntimeService(
       return await driver.openDuplexChannel(input);
     },
 
-    /** The provider's current state of a lease's box, for a live run's lost connection (undefined: no answer). */
+    /** The provider's current state of a lease's box, for a live run's lost connection (undefined: no answer). Only an
+     * observation of this exact allocation counts: the lease must name its box and the answer must name the same one. */
     async inspectRunnerSandbox(input: { environment: Environment; lease: EnvironmentLease }) {
+      const requested = input.lease.providerLeaseId;
+      if (!requested) return undefined;
       const driver = getDriver(getLeaseDriverKey(input.lease, input.environment));
-      return (await driver?.inspectLeaseResource?.({ environment: input.environment, lease: input.lease }))?.state;
+      const observation = await driver?.inspectLeaseResource?.({ environment: input.environment, lease: input.lease });
+      return observation && observation.providerLeaseId === requested ? observation.state : undefined;
     },
 
     async getRunnerIngressEndpoint(
