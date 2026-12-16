@@ -36,6 +36,7 @@ import type {
   SafeExternalChatCardAction,
 } from "@paperclipai/shared";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
+import { OUTBOUND_FIELD_WITHHELD, OUTBOUND_TEXT_WITHHELD, maskInteractionDisplay, maskOutboundDisplayText, outboundSecretValues } from "./run-secret-redaction.js";
 import { publicChatTaskUrl } from "./chat-task-url.js";
 import {
   chatQuestionFormActionRecords,
@@ -265,6 +266,17 @@ export async function enqueueIssueInteractionChatPublications(
       .then((rows) => rows[0] ?? null);
     if (!sourceRun) return [];
   }
+  // The card is the agent's text and leaves the company: it holds none of the values registered for its run or the
+  // task's runs. A failed read publishes a withheld notice in place of the card.
+  const outboundValues = await outboundSecretValues(db as Db, interaction.companyId,
+    { runId: interaction.sourceRunId, issueId: interaction.issueId });
+  // Masked before the card is built, so a title or label cut to its limit never ends in part of a value.
+  const masked = maskInteractionDisplay(interaction, outboundValues);
+  interaction = masked.interaction;
+  // A field withheld whole (both credential detectors found something in it) could be the question itself: such a card
+  // is answered in Paperclip only. It is sent as a review link with no buttons, and keeps its interaction.
+  const answerable = outboundValues !== null && !masked.withheld;
+  const withheldNotice = outboundValues ? OUTBOUND_FIELD_WITHHELD : OUTBOUND_TEXT_WITHHELD;
   const bindings = await db
     .select({
       conversation: chatConversations,
@@ -501,12 +513,21 @@ export async function enqueueIssueInteractionChatPublications(
           conversationId: conversation.id,
           issueId: interaction.issueId,
           idempotencyKey: `interaction:${interaction.id}:${endpoint.id}`,
-          payload,
+          // Masked in its display text only. A card whose values could not be read, or with a field withheld whole, is
+          // sent as a notice and a link: it keeps its interaction, so the board's answer still settles it and wakes the
+          // agent, but it has no buttons.
+          payload: answerable ? maskOutboundDisplayText(payload, outboundValues)
+            // Its text carries the task's link too: a channel with no cards (iMessage) sends only the text.
+            : projectSafeChatPublication({ classification: "external", source: "issue_interaction",
+              text: taskUrl ? `${withheldNotice}\n\nOpen the task in Paperclip: ${taskUrl}` : withheldNotice,
+              interaction: { id: interaction.id, card: { kind: "status", title: withheldNotice,
+                actions: taskUrl ? [{ type: "link", label: "Open in Paperclip", url: taskUrl }] : [] } } }),
           state: "pending",
         })
         .onConflictDoNothing()
         .returning();
-      const publication = rows[0];
+      // A withheld card issues no buttons.
+      const publication = answerable ? rows[0] : undefined;
       if (publication && endpoint.provider === "imessage-photon" && nativePhotonInteraction(interaction)) {
         const reference = randomBytes(9).toString("base64url");
         await tx.insert(chatActions).values({ companyId: interaction.companyId, endpointId: endpoint.id, conversationId: conversation.id,
@@ -836,6 +857,10 @@ export async function enqueueTerminalIssueInteractionChatPublications(
 
   const copy = terminalNativeInteractionCopy(interaction);
   if (!copy) return [];
+  // The settled card repeats the agent's text (its title, option and item labels): masked with the run's values in its
+  // display text only, or withheld when they cannot be read.
+  const settledValues = providerVisibleOriginals.length ? await outboundSecretValues(db as Db, interaction.companyId,
+    { runId: interaction.sourceRunId ?? null, issueId: interaction.issueId }) : [];
   const inserted: Array<typeof chatPublications.$inferSelect> = [];
   for (const original of providerVisibleOriginals) {
     const card = original.payload.card;
@@ -850,7 +875,7 @@ export async function enqueueTerminalIssueInteractionChatPublications(
           conversationId: original.conversationId,
           issueId: interaction.issueId,
           idempotencyKey: `interaction-resolution:${interaction.id}:${original.endpointId}`,
-          payload: projectSafeChatPublication({
+          payload: maskOutboundDisplayText(projectSafeChatPublication({
             classification: "external",
             source: "issue_interaction",
             text: copy.text,
@@ -863,7 +888,7 @@ export async function enqueueTerminalIssueInteractionChatPublications(
                 actions: [],
               },
             },
-          }),
+          }), settledValues),
           state: "pending",
         })
         .onConflictDoNothing()

@@ -251,6 +251,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { sandboxProviderForAssignee } from "./agent-runner-selection.js";
 import { resolvePluginSandboxProviderConfigSchema } from "./plugin-environment-driver.js";
 import { redactCurrentUserText } from "../log-redaction.js";
+import { maskOutboundText, outboundSecretValues } from "./run-secret-redaction.js";
 import { redactSensitiveText } from "../redaction.js";
 import {
   resolveIssueGoalId,
@@ -14350,7 +14351,16 @@ export function issueService(db: Db) {
           ownOrigin: instancePublicOrigin(),
         })
         : body;
-      const redactedBody = redactCurrentUserText(linkedBody, currentUserRedactionOptions);
+      // An agent's comment (a run's final reply, report_progress, an API comment) is stored, re-sent and published
+      // outside the company: it holds none of the values registered for its run (both registries) or for the task's
+      // runs, in their escaped and line forms. Other processes' registrations and values under 8 characters count. A
+      // failed read withholds the text; it never fails the comment, so the server's reply is still posted.
+      const maskingRun = actor.runId ? await resolveCommentCreatedByRun(dbOrTx, issue.companyId, actor.runId) : null;
+      const outboundValues = actor.agentId || maskingRun
+        ? await outboundSecretValues(dbOrTx as Db, issue.companyId, { runId: maskingRun?.id, issueId })
+        : [];
+      const runMaskedBody = actor.agentId || maskingRun ? maskOutboundText(linkedBody, outboundValues) : linkedBody;
+      const redactedBody = redactCurrentUserText(runMaskedBody, currentUserRedactionOptions);
       if (actor.userId && options?.clientRequestId) {
         const [existing] = await dbOrTx.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
           eq(issueComments.authorUserId, actor.userId), eq(issueComments.clientRequestId, options.clientRequestId)));
@@ -14964,7 +14974,7 @@ export function issueService(db: Db) {
                   payload: projectSafeChatPublication({
                     classification: "external",
                     source: "agent_comment",
-                    text: `Shared ${attachment.originalFilename ?? "a file"}.`,
+                    text: `Shared ${attachment.originalFilename ? maskOutboundText(attachment.originalFilename, outboundValues) : "a file"}.`,
                     attachmentIds: [attachment.id],
                   }),
                   state: "pending",
@@ -15242,7 +15252,10 @@ export function issueService(db: Db) {
                 payload: projectSafeChatPublication({
                   classification: "external",
                   source: "agent_comment",
-                  text: `Shared ${asset.originalFilename ?? "a file"}.`,
+                  text: `Shared ${asset.originalFilename
+                    ? maskOutboundText(asset.originalFilename, await outboundSecretValues(tx as unknown as Db, issue.companyId,
+                      { runId: registeredRunId, issueId: issue.id }))
+                    : "a file"}.`,
                   attachmentIds: [attachment.id],
                 }),
                 state: "pending",
