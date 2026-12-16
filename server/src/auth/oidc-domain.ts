@@ -93,6 +93,6 @@ const SIGN_IN_PATH_RE = /^\/(callback\/|oauth2\/callback\/|sign-in\/social$|sign
  * Backs up the provider's own `disableSignUp`: whatever path an OpenID Connect sign-in takes, it writes no user row.
  * Returning false from a `before` hook stops the write.
  */
-export function refuseUserCreateFromProviderSignIn(_user: unknown, context?: { path?: string } | null): false | void {
+export async function refuseUserCreateFromProviderSignIn(_user: unknown, context?: { path?: string } | null): Promise<false | void> {
   if (context?.path && SIGN_IN_PATH_RE.test(context.path)) return false;
 }
