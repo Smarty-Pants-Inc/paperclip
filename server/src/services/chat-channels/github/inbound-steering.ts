@@ -12,6 +12,7 @@ import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } fro
 import { acceptSteeredIdentity, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement } from "../../run-identity.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../queued-comment-steering.js";
 import { boundRunIssueId } from "../../run-task-binding.js";
+import { isPiNativeRun } from "../../native-runtime/first-turn-queued-input.js";
 import { isLowTrustQuarantined } from "../../source-trust.js";
 import { NativeSessionSteeringError } from "../../native-runtime/native-session-executor.js";
 import type { createInboundWakeAuthority } from "../inbound/wakeup-authorization.js";
@@ -84,6 +85,13 @@ async function consumeSteeredWake(db: Db, action: Action, request: DurableChatWa
       inArray(runIdentityContexts.status, ["pending", "accepted"])));
     if (!run || !identity || boundRunIssueId(run) !== request.issueId ||
         run.contextSnapshot?.chatConversationId !== action.conversationId) return false;
+    // Ours: Pi's acknowledgement only says it queued the update. Keep the saved wake, and keep the
+    // update out of the run's own wake input, until a run has Pi's userMessage entry for it
+    // (deliveredQueuedCommentIds); a turn Pi loses before then sends it through ordinary delivery,
+    // with its review settings. The run's receipt is written once.
+    const keepWake = isPiNativeRun(run);
+    const savedReceipt = (run.resultJson?.queuedSteeringAcknowledgements as Record<string, { status?: string }> | undefined)?.[request.commentId];
+    if (keepWake && savedReceipt?.status === "acknowledged") return true;
     await acceptSteeredIdentity(tx, identity);
     if ((task.executionRunId && task.executionRunId !== run.id) ||
         (task.continuationIdentityContextId !== run.activeIdentityContextId && task.continuationIdentityContextId !== identity.id)) await tx.update(issues)
@@ -106,13 +114,13 @@ async function consumeSteeredWake(db: Db, action: Action, request: DurableChatWa
     }
     const now = new Date(), result = run.resultJson ?? {};
     await tx.update(heartbeatRuns).set({
-      contextSnapshot: context,
+      ...(keepWake ? {} : { contextSnapshot: context }),
       resultJson: { ...result, queuedSteeringAcknowledgements: {
         ...(result.queuedSteeringAcknowledgements as Record<string, unknown> | undefined),
         [request.commentId]: { status: "acknowledged", queueId: request.id, turnId, acknowledgedAt: now.toISOString() },
       } }, updatedAt: now,
     }).where(eq(heartbeatRuns.id, run.id));
-    await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: run.id, finishedAt: now, updatedAt: now })
+    if (!keepWake) await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: run.id, finishedAt: now, updatedAt: now })
       .where(eq(agentWakeupRequests.id, wake.id));
     await notifyGitHubReviewChecks(tx, { companyId: request.companyId, endpointId: action.endpointId, issueId: request.issueId });
     await tx.update(chatGitHubReviews).set({ runId: run.id,
