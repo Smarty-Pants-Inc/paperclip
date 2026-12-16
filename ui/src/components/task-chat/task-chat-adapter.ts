@@ -75,12 +75,15 @@ export function formatTaskChatCommentTimestamp(
 }
 
 export function isConversationSessionStartComment(
-  comment: Pick<IssueChatComment, "conversationSessionGeneration" | "origin">,
+  comment: Pick<IssueChatComment, "conversationSessionGeneration" | "origin" | "authorType">,
 ): boolean {
+  // A person's /new opens generation 1 or later. The automatic divider the
+  // server writes when a run starts a fresh session carries the chat's current
+  // generation, which is 0 in a chat that never had /new.
   return (
     comment.origin !== "fast_response" &&
     typeof comment.conversationSessionGeneration === "number" &&
-    comment.conversationSessionGeneration > 0
+    (comment.conversationSessionGeneration > 0 || comment.authorType === "system")
   );
 }
 
@@ -191,7 +194,6 @@ export function commentsToTaskChatItems(
       ...(comment.schemaBlocks && comment.schemaBlocks.length > 0 ? { schemaBlocks: comment.schemaBlocks } : {}),
       agent: effectiveAgentId(comment) ? ctx.agentMap?.get(effectiveAgentId(comment)!) ?? { id: effectiveAgentId(comment)! } : undefined,
       text: comment.body,
-      ...(kind === "human" && comment.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
       origin: comment.origin ?? "comment",
       chatMessage: comment.metadata?.chatMessage,
       sourceChannel: kind === "human" ? comment.metadata?.sourceChannel : undefined,

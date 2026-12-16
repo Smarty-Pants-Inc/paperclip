@@ -480,7 +480,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (!isPrpEvent(value)) throw new Error("native_legacy_event_not_supported");
     const validated = validatePrpEvent(value);
     if (!validated.ok) throw new Error(`native_event_schema_invalid:${validated.issues[0]?.path ?? "/"} ${validated.issues[0]?.message ?? "unknown"} (${String((value as { eventType?: unknown }).eventType ?? "unknown")})`);
-    let event = this.#identityRedactor.redact(validated.event, undefined, protectedEventExemptions(validated.event.eventType, ["payload"]));
+    let event = this.#identityRedactor.redact(validated.event, undefined, protectedEventExemptions(validated.event.eventType, ["payload"], validated.event.payload));
     if (event.runId !== this.#binding.runId || (this.#sessionId && event.normalizedSessionId !== this.#sessionId)) {
       throw new Error("native_event_binding_mismatch");
     }
@@ -713,6 +713,17 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     committedAtMs: number,
   ): Promise<void> {
     try { await this.#onEventPersistence?.(event, persistenceStartedAt, persistenceEndedAt); } catch {}
+    // A reader can fetch the run or remove a restored comment as soon as we publish.
+    // Commit the Stop handback first, outside the append's run-row lock. A replay or
+    // late clear_queue still needs the same click-time check, even after finalization.
+    if (event.eventType === "provider.notice.recorded" && event.payload.category === "pi_stop_returned_input") {
+      const details = Array.isArray(event.payload.details) ? event.payload.details : [];
+      const ids = details.filter(detail => record(detail).name === "returnedCommentIds")
+        .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim());
+      const [run] = await this.#db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, this.#binding.companyId), eq(heartbeatRuns.id, this.#binding.runId)));
+      if (run && ids.length) await settleProviderReturnedStopInput(this.#db, run, ids);
+    }
     if (persisted.disposition === "committed") {
       recordRunEventCommitted(event.emittedAt, committedAtMs);
       try {
@@ -761,17 +772,6 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       // embedding runtime refresh observational state before appendEvent
       // returns to its synchronous governed-wait boundary.
       await this.#onDuplicateEvent?.(event, persisted.row.seq);
-    }
-    // A provider can flush clear_queue after settlement, or replay its notice.
-    // Apply the same click-time filter outside the append's run-row lock; do
-    // not rely solely on the finalizer having seen the notice in time.
-    if (event.eventType === "provider.notice.recorded" && event.payload.category === "pi_stop_returned_input") {
-      const details = Array.isArray(event.payload.details) ? event.payload.details : [];
-      const ids = details.filter(detail => record(detail).name === "returnedCommentIds")
-        .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim());
-      const [run] = await this.#db.select().from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, this.#binding.companyId), eq(heartbeatRuns.id, this.#binding.runId)));
-      if (run && ids.length) await settleProviderReturnedStopInput(this.#db, run, ids);
     }
   }
 
@@ -914,7 +914,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
-    value = redactRunnerApiPayloads(this.#identityRedactor.redact(value, undefined, protectedResultExemptions(["result"])));
+    value = redactRunnerApiPayloads(this.#identityRedactor.redact(value, undefined, protectedResultExemptions(["result"], (value as { result?: unknown }).result)));
     if (!isCompleteInput(value)) throw new Error("native_structured_result_required");
     // Capture compatibility diagnostics before canonical validation removes
     // legacy/non-actionable attention payloads. They are operator evidence,

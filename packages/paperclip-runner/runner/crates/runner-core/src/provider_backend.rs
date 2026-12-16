@@ -3666,6 +3666,13 @@ impl CodexCommandExecutor {
     }
 
     fn ensure_provider(&mut self) -> Result<&mut CodexProvider, DurableRunnerError> {
+        self.ensure_provider_inner(false)
+    }
+
+    fn ensure_provider_inner(
+        &mut self,
+        commit_open_without_goal_probe: bool,
+    ) -> Result<&mut CodexProvider, DurableRunnerError> {
         self.restore_provider_if_needed()?;
         if self
             .state
@@ -3755,9 +3762,30 @@ impl CodexCommandExecutor {
                     state.provider_process_generation = process_generation;
                     state.thread_id = Some(provider.thread_id().to_owned());
                     state.provider_session_id = provider.provider_session_id().map(str::to_owned);
-                    state.lifecycle = "session_open".to_owned();
                     state.settled_provider_turn_ids = settled_provider_turn_ids;
                     state.settled_provider_turn_filter = settled_provider_turn_filter;
+                    if commit_open_without_goal_probe {
+                        let active_turn = provider.active_provider_turn_id().map(str::to_owned);
+                        state.active_provider_turn_id = active_turn.clone();
+                        state.receipt_limit_diagnostic_emitted = false;
+                        state.receipt_limit_interrupt_pending = false;
+                        state.receipt_limit_interrupt_accepted = false;
+                        state.receipt_limit_interrupt_attempts = 0;
+                        state.receipt_limit_interrupt_deadline_unix_ms = None;
+                        state.lifecycle = if active_turn.is_some() {
+                            "turn_active".to_owned()
+                        } else {
+                            "session_open".to_owned()
+                        };
+                        state.goal_capability = Some(SessionGoalCapability::unavailable(
+                            "unsupported",
+                            "provider_goals_unavailable",
+                        ));
+                        state.goal = None;
+                        state.goal_revision = state.goal_revision.saturating_add(1);
+                    } else {
+                        state.lifecycle = "session_open".to_owned();
+                    }
                 }
                 self.commit_startup_admission()
             })();
@@ -3853,7 +3881,16 @@ impl CodexCommandExecutor {
 
     /// Returns the calls a closed turn left pending that this attachment
     /// settled as expired.
+    #[cfg(test)]
     fn attach_run(&mut self, payload: &Value) -> Result<Vec<ToolResult>, DurableRunnerError> {
+        self.attach_run_with_persistence(payload, true)
+    }
+
+    fn attach_run_with_persistence(
+        &mut self,
+        payload: &Value,
+        persist_cold_prepared: bool,
+    ) -> Result<Vec<ToolResult>, DurableRunnerError> {
         self.retain_completed_accounting_tail()?;
         let mut next_state = self
             .state
@@ -4049,6 +4086,7 @@ impl CodexCommandExecutor {
         next_state.active_provider_result_disposition = None;
         next_state.clear_terminal_tool_rejection();
         next_state.last_agent_message = None;
+        let had_live_provider = self.provider.is_some();
         let mut attachment_accounting = Vec::new();
         let retention = if let Some(provider) = self.provider.as_mut() {
             if runtime_launch_changed || upgraded_skill_config {
@@ -4119,7 +4157,17 @@ impl CodexCommandExecutor {
             // with the rotated tool/completion authority.
             "prepared".to_owned()
         };
-        self.persist_state(&next_state)?;
+        // When run.attach immediately enters open_session() on a cold resume
+        // (no live provider shut down, no expired tool calls), begin_startup()
+        // persists this rebound state together with the pre-spawn intent fence
+        // before any process starts.
+        if persist_cold_prepared
+            || had_live_provider
+            || retained_provider
+            || !expired_tool_calls.is_empty()
+        {
+            self.persist_state(&next_state)?;
+        }
         self.state = Some(next_state);
         self.awaiting_new_run_attach = false;
         Ok(expired_tool_calls)
@@ -4141,10 +4189,10 @@ impl CodexCommandExecutor {
             .as_ref()
             .and_then(|state| state.thread_id.as_ref())
             .is_some();
-        let cloud_proxy = self
-            .state
-            .as_ref()
-            .is_some_and(|state| state.config.provider == "cursor_cloud");
+        let goals_unsupported = self.state.as_ref().is_some_and(|state| {
+            matches!(state.config.provider.as_str(), "cursor_cloud" | "pi_rpc")
+        });
+        let committed_in_startup_admission = self.provider.is_none() && goals_unsupported;
         let (
             thread_id,
             provider_session_id,
@@ -4153,13 +4201,13 @@ impl CodexCommandExecutor {
             goal_probe,
             observed_model,
         ) = {
-            let provider = self.ensure_provider()?;
+            let provider = self.ensure_provider_inner(committed_in_startup_admission)?;
             (
                 provider.thread_id().to_owned(),
                 provider.provider_session_id().map(str::to_owned),
                 provider.process_id(),
                 provider.active_provider_turn_id().map(str::to_owned),
-                if cloud_proxy {
+                if goals_unsupported {
                     None
                 } else {
                     Some(provider.get_goal())
@@ -4204,42 +4252,52 @@ impl CodexCommandExecutor {
                 }
             }
         };
-        let (provider_name, driver, provider_version, goal_revision) = {
+        let (provider_name, driver, provider_version, cwd, goal_revision) = {
             let state = self
                 .state
                 .as_mut()
                 .expect("Codex state exists after provider start");
-            state.thread_id = Some(thread_id.clone());
-            state.provider_session_id = provider_session_id.clone();
-            state.active_provider_turn_id = active_provider_turn_id.clone();
-            state.receipt_limit_diagnostic_emitted = false;
-            state.receipt_limit_interrupt_pending = false;
-            state.receipt_limit_interrupt_accepted = false;
-            state.receipt_limit_interrupt_attempts = 0;
-            state.receipt_limit_interrupt_deadline_unix_ms = None;
-            state.lifecycle = if active_provider_turn_id.is_some() {
-                "turn_active".to_owned()
-            } else {
-                "session_open".to_owned()
-            };
-            state.goal_capability = Some(goal_capability.clone());
-            state.goal = goal.clone();
-            state.goal_revision = state.goal_revision.saturating_add(1);
+            if !committed_in_startup_admission {
+                state.thread_id = Some(thread_id.clone());
+                state.provider_session_id = provider_session_id.clone();
+                state.active_provider_turn_id = active_provider_turn_id.clone();
+                state.receipt_limit_diagnostic_emitted = false;
+                state.receipt_limit_interrupt_pending = false;
+                state.receipt_limit_interrupt_accepted = false;
+                state.receipt_limit_interrupt_attempts = 0;
+                state.receipt_limit_interrupt_deadline_unix_ms = None;
+                state.lifecycle = if active_provider_turn_id.is_some() {
+                    "turn_active".to_owned()
+                } else {
+                    "session_open".to_owned()
+                };
+                state.goal_capability = Some(goal_capability.clone());
+                state.goal = goal.clone();
+                state.goal_revision = state.goal_revision.saturating_add(1);
+            }
             (
                 state.config.provider.clone(),
                 state.config.driver.clone(),
                 state.config.provider_version.clone(),
+                state.config.cwd.clone(),
                 state.goal_revision,
             )
         };
-        self.save_state()?;
+        if !committed_in_startup_admission {
+            self.save_state()?;
+        }
         Ok(CommandExecution {
             result: json!({
                 "status": if resumed { "resumed" } else { "started" },
                 "provider": provider_name,
                 "driver": driver,
                 "providerVersion": provider_version,
+                "driverSessionId": thread_id,
                 "providerSessionId": thread_id,
+                "sessionId": provider_session_id,
+                "providerAccountSessionId": provider_session_id,
+                "activeProviderTurnId": active_provider_turn_id,
+                "cwd": cwd,
                 "processId": process_id,
             }),
             events: vec![
@@ -6550,7 +6608,7 @@ impl CommandExecutor for CodexCommandExecutor {
                             self.prepare(&command.payload)?;
                             Vec::new()
                         } else {
-                            self.attach_run(&command.payload)?
+                            self.attach_run_with_persistence(&command.payload, false)?
                         };
                     let mut execution = self.open_session()?;
                     if !expired.is_empty() {

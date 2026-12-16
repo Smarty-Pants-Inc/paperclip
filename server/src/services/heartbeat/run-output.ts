@@ -33,6 +33,10 @@ type CanonicalNativeLog = { kind: "canonical_native"; sourceCursor: number };
 
 export const runLogContentNotDeletedSql = sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is null`;
 
+/** Redactors of runs whose secrets could not be read at settlement: their output is withheld. */
+export const runOutputWithheld = new WeakSet<object>();
+export const WITHHELD_RUN_OUTPUT = "[output withheld: the run's secrets could not be read]";
+
 export function runLogExcerptsInS3Enabled() {
   return process.env.PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3 === "true";
 }
@@ -572,11 +576,13 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     flushOutputProgress,
     settleDeferredLogRecovery: async () => { await deferredLogRecovery; },
     // Finalization awaits I/O and can receive more output before persisting excerpts.
+    // Redact again on read: a secret registered after a chunk was appended
+    // (a tool's result) is hidden before the excerpt is persisted.
     get stdoutExcerpt() {
-      return stdoutExcerpt;
+      return runOutputWithheld.has(identityRedactor) ? WITHHELD_RUN_OUTPUT : identityRedactor.redact(stdoutExcerpt);
     },
     get stderrExcerpt() {
-      return stderrExcerpt;
+      return runOutputWithheld.has(identityRedactor) ? WITHHELD_RUN_OUTPUT : identityRedactor.redact(stderrExcerpt);
     },
   };
 }

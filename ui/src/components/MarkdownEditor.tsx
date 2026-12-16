@@ -24,19 +24,10 @@ import { createPortal } from "react-dom";
 import {
   CodeMirrorEditor,
   MDXEditor,
-  codeBlockPlugin,
-  codeMirrorPlugin,
   type CodeBlockEditorDescriptor,
   type MDXEditorMethods,
-  headingsPlugin,
   imagePlugin,
-  linkDialogPlugin,
   linkPlugin,
-  listsPlugin,
-  markdownShortcutPlugin,
-  quotePlugin,
-  tablePlugin,
-  thematicBreakPlugin,
   defaultSvgIcons,
   type IconKey,
   type RealmPlugin,
@@ -52,7 +43,6 @@ import { Boxes, CalendarClock, Flag, Hash, User, X } from "lucide-react";
 import { applyMentionChipDecoration, clearMentionChipDecoration, parseMentionChipHref } from "../lib/mention-chips";
 import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/mention-aware-link-node";
 import { mentionDeletionPlugin } from "../lib/mention-deletion";
-import { listEditingPlugin } from "../lib/list-editing";
 import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
 import { looksLikeMarkdownPaste } from "../lib/markdownPaste";
 import { normalizeMarkdown } from "../lib/normalize-markdown";
@@ -64,10 +54,11 @@ import { unescapeBlockquoteMarkers } from "../lib/blockquote-markdown";
 import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
-import { pasteNormalizationPlugin } from "../lib/paste-normalization";
-import { loadPlainText, plainTextEditorPlugin } from "../lib/plain-text-editor";
+import { isSafeMarkdownLinkUrl, markdownEditorPlugins } from "../lib/markdown-editor-plugins";
+import { $selectPlainOffset, loadPlainText, movedPlainOffset, plainTextEditorPlugin, readPlainCaret } from "../lib/plain-text-editor";
 import { $getRoot, $getSelection, $isRangeSelection, type LexicalEditor } from "lexical";
 import { cn } from "../lib/utils";
+import { useOptionalToastActions } from "../context/ToastContext";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useEditorAutocomplete, useTaskMentionPicker, type SlashCommandOption } from "../context/EditorAutocompleteContext";
 
@@ -126,6 +117,9 @@ export interface MarkdownEditorRef {
   focus: () => void;
   insertMarkdown: (markdown: string) => void;
   clear: () => void;
+  /** Give the editor a new value now, before the owner's re-render, so a keystroke in between edits it.
+   * `insertedAt`: where in the old value the new text was inserted, when the owner knows. */
+  setValue?: (value: string, insertedAt?: number) => void;
 }
 
 class MarkdownEditorRichErrorBoundary extends Component<
@@ -260,12 +254,6 @@ function isRichEditorDomEmpty(
   }
 
   return false;
-}
-
-function isSafeMarkdownLinkUrl(url: string): boolean {
-  const trimmed = url.trim();
-  if (!trimmed) return true;
-  return !/^(javascript|data|vbscript):/i.test(trimmed);
 }
 
 function richEditorErrorMessage(error: unknown): string {
@@ -870,6 +858,14 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
    */
   const echoIgnoreMarkdownRef = useRef<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  // A paste of rich content that cannot be kept exactly inserts nothing and says so.
+  const toastActions = useOptionalToastActions();
+  const pasteRefusedRef = useRef(() => {});
+  pasteRefusedRef.current = () => {
+    const message = "This paste could not be kept exactly, so nothing was inserted. Copy it as plain text instead.";
+    if (toastActions) toastActions.pushToast({ title: message, tone: "error" });
+    else setUploadError(message);
+  };
   const [isDragOver, setIsDragOver] = useState(false);
   const [richEditorError, setRichEditorError] = useState<RichEditorError | null>(null);
   const dragDepthRef = useRef(0);
@@ -987,7 +983,29 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     });
   }, [onChange, plainText, readOnly, richEditorError, value]);
 
+  // External transfers (Send/Stop) must reach the editor before the same paint
+  // removes their source row or draws their thread echo.
+  const applyExternalValue = useCallback((next: string, insertedAt?: number) => {
+    if (next === latestValueRef.current || !ref.current) return;
+    // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
+    echoIgnoreMarkdownRef.current = next;
+    // A load puts the caret at the start; while the person is typing, keep it
+    // with their text (a Stop can return a message mid-word).
+    const lexical = plainTextRef.current ? lexicalEditorRef.current : null;
+    const old = latestValueRef.current, caret = lexical ? readPlainCaret(lexical) : null;
+    setEditorContent(next);
+    if (lexical && caret !== null) {
+      lexical.update(() => $selectPlainOffset(movedPlainOffset(old, next, caret, insertedAt)), { discrete: true });
+    }
+    latestValueRef.current = next;
+  }, [setEditorContent]);
+
   useImperativeHandle(forwardedRef, () => ({
+    setValue: (next: string, insertedAt?: number) => {
+      if (!richEditorError) return applyExternalValue(toEditorForm(next), insertedAt);
+      // The raw fallback shows the stored markdown: give it the text now too.
+      if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = next;
+    },
     focus: () => {
       if (richEditorError) {
         fallbackTextareaRef.current?.focus();
@@ -1002,7 +1020,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       setEditorContent("");
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = "";
     },
-  }), [insertMarkdown, richEditorError, setEditorContent]);
+  }), [applyExternalValue, insertMarkdown, richEditorError, setEditorContent]);
 
   const autoSizeFallbackTextarea = useCallback((element: HTMLTextAreaElement | null) => {
     if (!element) return;
@@ -1129,44 +1147,20 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             latestValueRef.current = text;
             onChangeRef.current(text);
           },
+          onPasteRefused: () => pasteRefusedRef.current(),
         }),
         imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }),
       ];
     }
-    const all: RealmPlugin[] = [
-      headingsPlugin(),
-      listsPlugin(),
-      quotePlugin(),
-      tablePlugin(),
-      linkPlugin({ validateUrl: isSafeMarkdownLinkUrl }),
-      linkDialogPlugin(),
-      mentionDeletionPlugin(),
-      listEditingPlugin({ submitKeyRef }),
-      pasteNormalizationPlugin(),
-      thematicBreakPlugin(),
-      codeBlockPlugin({
-        defaultCodeBlockLanguage: "txt",
-        codeBlockEditorDescriptors: [FALLBACK_CODE_BLOCK_DESCRIPTOR],
-      }),
-      codeMirrorPlugin({ codeBlockLanguages: CODE_BLOCK_LANGUAGES }),
-      markdownShortcutPlugin(),
-    ];
-    all.push(imagePlugin({ imageUploadHandler: imageHandler, disableImageSettingsButton: true }));
-    return all;
+    return markdownEditorPlugins({
+      submitKeyRef,
+      imageUploadHandler: imageHandler,
+      codeBlockEditorDescriptors: [FALLBACK_CODE_BLOCK_DESCRIPTOR],
+      codeBlockLanguages: CODE_BLOCK_LANGUAGES,
+    });
   }, [hasImageUpload, plainText, setEditorContent, toStoredForm]);
 
-  // External transfers (Send/Stop) must reach the editor before the same paint
-  // removes their source row or draws their thread echo.
-  useLayoutEffect(() => {
-    if (editorValue !== latestValueRef.current) {
-      if (ref.current) {
-        // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
-        echoIgnoreMarkdownRef.current = editorValue;
-        setEditorContent(editorValue);
-        latestValueRef.current = editorValue;
-      }
-    }
-  }, [editorValue, setEditorContent]);
+  useLayoutEffect(() => applyExternalValue(editorValue), [applyExternalValue, editorValue]);
 
   const decorateProjectMentions = useCallback(() => {
     const editable = containerRef.current?.querySelector('[contenteditable="true"]');
@@ -1536,11 +1530,13 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             }
             if (readOnly) return;
             const textarea = event.currentTarget;
+            // The textarea's own text: it can be newer than `value` (setValue before a render).
+            const text = textarea.value;
             const next = applyTextareaListKeyDown(
               {
-                value,
-                selectionStart: textarea.selectionStart ?? value.length,
-                selectionEnd: textarea.selectionEnd ?? value.length,
+                value: text,
+                selectionStart: textarea.selectionStart ?? text.length,
+                selectionEnd: textarea.selectionEnd ?? text.length,
               },
               {
                 key: event.key,

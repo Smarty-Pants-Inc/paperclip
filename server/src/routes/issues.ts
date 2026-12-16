@@ -18,7 +18,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseObject } from "../adapters/utils.js";
-import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -488,7 +488,7 @@ import {
   NativeSessionSteeringError,
 } from "../services/native-runtime/native-session-executor.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
-import { undeliveredLegacyUserCommentIds } from "../services/explicit-native-continuation.js";
+import { undeliveredLegacyUserCommentIds } from "../services/queued-comment-delivery.js";
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
@@ -4088,9 +4088,7 @@ export function issueRoutes(
       (readDb === db ? environmentsSvc : environmentService(readDb)).getById(agent.defaultEnvironmentId),
       (readDb === db ? instanceSettings : instanceSettingsService(readDb)).getReadOnly(),
     ]);
-    return settings && settings.general.executionMode !== "kubernetes"
-      && environment?.driver === "sandbox" && environment.status === "active"
-      ? environment.id : undefined;
+    return piChatCatalogEnvironmentId(environment, settings);
   }
 
   async function queueTaskWatchdogEvaluation(
@@ -10793,6 +10791,54 @@ export function issueRoutes(
     });
   });
 
+  type PersonRestoreRetry = { requestId: string; finalizeRunId?: string; chatActionId?: string };
+
+  /** A board user's Try again (resolve as restored) on a task that another hold still keeps: that person's
+   * Retry of the run the resolved hold followed, reserved in the resolve's own transaction (task locked)
+   * through the same receipt as POST /issues/:id/retry. It binds to the original run: the hold that still
+   * keeps the task must be that run's, and Retry requires it to be the assignee's latest run. An expected
+   * Retry refusal (a hold, a newer run, a saved-files wait) leaves the ordinary wake; any other failure
+   * fails the resolve, so a request is never answered as done and then dropped. */
+  async function reservePersonRestoreRetry(tx: Db, input: { companyId: string; issueId: string; actorId: string;
+    actorSource?: string; action: { id: string; evidence: Record<string, unknown> } }): Promise<PersonRestoreRetry | null> {
+    const sourceRunId = [input.action.evidence.runId, input.action.evidence.sourceRunId]
+      .find((value): value is string => typeof value === "string" && isUuidLike(value));
+    if (!sourceRunId) return null;
+    const blocker = await getExecutionBlocker(tx, input.companyId, input.issueId);
+    if (!blocker || blocker.runId !== sourceRunId) return null;
+    const { requestTaskRetry } = await import("../services/task-retry.js");
+    let receipt: Awaited<ReturnType<typeof requestTaskRetry>>;
+    try {
+      receipt = await tx.transaction(savepoint => requestTaskRetry({ db: savepoint as unknown as Db,
+        companyId: input.companyId, issueId: input.issueId, actorId: input.actorId, actorSource: input.actorSource,
+        observedRunId: sourceRunId, idempotencyKey: `recovery-restore:${input.action.id}`,
+        prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry }));
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 409) return null;
+      throw error;
+    }
+    if (!receipt.accepted || !receipt.requestId) return null;
+    return { requestId: receipt.requestId,
+      ...("finalizeRunId" in receipt && receipt.finalizeRunId ? { finalizeRunId: receipt.finalizeRunId } : {}),
+      ...("chatActionId" in receipt && receipt.chatActionId ? { chatActionId: receipt.chatActionId } : {}) };
+  }
+
+  /** After the resolve commits: dispatch the person's Retry receipt as POST /issues/:id/retry does.
+   * The receipt is durable; maintenance redelivers its admission after a crash. */
+  async function dispatchPersonRestoreRetry(companyId: string, issueId: string, retry: PersonRestoreRetry) {
+    if (retry.finalizeRunId) {
+      const { refinalizeSavedNativeResult } = await import("../services/native-runtime/exhausted-finalization-retry.js");
+      void refinalizeSavedNativeResult(db, { companyId, runId: retry.finalizeRunId }).catch(err =>
+        logger.warn({ err, issueId, runId: retry.finalizeRunId }, "Saved result finalization remains queued"));
+    } else if (retry.chatActionId) {
+      void opts.chatRunRetries?.processFailedChatRunRetry(retry.chatActionId).catch(err =>
+        logger.warn({ err, issueId }, "Connected task Retry remains queued"));
+    } else {
+      void heartbeat.resumeTaskRetry(companyId, retry.requestId).catch(err =>
+        logger.warn({ err, issueId }, "Task Retry remains queued"));
+    }
+  }
+
   router.post("/issues/:id/retry", validate(taskRetrySchema), async (req, res) => {
     // An agent holding a board user's tasks:retry grant presses Retry as that
     // person, so the person's gates apply, within a per-task daily cap.
@@ -10846,7 +10892,11 @@ export function issueRoutes(
     const { requestTaskRetry } = await import("../services/task-retry.js");
     const receipt = await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
       ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source,
-      prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry });
+      prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry,
+      // A model Retry offers the same choices as Send: the pinned catalog's models and their own levels.
+      validateModelCorrection: (tx, agent, overrides) => validatePiGatewayModelSelection(tx, agent,
+        req.actor.userId ?? issue.responsibleUserId ?? null, overrides,
+        { id: issue.id, environmentId: () => managedPiSelectionEnvironment(issue, agent, undefined, tx), send: true }) });
     const actor = getActorInfo(req);
     const scheduledRetryRunId = "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
     const scheduledRetry = scheduledRetryRunId
@@ -11269,7 +11319,9 @@ export function issueRoutes(
         }
 
         if (outcome === "restored" && isNativeWorkspaceExportRepairCause(activeRecoveryAction.cause)) {
-          throw conflict("Repair the retained sandbox, then use Retry workspace export to finish the accepted result without another provider turn.", { code: "workspace_export_retry_required" });
+          // The task's page owns the next step: its file recovery panel, or the task's Retry where the page shows it
+          // (task-retry.ts renews the save). No separate export-retry control exists.
+          throw conflict("This action cannot resolve a workspace save. Open the task and follow its file recovery instructions. If Retry is available, use it to try the save again.", { code: "workspace_export_retry_required" });
         }
 
         // Retrying an exhausted disposition repair is an explicit retry of the
@@ -11606,9 +11658,28 @@ export function issueRoutes(
         );
         if (!recoveryAction) throw notFound("Active recovery action not found");
 
-        return { issue, recoveryAction, chatRetry };
+        // A board user's Try again on a task that another hold still keeps is that person's Retry:
+        // reserve its receipt here, with the resolve, so it is never answered as done and then dropped.
+        const personRetry = !chatRetry && !executionReconciliation && req.actor.type === "board"
+          && actor.actorType === "user" && outcome === "restored" && sourceIssueStatus === "todo"
+          && issue.status === "todo" && issue.assigneeAgentId
+          && (existing.status !== issue.status || existing.assigneeAgentId !== issue.assigneeAgentId)
+          ? await reservePersonRestoreRetry(tx as unknown as Db, { companyId: existing.companyId, issueId: existing.id,
+            actorId: actor.actorId, actorSource: req.actor.source, action: activeRecoveryAction })
+          : null;
+
+        return { issue, recoveryAction, chatRetry, personRetry };
       });
       if (result.replayed) {
+        // A repeated Try again re-dispatches the person's Retry receipt that its first request reserved,
+        // if admission has not taken it yet.
+        if (result.recoveryAction?.id && !("workspaceRepairOnly" in result)) {
+          const [reserved] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, result.issue.companyId),
+            eq(agentWakeupRequests.idempotencyKey, `task-retry:recovery-restore:${result.recoveryAction.id}`),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId))).limit(1);
+          if (reserved) await dispatchPersonRestoreRetry(result.issue.companyId, result.issue.id, { requestId: reserved.id });
+        }
         res.json({
           issue: "workspaceRepairOnly" in result
             ? { ...result.issue, activeRecoveryAction: await recoveryActionsSvc.getActiveForIssue(result.issue.companyId, result.issue.id) }
@@ -11687,7 +11758,14 @@ export function issueRoutes(
         (existing.status !== result.issue.status ||
           existing.assigneeAgentId !== result.issue.assigneeAgentId)
       ) {
-        try {
+        // A person's Try again on a task that another hold still keeps (for example "Saved work
+        // recovered. Send a message to continue.") was reserved above as that person's Retry: a wake
+        // without a comment or a Retry receipt would meet that hold as a skipped wait that nothing
+        // promotes. Its receipt starts once the hold allows it and shows its wait until then. With no
+        // remaining hold, or when Retry refused it, the ordinary wake below is unchanged.
+        const personRetry = "personRetry" in result ? result.personRetry : null;
+        if (personRetry) await dispatchPersonRestoreRetry(result.issue.companyId, result.issue.id, personRetry);
+        else try {
           await enqueueRecoveryActionWakeup(result.issue.assigneeAgentId, {
             source: "automation",
             triggerDetail: "system",
@@ -13017,12 +13095,23 @@ export function issueRoutes(
             createInput,
             actor.agentId,
           )
-        : await workProductsSvc.createForIssue(
-            issue.id,
-            issue.companyId,
-            createInput,
-            actor.agentId,
-          );
+        : actor.actorType === "agent" && actor.actorSource === "agent_jwt" &&
+            actor.agentId && actor.runId && createdByRunId === actor.runId
+          ? await workProductsSvc.createForIssue(
+              issue.id,
+              issue.companyId,
+              createInput,
+              actor.agentId,
+              // Only a signed run JWT can register a PR as its writer; an
+              // agent key's run id is an unsigned header.
+              { source: "agent_jwt", runId: actor.runId, agentId: actor.agentId },
+            )
+          : await workProductsSvc.createForIssue(
+              issue.id,
+              issue.companyId,
+              createInput,
+              actor.agentId,
+            );
       if (!product) {
         res.status(422).json({ error: "Invalid work product payload" });
         return;
@@ -15648,18 +15737,7 @@ export function issueRoutes(
       }
       next();
     },
-    (req, res, next) => {
-      // commentBodyFormat "plain": the comment is a person's text from the plain
-      // chat composer. Any other value is refused here, before any change; the
-      // flag leaves the body after validation and is kept for the comment write.
-      const schema = (req.body?.literalComment === true ? updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() }) : updateIssueRouteSchema)
-        .extend({ commentBodyFormat: z.literal("plain").optional() });
-      return validateIssueMutationBody(schema)(req, res, () => {
-        res.locals.plainComment = req.body.commentBodyFormat === "plain";
-        delete req.body.commentBodyFormat;
-        next();
-      });
-    },
+    (req, res, next) => (req.body?.literalComment === true ? validateIssueMutationBody(updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() })) : validateIssueMutationBody(updateIssueRouteSchema))(req, res, next),
     async (req, res) => {
       // Snapshot-guarded writes are policy-only. Do not admit task-control
       // actions that can stop execution before the service takes its row lock.
@@ -17208,7 +17286,6 @@ export function issueRoutes(
                   onBehalfOfUserId: authenticatedActorResponsibleUserId(req),
                 },
                 {
-                  ...(actor.actorType === "user" && res.locals.plainComment === true ? { bodyFormat: "plain" as const } : {}),
                   attachmentIds: commentAttachmentIds,
                   ...(validatedPatchCommentKvLabels !== undefined
                     ? { kvLabels: validatedPatchCommentKvLabels }
@@ -17868,7 +17945,6 @@ export function issueRoutes(
             onBehalfOfUserId: authenticatedActorResponsibleUserId(req),
           },
           {
-            ...(actor.actorType === "user" && res.locals.plainComment === true ? { bodyFormat: "plain" as const } : {}),
             authorizationReason: issueMutationAuthorizationReason,
             ...(validatedPatchCommentKvLabels !== undefined
               ? { kvLabels: validatedPatchCommentKvLabels }
@@ -19366,7 +19442,8 @@ export function issueRoutes(
       const { queue, turnId, duplicate, pending } = await runQueuedCommentMutation(() =>
         queuedCommentQueue.steerQueuedComment({
           issue, actor, commentId, queueId: req.body.queueId, revision: req.body.revision, targetRunId: req.body.targetRunId,
-          ...(!crossProcess && req.body.automatic === true ? { automatic: true as const } : {}),
+          // An automatic send stays automatic on every hop, so the chat fence applies to it.
+          ...(req.body.automatic === true ? { automatic: true as const } : {}),
         }, { userId: req.actor.userId!, source: req.actor.source, keyId: req.actor.keyId }),
       );
       if (!crossProcess) await logActivity(db, {
@@ -21204,16 +21281,17 @@ export function issueRoutes(
             await validatePiGatewayModelSelection(txDb, agent, userId, lockedSelection.assigneeAdapterOverrides, {
               id: issue.id,
               environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
-              initialSend: { credentialDb: db },
+              send: true,
             });
           }
           const chatDeliveryIntent = !existing && req.body.chatDelivery ? {
             ...req.body.chatDelivery, revision: randomUUID(), state: "pending" as const,
             ...(req.body.chatDelivery.mode === "interrupt" ? { submission: { status: "unresolved" as const } } : {}),
           } : undefined;
+          const resubmittedCommentIds = req.body.resubmittedCommentIds;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
-            ...(req.body.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
+            ...(resubmittedCommentIds ? { metadata: { version: 1, sections: [], resubmittedCommentIds } } : {}),
             ...(chatDeliveryIntent ? { chatDeliveryIntent } : {}),
             ...(validatedCommentKvLabels !== undefined ? { kvLabels: validatedCommentKvLabels } : {}),
             ...(validatedCommentSchemaBlocks.length > 0 || req.body.schemaBlocks !== undefined
@@ -21223,7 +21301,8 @@ export function issueRoutes(
           if (!existing) await logActivity(tx as unknown as Db, {
             companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
             action: "issue.comment_added", entityType: "issue", entityId: issue.id,
-            details: { commentId: saved.id, identifier: issue.identifier },
+            details: { commentId: saved.id, identifier: issue.identifier,
+              ...(resubmittedCommentIds ? { resubmittedCommentIds } : {}) },
           }, publications);
           if (!existing) await enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
             responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
@@ -21690,8 +21769,6 @@ export function issueRoutes(
           authorType:
             req.body.authorType ??
             (actor.actorType === "agent" ? "agent" : "user"),
-          // A person's text from the plain chat composer is shown exactly, as sent.
-          ...(actor.actorType === "user" && req.body.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
           attachmentIds: req.body.attachmentIds,
@@ -21818,8 +21895,6 @@ export function issueRoutes(
           authorType:
             req.body.authorType ??
             (actor.actorType === "agent" ? "agent" : "user"),
-          // A person's text from the plain chat composer is shown exactly, as sent.
-          ...(actor.actorType === "user" && req.body.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
           presentation: commentPresentation,
           metadata: req.body.metadata ?? null,
           attachmentIds: req.body.attachmentIds,
@@ -22435,7 +22510,7 @@ export function issueRoutes(
 
       // saveIssueVote has committed the export and notified its worker.
       // Return the saved vote without waiting for an upload or backlog.
-      res.status(201).json(result.vote);
+      res.status(201).json(result.sharingRefused ? { ...result.vote, sharingRefused: true } : result.vote);
     },
   );
 

@@ -901,7 +901,8 @@ fn provider_performance_spans(params: &Value) -> Vec<Value> {
             | "provider.tools.resolve" | "provider.model.resolve" | "provider.model.stream"
             | "provider.workspace.snapshot.track" | "provider.workspace.snapshot.patch" | "provider.workspace.snapshot.diff"
             | "provider.workspace.git.discover" | "provider.workspace.git.default_branch"
-            | "provider.dependencies.install" | "provider.plugins.initialize") { return None; }
+            | "provider.dependencies.install" | "provider.plugins.initialize"
+            | "provider.turn.prepare" | "provider.turn.trailer" | "provider.turn.admission") { return None; }
         let start = span.get("startedAtMs")?.as_f64()?;
         let end = span.get("endedAtMs")?.as_f64()?;
         if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start || end - start > 86_400_000.0 { return None; }

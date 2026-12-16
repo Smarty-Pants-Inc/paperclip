@@ -135,6 +135,15 @@ GitHub Actions owns every managed pnpm lockfile:
   each lockfile with `pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile`
   and opens one `chore/refresh-lockfile` pull request for all of them. See
   `doc/RELEASE-AUTOMATION-SETUP.md` for when the bot merges it.
+- On `fix-line`, `.github/workflows/refresh-lockfile-fix-line-ongoing.yml` does the
+  same resolution when a `package.json` or `pnpm-workspace.yaml` changes, or on a
+  manual run of `fix-line`. It holds no bot key and never merges. It opens a draft
+  `chore/refresh-lockfile` pull request into `fix-line`, authored by
+  `github-actions[bot]`, that changes lock content only. It never force-pushes:
+  an open `fix-line` refresh pull request gets one new commit that merges
+  `fix-line` in. It stops while a refresh pull request for another base branch is
+  open, because both refreshes use that branch name. Add the `upstream-merge`
+  label to start the checks of its pull request.
 - A local `docker build` installs the Runner with a frozen lockfile. When the
   root `pnpm-lock.yaml` is behind the Runner's manifests, run that same command
   in the checkout before the build, and do not commit the result. See "Runner

@@ -295,6 +295,10 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   return settled && hasRemoteTerminationReceipt(settled) ? "stopped" : "unconfirmed";
 }
 
+/** The person's route on a superseded review's kept block: the stopped review is never continued by itself. */
+const SUPERSEDED_REVIEW_MESSAGE_ROUTE =
+  "Send a message to continue this task from the last saved version. A newer review replaced the stopped one, so it does not continue by itself.";
+
 /**
  * Settles a retained-file hold whose source can never be verified. In one
  * transaction it abandons the unverified workspace epoch, resolves the hold
@@ -303,6 +307,7 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
  * the recovery delivery starts one continuation. Bounded and idempotent: a
  * settled hold is never revisited, and a lost race leaves the hold unchanged.
  */
+
 export async function continueFromLastSavedWorkspace(input: Source & {
   db: Db; environmentRuntime: EnvironmentRuntimeService; ownership: Ownership;
 }): Promise<RetainedSourceFallbackResult> {
@@ -347,12 +352,19 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // failure that nothing changed since) still names it. Otherwise a newer
     // decision owns the block: it is kept and no continuation is started.
     const ownsBlock = holdOwnsBlockedStatus(action, issue, run);
-    const dispatchable = issue.status !== "blocked" || ownsBlock;
+    // A GitHub review the system stopped as superseded is never continued automatically, with or without its
+    // replacement: a continuation could carry the old review's GitHub delivery to an old head. Its hold is settled
+    // with no continuation, and the task keeps its block; a person's message continues it.
+    const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
+    const dispatchable = !supersededReview && (issue.status !== "blocked" || ownsBlock);
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
+    const continues = supersededReview
+      ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from the last saved version.`
+      : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version.`;
     const userText = quarantine.state === "captured"
-      ? `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version. Those files are attached to the task, unapplied.`
-      : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version. Those files could not be read.`;
+      ? `${continues} Those files are attached to the task, unapplied.`
+      : `${continues} Those files could not be read.`;
     const evidence = { ...action.evidence, automaticRecovery: undefined, [RETAINED_SOURCE_FALLBACK_CHECK_KEY]: undefined,
       retainedSourceFallback: { ...fallback, failureCode: current.system.failure?.code ?? null, recordedAt: now.toISOString() },
       workspaceRecovery: { ...(readWorkspaceRecovery(action.evidence) ?? {}), message: userText, retryable: false },
@@ -367,9 +379,16 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (ownsBlock) {
+    if (ownsBlock && !supersededReview) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
+    }
+    // The block this hold owns stays for a superseded review. The settled hold no longer reads as a blocker, so the
+    // task itself names the person's route (Paperclip's unblock descriptor, built as its status arbiter builds a board
+    // route); a newer status decision keeps its own block and route.
+    if (ownsBlock && supersededReview && issue.status === "blocked") {
+      await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: SUPERSEDED_REVIEW_MESSAGE_ROUTE }, updatedAt: now })
+        .where(and(eq(issues.id, issue.id), eq(issues.status, "blocked"), eq(issues.statusVersion, issue.statusVersion)));
     }
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);

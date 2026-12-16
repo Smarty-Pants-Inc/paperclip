@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { readThreadScrollAnchor, refreshThreadScrollAnchor, threadReadingLine, threadScrollAnchorDelta, type ThreadScrollAnchor } from "./scroll-anchor";
+import { readThreadScrollAnchor, refreshThreadScrollAnchor, threadScrollAnchorDelta, type ThreadScrollAnchor } from "./scroll-anchor";
 import { cn } from "@/lib/utils";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
@@ -62,8 +62,6 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   const pendingHashTarget = useRef(taskChatHashAnchor(navigation.hash ?? ""));
   const ref = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
-  // A control the reader pressed or activated, held while it is in sight.
-  const heldControl = useRef<Element | null>(null);
   const pinnedRef = useRef(true);
   const followedKey = useRef(followKey);
   const readerBottom = useRef(0);
@@ -117,8 +115,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     if (el?.clientHeight) {
       const rect = el.getBoundingClientRect();
       pinnedRef.current = false;
-      heldControl.current = null;
-      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, threadReadingLine(el));
+      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom);
       navigation.remember(el.scrollTop, anchorRef.current, false);
     }
     Promise.resolve().then(() => scrollingHistory.load()).catch(() => {}).finally(() => {
@@ -176,32 +173,12 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     el.scrollTop = el.scrollHeight; // instant, never smooth
   }, []);
 
-  /**
-   * End a held control's hold (always, or only when it is out of sight) and
-   * hold the row at the reading line again.
-   */
-  const releaseHeldControl = useCallback((always: boolean) => {
-    const el = ref.current;
-    const control = heldControl.current;
-    if (!el || !control || pinnedRef.current) return;
-    const band = threadReadingLine(el);
-    const box = control.getBoundingClientRect();
-    if (!always && control.isConnected && box.height > 0 && box.bottom > band.top && box.top < band.bottom) return;
-    heldControl.current = null;
-    const rect = el.getBoundingClientRect();
-    anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, band);
-    if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, false);
-  }, [navigation.key, navigation.hash, navigation.ready]);
-
   const followViewportResize = useCallback(() => {
     const el = ref.current;
     if (!el) return false;
     const previousClientHeight = clientHeightRef.current;
     const previousClientWidth = clientWidthRef.current;
     const nextClientHeight = el.clientHeight;
-    // The viewport changed size (a phone keyboard, a growing composer): a
-    // held control it no longer shows stops being what the reader reads.
-    if (previousClientHeight !== nextClientHeight) releaseHeldControl(false);
     clientHeightRef.current = nextClientHeight;
     clientWidthRef.current = el.clientWidth;
     if (previousClientWidth != null && previousClientWidth !== el.clientWidth && !pinnedRef.current) {
@@ -221,7 +198,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     }
     scrollToBottom();
     return true;
-  }, [releaseHeldControl, scrollToBottom]);
+  }, [scrollToBottom]);
 
   const rememberAnchor = useCallback((capture = true) => {
     const el = ref.current;
@@ -231,8 +208,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       anchorRef.current = null;
     } else if (capture) {
       const rect = el.getBoundingClientRect();
-      heldControl.current = null;
-      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, threadReadingLine(el));
+      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom);
     }
     if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, pinnedRef.current);
   }, [navigation.key, navigation.hash, navigation.ready]);
@@ -380,45 +356,6 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     releasePointer.current?.();
   }, []);
 
-  // A control the reader presses, focuses or activates from the keyboard (a
-  // disclosure, a file row) is what they are reading: hold it, so what it
-  // opens grows below it. The hold is transient: it ends when focus leaves the
-  // thread or the control is no longer visible, and the reading line holds again.
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const holdTarget = (event: Event) => {
-      if (pinnedRef.current || !(event.target instanceof Element) || !el.contains(event.target)) return;
-      if (event instanceof KeyboardEvent && event.key !== "Enter" && event.key !== " ") return;
-      const rect = el.getBoundingClientRect();
-      const band = threadReadingLine(el);
-      const target = event.target.getBoundingClientRect();
-      if (target.height <= 0 || target.bottom <= band.top || target.top >= band.bottom) return;
-      heldControl.current = event.target;
-      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom, { ...band, line: Math.max(band.top, target.top) + 1 });
-      if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, false);
-    };
-    // Focus moving to another part of the page (the composer) ends the hold.
-    // Focus lost because the control itself was redrawn (an opened
-    // disclosure) does not: the reader is still reading there.
-    const releaseOnFocusExit = (event: FocusEvent) => {
-      if (!(event.relatedTarget instanceof Node) || el.contains(event.relatedTarget)) return;
-      releaseHeldControl(true);
-    };
-    el.addEventListener("pointerdown", holdTarget, true);
-    el.addEventListener("focusin", holdTarget, true);
-    el.addEventListener("keydown", holdTarget, true);
-    el.addEventListener("click", holdTarget, true);
-    el.addEventListener("focusout", releaseOnFocusExit, true);
-    return () => {
-      el.removeEventListener("pointerdown", holdTarget, true);
-      el.removeEventListener("focusin", holdTarget, true);
-      el.removeEventListener("keydown", holdTarget, true);
-      el.removeEventListener("click", holdTarget, true);
-      el.removeEventListener("focusout", releaseOnFocusExit, true);
-    };
-  }, [navigation.key, navigation.hash, navigation.ready, releaseHeldControl]);
-
   // A scroll sequence that the reader started has ended (momentum, a smooth
   // key or wheel scroll, a released drag). Resting at the bottom ends the input.
   useEffect(() => {
@@ -444,17 +381,13 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     });
     observer.observe(el);
     // The viewport itself does not resize when an image or historical row
-    // grows. Observe the content box too, before the browser paints it.
-    for (const child of el.children) observer.observe(child);
-    // A row can move without any size change (a message placed above an
-    // answer, an answer moved to another segment). Correct it before paint.
-    // A scroll whose event has not run yet is the reader's (or navigation's)
-    // move, not drift: leave it to the scroll handler to record.
-    const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => {
-      if (el.scrollTop === previousScrollTop.current) reconcileContent();
-    });
-    mutations?.observe(el, { childList: true, subtree: true });
-    return () => { observer.disconnect(); mutations?.disconnect(); };
+    // grows. Observe the content too, before the browser paints it. Its border
+    // box includes the bottom padding that reserves room for an overlaid
+    // composer and status line: when they grow (a send's first status), a
+    // pinned reader still follows, so the latest message is never left
+    // underneath them.
+    for (const child of el.children) observer.observe(child, { box: "border-box" });
+    return () => observer.disconnect();
   }, [followViewportResize, hidePill, reconcileContent, navigation.ready]);
 
   // Follow new content only when already pinned; otherwise hold position.

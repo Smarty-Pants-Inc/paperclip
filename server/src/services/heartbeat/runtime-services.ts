@@ -8,6 +8,7 @@ import {
   ensureRuntimeServicesForRun, persistAdapterManagedRuntimeServices,
   type RealizedExecutionWorkspace, type RuntimeServiceRef,
 } from "../workspace-runtime.js";
+import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
@@ -126,7 +127,7 @@ export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServic
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: context,
+        contextSnapshot: runContextWithRedactionHistory(context),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));
@@ -189,7 +190,7 @@ export async function recordHeartbeatAdapterRuntimeServices(db: Db, input: Runti
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: context,
+        contextSnapshot: runContextWithRedactionHistory(context),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));

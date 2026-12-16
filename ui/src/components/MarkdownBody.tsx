@@ -6,7 +6,7 @@ import {
   type ParsedFencedSchemaBlock,
 } from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
-import { Children, isValidElement, memo, useContext, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Children, isValidElement, memo, useContext, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -22,7 +22,7 @@ import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared
 import { Link, useCaseHref } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
-import { mentionChipInlineStyle, parseMentionChipHref, type ParsedMentionChip } from "../lib/mention-chips";
+import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
 import { issuesApi } from "../api/issues";
 import { ApiError } from "../api/client";
 import { LockedIssueChip } from "./LockedIssueChip";
@@ -91,40 +91,6 @@ function MarkdownAgentMention({ agentId, children, style }: {
   );
 }
 
-/** A mention chip, as Markdown and plain message bodies draw `[label](mention href)`. */
-export function MentionChipLink({ mention, children, style }: {
-  mention: ParsedMentionChip;
-  children: ReactNode;
-  style?: React.CSSProperties;
-}) {
-  if (mention.kind === "agent") {
-    return <MarkdownAgentMention agentId={mention.agentId} style={style}>{children}</MarkdownAgentMention>;
-  }
-  const targetHref = mention.kind === "project"
-    ? `/projects/${mention.projectId}`
-    : mention.kind === "issue"
-      ? `/issues/${mention.identifier}`
-      : mention.kind === "skill"
-        ? `/skills/${mention.skillId}`
-        : mention.kind === "routine"
-          ? `/routines/${mention.routineId}`
-          : "/company/settings/access";
-  return (
-    <a
-      href={targetHref}
-      className={cn(
-        "paperclip-mention-chip",
-        `paperclip-mention-chip--${mention.kind}`,
-        mention.kind === "project" && "paperclip-project-mention-chip",
-      )}
-      data-mention-kind={mention.kind}
-      style={{ ...mergeWrapStyle(style), ...mentionChipInlineStyle(mention) }}
-    >
-      {children}
-    </a>
-  );
-}
-
 /**
  * Host-resolved external-object metadata for inline markdown decoration.
  * The renderer only consumes the host normalized fields here — plugin React
@@ -150,11 +116,13 @@ interface MarkdownBodyProps {
   style?: React.CSSProperties;
   softBreaks?: boolean;
   /**
-   * Read `[label]: destination` lines as link reference definitions (on by
-   * default). Off for a person's own message, which is shown as written: a
-   * pasted `[Math]::Pow(2,8)` stays visible text.
+   * Read constructs that draw nothing (link reference definitions, footnote
+   * definitions and calls, HTML comments and raw HTML) as Markdown; on by
+   * default. Off for a person's own message, which is shown as written: such
+   * a line (a pasted `[Math]::Pow(2,8)`, a `<!-- note -->`) stays visible
+   * text, and a message that would still draw nothing shows its source.
    */
-  referenceDefinitions?: boolean;
+  invisibleConstructs?: boolean;
   linkIssueReferences?: boolean;
   /**
    * Linkify bare case identifiers (`PAP-C7`) to the case detail page. Off by
@@ -442,10 +410,17 @@ function isEscapedHtmlCommentPlaceholder(node: MarkdownAstNode) {
   return /^\\?<!--(?:\s*-{0,2}>?)?$/.test(value) || /^&lt;!--(?:\s*-{0,2}(?:&gt;)?)?$/.test(value);
 }
 
-/** Turns off micromark's link reference definitions, so such a line is a paragraph. */
-function remarkNoReferenceDefinitions(this: { data: () => { micromarkExtensions?: unknown[] } }) {
-  const data = this.data();
-  (data.micromarkExtensions ??= []).push({ disable: { null: ["definition"] } });
+/**
+ * Turns off the micromark constructs that draw nothing (link reference
+ * definitions, GFM footnote definitions and calls, HTML), so their source is
+ * read as text.
+ */
+function remarkNoInvisibleConstructs(this: unknown) {
+  // `this` is the unified processor; its data carries micromark extensions.
+  const data = (this as { data: () => { micromarkExtensions?: unknown[] } }).data();
+  (data.micromarkExtensions ??= []).push({
+    disable: { null: ["definition", "gfmFootnoteDefinition", "gfmFootnoteCall", "gfmPotentialFootnoteCall", "htmlFlow", "htmlText"] },
+  });
 }
 
 function remarkDropHtmlComments() {
@@ -887,7 +862,7 @@ function MarkdownBodyImpl({
   className,
   style,
   softBreaks = true,
-  referenceDefinitions = true,
+  invisibleConstructs = true,
   linkIssueReferences = true,
   linkCaseReferences = false,
   enableWikiLinks = false,
@@ -961,11 +936,11 @@ function MarkdownBodyImpl({
     if (softBreaks) {
       plugins.push(remarkSoftBreaks);
     }
-    if (!referenceDefinitions) {
-      plugins.push(remarkNoReferenceDefinitions);
+    if (!invisibleConstructs) {
+      plugins.push(remarkNoInvisibleConstructs);
     }
     return plugins;
-  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, linkCaseReferences, knownPrefixes, softBreaks, referenceDefinitions]);
+  }, [enableWikiLinks, wikiLinkRoot, resolveWikiLinkHref, resolveWorkspaceFileRef, linkIssueReferences, linkCaseReferences, knownPrefixes, softBreaks, invisibleConstructs]);
   const components = useMemo<Components>(() => {
     const map: Components = {
     p: ({ node: _node, style: paragraphStyle, children: paragraphChildren, ...paragraphProps }) => (
@@ -1072,7 +1047,36 @@ function MarkdownBodyImpl({
 
       const parsed = href ? parseMentionChipHref(href) : null;
       if (parsed) {
-        return <MentionChipLink mention={parsed} style={linkStyle as React.CSSProperties | undefined}>{linkChildren}</MentionChipLink>;
+        if (parsed.kind === "agent") {
+          return (
+            <MarkdownAgentMention agentId={parsed.agentId} style={linkStyle as React.CSSProperties | undefined}>
+              {linkChildren}
+            </MarkdownAgentMention>
+          );
+        }
+        const targetHref = parsed.kind === "project"
+          ? `/projects/${parsed.projectId}`
+          : parsed.kind === "issue"
+            ? `/issues/${parsed.identifier}`
+            : parsed.kind === "skill"
+              ? `/skills/${parsed.skillId}`
+              : parsed.kind === "routine"
+                ? `/routines/${parsed.routineId}`
+                : "/company/settings/access";
+        return (
+          <a
+            href={targetHref}
+            className={cn(
+              "paperclip-mention-chip",
+              `paperclip-mention-chip--${parsed.kind}`,
+              parsed.kind === "project" && "paperclip-project-mention-chip",
+            )}
+            data-mention-kind={parsed.kind}
+            style={{ ...mergeWrapStyle(linkStyle as React.CSSProperties | undefined), ...mentionChipInlineStyle(parsed) }}
+          >
+            {linkChildren}
+          </a>
+        );
       }
       const externalReference = href && externalReferenceLookup
         ? externalReferenceLookup[normalizeExternalObjectHref(href) ?? ""] ?? null
@@ -1140,8 +1144,21 @@ function MarkdownBodyImpl({
     return map;
   }, [theme, coordinator, linkIssueReferences, linkCaseReferences, externalReferenceLookup, resolveImageSrc, resolveLinkHref, onImageClick, mediaMode, knownPrefixes, knownPrefixSet]);
 
+  // A person's message that draws nothing visible shows its source text.
+  // `blankSource` is the text whose rendering was measured as drawing nothing.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [blankSource, setBlankSource] = useState<string | null>(null);
+  const drawsNothing = !invisibleConstructs && blankSource === children;
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (invisibleConstructs || !root || blankSource === children) return;
+    if (children.trim().length > 0 && !root.textContent?.trim()
+      && !root.querySelector("img, video, audio, svg, iframe, canvas, input")) setBlankSource(children);
+  }, [blankSource, children, invisibleConstructs]);
+
   return (
     <div
+      ref={rootRef}
       className={cn(
         "paperclip-markdown prose prose-sm min-w-0 max-w-full break-words overflow-hidden",
         theme === "dark" && "prose-invert",
@@ -1152,14 +1169,14 @@ function MarkdownBodyImpl({
       )}
       style={mergeWrapStyle(style)}
     >
-      <Markdown
+      {drawsNothing ? <p style={{ whiteSpace: "pre-wrap" }}>{children}</p> : <Markdown
         remarkPlugins={remarkPlugins}
         rehypePlugins={streamWords ? [rehypeStreamingWords] : undefined}
         components={components}
         urlTransform={documentIssueId ? scopedUrlTransform : safeMarkdownUrlTransform}
       >
         {children}
-      </Markdown>
+      </Markdown>}
     </div>
   );
 }

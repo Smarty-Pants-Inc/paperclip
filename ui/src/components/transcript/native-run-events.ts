@@ -664,10 +664,27 @@ function fileChangeDiffEntries(
   return entries;
 }
 
+/**
+ * The person's words for the runner connection's state (`native.runner_connection`,
+ * payload.state). Restored, or a state this build does not know, draws nothing.
+ */
+function runnerConnectionLabel(payload: Record<string, unknown> | null): string | undefined {
+  switch (payload?.state) {
+    case "reconnecting": return "Lost connection to this conversation's computer; reconnecting…";
+    case "lost": return "The computer running this conversation was lost. Resuming from your last saved turn.";
+    // The run then ends; its failure and Retry line replace the status line.
+    case "failed": return "Could not reconnect to this conversation's computer.";
+    default: return undefined;
+  }
+}
+
 /** Current receipt-backed activity, not elapsed-time guesses or retrospective span starts. */
 export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): string | undefined {
   let stage = 0;
   let label: string | undefined;
+  // While the computer is unreachable the person reads that, not a ticking 'Working'.
+  // A later runner receipt proves the connection again, as does 'restored'.
+  let connection: string | undefined;
   const advance = (next: number, value: string) => {
     if (next > stage) { stage = next; label = value; }
   };
@@ -675,8 +692,17 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
   const active = new Map<string, string>();
   const requests = new Set<string>();
   const seen = new Set<string>();
+  // The agent is writing its answer until it starts other work. A reasoning or tool item that
+  // only completes while the answer streams (a provider seals its thinking late) is not new work:
+  // the line keeps reading 'Writing an answer' instead of falling back to 'Working'.
+  let answering = false;
+  const idle = () => answering ? "Writing an answer" : "Working";
   for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
     const outer = record(event.payload);
+    if (event.eventType === "native.runner_connection") {
+      connection = runnerConnectionLabel(outer);
+      continue;
+    }
     if (event.eventType === "lifecycle" && ["snapshot.git", "snapshot.baseline", "pack", "stage.workspace"].includes(String(outer?.phase))) {
       advance(1, "Preparing run…");
     }
@@ -692,10 +718,12 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
     if (sourceId) seen.add(sourceId);
     const payload = record(envelope.payload);
     if (!payload) continue;
+    connection = undefined;
     if (["session.started", "session.resumed", "run.attached"].includes(event.eventType)) advance(3, "Conversation ready");
     // Submitted precedes the provider request; only accepted acknowledges it.
     if (event.eventType === "turn.submitted") {
       active.clear();
+      answering = false;
       stage = 4;
       label = "Sending message…";
     }
@@ -712,16 +740,21 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
         || (event.eventType === "item.completed" && tool?.details.result !== undefined)) active.delete(`tool:${toolId}`);
       else if (["tool.execution.started", "tool.execution.progressed", "item.started", "item.delta"].includes(event.eventType)) {
         active.set(`tool:${toolId}`, payload.operation === "edit" ? "Editing files" : "Running a tool");
+        answering = false;
       }
       stage = 6;
-      label = [...active.values()].at(-1) ?? "Working";
+      label = [...active.values()].at(-1) ?? idle();
     } else if (id && identity.kind === "reasoning" && isItemIdentityEvent(event.eventType)) {
       if (event.eventType === "item.completed") active.delete(`thinking:${id}`);
-      else if (event.eventType === "item.started" || normalizedItemText(payload)) active.set(`thinking:${id}`, "Thinking");
+      else if (event.eventType === "item.started" || normalizedItemText(payload)) {
+        active.set(`thinking:${id}`, "Thinking");
+        answering = false;
+      }
       stage = 6;
-      label = [...active.values()].at(-1) ?? "Working";
+      label = [...active.values()].at(-1) ?? idle();
     } else if (isAssistantItemKind(identity.kind) && ["item.delta", "item.completed"].includes(event.eventType) && normalizedItemText(payload)) {
       stage = 6;
+      answering = event.eventType === "item.delta";
       label = "Writing an answer";
     }
     if (event.eventType.startsWith("runtime_request.")) {
@@ -733,7 +766,7 @@ export function nativeRunActivityLabel(events: readonly HeartbeatRunEvent[]): st
       }
     }
   }
-  return requests.size ? "Waiting for you" : label;
+  return connection ?? (requests.size ? "Waiting for you" : label);
 }
 
 export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]): TranscriptEntry[] {
@@ -925,6 +958,12 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let latestContextUsedTokens: number | null = null;
   let awaitingPostCompaction: Record<string, unknown> | null = null;
   const seenCompactions = new Set<string>();
+  // A provider can report one compaction twice in its turn: as the compaction item, and as the
+  // thread's notice (whose id is the thread and turn). Within a turn, an item and a notice
+  // count as one compaction; the later receipt only adds token sizes the first lacked.
+  const unpairedCompactions = new Map<string, { notice: Record<string, unknown>[]; item: Record<string, unknown>[] }>();
+  // Which of a compaction's token sizes its receipts stated; an estimate fills only what none stated.
+  const statedCompactionSizes = new WeakMap<Record<string, unknown>, { pre: boolean; post: boolean }>();
   const proposalMarkdownById = new Map<string, string>();
   const completedProposalIds = new Set<string>();
   let lastAssistantDeltaIndex = -1;
@@ -1009,14 +1048,39 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType === "context.compacted" && payload.schema === "paperclip.context.compacted.v1") {
       // A reused provider id is not a replay of the same durable event.
       const providerEventId = canonicalRunnerEventId(envelope, ts);
-      const key = JSON.stringify([payload.compactionId, providerEventId]);
+      const compactionTurnId = text(envelope.turnId)?.trim();
+      const receipt = compactionTurnId && text(payload.compactionId)?.endsWith(`:${compactionTurnId}`) ? "notice" : "item";
+      // Within a turn, a compaction item's id names one compaction, so any repeat of it is a replay;
+      // a thread notice reuses its id for each compaction in its turn, so only a repeat of the same
+      // receipt is. A receipt without a turn keeps its existing rule.
+      const key = compactionTurnId && receipt === "item" && text(payload.compactionId)
+        ? JSON.stringify([payload.compactionId])
+        : JSON.stringify([payload.compactionId, providerEventId]);
       if (seenCompactions.has(key)) continue;
       seenCompactions.add(key);
+      const unpaired = compactionTurnId
+        ? unpairedCompactions.get(compactionTurnId) ?? unpairedCompactions.set(compactionTurnId, { notice: [], item: [] }).get(compactionTurnId)!
+        : undefined;
+      const partner = unpaired?.[receipt === "notice" ? "item" : "notice"].shift();
+      if (partner) {
+        const stated = statedCompactionSizes.get(partner);
+        const preTokens = finiteCount(payload.preTokens);
+        const postTokens = finiteCount(payload.postTokens);
+        if (stated && !stated.pre && preTokens !== null) { partner.preTokens = preTokens; stated.pre = true; }
+        if (stated && !stated.post && postTokens !== null) {
+          partner.postTokens = postTokens;
+          stated.post = true;
+          if (awaitingPostCompaction === partner) awaitingPostCompaction = null;
+        }
+        continue;
+      }
       const compaction: Record<string, unknown> = {
         ...payload,
         preTokens: finiteCount(payload.preTokens) ?? latestContextUsedTokens,
         postTokens: finiteCount(payload.postTokens),
       };
+      statedCompactionSizes.set(compaction, { pre: finiteCount(payload.preTokens) !== null, post: compaction.postTokens !== null });
+      unpaired?.[receipt].push(compaction);
       if (compaction.postTokens === null) awaitingPostCompaction = compaction;
       append({
         kind: "provider_activity",
@@ -1363,7 +1427,9 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
           toolUseId: executionId,
           toolName: presentation.name,
           content,
-          isError: payload.status === "failed" || nativeToolItem?.isError === true,
+          ...(payload.status === "interrupted"
+            ? { toolInterrupted: true, isError: false }
+            : { isError: payload.status === "failed" || nativeToolItem?.isError === true }),
         });
       }
       continue;

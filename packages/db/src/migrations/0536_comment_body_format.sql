@@ -1,1 +1,0 @@
-ALTER TABLE "issue_comments" ADD COLUMN "body_format" text;

@@ -31,7 +31,10 @@ export const INITIAL_HEALTHY_OPEN_FRESH_MS = 10_000;
 
 export function isAmbientCompanyQueryKey(companyId: string | null, queryKey: readonly unknown[]): boolean {
   return !!companyId && queryKey[1] === companyId
-    && typeof queryKey[0] === "string" && AMBIENT_COMPANY_QUERY_ROOTS.has(queryKey[0]);
+    && typeof queryKey[0] === "string" && AMBIENT_COMPANY_QUERY_ROOTS.has(queryKey[0])
+    // An open task's own subtask list (its subtask cards) is task state, not a company-wide list: it takes the
+    // fast lane, or another window draws a changed subtask's old status for up to the ambient spacing.
+    && !(queryKey[0] === "issues" && queryKey[2] === "descendants");
 }
 
 export function isAttentionQueryKey(companyId: string | null, queryKey: readonly unknown[]): boolean {

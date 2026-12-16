@@ -53,7 +53,9 @@ import {
   profileIdsInBindingOrder,
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
-import { canonicalToolArguments, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
+  WITHHELD_SHAPE_DIGEST, withheldProviderShapeDigest } from "./tool-content-guards.js";
 import {
   compilePolicySelector,
   indexPoliciesBySelector,
@@ -103,6 +105,8 @@ export type ToolAccessContext = {
 type RedactionResult = {
   summary: ToolRedactedValueSummary;
   redactionPlan: { redactedFieldCount: number; redactedFields: string[] };
+  /** The hash of the plain pass, as earlier releases stored it for every value: lookup only, never stored. */
+  plainSha256: string;
 };
 
 type PolicyConditionEvaluation = {
@@ -345,15 +349,20 @@ function auditOutcome(accessDecision: ToolAccessDecision): "pending" | "success"
   return "denied";
 }
 
-function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): RedactionResult {
+function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, display?: (text: string) => string): RedactionResult {
   const redactedFields: string[] = [];
+  let displayMasked = false;
+  // The hash and size come from the plain pass; the shown text from a pass that masks each string before it is cut.
+  let showing = false;
   const visit = (current: unknown, path: string): unknown => {
     if (typeof current === "string") {
       if (SECRET_VALUE_RE.test(current)) {
-        redactedFields.push(path || "$");
+        if (!showing) redactedFields.push(path || "$");
         return "[REDACTED]";
       }
-      return current.length > 500 ? `${current.slice(0, 500)}...[truncated]` : current;
+      const shown = showing && display ? display(current) : current;
+      if (shown !== current) displayMasked = true;
+      return shown.length > 500 ? `${shown.slice(0, 500)}...[truncated]` : shown;
     }
     if (Array.isArray(current)) return current.slice(0, 50).map((entry, index) => visit(entry, `${path}[${index}]`));
     if (!isRecord(current)) return current;
@@ -361,7 +370,7 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
     for (const [key, nested] of Object.entries(current)) {
       const nestedPath = path ? `${path}.${key}` : key;
       if (SENSITIVE_KEY_RE.test(normalizeSensitiveKeys ? key.replace(/([a-z0-9])([A-Z])/g, "$1_$2") : key)) {
-        redactedFields.push(nestedPath);
+        if (!showing) redactedFields.push(nestedPath);
         out[key] = "[REDACTED]";
       } else {
         out[key] = visit(nested, nestedPath);
@@ -370,19 +379,46 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
     return out;
   };
   const redacted = visit(value ?? {}, "");
-  const text = stableStringify(redacted);
+  showing = true;
+  const shownValue = display ? visit(value ?? {}, "") : redacted, masked = maskProviderSecrets(shownValue);
+  if (masked !== shownValue) redactedFields.push("provider_secret"); // never replayed as complete arguments
+  if (displayMasked) redactedFields.push("run_secret");
+  // A withheld 1Password item's hash and size describe its withheld shape: a hash or length of its content would let a
+  // reader of the stored summary test guesses of a short note offline.
+  const shape = withheldProviderShapeDigest(redacted);
+  if (shape) redactedFields.push(WITHHELD_SHAPE_DIGEST);
+  const plain = stableStringify(redacted), text = masked === redacted ? plain : stableStringify(masked);
   return {
     summary: {
       summary: text.length > 4000 ? `${text.slice(0, 4000)}...[truncated]` : text,
-      sizeBytes: Buffer.byteLength(text),
-      sha256: sha256(redacted),
+      sizeBytes: shape?.sizeBytes ?? Buffer.byteLength(plain),
+      sha256: shape?.sha256 ?? sha256(redacted),
       redactedFields,
     },
     redactionPlan: {
       redactedFieldCount: redactedFields.length,
       redactedFields,
     },
+    plainSha256: sha256(redacted),
   };
+}
+
+const RUN_ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for the run's secret values]";
+
+/** The argument summary as stored (invocations, call events, audit and activity rows): the run's registered values are
+ * masked in each string before it is cut, so a value passed back as a later call's argument is stored masked; hashes
+ * and sizes are unchanged. The summary is withheld when the values cannot be read. A masked summary is never replayed
+ * as complete arguments (its redactedFields say so). */
+async function runMaskedRedaction(db: Db, companyId: string, runId: string | null, args: unknown, decided: RedactionResult): Promise<RedactionResult> {
+  if (!runId) return decided;
+  try {
+    const redactRun = await createRunSecretRedactionRegistry(db).registeredValuesRedactorForRun(companyId, runId);
+    return summarizeAndRedact(args ?? {}, true, (text) => redactRun(text));
+  } catch {
+    const redactedFields = [...decided.redactionPlan.redactedFields, "run_secret"];
+    return { summary: { ...decided.summary, summary: RUN_ARGUMENTS_WITHHELD, redactedFields }, redactionPlan: { redactedFieldCount: redactedFields.length, redactedFields },
+      plainSha256: decided.plainSha256 };
+  }
 }
 
 function completeLegacyArguments(invocation: typeof toolInvocations.$inferSelect): { arguments: unknown } | null {
@@ -398,6 +434,23 @@ function completeLegacyArguments(invocation: typeof toolInvocations.$inferSelect
       : isRecord(value) && Object.values(value).some(mayBeTruncated);
   return !mayBeTruncated(parsed) && sha256(parsed) === invocation.argumentsHash
     ? { arguments: parsed } : null;
+}
+
+// An approved read runs later, outside the run that asked, so its masked audit summary is all that run could get back:
+// a 1Password value read cannot wait for approval. It is allowed or denied.
+const ONEPASSWORD_VALUE_READS = new Set(["onepassword_get_item", "onepassword_resolve_secret"]);
+function requireApproval(
+  ctx: ToolAccessContext,
+  reasonCode: ToolAccessReasonCode,
+  explanation: string,
+  effectiveProfileIds: string[],
+  matchedPolicyIds: string[],
+  extra: Partial<ToolAccessDecision> = {},
+): ToolAccessDecision {
+  return ctx.connectionTransport === "rest_api" && ONEPASSWORD_VALUE_READS.has(ctx.upstreamToolName ?? "")
+    ? decision("deny", "deny_ask_first_secret_read", "Reads of 1Password values cannot use Ask first; allow or deny this action.",
+      effectiveProfileIds, matchedPolicyIds, extra)
+    : decision("require_approval", reasonCode, explanation, effectiveProfileIds, matchedPolicyIds, extra);
 }
 
 function decision(
@@ -1440,7 +1493,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     };
   }
 
-  async function recordTrustRuleHit(policy: typeof toolPolicies.$inferSelect, ctx: ToolAccessContext, redaction: RedactionResult) {
+  async function recordTrustRuleHit(policy: typeof toolPolicies.$inferSelect, ctx: ToolAccessContext, decided: RedactionResult, args: unknown) {
+    const redaction = await runMaskedRedaction(db as Db, ctx.companyId, ctx.heartbeatRunId, args, decided);
     const now = new Date();
     const config = policyConfig(policy);
     const rule = trustRuleConfig(policy) ?? {};
@@ -1739,8 +1793,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
 
         if (trustRuleNeedsReview(policy, ctx)) {
-          return decision(
-            "require_approval",
+          return requireApproval(
+            ctx,
             "requires_review_changed_tool",
             "Tool definition changed or was quarantined after this trust rule was created; review is required.",
             effectiveProfileIds,
@@ -1749,7 +1803,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           );
         }
         if (input.consumeRateLimit === true && !options.admittedInvocationId) {
-          await recordTrustRuleHit(policy, ctx, redaction);
+          await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
         }
         return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
@@ -1781,7 +1835,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         if (policy.config?.source === "connection_intent" && explicitBlock) {
           return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
         }
-        return decision("require_approval", "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+        return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
       if (policy.policyType === "allow") {
         return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
@@ -1832,7 +1886,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     eventType: ToolAuditEventType = "policy_decision",
   ) {
     const loaded = await loadContext(input);
-    const redaction = loaded.redaction;
+    const redaction = await runMaskedRedaction(db as Db, input.companyId,
+      loaded.ok ? loaded.ctx.heartbeatRunId : input.runContext?.heartbeatRunId ?? null, input.request.arguments, loaded.redaction);
     const ctx = loaded.ok ? loaded.ctx : {
       companyId: input.companyId,
       actorType: input.actor.actorType,
@@ -1926,7 +1981,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ) {
     const loaded = await loadContext(input);
     if (!loaded.ok) throw new Error("Cannot record invocation for invalid tool access context");
-    const { ctx, redaction } = loaded;
+    const { ctx } = loaded;
+    const redaction = await runMaskedRedaction(db as Db, ctx.companyId, ctx.heartbeatRunId, input.request.arguments, loaded.redaction);
     const requestIdentityHash = input.request.sideEffecting || accessDecision.decision === "require_approval"
       ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
       : null;
@@ -1948,6 +2004,22 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       "An earlier operation with this request cannot be attributed to the person who opened this session. Reconcile it before retrying; use a new explicit idempotency key only for an intentional new operation.",
       { reasonCode: "legacy_tool_idempotency_unverifiable" },
     );
+    // Arguments that hold a provider secret (a 1Password secret field) had a plain identity before it was keyed:
+    // look that key up, lookup only and in the same opener scopes, so a write replayed across the upgrade runs once.
+    const priorIdentityHash = input.request.sideEffecting && input.request.idempotencyKey == null
+      ? priorToolRequestIdentityHash(input.request.arguments) : null;
+    if (priorIdentityHash) {
+      const priorKey = sideEffectIdempotencyKey(ctx, priorIdentityHash);
+      const scopedKey = sessionOpener ? `${priorKey}:opened_by:${sha256(sessionOpener)}` : priorKey;
+      const prior = await db.select().from(toolInvocations).where(and(
+        eq(toolInvocations.companyId, input.companyId), inArray(toolInvocations.idempotencyKey, [...new Set([scopedKey, priorKey])])));
+      for (const row of prior.sort((a, b) => Number(b.idempotencyKey === scopedKey) - Number(a.idempotencyKey === scopedKey))) {
+        if (row.idempotencyKey === scopedKey) return { invocation: row, replayed: true, actionRequest: null };
+        const opener = invocationOpener(row);
+        if (opener === sessionOpener) return { invocation: row, replayed: true, actionRequest: null };
+        if (opener === null) throw unattributedEarlierOperation();
+      }
+    }
     if (sessionOpener && unscopedIdempotencyKey) {
       const [unscoped] = await db.select().from(toolInvocations).where(and(
         eq(toolInvocations.companyId, input.companyId),
@@ -1963,10 +2035,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       // Before complete request identities, default keys used shortened and
       // redacted preview hashes. Check both historical key-redaction variants
       // so upgrading cannot silently repeat a completed or uncertain write.
+      const unnormalized = summarizeAndRedact(input.request.arguments, false);
       const legacyKeys = [...new Set([
         requestIdentityHash!,
         redaction.summary.sha256!,
-        summarizeAndRedact(input.request.arguments, false).summary.sha256!,
+        unnormalized.summary.sha256!,
+        // Earlier releases' preview hash, also for a withheld 1Password item (whose summary now hashes its shape).
+        redaction.plainSha256,
+        unnormalized.plainSha256,
       ].map(hash => sideEffectIdempotencyKey(ctx, hash, 1)))];
       const legacyInvocations = legacyKeys.length ? await db.select().from(toolInvocations).where(and(
         eq(toolInvocations.companyId, input.companyId),

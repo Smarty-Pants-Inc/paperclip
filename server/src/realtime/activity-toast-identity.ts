@@ -21,6 +21,13 @@ export async function activityToastIdentity(
     ? payload.entityId : null;
   const details = payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)
     ? payload.details as Record<string, unknown> : {};
+  // The answer is committed before this activity. Identify the closed card on
+  // the authorized task without publishing the answer or the activity details.
+  if (issueId && payload.action === "issue.thread_interaction_answered" &&
+      details.interactionKind === "ask_user_questions" && details.interactionStatus === "answered" &&
+      typeof details.interactionId === "string" && isUuidLike(details.interactionId)) {
+    return { ...actorIdentity, answeredQuestionId: details.interactionId };
+  }
   const commentInputId = payload.action === "issue.queued_comment_steered"
     ? details.commentId
     : payload.action === "issue.conversation_session_started" && details.automatic !== true

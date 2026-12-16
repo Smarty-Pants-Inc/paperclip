@@ -1,3 +1,4 @@
+import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, assets, documentRevisions, heartbeatRuns, issueAttachments, issueDocuments, issueThreadInteractions, issueWorkProducts, statusDecisionEffects, statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { notifyAttentionRetentionWork } from "../retention-work-notifications.js";
@@ -6,7 +7,7 @@ import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { persistActivity, type ActivityPublication } from "../activity-log.js";
 import { ARTIFACT_REVIEW_DOCUMENT_KEY_PREFIX, SYSTEM_ISSUE_DOCUMENT_KEYS } from "@paperclipai/shared";
-import type { NativeStatusDecision, NativeStatusEffect } from "./status-arbiter.js";
+import { REVIEW_PROMPT_MAX_CHARS, type NativeStatusDecision, type NativeStatusEffect } from "./status-arbiter.js";
 import { nativeSha256 } from "./canonical.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -162,13 +163,15 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
   });
   // One question that fits is the prompt, as on stock's first round. Otherwise the prompt stays short and the questions go
   // into the card's body in order, ahead of the report, within the body's 20,000-character cap.
+  // The card shows these to people, so they are masked as the run's events are, and sized after masking: masking can
+  // lengthen text, and the card's limits apply to what it stores (boundMaskedText keeps markers whole).
   const bind = (key: string, requestKey: string, ownerAgentId: string | null, ownerUserId: string | null): NativeStatusEffect => {
-    const texts = questions.get(key)?.texts ?? [];
-    const single = texts.length === 1 && texts[0]!.length <= 1_000;
+    const texts = (questions.get(key)?.texts ?? []).map(text => redactNativeReplyText(text));
+    const single = texts.length === 1 && texts[0]!.length <= REVIEW_PROMPT_MAX_CHARS;
     return { kind: "bind_reviewer", requestKey, ownerAgentId, ownerUserId,
       prompt: single ? texts[0]! : texts.length ? "Answer each question in the details, then review the latest submitted work on this task."
         : "Review the latest submitted work on this task.",
-      detailsMarkdown: [...(single ? [] : texts), ...(report ? [report] : [])].join("\n\n").slice(0, 20_000).replace(/[\uD800-\uDBFF]$/, "") || null };
+      detailsMarkdown: boundMaskedText([...(single ? [] : texts), ...(report ? [report] : [])].join("\n\n"), 20_000) || null };
   };
   const carried = new Set<string>();
   const reviewers: NativeStatusEffect[] = asked.flatMap(interaction => {

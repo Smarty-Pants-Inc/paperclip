@@ -133,6 +133,11 @@ export interface ProviderTraceInspection {
   entries: Array<Record<string, unknown>>;
 }
 
+// The runs this browser tab asked to stop, from any of its Stop controls. A Stop's returned messages go
+// back into the box of the tab that pressed it (see the chat thread's restore).
+const runsStoppedInThisTab = new Set<string>();
+export const wasRunStoppedInThisTab = (runId: string) => runsStoppedInThisTab.has(runId);
+
 export const heartbeatsApi = {
   executionForIssue: (issueId: string) => api.get<{ runId: string; agentId: string; recoveryAction: IssueRecoveryAction | null; execution: HeartbeatRun["execution"] } | null>(`/issues/${issueId}/execution`),
   list: (
@@ -234,6 +239,7 @@ export const heartbeatsApi = {
       `/workspace-operations/${operationId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}`,
     ),
   cancel: async (runId: string, options?: { cancellationRequestId: string }) => {
+    runsStoppedInThisTab.add(runId);
     const run = await api.post<HeartbeatRun | null>(`/heartbeat-runs/${runId}/cancel`, options ?? {});
     if (options && run?.status !== "cancelled") {
       const value = run?.resultJson?.nativeCancellation;
@@ -269,8 +275,8 @@ export const heartbeatsApi = {
       reason: input.reason ?? null,
       snoozedUntil: input.snoozedUntil ?? null,
     }),
-  liveRunsForIssue: (issueId: string) =>
-    api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`),
+  liveRunsForIssue: (issueId: string, options?: RequestOptions) =>
+    api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`, options),
   activeRunForIssue: (issueId: string) =>
     api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`),
   liveRunsForCompany: (

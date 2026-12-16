@@ -38,9 +38,6 @@ export const issueComments = pgTable(
     origin: text("origin").$type<"comment" | "fast_response">().notNull().default("comment"),
     fastResponseRequestId: uuid("fast_response_request_id"),
     body: text("body").notNull(),
-    // "plain": the body is the person's literal text from the plain chat composer, shown exactly.
-    // Null (every earlier row and every agent comment): Markdown.
-    bodyFormat: text("body_format").$type<"plain">(),
     presentation: jsonb("presentation").$type<IssueCommentPresentation | null>(),
     metadata: jsonb("metadata").$type<IssueCommentMetadata | null>(),
     chatDeliveryIntent: jsonb("chat_delivery_intent").$type<IssueCommentChatDeliveryIntent | null>(),
