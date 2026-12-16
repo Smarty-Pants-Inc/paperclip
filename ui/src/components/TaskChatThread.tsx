@@ -5142,16 +5142,25 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A plain Send the server steers into the live native reply reads "Sending into this reply" in the tray, under the
   // message and on the status line, until the reply takes it in ("Sent into this reply"). "Queued" stays where
   // steering is unsupported, the queue waits (a first-reply hold) or the message is held for a next run.
+  // The server's own word on steering wins over the page's optimistic queue, which assumes it may become available.
   const queueJoinsLiveReply = Boolean(conversationMode && !queuedMessageAutoSteerDelayMs && liveRun?.status === "running" &&
-    queuedMessageQueue?.targetRunId === liveRun.id);
+    queuedMessageQueue?.targetRunId === liveRun.id && props.chatSteeringDisposition !== "unsupported");
   const queueAgentStarting = Boolean(tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId);
   const steersIntoLiveReply = useCallback((commentId: string) => {
     if (!queuedMessageQueue || stopPending || stoppingReply || queueAgentStarting) return false;
     const entry = queuedMessageQueue.entries.find(({ comment }) => comment.id === commentId);
     return Boolean(entry && queuedMessageSteersIntoLiveReply({ queue: queuedMessageQueue, entry, joinsLiveReply: queueJoinsLiveReply }));
   }, [queuedMessageQueue, stopPending, stoppingReply, queueAgentStarting, queueJoinsLiveReply]);
+  // A plain Send the composer steers by default (no countdown, steering available, or briefly unavailable with
+  // nothing queued) is saved straight into the live native reply, without a queue entry: until the save lands its
+  // own footer reads the same words instead of "Sending…".
+  const plainSendSteersIntoLiveReply = Boolean(conversationMode && onInterruptQueued && liveRun?.status === "running" &&
+    !tailEnded && !stopPending && !stoppingReply && !queueAgentStarting && !queuedMessageAutoSteerDelayMs &&
+    nativeRuns.some(run => run.id === liveRun.id) &&
+    (props.chatSteeringDisposition === "available" || (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)));
   const queuedLabelFor = useCallback((item: TaskChatMessageItem) =>
-    steersIntoLiveReply(item.id) ? "Sending into this reply" : undefined, [steersIntoLiveReply]);
+    steersIntoLiveReply(item.id) || (item.optimistic === "pending" && plainSendSteersIntoLiveReply)
+      ? "Sending into this reply" : undefined, [steersIntoLiveReply, plainSendSteersIntoLiveReply]);
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
@@ -6517,8 +6526,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       {!composerPause ? (
                         <TaskChatQueuedMessages
                           agentStarting={tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId}
-                          joinsLiveReply={conversationMode && !queuedMessageAutoSteerDelayMs && liveRun?.status === "running" &&
-                            queuedMessageQueue?.targetRunId === liveRun.id}
+                          joinsLiveReply={queueJoinsLiveReply}
                           stopPending={stopPending || stoppingReply}
                           conversationMode={conversationMode}
                           heldRequest={heldRequestVisible}
