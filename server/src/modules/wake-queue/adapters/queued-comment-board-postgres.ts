@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { isConversationReset } from "../../../services/agent-conversations.js";
+import { agentChatHoldsMessages, chatManualSteeringAllowed, chatMessageSteers, type ChatDeliveryAgent } from "../../../services/agent-chat-delivery.js";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { loadConfig } from "../../../config.js";
@@ -273,12 +274,20 @@ async function readStandaloneQuestionResponse(executor: IssueQueueDb, issue: Aut
 
 const unresolvedAnswerReservation = Symbol("unresolvedAnswerReservation");
 
+/** The receiving agent's adapter and runtime configuration, which carry its own chat delivery default. */
+async function readChatDeliveryAgent(executor: IssueQueueDb, companyId: string, agentId: string | null | undefined) {
+  if (!agentId) return null;
+  const [agent] = await executor.select({ adapterType: agents.adapterType, runtimeConfig: agents.runtimeConfig }).from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).limit(1);
+  return agent ?? null;
+}
+
 async function automaticAnswerDisposition(executor: IssueQueueDb, issue: AutomaticSteeringIssue, run: AutomaticSteeringRun,
-  wake: IssueQueueWake, id: string): Promise<string | typeof unresolvedAnswerReservation | null> {
+  wake: IssueQueueWake, id: string, receiver: ChatDeliveryAgent): Promise<string | typeof unresolvedAnswerReservation | null> {
   const context = parseObject(run.contextSnapshot);
   const wakeContext = parseObject(wake.payload?._paperclipWakeContext);
   const result = parseObject(run.resultJson);
-  if (process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false" ||
+  if (!chatMessageSteers({ agent: receiver, inChat: Boolean(issue.conversationAgentId), source: "person" }) ||
       run.runtimeMode !== "native" || !run.runnerInstanceId || !run.nativeSessionId || issue.executionRunId !== run.id ||
       issue.status === "done" || issue.status === "cancelled" || agentRunWritesRevoked(run) || result.personStop ||
       parseObject(parseObject(result.queuedSteeringAcknowledgements)[id]).status === "acknowledged" ||
@@ -410,6 +419,10 @@ export async function findAutomaticSteeringHead(
   mode: "automatic" | "manual" = "automatic",
 ): Promise<{ queueId: string; commentId: string; answeredByUserId?: string } | null> {
   if (!issue.assigneeAgentId || activeRun.status !== "running" || !runTargetsIssue(activeRun as IssueQueueRun, issue.id)) return null;
+  // The agent's own chat default 'queue' holds every message into its chat (a person's, another agent's) from automatic
+  // delivery: it runs on its own after this run. A person's own Steer (manual) is theirs to make.
+  const receiver = await readChatDeliveryAgent(executor, issue.companyId, issue.assigneeAgentId);
+  if (mode === "automatic" && issue.conversationAgentId && agentChatHoldsMessages(receiver)) return null;
   const wakes = await executor.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, issue.companyId),
     eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
@@ -430,7 +443,7 @@ export async function findAutomaticSteeringHead(
       if (issue.conversationAgentId) return null;
       const id = queuedInteractionId(wake.payload);
       if (id && !claimed.has(id)) {
-        const disposition = await automaticAnswerDisposition(executor, issue, activeRun, wake, id);
+        const disposition = await automaticAnswerDisposition(executor, issue, activeRun, wake, id, receiver);
         if (disposition === unresolvedAnswerReservation) return null;
         if (disposition) return { queueId: wake.id, commentId: id, answeredByUserId: disposition };
       }
@@ -567,7 +580,7 @@ export async function readBoardQueuedComments(input: {
       .filter((comment) => !claimedByFirstTurn.has(comment.id));
   const assignedAgent = input.issue.assigneeAgentId
     ? await input.executor
-        .select({ adapterType: agents.adapterType })
+        .select({ adapterType: agents.adapterType, runtimeConfig: agents.runtimeConfig })
         .from(agents)
         .where(
           and(
@@ -586,7 +599,8 @@ export async function readBoardQueuedComments(input: {
     queuedCommentCount: comments.length,
   });
   const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
-    input.issue.conversationAgentId && (process.env.PAPERCLIP_AGENT_CHAT_STEERING === "false" || comments.some(({ body }) => isConversationReset(body)))
+    input.issue.conversationAgentId && (!chatManualSteeringAllowed({ agent: assignedAgent, inChat: true })
+      || comments.some(({ body }) => isConversationReset(body)))
       ? "unsupported" : steering.kind !== "probe"
       ? steering.kind
       : input.steeringDisposition
@@ -1310,11 +1324,12 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
           conversationAgentId: issues.conversationAgentId }).from(issues).where(and(
           eq(issues.id, input.issue.id), eq(issues.companyId, input.issue.companyId),
         ));
+        const assignee = await readChatDeliveryAgent(tx as unknown as IssueQueueDb, input.issue.companyId, currentIssue?.assigneeAgentId);
         const legacyAgentTurn = !automaticAnswer && options.allowLegacyAgentTurn === true && !crossProcessWorkEnabled() &&
           !agentRunWritesRevoked(run) && !parseObject(run.resultJson).personStop && run.runtimeMode === "native" &&
           input.actor.actorType === "agent" && Boolean(input.actor.agentId) && entry.comment.authorType === "agent" &&
           entry.comment.authorAgentId === input.actor.agentId && input.actor.agentId !== currentIssue?.assigneeAgentId &&
-          (!currentIssue?.conversationAgentId || process.env.PAPERCLIP_AGENT_CHAT_STEERING === "true") &&
+          chatMessageSteers({ agent: assignee, inChat: Boolean(currentIssue?.conversationAgentId), source: "agent" }) &&
           isAutomaticSteeringComment(entry.comment, currentIssue?.assigneeAgentId ?? "") &&
           isAutomaticSteeringWake(wake?.reason, parseObject(wake?.payload?._paperclipWakeContext), wake?.source) &&
           wake?.payload?.preDispatchInputOnly !== true &&
