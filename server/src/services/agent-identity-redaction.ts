@@ -382,7 +382,9 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     // `shapes`: also hold back a trailing run of non-space characters (a sensitive name, "=", a quote and a value, or a
     // token) until the next chunk or finish, then pattern-mask the emitted text with its context. Matching needs the
     // name and the value, or the whole token, in one text; a chunk boundary would otherwise split them.
-    chunk(stream: string, chunk: string, shapes = false): string {
+    // `resume`: a stream's first text may start inside a known value (it resumes a cut text); false for a text known to
+    // be whole, so its start is never read as a value's end.
+    chunk(stream: string, chunk: string, shapes = false, resume = true): string {
       let text = (pending.get(stream) ?? "") + chunk;
       const candidates = [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
       const overflow = shapes ? overflowing.get(stream) : undefined;
@@ -419,7 +421,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
           text = text.slice(stop + straddle.extra);
         }
       }
-      const resumes = options.maskResumedSuffixes === true && !seenStreams.has(stream);
+      const resumes = options.maskResumedSuffixes === true && resume && !seenStreams.has(stream);
       const resumed = Math.max(resumes ? resumedSuffixLength(text, candidates) : 0, maskedPending.get(stream) ?? 0);
       if (resumes && resumed === 0 && text.length > 0 && text.length < MIN_RESUMED_SUFFIX_LENGTH
         && candidates.some((value) => value.indexOf(text, 1) !== -1)) {

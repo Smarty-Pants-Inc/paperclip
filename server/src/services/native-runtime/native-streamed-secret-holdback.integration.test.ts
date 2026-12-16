@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { canonicalProviderEventsFromAcpxRuntimeEvent, canonicalProviderEventsFromCodex, canonicalProviderEventsFromOpenCodePart }
+  from "@paperclipai/paperclip-runner";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
@@ -40,16 +42,18 @@ suite("streamed output split across deltas", () => {
    * it was or ("changed") with other text under the same id and sequence. */
   type Chunk = string | { text: string; messageId: string } | { tool: string }
     | { restart: true; redeliverLast?: boolean | "changed" | "stored"; legacy?: boolean } | { interrupt: true }
-    | { toolOutput: string; execution: string; done?: boolean; truncated?: boolean };
+    | { toolOutput: string; execution: string; done?: boolean; truncated?: boolean }
+    | { provider: { eventType: string; payload: Record<string, unknown> } };
   async function stream(chunks: Chunk[], secrets: string[] = [], end: "item" | "interrupted" | "cancelled" | "none" = "item",
-    protectedTexts: string[] = [], runnerTail?: string) {
+    protectedTexts: string[] = [], runnerTail?: string, privateKeyPem?: string) {
     const runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
       nativeSessionId: sessionId, runnerInstanceId: runnerId, completionContractId: contractId, completionContractSha256: "stream",
       contextSnapshot: { issueId } });
     const openPort = async () => {
       const opened = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId, completionContractId: contractId,
-        completionContractSha256: "stream", sourceInstanceId: runnerId, controlPlaneSourceInstanceId: `stream-${runId}` }, { secrets });
+        completionContractSha256: "stream", sourceInstanceId: runnerId, controlPlaneSourceInstanceId: `stream-${runId}` },
+        { secrets, ...(privateKeyPem ? { privateKeyPem } : {}) });
       await opened.openRun({ identity: { companyId, issueId, runId, agentId, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
       return opened;
     };
@@ -81,6 +85,10 @@ suite("streamed output split across deltas", () => {
         } else if (chunk.redeliverLast && last) await port.appendEvent(last);
       } else if ("interrupt" in chunk) {
         await port.appendEvent(last = { ...event(++seq, "turn.interrupted", {}), itemId: undefined });
+      } else if ("provider" in chunk) {
+        // An event as a provider's normalizer builds it.
+        await port.appendEvent(last = { ...event(++seq, chunk.provider.eventType as PrpEvent["eventType"], chunk.provider.payload),
+          itemId: undefined });
       } else if ("toolOutput" in chunk) {
         // A running tool call's output as a progress event, or its end with all of its output.
         await port.appendEvent(last = { ...event(++seq, chunk.done ? "tool.execution.completed" : "tool.execution.progressed", {
@@ -554,5 +562,45 @@ suite("streamed output split across deltas", () => {
       { restart: true, redeliverLast: "changed" }]],
   ] as const)("refuses a changed re-delivery after a restart for %s", async (_case, chunks) => {
     await expect(stream([...chunks] as Chunk[], [], "none")).rejects.toThrow("native_event_source_payload_conflict");
+  }, 60_000);
+
+  // Progress text is built from the output, a title, a status or the input, so none of it is stored while the tool
+  // runs: here from each provider's own normalizer (the Rust runner's shape: its update's text).
+  const piece = TOOL_VALUE.slice(0, 24);
+  const progressEvents = (): Array<[string, { eventType: string; payload: Record<string, unknown> }]> => {
+    const only = (events: Array<{ eventType: string; payload: Record<string, unknown> }>) =>
+      events.find(event => event.eventType === "tool.execution.progressed")!;
+    return [
+      ["Codex", only(canonicalProviderEventsFromCodex("item/commandExecution/outputDelta",
+        { itemId: "exec-codex", delta: `printing ${piece}` }) as never)],
+      ["OpenCode", only(canonicalProviderEventsFromOpenCodePart({ type: "tool", id: "part-1", callID: "exec-oc", tool: "bash",
+        state: { status: "running", title: `printing ${piece}`, output: "step ok\n" } }) as never)],
+      ["ACP", only(canonicalProviderEventsFromAcpxRuntimeEvent({ type: "tool_call", tag: "tool_call_update", toolCallId: "exec-acp",
+        title: "Terminal", status: "in_progress", text: `printing ${piece}`, rawOutput: "step ok\n" }, "acp-item") as never)],
+      ["the Rust runner", { eventType: "tool.execution.progressed", payload: { schema: "paperclip.tool.execution.v1",
+        executionId: "exec-rust", transport: "builtin", operation: "execute", name: "Terminal", status: "running", progress: `printing ${piece}`,
+        output: "", outputBytes: 0, outputTruncated: false, outputDigest: null } }],
+    ];
+  };
+  it.each(progressEvents())("stores no progress text of a running tool call from %s", async (_case, provider) => {
+    expect(provider?.eventType).toBe("tool.execution.progressed");
+    expect(JSON.stringify(provider.payload)).toContain(piece);
+    const read = await stream([{ provider }], [TOOL_VALUE], "none");
+    const [stored] = toolEvents(read);
+    expect(stored!.payload.progress).toBe(TOOL_PROGRESS_OUTPUT_WITHHELD);
+    expect(stored!.payload.output).toBeNull();
+    expectNoPiece(copies(toolEvents(read)), [TOOL_VALUE]);
+  }, 60_000);
+
+  // With the agent's managed identity, ordinary output that starts like the end of its key's PEM text is kept as
+  // written: an uncut output, and one the runner cut keeping its start, start with their own first text.
+  const identityPem = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  it.each([
+    ["a report heading", "---- report ----\nok\n", false],
+    ["a public certificate", "-----BEGIN CERTIFICATE-----\nMIIBsynthetic\n-----END CERTIFICATE-----\n", false],
+    ["a report heading cut at its end by the runner", `---- report ----\n${"ok\n".repeat(10)}…[truncated]`, true],
+  ] as const)("keeps %s unchanged at a tool call's end with a managed identity", async (_case, output, truncated) => {
+    const read = await stream([{ toolOutput: output, execution: "exec-pem", done: true, truncated }], [], "none", [], undefined, identityPem);
+    expect(completedOutput(read)).toBe(output);
   }, 60_000);
 });

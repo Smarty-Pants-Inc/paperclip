@@ -167,15 +167,16 @@ const TOOL_OUTPUT_MAX = 65_536;
  */
 export const TOOL_PROGRESS_OUTPUT_WITHHELD = "Output is shown when the tool call ends.";
 
+/** The runner's mark at the end of an output it cut, keeping its start (runner-core `redact_text`). */
+const RUNNER_TRUNCATION_MARKER = "…[truncated]";
+
 /**
- * A running tool call's progress event without its output (`TOOL_PROGRESS_OUTPUT_WITHHELD` in its place). A progress
- * text that is a copy of the output's start is withheld with it; other progress text (a title) is kept.
+ * A running tool call's progress event without its output, and without its progress text, which providers build from
+ * the output, its title, status or input (`TOOL_PROGRESS_OUTPUT_WITHHELD` in its place). The tool's name and the
+ * event's other fields are kept.
  */
-function toolProgressPayload(payload: Record<string, unknown>, raw: Record<string, unknown>): Record<string, unknown> {
-  const output = typeof raw.output === "string" ? raw.output : "";
-  const progressIsOutput = typeof raw.progress === "string" && raw.progress.length > 0 && output.startsWith(raw.progress);
-  return { ...payload, output: null,
-    progress: progressIsOutput || payload.progress === null || payload.progress === undefined ? TOOL_PROGRESS_OUTPUT_WITHHELD : payload.progress };
+function toolProgressPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  return { ...payload, output: null, progress: TOOL_PROGRESS_OUTPUT_WITHHELD };
 }
 
 /** Production implementation of the runner package's deliberately narrow persistence port. */
@@ -572,7 +573,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         const stream = `${event.sourceInstanceId}:${event.turnId}:${event.itemId}`;
         event = { ...event, payload: event.eventType === "item.delta"
           ? this.#identityRedactor.delta(stream, validated.event.payload, event.itemId)
-          : toolProgress ? toolProgressPayload(event.payload, validated.event.payload)
+          : toolProgress ? toolProgressPayload(event.payload)
           : toolCompleted ? this.#toolCompletedPayload(event, validated.event.payload)
           : this.#identityRedactor.settleDeltas(
             terminalTurn ? (event.eventType.startsWith("session.") ? `${event.sourceInstanceId}:` : `${event.sourceInstanceId}:${event.turnId}:`) : stream,
@@ -978,7 +979,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     if (typeof raw.output !== "string") return event.payload;
     const key = `${event.sourceInstanceId}:tool:${String(raw.executionId)}:completed`;
     this.#identityRedactor.finish(key);
-    const output = this.#identityRedactor.chunk(key, raw.output, true) + this.#identityRedactor.finish(key);
+    // Only an output its provider cut at its start can start inside a value. An uncut output, or one cut at its end
+    // (kept from its start, ending in the runner's `…[truncated]`), starts with its own first text.
+    const cutAtStart = raw.outputTruncated === true && !raw.output.endsWith(RUNNER_TRUNCATION_MARKER);
+    const output = this.#identityRedactor.chunk(key, raw.output, true, cutAtStart) + this.#identityRedactor.finish(key);
     if (output.length <= TOOL_OUTPUT_MAX) return { ...event.payload, output };
     // Masked text grown past the limit: its end is cut to fit (the text is masked; only length is lost), and the
     // event is marked cut.
