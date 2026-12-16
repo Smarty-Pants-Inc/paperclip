@@ -4462,7 +4462,7 @@ registry.registerPath({
   tags: ["agents"],
   summary: "Terminate an agent",
   request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  responses: { 200: r.ok(), 202: { description: "A hiring manager's retirement is committed and recorded, and a run's Stop is recorded but its owning controller has not acknowledged it yet; that controller honors it later. stop.state is pending and stop.reason says why." }, 401: r.unauthorized },
 });
 
 registry.registerPath({
