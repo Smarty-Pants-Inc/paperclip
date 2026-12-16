@@ -309,6 +309,24 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     expect(await executionControlSchedule(db).disposition()).toBeNull();
   }, 60_000);
 
+  it("a completed save whose task already has a later run, one cancelled before it started, is not selected again on every pass", async () => {
+    await db.update(issueRecoveryActions).set({ status: "resolved", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.companyId, companyId));
+    const f = await stoppedRun({ status: "failed", errorCode: "adapter_failed", wakeReason: "issue_assigned" });
+    const before = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "complete" });
+    // A later run of the task was cancelled before it started: its blocking task was not done yet.
+    const laterAt = new Date(Date.now() - 10 * 60_000);
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "assignment", issueId: f.issueId,
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "cancelled", errorCode: "issue_dependencies_blocked",
+      error: "issue_dependencies_blocked", createdAt: laterAt, finishedAt: laterAt, responsibleUserId: userId,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned" } });
+    const { executionControlSchedule } = await import("../services/execution-control-work.js");
+    for (let pass = 0; pass < 2; pass += 1) { await settleUnrecoverableExecutions(db); await continueHeldExecutions(db); }
+    // The later run follows this one (the fallback's own rule), so the pass leaves the hold; it must not keep taking it.
+    expect((await read(before.id)).status, "the hold is left as it was").toBe("active");
+    expect(await executionControlSchedule(db).disposition(), "no further disposition pass is scheduled for it").toBeNull();
+  }, 60_000);
+
   it("control: a hold without a save record is checked again (today's path)", async () => {
     const f = await stoppedRun({ status: "failed", errorCode: "adapter_failed", wakeReason: "issue_assigned" });
     const before = await hold(f, { fingerprint: `native-continuation:${f.runId}`, returnOwner: true, save: "none", staleCheck: true });
