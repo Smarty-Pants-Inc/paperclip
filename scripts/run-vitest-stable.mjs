@@ -31,6 +31,13 @@ const serverRoot = path.join(repoRoot, "server");
 const serverSrcDir = path.join(repoRoot, "server", "src");
 const serverTestsDir = path.join(repoRoot, "server", "src", "__tests__");
 const serverScriptsDir = path.join(repoRoot, "server", "scripts");
+// Fork-only: the trace-search project is listed only where its package is in the
+// checkout. The upstream local-verify fixture (scripts/__tests__/local-verify-fixture.mjs)
+// runs this script in a tree with only ui and cli, where Vitest rejects a
+// --project filter that matches no project.
+const traceSearchProjects = existsSync(path.join(repoRoot, "packages", "trace-search", "package.json"))
+  ? ["@paperclipai/trace-search"]
+  : [];
 const nonServerProjects = [
   "@paperclipai/shared",
   "@paperclipai/skills-catalog",
@@ -50,6 +57,7 @@ const nonServerProjects = [
   "@paperclipai/plugin-daytona",
   "@paperclipai/plugin-sdk",
   "@paperclipai/create-paperclip-plugin",
+  ...traceSearchProjects,
   "@paperclipai/ui",
   "paperclipai",
 ];
@@ -137,20 +145,14 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/plugin-runner-eviction-claude-retired.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts",
 ];
-// In the PR workflow (pr.yml, the caller of pr-trusted.yml — reusable
-// workflows inherit the caller's GITHUB_WORKFLOW), the last Verify Paperclip
-// Runner vitest shard runs the native-runner group instead, because those
-// lanes restore the shared release-runner-v2 Rust cache (see
-// packages/paperclip-runner/scripts/run-pr-vitest-lane.mjs). Every other
-// caller of the same group keeps the suite in the server shards, so a renamed or
-// unknown workflow degrades to today's slower-but-covered behavior rather
-// than dropping the suite.
-const prWorkflowName = PR_WORKFLOW_NAME;
+// Both callers of pr-trusted.yml run the native suites in dedicated Runner
+// lanes that restore the Rust cache. Reusable workflows inherit the caller's
+// GITHUB_WORKFLOW. Other callers keep these suites in the general server group.
 // A push-triggered copy of the PR jobs carries another workflow name. It
 // declares the same Rust-cached native lane with
 // PAPERCLIP_CI_NATIVE_RUNNER_LANE=1, so its server shards leave these suites
 // to that lane instead of running them without Runner binaries.
-const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === prWorkflowName
+const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === PR_WORKFLOW_NAME
   || process.env.GITHUB_WORKFLOW === "Merge queue checks"
   || process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1";
 // Fork-only native suites live in run-vitest-stable-fork-native-suites.json and join only a lane declared by that variable.
@@ -220,7 +222,11 @@ function excludedServerSuites(groupName) {
 const generalWorkspacesAGroupName = "general-workspaces-a";
 const generalWorkspacesBGroupName = "general-workspaces-b";
 const generalWorkspacesCGroupName = "general-workspaces-c";
-const generalWorkspacesAProjects = ["@paperclipai/ui", "paperclipai"];
+// Fork-only: trace-search runs here, not in workspaces-b. workspaces-b's 2-shard
+// split balances adapter-utils (135s) alone against its 16 other projects (133s);
+// any project added there tips that split. workspaces-a is file-sharded, so the
+// package's files spread over its shards.
+const generalWorkspacesAProjects = ["@paperclipai/ui", "paperclipai", ...traceSearchProjects];
 // The db project runs in its own lane. Its vitest invocation took 168-250s
 // of a 436-513s workspaces-b job (PR runs 38084171761, 38083084276 and
 // 38083020834, 2026-10-10), which made workspaces-b the slowest check once
@@ -486,6 +492,10 @@ function isolatedTestEnv() {
   // Tests may launch independent runner fixtures with a different root/inventory.
   delete env.PAPERCLIP_CI_TEST_SELECTION;
   delete env.PAPERCLIP_CI_SELECTION_HASH;
+  // The trusted workflow's PR file list (upstream #25407) is CI planning input,
+  // not server configuration. Under test it becomes a host env value that run
+  // failure redaction folds into one RegExp, which V8 rejects once it is large.
+  delete env.PAPERCLIP_CI_CHANGED_FILES_JSON;
   mkdirSync(env.PAPERCLIP_HOME, { recursive: true });
   mkdirSync(env.TMPDIR, { recursive: true });
   return { testRoot, env };

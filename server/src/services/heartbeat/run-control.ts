@@ -1,4 +1,4 @@
-import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -1378,6 +1378,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       isNull(agentWakeupRequests.runId),
       notStopHeldAnswer,
       scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
+      // A person's message a temporary pause of its agent keeps is the pause's to send once it lifts
+      // (pause-turn-before-cancel.ts), which still refuses it while this budget hold stands.
+      sql`not ${pauseKeepsPersonMessageSql}`,
     );
     // A routed Stop locks a task's queued wakes in id order (then the run): take them in that order too.
     // Lock only the wakes this pause cancels, and write only those: a wake past the cutoff is not waited for.

@@ -7,7 +7,12 @@ import { reasoningItemFields } from "./conversation-events.js";
 export interface WorkMark {
   at: string;
   name: string | null;
-  kind: "tool" | "check" | "progress" | "reasoning" | "compaction";
+  /**
+   * `answer`: a completed final message that a later completed final of the same provider turn follows.
+   * Only the turn's last answer is saved as the reply; the thread reads such a run's full transcript
+   * on open, so the earlier answer is drawn there as it was live.
+   */
+  kind: "tool" | "check" | "progress" | "reasoning" | "compaction" | "answer";
   /** Run cursor at the first receipt, for ordering against protected reasoning. */
   eventSeq?: number;
   /** A compaction's context size before and after, when the provider reported them. */
@@ -79,6 +84,19 @@ const activityRows = sql.join(foldableProviderActivities.map(([type, { schema, i
 
 const reasoning = reasoningItemFields(sql`envelope`, sql`p`, sql`e.run_id`, sql`e.event_type`);
 
+// A nonempty completed final assistant message, as run-answer-completions reads one.
+const finalAnswer = (envelope: ReturnType<typeof sql>) => sql`(${envelope}->'payload'->>'kind' in ('agentMessage', 'assistant_message')
+  and ${envelope}->'payload'->>'channel' = 'final'
+  and nullif(trim(${envelope}->'payload'->>'text'), '') is not null)`;
+
+// A turn can write several answers; its last one is saved as the reply. Mark an earlier one (body-free).
+const earlierAnswer = sql`(e.event_type = 'item.completed' and ${finalAnswer(sql`envelope`)} and exists (
+  select 1 from heartbeat_run_events later
+  where later.company_id = e.company_id and later.run_id = e.run_id and later.seq > e.seq
+    and later.event_type = 'item.completed'
+    and ${finalAnswer(sql`(later.payload->'prpEvent')`)}
+    and (later.payload->'prpEvent'->>'turnId') is not distinct from (envelope->>'turnId')))`;
+
 // Compact opens need work marks, never reasoning words, tool bodies or logs.
 // Project each item once across start, progress and completion receipts.
 // The cursor and timestamp come from the same boundary, not separate minima.
@@ -98,6 +116,7 @@ export const runWorkPreview = sql<WorkMark[]>`
         select coalesce(envelope->>'emittedAt', to_jsonb(e.created_at)#>>'{}') observed_at, e.seq, e.event_type,
           lower(replace(i->>'type', '_', '')) item_type, p->>'namespace' namespace,
           case when reasoning then 'reasoning'
+               when ${earlierAnswer} then 'answer'
                when e.event_type = 'verification.recorded' or p->>'kind' = 'verification' then 'check'
                when activity.type is not null and activity.type in ('terminal.input.sent', 'memory.citation.referenced') then 'tool'
                when activity.type is not null or p->>'channel' in ('progress','commentary') then 'progress'
@@ -130,6 +149,7 @@ export const runWorkPreview = sql<WorkMark[]>`
               or activity.type is not null
               or e.event_type = 'verification.recorded'
               or (e.event_type = 'item.completed' and (p->>'kind' = 'verification' or (p->>'channel' in ('progress','commentary') and nullif(trim(coalesce(p->>'text', i->>'text')), '') is not null)))
+              or ${earlierAnswer}
             ) end
       ) facts group by kind, identity
     ) calls where name is distinct from 'paperclip_finish'
