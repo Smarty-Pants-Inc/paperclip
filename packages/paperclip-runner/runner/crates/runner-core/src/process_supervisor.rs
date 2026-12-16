@@ -1326,6 +1326,10 @@ impl SupervisedProcess {
         match output {
             ProcessOutput::StdoutClosed => self.stdout_closed.set(true),
             ProcessOutput::StdoutError(_) => self.stdout_failed.set(true),
+            // Ours: every stderr line is kept here when it is taken from the
+            // queue, whichever reader takes it, so the exit diagnostic sees
+            // them all, once each, in arrival order.
+            ProcessOutput::Stderr(line) => self.keep_recent_stderr(line),
             _ => {}
         }
     }
@@ -1343,7 +1347,7 @@ impl SupervisedProcess {
     }
 
     /// Diagnostic only: keep the last 40 stderr lines (each capped at 512 bytes).
-    fn keep_recent_stderr(&self, line: String) {
+    fn keep_recent_stderr(&self, line: &str) {
         let mut recent = self.recent_stderr.borrow_mut();
         if recent.len() >= 40 {
             recent.pop_front();
@@ -1355,7 +1359,8 @@ impl SupervisedProcess {
         recent.push_back(line[..end].to_owned());
     }
 
-    /// Diagnostic only: the most recent stderr lines seen while reading stdout.
+    /// Diagnostic only: the most recent stderr lines taken from the queue by
+    /// any reader, in arrival order.
     pub(crate) fn recent_stderr(&self) -> Vec<String> {
         self.recent_stderr.borrow().iter().cloned().collect()
     }
@@ -1372,7 +1377,8 @@ impl SupervisedProcess {
             }
             match self.recv_timeout(remaining) {
                 Ok(ProcessOutput::Stdout(line)) => return Ok(Some(line)),
-                Ok(ProcessOutput::Stderr(line)) => self.keep_recent_stderr(line),
+                // Already kept by recv_timeout's observe_output.
+                Ok(ProcessOutput::Stderr(_)) => {}
                 Ok(ProcessOutput::StderrClosed) => {}
                 Ok(ProcessOutput::StdoutError(message)) => {
                     return Err(LocalRunnerError::invalid(message));
