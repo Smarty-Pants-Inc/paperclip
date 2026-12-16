@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 // The specs run a real server that migrates and provisions whatever database it is configured for, that prunes backups and
@@ -17,8 +18,21 @@ const CLEARED = [
   // Stores and roots the server would otherwise take from the real environment.
   "PAPERCLIP_INSTANCE_ROOT", "PAPERCLIP_AUTH_STORE", "PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS",
   "PAPERCLIP_RUN_SCRATCH_DIR", "PAPERCLIP_PROCESS_SESSION_DIR", "PAPERCLIP_BRIDGE_QUEUE_DIR",
-  "PAPERCLIP_BACKUP_WORKER_DIRECTORY", "PAPERCLIP_OPENCODE_RUNTIME_DIR", "PAPERCLIP_LOG_DIR",
+  "PAPERCLIP_BACKUP_WORKER_DIRECTORY", "PAPERCLIP_LOG_DIR",
+  "PAPERCLIP_PROVIDER_TRACE_PATH", "PAPERCLIP_GITHUB_LAUNCHER_DIR",
+  // With either set, the Runner uses a prepared or the host user's own home (preconfigured-home.ts) instead of a per-run
+  // private one under its own state root, so a model writer would read and write the host's tool homes.
+  "PAPERCLIP_RUNNER_HOME_MODE", "PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME",
   "GH_FIXTURE_EXPOSE_DATABASE_URL",
+  // Object stores and the credentials that would reach one: run logs mirror to S3 when a bucket is set, and the storage
+  // provider can be switched to S3 from the environment. Neither may be reachable.
+  "RUN_LOG_S3_BUCKET", "RUN_LOG_S3_REGION", "RUN_LOG_S3_PREFIX", "RUN_LOG_S3_ENDPOINT", "RUN_LOG_S3_FORCE_PATH_STYLE",
+  "RUN_LOG_S3_INFLIGHT_MIRROR_SECONDS",
+  "PAPERCLIP_STORAGE_S3_BUCKET", "PAPERCLIP_STORAGE_S3_REGION", "PAPERCLIP_STORAGE_S3_ENDPOINT", "PAPERCLIP_STORAGE_S3_PREFIX",
+  "PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE",
+  "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE",
+  "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN",
+  "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
 ] as const;
 
 /**
@@ -45,12 +59,38 @@ const PINNED_IN_HOME = {
   PAPERCLIP_DB_BACKUP_ALERT_FILE: "db-backup-alert.json",
   PAPERCLIP_WORKTREES_DIR: "worktrees",
   PAPERCLIP_OPENCODE_STORAGE_DIR: "opencode-storage",
+  RUN_LOG_BASE_PATH: "run-logs",
+  PAPERCLIP_STORAGE_LOCAL_DIR: "storage",
+  // The native Runner's writable state: its durable sessions and the harness state it keeps per run (the server derives
+  // the first from the instance root when it is not given; the runner takes the second from the environment). A spec that
+  // starts a real Runner writes only here.
+  PAPERCLIP_RUNNER_STATE_DIR: "runner-state",
+  PAPERCLIP_RUNNER_HARNESS_STATE_DIR: "runner-harness-state",
+  PAPERCLIP_OPENCODE_RUNTIME_DIR: "opencode-runtime",
 } as const;
 
 export const disposablePort = () => Number(process.env.GRR_PORT);
 
+/**
+ * The GitHub fixture opens its request log when it is preloaded, before the harness knows the instance's home, from
+ * GH_FIXTURE_LOG or else from $PAPERCLIP_HOME/github-requests.jsonl. So an inherited value of either would make every
+ * simulated request append to a real file. The first pass (the Playwright parent, before any worker is forked) drops both
+ * and gives the fixture a private log in a fresh temp directory; the workers inherit that.
+ */
+function pinFixtureLog() {
+  if (process.env.GRR_FIXTURE_LOG_PINNED === "1") return;
+  delete process.env.PAPERCLIP_HOME;
+  delete process.env.GH_FIXTURE_LOG;
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "grr-fixture-log-")));
+  process.env.GH_FIXTURE_LOG = path.join(dir, "github-requests.jsonl");
+  process.env.GRR_FIXTURE_LOG_PINNED = "1";
+}
+
 export function pinDisposableEnvironment(o: { port: number; home?: string }) {
+  pinFixtureLog();
   for (const name of CLEARED) delete process.env[name];
+  // Local-disk storage, always (the provider may otherwise be switched to S3 from the environment).
+  process.env.PAPERCLIP_STORAGE_PROVIDER = "local_disk";
   for (const name of DISABLED_JOBS) process.env[name] = "false";
   for (const name of DRY_RUN_JOBS) process.env[name] = "true";
   // A checkout's own `.env` is the documented local-Postgres setup: the server loads it at import and would fill the
@@ -79,6 +119,16 @@ export function pinDisposableEnvironment(o: { port: number; home?: string }) {
 
 const inside = (home: string, p: string | undefined) => !!p && path.resolve(p).startsWith(path.resolve(home) + path.sep);
 
+/**
+ * A spec that starts a real Runner and a model calls this first: it refuses, by name, unless the Runner's writable state is
+ * inside the instance's own home. The environment is pinned for every run, so this fails only if something changed it.
+ */
+export function assertRunnerStateInsideHome(home: string) {
+  const outside = ["PAPERCLIP_RUNNER_STATE_DIR", "PAPERCLIP_RUNNER_HARNESS_STATE_DIR", "PAPERCLIP_OPENCODE_RUNTIME_DIR"]
+    .filter((name) => !inside(home, process.env[name]));
+  if (outside.length) throw new Error(`refusing to start a Runner: ${outside.join(", ")} is not inside the disposable home`);
+}
+
 /** Refuse, before the server starts, any setting that could name a database, a configuration or a store other than the instance's own. */
 export function assertNoExternalDatabaseConfig(home: string) {
   const set = CLEARED.filter((name) => process.env[name] !== undefined && name !== "GH_FIXTURE_EXPOSE_DATABASE_URL");
@@ -88,6 +138,10 @@ export function assertNoExternalDatabaseConfig(home: string) {
   if (on.length) throw new Error(`refusing to start: ${on.join(", ")} is not switched off`);
   const live = DRY_RUN_JOBS.filter((name) => process.env[name] !== "true");
   if (live.length) throw new Error(`refusing to start: ${live.join(", ")} is not a dry run`);
+  if (process.env.PAPERCLIP_STORAGE_PROVIDER !== "local_disk") throw new Error("refusing to start: the storage provider is not local_disk");
+  const log = process.env.GH_FIXTURE_LOG;
+  if (!log || !inside(realpathSync(tmpdir()), log) || !path.basename(path.dirname(log)).startsWith("grr-fixture-log-"))
+    throw new Error("refusing to start: the GitHub fixture's request log is not a private file made for this run");
   const outside = Object.keys(PINNED_IN_HOME).filter((name) => !inside(home, process.env[name]));
   if (outside.length) throw new Error(`refusing to start: ${outside.join(", ")} is not inside the disposable home`);
   const config = process.env.PAPERCLIP_CONFIG;

@@ -17,7 +17,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as base, expect } from "@playwright/test";
-import { assertNoExternalDatabaseConfig, disposablePort, pinDisposableEnvironment } from "./disposable-env";
+import { assertNoExternalDatabaseConfig, assertRunnerStateInsideHome, disposablePort, pinDisposableEnvironment } from "./disposable-env";
 
 export { expect };
 
@@ -412,6 +412,8 @@ const runnerReady = new Set<string>();
  * provider gets no connection and Codex falls back to its own default endpoint with no key.
  */
 export async function useRunnerWriter(stack: Stack) {
+  // A real Runner starts for this writer: its writable state must be inside the disposable home, or nothing starts.
+  assertRunnerStateInsideHome(stack.shared.home);
   const model = process.env.HARNESS_MODEL_ID!;
   if (!runnerReady.has(stack.companyId)) {
     const apiKey = readFileSync(process.env.HARNESS_GATEWAY_KEY_FILE!, "utf8").trim();
