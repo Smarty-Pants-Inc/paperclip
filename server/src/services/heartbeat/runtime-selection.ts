@@ -55,6 +55,7 @@ import {
   buildNativeRuntimeContext,
   ensureNativeCompletionContract,
   findNativeSessionResumeRun,
+  withLostBoxEvidence,
   isUnusedNativeSessionBootstrap,
   isUnusedLegacyNativeRetryReplacement,
   materializeNativeInteractionResponses,
@@ -585,14 +586,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         run,
         nativeBootstrapHasProviderEvidence,
       )
-        ? await measureRunPhase("runtime_selection.resume", () => findNativeSessionResumeRun(db, {
+        ? await measureRunPhase("runtime_selection.resume", async () => withLostBoxEvidence(db, await findNativeSessionResumeRun(db, {
             companyId: agent.companyId,
             agentId: agent.id,
             issueId: issueRef.id,
             normalizedSessionId: requestedNativeSessionId,
             currentRunId: run.id,
             beforeCreatedAt: run.createdAt,
-          }))
+          }), run.createdAt))
         : null;
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&
