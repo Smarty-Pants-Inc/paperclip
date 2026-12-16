@@ -515,6 +515,9 @@ COPY --link --chown=0:0 --from=macos-runner-runtime-install /opt/paperclip-runne
 
 ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_BUILD_VERSION=""
+# Fork: the membership read cache (upstream #24869) is cleared only by writes in its own
+# process, so a revocation made by another process could keep working for its TTL. Every
+# process this image runs reads membership, grants and instance admin from the database.
 ENV NODE_ENV=production \
   HOME=/paperclip \
   HOST=0.0.0.0 \
@@ -529,6 +532,7 @@ ENV NODE_ENV=production \
   PAPERCLIP_CONFIG=/paperclip/instances/default/config.json \
   PAPERCLIP_DEPLOYMENT_MODE=authenticated \
   PAPERCLIP_DEPLOYMENT_EXPOSURE=private \
+  PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS=0 \
   OPENCODE_ALLOW_ALL_MODELS=true \
   GEMINI_SANDBOX=false
 
