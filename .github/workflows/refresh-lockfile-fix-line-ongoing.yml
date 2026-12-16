@@ -389,3 +389,13 @@ jobs:
           printf '%s\t%s\t%s\tgithub-actions[bot]\t%s\ttrue\n' "$BASE_BRANCH" "$REFRESH_BRANCH" "$HEAD_SHA" "$GITHUB_REPOSITORY" | cmp -s - "$RUNNER_TEMP/pr.tsv" ||
             { cat "$RUNNER_TEMP/pr.tsv"; fail "$pr_url is not the expected draft refresh pull request."; }
           echo "Opened draft #$number; a maintainer marks it ready after review." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report an unchanged lock
+        if: steps.guard.outputs.changed != 'true'
+        run: |
+          cur="$(git ls-remote origin "refs/heads/$REFRESH_BRANCH" | cut -f1)"
+          if [ -n "$cur" ]; then
+            echo "$REFRESH_BRANCH left at $cur (no lock change); the lines role removes it"
+          else
+            echo "No lock change, and $REFRESH_BRANCH does not exist."
+          fi
