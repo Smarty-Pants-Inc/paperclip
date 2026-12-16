@@ -8004,7 +8004,7 @@ export function agentRoutes(
       } finally { await settle("release").catch(error => logger.warn({ error, runId }, "person Stop could not release its claim")); }
     }
     // Seam 0254: a Stop on a run still waiting in line returns the messages that woke it (never received), like 0247.
-    if (existing.status === "queued") await stopQueuedRun(db, existing, { pressedAt, userId: req.actor.userId ?? null });
+    if (existing.status === "queued") await stopQueuedRun(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId });
     await cancelStoppedRun();
     async function rejectStopOnHeldSave(run: typeof heartbeatRuns.$inferSelect) {
       if (run.status !== "running" || !run.nativeIssueId) return;
@@ -8024,7 +8024,7 @@ export function agentRoutes(
       if (hold) throw conflict("Stop did not interrupt a reply. The workspace save is on hold. An owner or administrator can choose “Confirm the previous server stopped” on this task after verifying that the previous server and its file copy stopped.");
     }
     async function settleStartupStop() {
-      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null }, undefined, !requestId);
+      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null, requestId }, undefined, !requestId);
     }
     function recordedRetirementRetryStop(run: typeof heartbeatRuns.$inferSelect) {
       return asRecord(run.resultJson?.retirementRetryStop)?.requestedAt === pressedAt;

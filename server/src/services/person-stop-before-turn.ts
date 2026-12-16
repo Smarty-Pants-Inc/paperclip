@@ -17,7 +17,8 @@ import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
-export type PersonStop = { pressedAt: string; userId: string | null };
+/** requestId: the press's correlated cancellation request id, if its caller sent one. */
+export type PersonStop = { pressedAt: string; userId: string | null; requestId?: string | null };
 
 /** Keep each source's order, including explicit queue reorders. Across sources,
  * use send order, not receipt arrival order: Steer can take a later queued item.
@@ -189,8 +190,14 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
     if (current.resultJson?.firstTurnDispatchCommitted || started || finalization?.resultId) return null;
     const returned = await returnWakeComments(tx as unknown as Db, current, stop, true, lockedWakeIds);
     if (terminal && !returned && !current.resultJson?.personStop) return null;
+    // A correlated press records its request id and caller as the cancellation claim does, so the same
+    // request's cancellation finds its own Stop here. An earlier correlated reservation is never replaced.
+    const reserved = asRecord(current.resultJson?.startupCancellation);
+    const startupCancellation = typeof reserved?.cancellationRequestId === "string" ? reserved : {
+      requestedAt: pressedAt, beforeNativeSelection: stillPreparing,
+      ...(stop.requestId ? { cancellationRequestId: stop.requestId, requestedBy: { type: "board", userId: stop.userId } } : {}) };
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-      startupCancellation: { requestedAt: pressedAt, beforeNativeSelection: stillPreparing },
+      startupCancellation,
       cancelledByActorType: "user", cancelledByUserId: stop.userId,
     })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
     const [settled] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
