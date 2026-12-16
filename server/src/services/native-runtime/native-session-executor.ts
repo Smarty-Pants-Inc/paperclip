@@ -7354,13 +7354,26 @@ async function readAndSavePluginRunnerCheckpoint(
  * What state migration proved for an unsent attachment after a retired Runner's recorded exit. Host preparation reads
  * the predecessor's state with it, and the launch fence recomputes it under the claim and requires it unchanged.
  */
-type UnsentAttachProof = {
+type UnsentAttachReceipt = {
   identity: { runId: string; runnerInstanceId: string; normalizedSessionId: string; environmentLeaseId: string };
   owner: { bootId: string; controllerGeneration: number; leaseOwner: string; retirementCommandId: string };
   leaseId: string; providerLeaseId: string; predecessorRunId: string; providerSessionId: string;
   backupRoot: string; manifestSha256: string; scopeDigest: string; history: { bytes: number; sha256: string };
   publication: { runId: string; manifestSha256: string } | null;
 };
+/** The receipt with B's one pending attachment: its command id and the digest of its payload. */
+type UnsentAttachProof = UnsentAttachReceipt & { attach: { commandId: string; payloadSha256: string } };
+
+/** B's single pending, unanswered run.attach in the controller journal under root, or null. */
+function soleUnsentRunAttach(root: string): UnsentAttachProof["attach"] | null {
+  const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
+    NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
+  const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
+  const attach = commands[0];
+  if (commands.length !== 1 || attach?.type !== "run.attach" || attach.status !== "pending" || attach.result != null
+    || typeof attach.commandId !== "string" || !attach.commandId) return null;
+  return { commandId: attach.commandId, payloadSha256: nativeSha256(attach.payload ?? null) };
+}
 
 const NATIVE_RUN_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellation", "startupCancellation",
   "nativeCancellation", "executionCancellation", "stoppedWhileWaitingForOwner"] as const;
@@ -7372,9 +7385,9 @@ const NATIVE_RUN_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellati
  * Returns null if any of it does not hold.
  */
 async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
-  execution: NativeExecutionInput; root: string; identity: UnsentAttachProof["identity"];
+  execution: NativeExecutionInput; root: string; identity: UnsentAttachReceipt["identity"];
   claim: { leaseOwner: string; controllerGeneration: number; retirementCommandId: string; leaseId: string; providerLeaseId: string };
-}): Promise<UnsentAttachProof | null> {
+}): Promise<UnsentAttachReceipt | null> {
   const { execution, identity, claim } = input;
   const binding = execution.binding;
   const [owner] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, binding.runId),
@@ -7519,9 +7532,11 @@ async function provesUnsentAttachAfterRetiredRunnerExit(input: {
     } finally { rmSync(canonicalRoot, { recursive: true, force: true }); }
     // No conflicting direct Runner state.
     if (runnerdAuthorityLifecycle(root, identity) !== "absent") return null;
-    return await readUnsentAttachReceipt(db, { execution, root, identity, claim: { leaseOwner: claim.leaseOwner,
+    const pending = soleUnsentRunAttach(root);
+    const receipt = pending ? await readUnsentAttachReceipt(db, { execution, root, identity, claim: { leaseOwner: claim.leaseOwner,
       controllerGeneration: claim.controllerGeneration, retirementCommandId: input.retiredRunner.commandId,
-      leaseId: target.leaseId, providerLeaseId: acquisition.providerLeaseId } });
+      leaseId: target.leaseId, providerLeaseId: acquisition.providerLeaseId } }) : null;
+    return receipt && pending ? { ...receipt, attach: pending } : null;
   } catch {
     return null;
   }
@@ -21484,6 +21499,10 @@ async function createRunnerdBackendWithinSessionClaim(
   // file that differs from the verified backup, so a missing or changed provider state or Pi history keeps the refusal.
   // On success the launch is fenced by the same receipt (retiredAttachLaunch).
   let retiredAttachLaunch: { dispatch: RetiredAttachLaunchFence } | undefined;
+  // The receipt serves this run's first dispatch only. Until that dispatch has started the Runner, no failure may
+  // replace the session; afterwards, later Runner recovery within the run follows the ordinary rules.
+  let retiredAttachConsumed = false;
+  const unsentAttachPending = () => !!input.unsentAttachAfterRetiredRunnerExit && !retiredAttachConsumed;
   const ownRotationArchiveOfPredecessor = async (receipt: UnsentAttachProof): Promise<string | null> => {
     if (!remoteCommandRunner || !remoteStateDirectory || !remoteSessionRoot) return null;
     const { companyId, issueId, runId } = input.execution.binding;
@@ -21576,14 +21595,26 @@ async function createRunnerdBackendWithinSessionClaim(
           claim: { leaseOwner: receipt.owner.leaseOwner, controllerGeneration: receipt.owner.controllerGeneration,
             retirementCommandId: receipt.owner.retirementCommandId, leaseId: receipt.leaseId, providerLeaseId: receipt.providerLeaseId } })
           .catch(() => null);
-        if (!now || canonicalNativeJson(now) !== canonicalNativeJson(receipt)) throw changed();
+        const { attach, ...pinned } = receipt;
+        // B's journal still holds the same one pending attachment (its tickets may have been refreshed since).
+        const pending = (() => { try { return soleUnsentRunAttach(root); } catch { return null; } })();
+        if (!now || canonicalNativeJson(now) !== canonicalNativeJson(pinned) || !pending
+          || pending.commandId !== attach.commandId || pending.payloadSha256 !== attach.payloadSha256) throw changed();
         await holdOwner();
-        return start(cut);
+        const started = await start(cut);
+        if (started) retiredAttachConsumed = true;
+        return started;
       }) };
       await input.onLog?.("stdout", "[paperclip-runner] Resuming the unsent attachment from the predecessor state this run's "
         + "first attempt archived on this box; it matches the verified backup.\n").catch(() => undefined);
       return archive;
     } catch (error) {
+      // A Boat command whose result the add-on could not confirm says nothing about the box: keep that cause, so the
+      // run fails with its saved conversation kept, exactly as for the ordinary resumed-box read.
+      if (boatCommandUnconfirmedEvidence(error)) {
+        transientResumeProviderStateReadFailure ??= error instanceof Error ? error : new Error(String(error));
+        throw error;
+      }
       logger.warn({ err: error, runId: input.execution.binding.runId }, "own rotation archive was not proven");
       return null;
     }
@@ -21678,7 +21709,7 @@ async function createRunnerdBackendWithinSessionClaim(
                       bytesTransferred: 0,
                     },
                   });
-                  if (input.unsentAttachAfterRetiredRunnerExit) {
+                  if (unsentAttachPending() && !retiredAttachLaunch && input.unsentAttachAfterRetiredRunnerExit) {
                     // Granted by migration for this exact resumed box only. Any other branch, or a failed read of the
                     // archived predecessor state, refuses here rather than reusing or restoring the box in place.
                     const archived = sandboxLeaseAcquisition?.outcome === "resumed"
@@ -21743,7 +21774,7 @@ async function createRunnerdBackendWithinSessionClaim(
                       !state.providerSessionIdentity
                     ) {
                       // The archived predecessor state was proven above; never restore or bootstrap in its place.
-                      if (input.unsentAttachAfterRetiredRunnerExit) {
+                      if (unsentAttachPending()) {
                         throw new Error("runner_harness_state_mismatch: retired_attachment_source_unproven");
                       }
                       const provenRestart = restartableBootstrapState(state) && !backupAvailable
@@ -22311,7 +22342,7 @@ async function createRunnerdBackendWithinSessionClaim(
           diskReservePath: remoteRunnerDiskReservePath(remoteTarget),
           idleTurnFence: () => savedIdleProof?.dispatch,
           // With a granted receipt the launch always goes through its fence; without host preparation's proof it refuses.
-          retiredAttachFence: () => input.unsentAttachAfterRetiredRunnerExit
+          retiredAttachFence: () => unsentAttachPending()
             ? retiredAttachLaunch?.dispatch ?? (async () => {
               throw new Error("runner_harness_state_mismatch: retired_attachment_source_unproven");
             }) : undefined,
@@ -22415,6 +22446,8 @@ async function createRunnerdBackendWithinSessionClaim(
   };
   const preparedLaunchEnvironment = deferRunnerEnvironment ? undefined : await prepareLaunchEnvironment();
   const archiveContinuityState = async (previous?: PersistedNativeSession) => {
+    // Nothing moves while an unsent attachment's receipt is unconsumed (see unsentAttachPending).
+    if (unsentAttachPending()) throw new Error("native_runner_replacement_refused: unsent_attachment_receipt");
     if (hasRetainedWarmTransitionEvidence(root)) {
       throw new Error("native_runner_warm_transition_recovery_unproven");
     }
@@ -23239,6 +23272,11 @@ async function createRunnerdBackendWithinSessionClaim(
         }
         if (!result.recovered && transientResumeProviderStateReadFailure) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
+        }
+        // An unsent attachment admitted after its retired Runner's exit is never replaced: any failure before its first
+        // dispatch fails the run and keeps the saved conversation, the box and the journal as they are.
+        if (!result.recovered && unsentAttachPending()) {
+          throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`);
         }
         // Any other Boat command of this recovery (the Runner's stage, its
         // launch) whose result the add-on could not confirm is no proof either:
