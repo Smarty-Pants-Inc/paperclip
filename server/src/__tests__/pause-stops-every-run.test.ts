@@ -9,6 +9,8 @@ import { activityLog, agents, agentWakeupRequests, budgetPolicies, companies, co
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import pino from "pino";
+import { createHttpLogger, logger } from "../middleware/logger.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { pendingBudgetRunIdsForScopeQuery } from "../services/heartbeat/budget-cancellation.js";
 
@@ -240,6 +242,38 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(after.result.cancellation).toMatchObject({ reason: budgetCancellation!.reason, source: budgetCancellation!.source,
       initiator: budgetCancellation!.initiator, recordedAt: budgetCancellation!.recordedAt });
     expect(await pendingBudgetRunIdsForScopeQuery(db, scope)).toEqual([]);
+  }, 90_000);
+
+  it("a failed Stop keeps a run's private text out of the request log and the answer", async () => {
+    const companyId = await newCompany();
+    const { agentId, runIds: [brokenRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
+    const marker = `PRIVATE-MARKER-${randomUUID()}`;
+    // The run's stored result holds private text the Stop's update binds again.
+    await db.update(heartbeatRuns).set({ resultJson: { summary: `comment ${marker}` } }).where(eq(heartbeatRuns.id, brokenRunId!));
+    await failUpdatesOf("heartbeat_runs", brokenRunId!, `refused ${marker}`);
+
+    // The server's own logger and request logger, writing to a capturing destination.
+    const lines: string[] = [];
+    const streamSym = pino.symbols.streamSym as unknown as keyof typeof logger;
+    const destination = logger[streamSym];
+    (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = { write: (line: string) => { lines.push(line); } };
+    let pause: request.Response;
+    try {
+      const app = express(); app.use(createHttpLogger(logger)); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", userId: "board", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never; next(); });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+      pause = await request(app).post(`/api/agents/${agentId}/pause`);
+    } finally {
+      (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = destination;
+    }
+
+    expect(await runStatus(liveRunId!)).toBe("cancelled");
+    expect(pause.status).toBe(500);
+    expect(JSON.stringify(pause.body)).not.toContain(marker);
+    const requestLine = lines.find(line => line.includes(`/api/agents/${agentId}/pause 500`));
+    expect(requestLine).toBeDefined();
+    // No log line carries the private text, by message, query values, stack or cause.
+    expect(lines.filter(line => line.includes(marker))).toEqual([]);
   }, 90_000);
 
   it("terminating an agent stops its other run when one run's Stop fails, and throws that failure", async () => {
