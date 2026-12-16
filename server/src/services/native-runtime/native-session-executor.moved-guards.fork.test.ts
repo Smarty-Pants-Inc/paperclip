@@ -2883,6 +2883,10 @@ describe("native warm session supervision", () => {
         return { ...result, normalizedSessionId: base.session.normalizedSessionId };
       });
       await executePaperclipNativeSession({ db: leaseDb(base), execution: base, runnerInstanceId: "runner", useRunnerd: true, runnerExecutionTarget: target() });
+      // The first run makes the one backend the cached owner was built on.
+      const firstRunBackends = state.createBackend.mock.calls.length;
+      expect(firstRunBackends).toBe(1);
+      const followUpBackends = () => state.createBackend.mock.invocationCallOrder.slice(firstRunBackends);
       restore.mockClear();
       const currentDb = leaseDb(next);
       const nextDb = { ...currentDb, select: (columns?: Record<string, unknown>) => columns?.status && columns?.runnerProfileJson
@@ -2892,12 +2896,10 @@ describe("native warm session supervision", () => {
       if (mode === "closed-missing-checkpoint") {
         await expect(followUp).rejects.toThrow("native_runner_checkpoint_missing_after_closed_owner");
         expect(state.execute).toHaveBeenCalledTimes(2); // Initial run + failed attachment; no fresh session.
-        // No fallback backend was created after the dead owner was let go. The attachment
-        // attempt itself may come from the warm fast path, which makes no backend.
+        // The attachment to the cached owner is the warm fast path, which makes no backend, and
+        // no fallback backend is made after the dead owner is let go: the follow-up makes none.
         expect(detach).toHaveBeenCalledOnce();
-        const detachedAt = detach.mock.invocationCallOrder[0]!;
-        expect(state.createBackend.mock.invocationCallOrder.filter(order => order > detachedAt)).toEqual([]);
-        expect(state.createBackend.mock.calls.length).toBeLessThanOrEqual(2);
+        expect(followUpBackends()).toEqual([]);
         expect(close).not.toHaveBeenCalled();
         return;
       }
@@ -2905,6 +2907,10 @@ describe("native warm session supervision", () => {
       expect(answer.summary).toBe("completed");
       expect(state.execute).toHaveBeenCalledTimes(mode === "closed" ? 3 : 2);
       expect(attachmentAttempts).toBe(mode === "closed" || mode === "healthy" ? 1 : 0);
+      // A healthy owner is attached on the warm fast path: no backend. Every other follow-up makes
+      // exactly one, for its fresh owner, and only after the dead owner was let go.
+      expect(followUpBackends()).toHaveLength(mode === "healthy" ? 0 : 1);
+      if (mode !== "healthy") expect(followUpBackends()[0]).toBeGreaterThan(detach.mock.invocationCallOrder[0]!);
       expect(close).not.toHaveBeenCalled();
       if (mode === "healthy") expect(detach).not.toHaveBeenCalled();
     });
