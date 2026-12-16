@@ -13,6 +13,7 @@ import { heartbeatService } from "./heartbeat.js";
 import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
 import { continuationKeepsSession, retryKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { requestTaskRetry } from "./task-retry.js";
+import { freshSessionRetryContext } from "./native-runtime/fresh-session-retry-context.js";
 import { mergeCoalescedContextSnapshot } from "./heartbeat/run-preparation.js";
 // The context key a kept-session continuation carries (one resume per failed chain).
 const KEPT_SESSION_CONTINUATION_KEY = "keptSessionContinuation";
@@ -49,7 +50,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
 
   /** A Pi run that ended on a transient failure, the way staging leaves it, with its own sealed checkpoint and the task's saved session pointing at it. */
   async function failedPiRun(options: { driverKind?: string | null; errorCode?: string; context?: Record<string, unknown>; resultJson?: Record<string, unknown>;
-    pointer?: boolean; retryable?: boolean; chain?: boolean } = {}) {
+    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
     const errorCode = options.errorCode ?? "native_session_interrupted";
@@ -67,6 +68,16 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
         failureCode: "native_session_interrupted", failureDetail: { recoveryMode: "exact_checkpoint_resume", recoverable: true, providerSessionEstablished: true, checkpointExists: true }, leaseOwner: null }
       : { runId, companyId, issueId, phase: "terminal_failure", recoveryState: "blocked", failureCode: "native_continuation_requires_reconciliation", leaseOwner: null });
     let pointerRunId = runId;
+    if (options.lagging) {
+      // The original shape: A settled the earlier turns; the follow-up B resumed the session, took its own checkpoint and failed with a scheduled same-run resume.
+      // That return path never writes the failure record, so the saved pointer still names A.
+      const earlier = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: earlier, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded", driverKind: "pi_rpc",
+        nativeSessionId: sessionId, createdAt: new Date(finishedAt.getTime() - 31 * 60_000), startedAt: new Date(finishedAt.getTime() - 30 * 60_000),
+        finishedAt: new Date(finishedAt.getTime() - 20 * 60_000), contextSnapshot: { issueId },
+        runnerProfileJson: { sessionCheckpoint: { sessionId, identity: { companyId, agentId, issueId, runId: earlier, sessionId } } } });
+      pointerRunId = earlier;
+    }
     if (options.chain) {
       // A real chain: A settled the earlier turns; a later attempt was cancelled before any work (workspace busy); the failed run took no turn and carries a
       // checkpoint Paperclip rebound to it; the saved pointer still names A.
@@ -118,8 +129,23 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(context.forceFreshSession).toBeUndefined();
   }, 60_000);
 
-  it("keeps the session for the original shape: a failed run whose scheduled same-run resume was never claimed (retryable_failure)", async () => {
-    const f = await failedPiRun({ retryable: true, errorCode: "native_session_interrupted" });
+  it("keeps the session when the saved pointer LAGS a retryable failure (A settled, B resumed the session and failed)", async () => {
+    const context = await continuationAfterUnclaimedResume(await failedPiRun({ retryable: true, lagging: true, errorCode: "native_session_interrupted" }));
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
+    expect(context.forceFreshSession).toBeUndefined();
+  }, 60_000);
+
+  it("a typed admission refusal is never kept", async () => {
+    const refused = await failedPiRun({ errorCode: "runner_task_admission_rejected" });
+    expect(await continuationKeepsSession(db, { companyId, issueId: refused.issueId, agentId, sourceRunId: refused.runId })).toBe(false);
+  }, 60_000);
+
+  it("a successor never inherits its predecessor's kept-session stamp", () => {
+    expect(freshSessionRetryContext({ issueId: "i", keptSessionContinuation: true, forceFreshSession: true }).keptSessionContinuation).toBeUndefined();
+  });
+
+  /** The scheduled same-run resume was never claimed: the fallback records the continuation (ensureFreshContinuation) and the reconciliation delivers it. */
+  async function continuationAfterUnclaimedResume(f: { issueId: string; runId: string }) {
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" })).toMatchObject({ kind: "continued", delivery: "recorded" });
     const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
     await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
@@ -128,7 +154,11 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     const next = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
     expect(next).toHaveLength(1);
-    const context = next[0]!.contextSnapshot as Record<string, unknown>;
+    return next[0]!.contextSnapshot as Record<string, unknown>;
+  }
+
+  it("keeps the session for the original shape: a failed run whose scheduled same-run resume was never claimed (retryable_failure)", async () => {
+    const context = await continuationAfterUnclaimedResume(await failedPiRun({ retryable: true, errorCode: "native_session_interrupted" }));
     expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
     expect(context.forceFreshSession).toBeUndefined();
   }, 60_000);
