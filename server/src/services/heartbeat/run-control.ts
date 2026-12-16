@@ -1372,6 +1372,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
     await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId });
     const cancellable = (ids: string[]) => and(
+      eq(agentWakeupRequests.companyId, scope.companyId),
       inArray(agentWakeupRequests.id, ids),
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
       isNull(agentWakeupRequests.runId),
@@ -2297,6 +2298,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const cancelled = await tx.update(agentWakeupRequests).set({
         status: "cancelled", finishedAt: now, error: reason, updatedAt: now,
       }).where(and(
+        inArray(agentWakeupRequests.companyId, [...new Set(wakeups.map(row => row.companyId))]),
         inArray(agentWakeupRequests.id, wakeups.map(row => row.id)),
         inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), notStopHeldAnswer,
         isNull(agentWakeupRequests.runId),

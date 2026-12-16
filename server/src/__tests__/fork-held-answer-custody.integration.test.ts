@@ -583,7 +583,7 @@ describe("Stop-held question answers", () => {
     const runId = id(), turnId = id(), sourceInstanceId = id();
     const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
       status: "running", responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
-    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).returning();
     let seq = 0;
     async function append(eventType: string, kind?: string, itemId?: string) {
       const prpEvent = { turnId, itemId, payload: { kind } };
@@ -642,14 +642,16 @@ describe("Stop-held question answers", () => {
     expect(await f.start((await f.send()).id)).toBeNull();
   });
 
-  it("a settlement that fails never loses the provider's event: the event is stored and the answer stays reserved for its release", async () => {
-    const word = "YARROW";
+  it.each([
+    { word: "YARROW", errcode: "P0001", once: false, settled: false },
+    { word: "COWSLIP", errcode: "40001", once: true, settled: true },
+  ])("a settlement that fails never loses the provider's event; a retryable failure reaches the append's own retry ($errcode)", async ({ word, errcode, once, settled }) => {
     const f = await stopped(word);
     const { companyId, issueId, agentId, userId } = f;
     const runId = id(), turnId = id(), sourceInstanceId = id();
     const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
       status: "running", responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
-    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).returning();
     let seq = 0;
     async function append(eventType: string, kind?: string, itemId?: string) {
       const prpEvent = { turnId, itemId, payload: { kind } };
@@ -677,9 +679,12 @@ describe("Stop-held question answers", () => {
     await append("item.completed", "steering_acknowledgement", `${turnId}:steer:${message.id}`);
     await adapter.withLockedTarget(input, locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: [] }));
     expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: runId });
-    // A real database fault in the settlement: this table refuses to record a delivery.
-    await db.execute(sql`create or replace function refuse_settlement() returns trigger language plpgsql as $$ begin
-      raise exception 'settlement_fault'; end $$`);
+    // A real database fault in the settlement: this table refuses to record a delivery (once, for a retryable code).
+    await db.execute(sql`drop sequence if exists refuse_settlement_seq`);
+    await db.execute(sql`create sequence refuse_settlement_seq`);
+    await db.execute(sql.raw(`create or replace function refuse_settlement() returns trigger language plpgsql as $$ begin
+      ${once ? "if nextval('refuse_settlement_seq') > 1 then return new; end if;" : ""}
+      raise exception 'settlement_fault' using errcode = '${errcode}'; end $$`));
     await db.execute(sql`create trigger refuse_settlement before update on issue_question_response_deliveries
       for each row when (new.status = 'delivered') execute function refuse_settlement()`);
     try {
@@ -691,7 +696,7 @@ describe("Stop-held question answers", () => {
       eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "item.started"),
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' = ${`${turnId}:steered`}`));
     expect(stored, "the provider's event is kept when its settlement fails").toHaveLength(1);
-    expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: runId });
+    expect(await f.delivery()).toMatchObject({ status: settled ? "delivered" : "reserved", targetRunId: runId });
   });
 
   it.each([
@@ -856,7 +861,7 @@ describe("Stop-held question answers", () => {
     const runId = id(), turnId = id(), sourceInstanceId = id();
     const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
       status: "running", responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
-    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).returning();
     let seq = 0;
     async function append(eventType: string, payload: Record<string, unknown>, itemId?: string) {
       const prpEvent = { turnId, itemId, payload };
@@ -1274,7 +1279,7 @@ describe("Stop-held question answers", () => {
     const runId = id(), turnId = id(), sourceInstanceId = id();
     const [run] = await db.insert(runs).values({ companyId, agentId, issueId, id: runId, nativeIssueId: issueId, runtimeMode: "native",
       status: "running", responsibleUserId: authorId, contextSnapshot: { issueId } }).returning();
-    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).returning();
     let seq = 0;
     const append = (eventType: string, payload: Record<string, unknown>, itemId?: string) => {
       const prpEvent = { turnId, itemId, payload };

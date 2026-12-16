@@ -1682,7 +1682,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       await notifyStrandedAgentStatus(tx, { companyId: current.companyId, agentId: current.agentId });
       await tx.update(agentWakeupRequests)
         .set({ status, ...patch, updatedAt: new Date() })
-        .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
+        .where(and(eq(agentWakeupRequests.id, wakeupRequestId), eq(agentWakeupRequests.companyId, current.companyId), ne(agentWakeupRequests.status, "cancelled")));
       const activeWakeStatuses = new Set(["queued", "claimed", "deferred_issue_execution"]);
       if (
         current.reason === "native_completion_review" &&

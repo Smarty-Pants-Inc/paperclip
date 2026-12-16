@@ -188,6 +188,9 @@ async function withAnswerEvidence(db: Db, inputs: readonly AppendHeartbeatRunEve
       try {
         await tx.transaction(settlement => answerCustody.accept(settlement as unknown as Db, receipt.row));
       } catch (error) {
+        // A deadlock, a serialization failure or a lost connection is for the append's own retry (or the
+        // caller's), which redoes the event and its settlement together. Only a local failure is kept apart.
+        if (mustReachAppendRetry(error)) throw error;
         logger.warn({ err: error, runId: receipt.row.runId, eventType: receipt.row.eventType },
           "an answer's settlement failed; the provider event is kept and the answer stays reserved");
       }
@@ -203,6 +206,23 @@ export async function appendHeartbeatRunEvent(
   input = withAttemptOwner(input);
   return trackRunIntake(input.runId, "write", input.eventType,
     () => retryRunEventAppend(db, async () => (await withAnswerEvidence(db, [input], async target => [await appendRunEvent(target, input)]))[0]!));
+}
+
+const LOST_CONNECTION_CODES = new Set(["CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
+  "ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT"]);
+
+/** A retryable lock or serialization failure, a lost connection, or a transaction the server ended (class 08, 57P). */
+function mustReachAppendRetry(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  while (typeof current === "object" && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && (code === "40P01" || code === "40001" || code.startsWith("08") || code.startsWith("57P") ||
+        LOST_CONNECTION_CODES.has(code))) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 function isRetryableRunEventError(error: unknown): boolean {

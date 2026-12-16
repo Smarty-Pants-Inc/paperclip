@@ -1135,6 +1135,7 @@ export function questionResponseDeliveryService(
         .where(
           and(
             eq(issueQuestionResponseDeliveries.id, input.delivery.id),
+            eq(issueQuestionResponseDeliveries.companyId, input.delivery.companyId),
             eq(issueQuestionResponseDeliveries.status, "delivering"),
             eq(
               issueQuestionResponseDeliveries.attemptCount,
