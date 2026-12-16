@@ -100,7 +100,7 @@ function initialsForName(name: string) {
 }
 
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
-/** The words under a person's queued message, when the thread knows more than "Queued" (e.g. it goes into the live reply). */
+/** The words under a person's queued or sending message, when the thread knows more (e.g. it goes into the live reply). */
 export const TaskChatQueuedLabel = createContext<((item: TaskChatMessageItem) => string | undefined) | null>(null);
 /** Live, saved and relocated answers use the same header box. */
 export function TaskChatAnswerIdentity({ children }: { children: ReactNode }) {
@@ -512,7 +512,7 @@ function TaskChatBubbleContent({
       {footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
       {footer !== undefined ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
-          <span>{item.optimistic === "queued" ? queuedLabelFor?.(item) ?? "Queued" : "Sending…"}</span>
+          <span>{queuedLabelFor?.(item) ?? (item.optimistic === "queued" ? "Queued" : "Sending…")}</span>
           {item.optimistic === "queued" ? queuedAction : null}
         </span>
       ) : attachedTurn ? (
