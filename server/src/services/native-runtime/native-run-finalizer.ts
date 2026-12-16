@@ -1566,6 +1566,8 @@ async function recoverCommittedNativeChatResponseInScope(
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
               presentationDecision: { ...resolved.decision,
                 reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_reused"] },
+              // The final the reused reply holds (resolver-proven, ids only): the thread pairs them by it.
+              ...(resolved.heldFinal?.commentId === resolved.decision.commentId ? { presentationHeldFinal: resolved.heldFinal } : {}),
             })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
           }).where(eq(heartbeatRuns.id, run.id));
           return false;
