@@ -111,9 +111,12 @@ export async function nativeWorkspaceExportPendingForLease(db: Db, lease: Worksp
   return await held();
 }
 
-export async function nativeWorkspaceExportPendingForResource(db: Db, lease: WorkspaceSourceLease, resumingRunId: string | null) {
-  if (!lease.provider || !lease.providerLeaseId || lease.provider === "local") return false;
-  const sources = await db.select({ lease: { id: environmentLeases.id, companyId: environmentLeases.companyId,
+/**
+ * Every lease row ever written for the lease's sandbox, with the run and workspace each one belongs to. A sandbox that a conversation
+ * keeps gets one new row per message, so this read must not cost more per row than the question needs.
+ */
+export function nativeWorkspaceExportSources(db: Db, lease: WorkspaceSourceLease) {
+  return db.select({ lease: { id: environmentLeases.id, companyId: environmentLeases.companyId,
     heartbeatRunId: environmentLeases.heartbeatRunId, provider: environmentLeases.provider, providerLeaseId: environmentLeases.providerLeaseId,
     issueId: environmentLeases.issueId, executionWorkspaceId: environmentLeases.executionWorkspaceId,
     environmentId: environmentLeases.environmentId, metadata: environmentLeases.metadata },
@@ -124,7 +127,12 @@ export async function nativeWorkspaceExportPendingForResource(db: Db, lease: Wor
     eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))).leftJoin(executionWorkspaces, and(
       eq(executionWorkspaces.companyId, heartbeatRuns.companyId),
       sql`${executionWorkspaces.id}::text = ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}'`,
-    )).where(and(eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
+    )).where(and(eq(environmentLeases.provider, lease.provider!), eq(environmentLeases.providerLeaseId, lease.providerLeaseId!)));
+}
+
+export async function nativeWorkspaceExportPendingForResource(db: Db, lease: WorkspaceSourceLease, resumingRunId: string | null) {
+  if (!lease.provider || !lease.providerLeaseId || lease.provider === "local") return false;
+  const sources = await nativeWorkspaceExportSources(db, lease);
   for (const source of sources) {
     if (source.lease.id === lease.id && source.lease.heartbeatRunId === resumingRunId) continue;
     const remote = matchPreparedRemoteWorkspaceSource({ lease: source.lease, run: { ...source.run,
