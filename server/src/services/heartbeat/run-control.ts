@@ -211,10 +211,15 @@ function keepStopFailure(kept: { error: unknown } | null, error: unknown) {
   return kept && !nativeStopPending(kept.error) ? kept : { error };
 }
 
+const agentStopFailed = (candidate: unknown) => candidate instanceof HttpError && candidate.status === 500
+  && (candidate.details as { code?: unknown } | undefined)?.code === "agent_stop_failed";
+
 /** A failed Stop's own error can carry a run's private text (a database error names its bound values), so an
- * agent stop throws this fixed error instead: only the run, its agent, and the error's class name and code. */
+ * agent stop throws this fixed error instead: only the run, its agent, and the error's class name and code.
+ * A run whose Stop committed starts the agent's next run, which for a terminated agent sweeps its runs again;
+ * that sweep's fixed error names the run that is still working, so it is kept as it is. */
 function safeStopFailure(error: unknown, runId: string, agentId: string) {
-  if (nativeStopPending(error)) return error;
+  if (nativeStopPending(error) || agentStopFailed(error)) return error;
   const id = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9_]{1,64}$/.test(value) ? value : undefined;
   const code = postgresErrorCode(error) ?? (error instanceof HttpError ? (error.details as { code?: unknown } | undefined)?.code : undefined);
   return new HttpError(500, "Agent stop failed", { code: "agent_stop_failed", runId, agentId,
