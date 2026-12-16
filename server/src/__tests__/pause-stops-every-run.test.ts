@@ -244,6 +244,26 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(await pendingBudgetRunIdsForScopeQuery(db, scope)).toEqual([]);
   }, 90_000);
 
+  it("a Pause keeps the 409 and retry advice when Stop cannot lock the task", async () => {
+    const companyId = await newCompany();
+    const { agentId, runIds: [runId] } = await agentWithRuns(companyId, ["live"]);
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Busy task", status: "in_progress",
+      priority: "medium", assigneeAgentId: agentId, executionRunId: runId! });
+    await db.update(heartbeatRuns).set({ issueId, scopeKind: "issue", contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runId!));
+
+    // Hold the task row through every attempt to commit the run's cancellation.
+    const pause = await db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("no key update");
+      return request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+    });
+
+    expect(await runStatus(runId!)).toBe("running");
+    expect({ status: pause.status, body: pause.body }).toMatchObject({ status: 409, body: {
+      code: "run_stop_busy", error: "The task is busy, so Stop could not finish. Try Stop again.", details: { runId },
+    } });
+  }, 90_000);
+
   it("a failed Stop keeps a run's private text out of the request log and the answer", async () => {
     const companyId = await newCompany();
     const { agentId, runIds: [brokenRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
