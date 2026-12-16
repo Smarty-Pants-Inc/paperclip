@@ -27,13 +27,6 @@ export interface ObjectRunLogStoreOptions {
   keyPrefix: string;
   flushMs?: number;
   segmentBytes?: number;
-  /**
-   * The execution caller's contract (the server's run-log store sets it). A run's signal aborts on Stop and on a shutdown
-   * that drains runs before the final flush. With this set, that signal only refuses NEW writes: bytes already admitted are
-   * still published (the upload-slot queue is waited on without it, and the journal bounds each operation with its own
-   * clock), so a Stop never discards what was admitted. Off, the signal also cancels publication, as upstream's does.
-   */
-  publishAdmittedBytesPastAbort?: boolean;
 
   assertWriterAuthority: (input: RunLogBeginInput) => Promise<void>;
 }
@@ -59,6 +52,7 @@ interface WriterState {
   admitting: Set<Promise<unknown>>;
   failure?: unknown;
   signal?: AbortSignal;
+  publishPastAbort?: boolean;
   releaseUploadDemand: () => void;
   sourcePrefixVerified: boolean;
   coverageEligible: boolean;
@@ -68,7 +62,8 @@ interface WriterState {
 export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunLogStore {
   const flushMs = options.flushMs ?? 1000;
   const segmentBytes = options.segmentBytes ?? MAX_SEGMENT_BYTES;
-  const publicationSignal = (state: { signal?: AbortSignal }) => options.publishAdmittedBytesPastAbort ? undefined : state.signal;
+  // Per handle: the execution that owns it opts in (RunLogBeginInput.publishAdmittedBytesPastAbort); a repair keeps upstream's cancellation.
+  const publicationSignal = (state: { signal?: AbortSignal; publishPastAbort?: boolean }) => state.publishPastAbort ? undefined : state.signal;
   if (
     !Number.isSafeInteger(flushMs) ||
     flushMs < 1 ||
@@ -322,6 +317,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         closed: false,
         admitting: new Set(),
         signal: input.signal,
+        publishPastAbort: input.publishAdmittedBytesPastAbort === true,
         releaseUploadDemand: trackObjectJournalWriter(),
         sourcePrefixVerified,
         coverageEligible: true,
