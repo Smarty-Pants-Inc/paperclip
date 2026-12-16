@@ -1586,8 +1586,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           if (caseHandoffRetryClaimed) cancellableStatuses.push("failed");
         }
         const requestedAt = new Date().toISOString();
-        // A Retry joins a scheduled run unless the promotion fence is on it. Stop's later fence write always follows for
-        // such a run, so its first write carries the fence too: no click can join between the two.
+        // A Retry joins a scheduled run unless the promotion fence is on it. Stop's later fence write follows unless the Stop
+        // carries a request id, or a legacy run's runtime is already set; then this first write's fence is the one that holds.
+        // Either way the first write carries the fence too: no click can join between the two.
         const guardedCancellation = options.expectedStatus || currentRun.status === "scheduled_retry" ? {
           cancellation: (currentRun.resultJson?.startupCancellation ? readRunCancellation(currentRun.resultJson) : null)
             ?? requestedRunCancellation(options.resultJson ?? {}, reason),
