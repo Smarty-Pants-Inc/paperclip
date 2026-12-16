@@ -1,3 +1,4 @@
+import { withPreBacktickAssignmentRule } from "@paperclipai/adapter-utils";
 import { redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
@@ -422,7 +423,9 @@ export async function authorizeNativeChatReviewPresentation(
     nativeSha256(acceptedResult) === marker.semanticSha256 &&
     nativeSha256(record(acceptedResult).summary) === marker.summarySha256 &&
     (presentedSha256 === marker.semanticSha256 ||
-      presentedSha256 === nativeSha256(redactNativeResultText(acceptedResult)));
+      presentedSha256 === nativeSha256(redactNativeResultText(acceptedResult)) ||
+      // A copy masked before backtick-quoted values were masked.
+      presentedSha256 === nativeSha256(withPreBacktickAssignmentRule(() => redactNativeResultText(acceptedResult))));
   if (
     !decision ||
     nativeSha256({ ...stored, decisionId: decision.id }) !==

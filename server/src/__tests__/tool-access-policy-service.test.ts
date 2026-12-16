@@ -37,7 +37,7 @@ import {
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
-import { canonicalToolArguments, signToolArguments } from "../services/tool-content-guards.js";
+import { canonicalToolArguments, historicalToolRequestIdentities, signToolArguments, summarizeToolValue } from "../services/tool-content-guards.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/index.js";
 import { NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS, newStandardAgentGrantScope } from "../lib/agent-permissions.js";
@@ -979,6 +979,30 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(await svc.recordInvocation(input, decision)).toMatchObject({ replayed: true,
       invocation: { id: first.invocation.id, resultSummary } });
     expect(await db.select().from(toolInvocations)).toHaveLength(1);
+  });
+
+  it("keeps the request identity of Markdown arguments when the masker learns a new shape", async () => {
+    // A request identity is keyed (HMAC) only for arguments the masker hides. Writes saved before a masker change keep
+    // their identity, so a retried send after the upgrade replays instead of running again: a change to what the
+    // masker hides in output (here a backtick-quoted value) must not move the identity of ordinary arguments.
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection } = await createTool(db, company.id);
+    await db.insert(principalPermissionGrants).values(sendEmailGrantRow(company, agent));
+    const svc = toolAccessPolicyService(db, { toolActionSigningSecret: "identity-fixture-key" });
+    const markdown = { to: "ops@example.com", body: "Set `API_TOKEN=` then `retry`, and keep `GREETING=hello`." };
+    const input = { companyId: company.id, actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      request: { connectionId: connection.id, toolName: "send_email", arguments: markdown, sideEffecting: true } };
+    const decision = await svc.decide(input);
+    const first = await svc.recordInvocation(input, decision);
+    const plain = createHash("sha256").update(canonicalToolArguments(markdown)).digest("hex");
+    expect(first.invocation.argumentsHash).toBe(plain);
+    // The earlier identities an approval or a replay is matched against stay the same too.
+    expect(summarizeToolValue(markdown).sha256).toBe(plain);
+    expect(historicalToolRequestIdentities(markdown, null)).toEqual([plain]);
+    expect(summarizeToolValue(markdown).summary).toContain("`API_TOKEN=`***REDACTED***`retry`");
+    expect(await svc.recordInvocation(input, decision)).toMatchObject({ replayed: true, invocation: { id: first.invocation.id } });
+    expect(await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, company.id))).toHaveLength(1);
   });
 
   it("uses authenticated legacy arguments to distinguish an exact retry from a new secret operation", async () => {

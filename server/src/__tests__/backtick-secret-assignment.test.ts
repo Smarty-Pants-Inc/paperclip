@@ -57,12 +57,12 @@ describe("a backtick-quoted secret-named assignment", () => {
     return app;
   }
 
-  async function served(runId: string) {
+  async function served(runId: string, withLog: boolean) {
     const app = boardApp();
     const run = await request(app).get(`/api/heartbeat-runs/${runId}`).expect(200);
     const events = await request(app).get(`/api/heartbeat-runs/${runId}/events`).expect(200);
-    const log = await request(app).get(`/api/heartbeat-runs/${runId}/log`);
-    return { run: run.body, events: events.body, log: log.status === 200 ? log.body : null };
+    const log = withLog ? (await request(app).get(`/api/heartbeat-runs/${runId}/log`).expect(200)).body : null;
+    return { run: run.body, events: events.body, log };
   }
 
   it("is masked when a new run writes it, in the stored log, events and excerpts and as served", async () => {
@@ -83,10 +83,14 @@ describe("a backtick-quoted secret-named assignment", () => {
       expect(finished?.status, JSON.stringify(finished)).toBe("succeeded");
       const storedLog = (await heartbeat.readLog(run!.id)).content;
       const storedEvents = JSON.stringify(await heartbeat.listEvents(run!.id));
-      const { run: servedRun, events, log } = await served(run!.id);
+      const { run: servedRun, events, log } = await served(run!.id, true);
+      expect(typeof (log as { content?: unknown }).content).toBe("string");
       // The process adapter also keeps its raw stdout and stderr in result_json; that copy is not masked on write for any
-      // shape (a separate finding), so it is left out here.
-      const withoutAdapterResult = (row: unknown) => JSON.stringify({ ...(row as Record<string, unknown>), resultJson: null });
+      // shape (a separate finding), so only those two fields are left out. The rest of result_json is compared.
+      const withoutAdapterResult = (row: unknown) => {
+        const { stdout: _stdout, stderr: _stderr, ...result } = ((row as { resultJson?: Record<string, unknown> }).resultJson ?? {});
+        return JSON.stringify({ ...(row as Record<string, unknown>), resultJson: result });
+      };
       for (const text of [storedLog, storedEvents, withoutAdapterResult(finished), withoutAdapterResult(servedRun), JSON.stringify(events), JSON.stringify(log)]) {
         expect(text).not.toContain(value);
         expect(text).not.toContain(spaced);
@@ -119,7 +123,7 @@ describe("a backtick-quoted secret-named assignment", () => {
     const before = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const beforeEvents = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
 
-    const { run, events } = await served(runId);
+    const { run, events } = await served(runId, false);
     expect(JSON.stringify(run.runnerProfileJson)).not.toContain(value);
     expect(run.runnerProfileJson.sessionCheckpoint.semanticResult.summary).toBe("HANDOVER_TOKEN=`***REDACTED***`");
     expect(JSON.stringify(events)).not.toContain(value);
