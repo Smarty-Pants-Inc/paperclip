@@ -138,7 +138,12 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE || neverRan ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
       and ${workspaceOperations.status} = 'succeeded' and ${workspaceOperations.metadata}->>'boundary' = 'initial'
       and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
-      and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []))).limit(1);
+      and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []),
+    // A never-ran run's finished configuration freshness receipt: its recorder runs no command and touches no
+    // file (recordWorkspaceConfigFreshnessOperation); a refresh or replace records its file work under its own
+    // phases, which still count. Its place among the local command phases only stamps an owner on the row.
+    ...(neverRan ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
+      and ${workspaceOperations.status} = 'succeeded')`] : []))).limit(1);
   if (operation) return { proven: false, reason: "workspace_operation_recorded" };
   if (beforeProviderTurn) {
     const [unsettled] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
