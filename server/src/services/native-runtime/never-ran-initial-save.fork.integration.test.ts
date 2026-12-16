@@ -223,9 +223,12 @@ suite("a native run cut off before any Runner command hands its initial save on 
     await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: next, lease: await lease(nextLease),
       target: await target("reused-box", nextLease) });
     await recordFreshness(next, first.workspaceId);
-    const ops = await db.select({ phase: workspaceOperations.phase }).from(workspaceOperations)
+    const ops = await db.select({ phase: workspaceOperations.phase, status: workspaceOperations.status,
+      executionWorkspaceId: workspaceOperations.executionWorkspaceId }).from(workspaceOperations)
       .where(eq(workspaceOperations.heartbeatRunId, next));
     expect(ops.map(op => op.phase).filter(phase => phase === "remote_workspace_snapshot")).toEqual([]);
+    // The recorder swallows its own errors, so the receipt this case is about must be shown to exist.
+    expect(ops).toContainEqual({ phase: "workspace_config_freshness", status: "succeeded", executionWorkspaceId: first.workspaceId });
     if (commanded) await journalCommand(next);
     const [failed] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(),
       errorCode: "native_session_interrupted", error: "native_session_interrupted", nativePhase: "terminal_failure",
