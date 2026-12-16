@@ -11084,6 +11084,9 @@ export function issueRoutes(
           if (!ownWrite.allowed)
             throw forbidden(ownWrite.explanation, authorizationDeniedDetails(ownWrite));
           if (existing.companyId !== req.actor.companyId) throw notFound("Issue not found");
+          // A person's own chat stays theirs, as with Retry. Work bound to an
+          // external chat (a connected channel) is agent work and may be restored.
+          if (existing.conversationAgentId) throw forbidden("Only the conversation owner can restore a chat run");
           await retryGrant.recordAgentTaskRestore(db, { companyId: req.actor.companyId, issueId: existing.id,
             agentId: req.actor.agentId, runId, grantedByUserId: grantor.userId,
             recoveryActionId: typeof req.body.actionId === "string" ? req.body.actionId : null });

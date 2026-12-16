@@ -229,4 +229,18 @@ suite("an agent holding a board user's Retry grant restores a board-owned reconc
     expect(runs.map((run) => run.responsibleUserId)).toEqual([OTHER_USER]);
     expect(wakes.map((wake) => `${wake.requestedByActorType}:${wake.requestedByActorId}`)).toEqual(["system:execution-recovery"]);
   }, 60_000);
+  it("refuses a restore on a person's own chat, and allows one on work bound to an external chat", async () => {
+    await grantLead();
+    const ownChat = await heldTask({ assigneeAgentId: workerId, conversationAgentId: workerId, conversationUserId: OTHER_USER,
+      conversationState: "active", createdByUserId: OTHER_USER });
+    const refused = await restore(lead(), ownChat);
+    expect(refused.status).toBe(403);
+    expect(refused.body.error).toBe("Only the conversation owner can restore a chat run");
+    expect(await holdOf(ownChat.holdId)).toMatchObject({ status: "active" });
+
+    const channelTask = await heldTask({ originKind: "chat_channel", createdByUserId: OTHER_USER });
+    const allowed = await restore(lead(), channelTask);
+    expect(allowed.status, JSON.stringify(allowed.body)).toBe(200);
+    expect(await holdOf(channelTask.holdId)).toMatchObject({ status: "resolved", outcome: "restored" });
+  }, 60_000);
 });
