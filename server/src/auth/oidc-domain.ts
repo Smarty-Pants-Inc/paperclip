@@ -124,6 +124,23 @@ export function readLocation(headers: unknown): string | null {
  * The address a refused person returns to, with one generic error code in place of the library's own (sign-up closed, account
  * not linked, no user info...), which would tell them what exists here. Null when the address carries no error.
  */
+/**
+ * Whether a return address the browser asked for is the application's own: a path on this origin, or an absolute address whose
+ * origin is the configured public one. The library's own check accepts every origin of the trusted list, which can hold
+ * several (aliases, a second hostname); the sign-in returns only to the application.
+ */
+export function isOwnReturnTarget(target: unknown, ownOrigin: string | null): boolean {
+  if (target === undefined || target === null) return true;
+  if (typeof target !== "string" || target.length === 0 || /[\\\u0000-\u001f]/.test(target)) return false;
+  if (target.startsWith("/")) return !target.startsWith("//");
+  if (!ownOrigin) return false;
+  try {
+    return new URL(target).origin === ownOrigin;
+  } catch {
+    return false;
+  }
+}
+
 export function genericRefusalLocation(location: string): string | null {
   const absolute = /^[a-z][a-z0-9+.-]*:/i.test(location);
   let url: URL;
@@ -148,3 +165,8 @@ export function providerTokensCleared(account: object): Record<string, null> {
   }
   return cleared;
 }
+
+/** Every field of an account row that holds what the provider sent, nulled. */
+export const ALL_PROVIDER_TOKENS_NULL = {
+  accessToken: null, refreshToken: null, idToken: null, accessTokenExpiresAt: null, refreshTokenExpiresAt: null,
+} as const;

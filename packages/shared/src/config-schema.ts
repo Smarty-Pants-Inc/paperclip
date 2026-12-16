@@ -68,7 +68,8 @@ export const authOidcConfigSchema = z.object({
    * The one email domain whose people may sign in. When set, the email must be verified and in this domain, and a
    * person whose local email is unverified may be linked if sign-up is closed.
    */
-  allowedDomain: z.string().trim().toLowerCase()
+  // ASCII is checked on the trimmed value, before the case is folded: a few non-ASCII letters fold to ASCII ones.
+  allowedDomain: z.string().trim().regex(/^[\x21-\x7e]+$/).toLowerCase()
     .regex(/^(?=.{3,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/)
     .optional(),
 }).strict();

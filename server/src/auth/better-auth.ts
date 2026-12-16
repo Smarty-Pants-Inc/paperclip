@@ -19,7 +19,9 @@ import {
   emailIsInDomain,
   isGoogleDiscoveryUrl,
   oidcClientSecret,
+  ALL_PROVIDER_TOKENS_NULL,
   genericRefusalLocation,
+  isOwnReturnTarget,
   providerTokensCleared,
   readLocation,
   readVerifiedIdTokenClaims,
@@ -59,6 +61,8 @@ type BetterAuthSessionResolver = {
 };
 
 type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver & Pick<Auth, "options" | "$context">;
+
+const OIDC_START_PATHS = new Set(["/sign-in/social", "/link-social", "/sign-in/oauth2", "/oauth2/link"]);
 
 type OidcUserInfo = { sub: string; email: string; emailVerified: boolean; name: string; image?: string };
 
@@ -279,6 +283,10 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     );
   }
   const oidc = config.authOidc;
+  // The application's own origin: where the sign-in may return to besides a path on it.
+  const ownOrigin = (() => {
+    try { return publicUrl ? new URL(publicUrl).origin : null; } catch { return null; }
+  })();
   const oidcSecret = oidc ? oidcClientSecret(oidc) : undefined;
   if (oidc && !oidcSecret) {
     throw new Error("OIDC login requires a client secret in PAPERCLIP_AUTH_OIDC_CLIENT_SECRET");
@@ -329,6 +337,13 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
               if ((ctx.path === "/sign-in/social" || ctx.path === "/link-social") && ctx.body && typeof ctx.body === "object" && "idToken" in ctx.body) {
                 throw new APIError("BAD_REQUEST", { message: "Sign in through the provider's own page" });
               }
+              // The sign-in returns to the application itself, not to every origin of the trusted list.
+              if (OIDC_START_PATHS.has(ctx.path) && ctx.body && typeof ctx.body === "object") {
+                const body = ctx.body as Record<string, unknown>;
+                if (![body.callbackURL, body.errorCallbackURL, body.newUserCallbackURL].every((target) => isOwnReturnTarget(target, ownOrigin))) {
+                  throw new APIError("BAD_REQUEST", { message: "Invalid return address" });
+                }
+              }
             }),
             // One generic refusal code in the address the person returns to: not which check refused them.
             after: createAuthMiddleware(async (ctx) => {
@@ -363,12 +378,13 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
             };
           },
         },
-        // A later sign-in refreshes the stored tokens: not for this provider either.
+        // A later refresh of the stored tokens keeps none either. A refresh update names no provider, so this does not depend on
+        // it: the only accounts of this instance besides this provider's are password ones, which hold no provider token, and
+        // every update nulls them, which also clears a value stored before.
         ...(oidc
           ? {
               update: {
-                before: async (account: { providerId?: string }) =>
-                  account.providerId === oidc.providerId ? { data: { ...account, ...providerTokensCleared(account) } } : undefined,
+                before: async (account: object) => ({ data: { ...account, ...ALL_PROVIDER_TOKENS_NULL } }),
               },
             }
           : {}),
