@@ -203,12 +203,22 @@ async function withBudgetStopDelivery<T>(db: Db, work: () => Promise<T>): Promis
  * messages it deferred for delivery once the pause lifts. */
 export type StopInvocationOptions = { preservePauseDeferred?: boolean; trigger?: string };
 
+const nativeStopPending = (candidate: unknown) => candidate instanceof HttpError && candidate.status === 409
+  && (candidate.details as { code?: unknown } | undefined)?.code === "native_stop_pending";
 /** The one error an agent stop throws: the first Stop that failed, or else a Stop recorded
  * that its owner has not acknowledged yet (409 native_stop_pending), which the owner honors later. */
 function keepStopFailure(kept: { error: unknown } | null, error: unknown) {
-  const pending = (candidate: unknown) => candidate instanceof HttpError && candidate.status === 409
-    && (candidate.details as { code?: unknown } | undefined)?.code === "native_stop_pending";
-  return kept && !pending(kept.error) ? kept : { error };
+  return kept && !nativeStopPending(kept.error) ? kept : { error };
+}
+
+/** A failed Stop's own error can carry a run's private text (a database error names its bound values), so an
+ * agent stop throws this fixed error instead: only the run, its agent, and the error's class name and code. */
+function safeStopFailure(error: unknown, runId: string, agentId: string) {
+  if (nativeStopPending(error)) return error;
+  const id = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9_]{1,64}$/.test(value) ? value : undefined;
+  const code = postgresErrorCode(error) ?? (error instanceof HttpError ? (error.details as { code?: unknown } | undefined)?.code : undefined);
+  return new HttpError(500, "Agent stop failed", { code: "agent_stop_failed", runId, agentId,
+    errorClass: id((error as { constructor?: { name?: unknown } } | null)?.constructor?.name), errorCode: id(code) });
 }
 
 /** Cancellation shares executor ownership and delegates lifecycle and admission effects. */
@@ -2073,7 +2083,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         if (await keepQueuedRunForCompanyPause(db, run.id, reason, stop)) continue;
         await cancelRunInternal(run.id, reason, { errorCode, nativeAckWaitMs: 0 });
       } catch (error) {
-        failure = keepStopFailure(failure, error);
+        failure = keepStopFailure(failure, safeStopFailure(error, run.id, agentId));
       }
     }
     if (failure) throw failure.error;

@@ -274,6 +274,9 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(requestLine).toBeDefined();
     // No log line carries the private text, by message, query values, stack or cause.
     expect(lines.filter(line => line.includes(marker))).toEqual([]);
+    // What it keeps: the run, its agent, and the database error's class and code.
+    expect(JSON.parse(requestLine!).errorContext.details).toEqual({ code: "agent_stop_failed", runId: brokenRunId, agentId,
+      errorClass: "DrizzleQueryError", errorCode: "P0001" });
   }, 90_000);
 
   it("terminating an agent stops its other run when one run's Stop fails, and throws that failure", async () => {
