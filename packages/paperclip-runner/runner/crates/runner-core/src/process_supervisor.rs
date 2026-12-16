@@ -28,6 +28,7 @@ use uuid::Uuid;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::durable::redact_text;
 use crate::local_runner::LocalRunnerError;
 
 const PROCESS_OUTPUT_QUEUE_CAPACITY: usize = 256;
@@ -986,6 +987,9 @@ pub struct SupervisedProcess {
     stdout_failed: Cell<bool>,
     /// Diagnostic only: the provider's most recent stderr lines (bounded).
     recent_stderr: RefCell<VecDeque<String>>,
+    /// Ours: whether a turn has started on this process, so the next turn
+    /// starts a fresh stderr record.
+    stderr_turn_started: Cell<bool>,
     process_group_id: u32,
     shutdown_grace: Duration,
     finished: bool,
@@ -1245,6 +1249,7 @@ impl SupervisedProcess {
             stdout_closed: Cell::new(false),
             stdout_failed: Cell::new(false),
             recent_stderr: RefCell::new(VecDeque::new()),
+            stderr_turn_started: Cell::new(false),
             process_group_id,
             shutdown_grace,
             finished: false,
@@ -1347,7 +1352,11 @@ impl SupervisedProcess {
     }
 
     /// Diagnostic only: keep the last 40 stderr lines (each capped at 512 bytes).
+    /// Ours: the kept copy is redacted from the complete line before the cap,
+    /// because a secret cut first leaves a fragment the redactor cannot match.
+    /// The queued line itself is not changed.
     fn keep_recent_stderr(&self, line: &str) {
+        let line = redact_text(line);
         let mut recent = self.recent_stderr.borrow_mut();
         if recent.len() >= 40 {
             recent.pop_front();
@@ -1357,6 +1366,15 @@ impl SupervisedProcess {
             end -= 1;
         }
         recent.push_back(line[..end].to_owned());
+    }
+
+    /// Diagnostic only. Ours: call before each turn starts. The stderr record
+    /// belongs to one turn: a later turn on the same (warm) process starts it
+    /// empty, and lines read before the process's first turn stay with that turn.
+    pub(crate) fn begin_turn_stderr_record(&self) {
+        if self.stderr_turn_started.replace(true) {
+            self.recent_stderr.borrow_mut().clear();
+        }
     }
 
     /// Diagnostic only: the most recent stderr lines taken from the queue by

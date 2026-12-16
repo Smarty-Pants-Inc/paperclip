@@ -2282,6 +2282,8 @@ impl CodexProvider {
         if let Some(collaboration_mode) = collaboration_mode {
             turn_params_object.insert("collaborationMode".to_owned(), collaboration_mode);
         }
+        // Ours: the exit diagnostic's stderr record covers this turn only.
+        self.process.begin_turn_stderr_record();
         let result = match self.request_classified("turn/start", turn_params) {
             Ok(result) => result,
             Err(ProviderRequestError::Rejected(error)) => {
@@ -2884,17 +2886,12 @@ impl CodexProvider {
     /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
     /// After an exit, first read the lines still queued (bounded wait, ends at
     /// stderr close). Ours: then report the supervisor's record, which keeps
-    /// every stderr line any reader took, in arrival order: the lines read by
-    /// the turn's polling as well as those read while waiting for a reply.
+    /// every stderr line any reader took during this turn, in arrival order,
+    /// each redacted from its complete line before its 512-byte cap: the lines
+    /// read by the turn's polling as well as those read while waiting for a reply.
     pub(crate) fn recent_stderr_tail(&mut self) -> String {
         self.drain_provider_diagnostics(Duration::from_millis(200));
-        let joined = self
-            .process
-            .recent_stderr()
-            .iter()
-            .map(|line| redact_text(line))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let joined = self.process.recent_stderr().join("\n");
         let mut start = joined.len().saturating_sub(4096);
         while !joined.is_char_boundary(start) {
             start += 1;
