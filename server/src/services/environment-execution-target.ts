@@ -1,4 +1,5 @@
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
+import { runnerStageSyncMinimumTimeoutMs } from "./runner-stage-sync-budget.js";
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
@@ -647,13 +648,15 @@ export async function resolveEnvironmentExecutionTarget(input: {
               lease: input.lease,
             })
               ? {
-                  syncIn: (operations, options) =>
-                    input.environmentRuntime!.syncIn({
+                  syncIn: async (operations, options) => {
+                    const minimumTimeoutMs = await runnerStageSyncMinimumTimeoutMs(operations, options?.minimumTimeoutMs);
+                    return await input.environmentRuntime!.syncIn({
                       environment: input.environment as Environment,
                       lease: input.lease!,
                       operations,
-                      ...(options?.minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs: options.minimumTimeoutMs }),
-                    }),
+                      ...(minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs }),
+                    });
+                  },
                   syncOut: (operations, options) =>
                     input.environmentRuntime!.syncOut({
                       environment: input.environment as Environment,

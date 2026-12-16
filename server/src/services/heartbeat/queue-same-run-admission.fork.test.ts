@@ -7,7 +7,7 @@ import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests
 import { budgetService } from "../budgets.js";
 import { createHeartbeatQueue } from "./queue.js";
 
-// Fork guard (W2 B5): a capped agent's Send takes the last attempted-run slot. When the
+// Fork guard (same-run admission at an attempted-run cap): a capped agent's Send takes the last attempted-run slot. When the
 // worker wait puts the SAME run back in line, admitting it again is the same attempt:
 // it must launch, not be cancelled because its own earlier admission filled the cap.
 // A different run at the cap is still refused. Real PostgreSQL, the real queue and
