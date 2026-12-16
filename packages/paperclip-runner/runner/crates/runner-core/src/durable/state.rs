@@ -2761,8 +2761,8 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
             && (name_start == 0 || bytes[name_start - 1].is_ascii_whitespace());
         // Only a snake_case name (DB_PASSWORD) is a compound field. A CamelCase or product
         // name in prose ("1Password write actions", "GitHubToken scopes") is not: its
-        // value still masks when it looks like a value (see camel_case_value), is
-        // assigned, or follows a flag.
+        // value still masks unless it is a plain lowercase word (see camel_case_value), and
+        // when it is assigned or follows a flag.
         let is_compound_field = key_is_compound && full_name.contains('_');
         let is_camel_case_field = key_is_compound
             && !is_compound_field
@@ -2781,14 +2781,15 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
                     && bytes[candidate_start..candidate_end].iter().any(|value| {
                         value.is_ascii_digit() || matches!(value, b'_' | b'-' | b'/' | b'+' | b'=')
                     })));
-        // After a CamelCase name a quoted value, or one of 8+ characters with a digit or a
-        // symbol, masks whatever its case ("MyToken AbCdEf123456"); a plain word does not.
+        // After a CamelCase name only an unquoted word of lowercase ASCII letters stays
+        // visible ("1Password write actions", "MyToken budget"). Anything else masks: a
+        // quoted value, or one with a digit, an uppercase letter or a symbol, at any length.
         let camel_case_value = is_camel_case_field
             && (candidate_quote.is_some()
-                || (candidate_end.saturating_sub(candidate_start) >= 8
-                    && bytes[candidate_start..candidate_end].iter().any(|value| {
-                        value.is_ascii_digit() || matches!(value, b'_' | b'-' | b'/' | b'+' | b'=')
-                    })));
+                || (candidate_end > candidate_start
+                    && !bytes[candidate_start..candidate_end]
+                        .iter()
+                        .all(|value| value.is_ascii_lowercase())));
         let has_whitespace_separator = separator > whitespace_start
             && (is_compound_field
                 || is_cli_key
@@ -2910,6 +2911,10 @@ fn current_timestamp() -> Result<String, DurableRunnerError> {
         duration.subsec_millis()
     ))
 }
+
+#[cfg(test)]
+#[path = "state_fork_tests.rs"]
+mod fork_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4362,41 +4367,6 @@ mod tests {
             completed.result["nested"]["diagnostic"],
             json!("token=[REDACTED]")
         );
-    }
-
-    #[test]
-    fn sensitive_text_masks_values_but_not_camel_case_names_in_prose() {
-        for (text, value) in [
-            ("password: hunter2xyz", "hunter2xyz"),
-            ("token: abcdef", "abcdef"),
-            ("token abcdef123456", "abcdef123456"),
-            ("Password hunter2xyz", "hunter2xyz"),
-            ("secret value9876543", "value9876543"),
-            ("--password hunter2", "hunter2"),
-            ("MyToken=abc", "abc"),
-            ("MyToken abcdef123456", "abcdef123456"),
-            ("MyToken AbCdEf123456", "AbCdEf123456"),
-            ("MyToken 'AbC'", "AbC"),
-            ("GitHubToken ya29.a0AfB_byC", "ya29.a0AfB_byC"),
-            ("1Password hunter2xyz", "hunter2xyz"),
-            ("DB_PASSWORD hunter2xyz", "hunter2xyz"),
-        ] {
-            let redacted = redact_sensitive_text_values(text);
-            assert!(!redacted.contains(value), "{text:?} kept its value: {redacted:?}");
-        }
-        for text in [
-            "1Password write actions",
-            "the 1Password read tools",
-            "use 1Password items",
-            "MyToken budget",
-            "GitHubToken scopes",
-            "SessionCookie banner",
-            "JiraTicket number",
-        ] {
-            assert_eq!(redact_sensitive_text_values(text), text);
-        }
-        // A colon is an explicit assignment: the word after it masks, as "token: abcdef" does.
-        assert!(!redact_sensitive_text_values("1Password: the item").contains("the item"));
     }
 
     #[test]
