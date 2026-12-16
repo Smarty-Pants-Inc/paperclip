@@ -450,9 +450,9 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:critical-rules:668",
+      "id": "skill:skills/paperclip/SKILL.md:critical-rules:671",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:668",
+      "sourceAnchor": "skills/paperclip/SKILL.md:671",
       "title": "Critical Rules",
       "expectedSemantics": "Skill guidance headed “Critical Rules”.",
       "primaryDisposition": "optional_agent_tool",
@@ -461,13 +461,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:668"
+        "skill:skills/paperclip/SKILL.md:671"
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:comment-style-required:689",
+      "id": "skill:skills/paperclip/SKILL.md:comment-style-required:692",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:689",
+      "sourceAnchor": "skills/paperclip/SKILL.md:692",
       "title": "Comment Style (Required)",
       "expectedSemantics": "Skill guidance headed “Comment Style (Required)”.",
       "primaryDisposition": "always_agent_tool",
@@ -476,13 +476,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:689"
+        "skill:skills/paperclip/SKILL.md:692"
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:update:725",
+      "id": "skill:skills/paperclip/SKILL.md:update:728",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:725",
+      "sourceAnchor": "skills/paperclip/SKILL.md:728",
       "title": "Update",
       "expectedSemantics": "Skill guidance headed “Update”.",
       "primaryDisposition": "optional_agent_tool",
@@ -491,13 +491,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:725"
+        "skill:skills/paperclip/SKILL.md:728"
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:task-documents-and-deliverables:735",
+      "id": "skill:skills/paperclip/SKILL.md:task-documents-and-deliverables:738",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:735",
+      "sourceAnchor": "skills/paperclip/SKILL.md:738",
       "title": "Task Documents and Deliverables",
       "expectedSemantics": "Skill guidance headed “Task Documents and Deliverables”.",
       "primaryDisposition": "always_agent_tool",
@@ -506,13 +506,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:735"
+        "skill:skills/paperclip/SKILL.md:738"
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:planning-required-when-planning-requested:749",
+      "id": "skill:skills/paperclip/SKILL.md:planning-required-when-planning-requested:752",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:749",
+      "sourceAnchor": "skills/paperclip/SKILL.md:752",
       "title": "Planning (Required when planning requested)",
       "expectedSemantics": "Skill guidance headed “Planning (Required when planning requested)”.",
       "primaryDisposition": "optional_agent_tool",
@@ -521,13 +521,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:749"
+        "skill:skills/paperclip/SKILL.md:752"
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:key-endpoints-hot-routes:780",
+      "id": "skill:skills/paperclip/SKILL.md:key-endpoints-hot-routes:783",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:780",
+      "sourceAnchor": "skills/paperclip/SKILL.md:783",
       "title": "Key Endpoints (Hot Routes)",
       "expectedSemantics": "Skill guidance headed “Key Endpoints (Hot Routes)”.",
       "primaryDisposition": "optional_agent_tool",
@@ -536,13 +536,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:780"
+        "skill:skills/paperclip/SKILL.md:783"
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:searching-issues:810",
+      "id": "skill:skills/paperclip/SKILL.md:searching-issues:813",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:810",
+      "sourceAnchor": "skills/paperclip/SKILL.md:813",
       "title": "Searching Issues",
       "expectedSemantics": "Skill guidance headed “Searching Issues”.",
       "primaryDisposition": "optional_agent_tool",
@@ -551,13 +551,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:810"
+        "skill:skills/paperclip/SKILL.md:813"
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:full-reference:820",
+      "id": "skill:skills/paperclip/SKILL.md:full-reference:823",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:820",
+      "sourceAnchor": "skills/paperclip/SKILL.md:823",
       "title": "Full Reference",
       "expectedSemantics": "Skill guidance headed “Full Reference”.",
       "primaryDisposition": "optional_agent_tool",
@@ -566,13 +566,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:820"
+        "skill:skills/paperclip/SKILL.md:823"
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:conversational-confirmation-answers:824",
+      "id": "skill:skills/paperclip/SKILL.md:conversational-confirmation-answers:827",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:824",
+      "sourceAnchor": "skills/paperclip/SKILL.md:827",
       "title": "Conversational confirmation answers",
       "expectedSemantics": "Skill guidance headed “Conversational confirmation answers”.",
       "primaryDisposition": "always_agent_tool",
@@ -581,13 +581,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:824"
+        "skill:skills/paperclip/SKILL.md:827"
       ]
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:incidental-feedback:841",
+      "id": "skill:skills/paperclip/SKILL.md:incidental-feedback:844",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md:841",
+      "sourceAnchor": "skills/paperclip/SKILL.md:844",
       "title": "Incidental feedback",
       "expectedSemantics": "Skill guidance headed “Incidental feedback”.",
       "primaryDisposition": "optional_agent_tool",
@@ -596,7 +596,7 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/SKILL.md:841"
+        "skill:skills/paperclip/SKILL.md:844"
       ]
     },
     {
