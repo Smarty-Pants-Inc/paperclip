@@ -3,8 +3,8 @@
 #
 # Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
 # labelled v2-review also needs the Paperclip Review check to pass. The one exception, on the full and
-# ordinary fix-line rules: a labelled PR that touches no trace-handling path may land on the Paperclip
-# Review check while `review` has not failed. A pending or missing review otherwise holds the PR.
+# ordinary fix-line rules and on future-line: a labelled PR may land on the Paperclip Review check while
+# `review` has not failed. A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
 #
 # The fix-line rules other than fix-line-revert also need the switchover-fix label. fix-line feeds the
@@ -26,7 +26,6 @@ queue_rules:
       - head ~= ^revert[-/]
       - author ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
       - check-success = @github-actions/image-build
-      - check-success = boat-real-run
       # A revert lands on the review gate's verdict too (and Paperclip Review's, when labelled v2-review).
       - check-success = review
       - or:
@@ -45,11 +44,25 @@ queue_rules:
       - label = switchover-fix
       - label = solo
       - check-success = @github-actions/image-build
-      - check-success = boat-real-run
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
-      - check-success = deterministic-check
+      # The deterministic jobs, read straight from the PR's CI check runs (GitHub Actions app). Nothing posts a status for
+      # them and no label waives them. A PR whose ci / policy stops at the lockfile step, or a daily upstream merge with a
+      # known red in a deterministic job, does not queue: the line's merger lands it by hand after reading its run.
+      # The Runner support matrix is skipped when the PR touches no pinned input: GitHub then reports ONE check named
+      # with the raw template, so a skipped check of that name counts in place of the two shards.
+      - &det_direct
+        and:
+          - check-success = @github-actions/ci / policy
+          - check-success = @github-actions/ci / Build
+          - check-success = @github-actions/ci / Typecheck + Release Registry
+          - or:
+              - check-success = @github-actions/ci / Runner support suite (1/2)
+              - check-skipped ~= ^ci / Runner support suite
+          - or:
+              - check-success = @github-actions/ci / Runner support suite (2/2)
+              - check-skipped ~= ^ci / Runner support suite
       # A PR labelled v2-review also needs the Paperclip Review check, in addition to `review`.
       - check-success = review
       - or:
@@ -71,12 +84,11 @@ queue_rules:
           - label = full-check
           - files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$|^ui/src/(components/(TaskChat[^/]*|IssueChat[^/]*|IssueThreadInteractionCard|ResumeReviewAction|ExecutionBlockerNotice|chat/[^/]*)|pages/IssueDetail[^/]*|lib/(wait-for-stopped-runs|issue-chat-history[^/]*|task-status-presentation|answer-clock)|context/LiveUpdatesProvider)\.tsx?$|^server/src/(services/(heartbeat(\.ts|/)|native-runtime/|environment-(runtime|run-orchestrator|task-runtime)\.ts|environments\.ts|remote-workspace[^/]*|case-handoffs\.ts|person-stop[^/]*|tool-access/|recovery/|budget-enforcement[^/]*|run-cost-accounting\.ts|issue-review-attention\.ts|hiring-manager\.ts)|routes/(agents|issues|activity)\.ts$|realtime/)|^packages/(paperclip-runner|adapter-utils|adapters)/|^packages/db/src/migrations/|^ui/src/components/(new-agent|transcript|task-chat)/|^server/src/services/(ai-auth-failure|connection-intents|task-interruption[^/]*|cross-process-work|fresh-workspace-continuation|activity)\.ts$|^server/src/routes/connection-intents\.ts$|^packages/db/src/work-signals\.ts$
       - check-success = @github-actions/image-build
-      - check-success = boat-real-run
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
-      - check-success = deterministic-check
-      # A labelled PR may land early on Paperclip Review as on the ordinary rule below, except trace-handling paths.
+      - *det_direct
+      # A labelled PR may land early on Paperclip Review as on the ordinary rule below.
       - or:
           - and:
               - -label = v2-review
@@ -91,10 +103,9 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               - check-success = ci / Typecheck + Release Registry
-              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential|logger|feedback|sanitiz|mask|export)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$|^server/src/middleware/'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
-    # Its head's Boat statuses were taken on the head merged with fix-line, so the queue does not
+    # Its head's Boat image status was taken on the head merged with fix-line, so the queue does not
     # build it again; the after-landing line-check covers the merged line.
     merge_conditions: []
   - name: fix-line
@@ -108,21 +119,16 @@ queue_rules:
       - label = switchover-fix
       - not: *review_first
       - check-success = @github-actions/image-build
-      - check-success = boat-real-run
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
-      - check-success = deterministic-check
+      - *det_direct
       # Every landing here needs the review gate's final verdict on its exact head, not just no failure
       # (one PR merged 6 minutes before its verdict), plus the Paperclip Review check when labelled
       # v2-review. The one exception: a labelled PR may land on the Paperclip Review check while `review`
-      # has not failed, when the PR workflow's Typecheck job passed and no changed path handles raw agent
-      # session traces or redact secrets: trace, custody, retention, purge, run-log, session, redact,
-      # secret, credential, logger, feedback, sanitiz, mask or export in a server/ or packages/ file name, any file
-      # under server/src/middleware/, plus heartbeat/run-output.ts, run-evidence-migration.ts and
-      # maintenance/ephemeral-migration-data.ts. A trace lost or altered,
-      # or a credential written into a log, cannot be undone, so those still need `review`.
-      # Solo and revert PRs never take that path.
+      # has not failed, once the PR workflow's Typecheck job passed. Paperclip Review itself reads the cases
+      # that cannot be undone: a trace lost or altered, a credential written into a log. Solo and revert PRs
+      # never take that path.
       - or:
           - and:
               - -label = v2-review
@@ -137,7 +143,6 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               - check-success = ci / Typecheck + Release Registry
-              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential|logger|feedback|sanitiz|mask|export)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$|^server/src/middleware/'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
     merge_conditions: []
@@ -152,7 +157,7 @@ queue_rules:
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
       # As the fix-line rules write it: review, plus Paperclip Review when labelled v2-review; a labelled PR may
-      # land on Paperclip Review while `review` has not failed, off the trace-handling paths.
+      # land on Paperclip Review while `review` has not failed.
       - or:
           - and:
               - -label = v2-review
@@ -167,13 +172,12 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               - check-success = ci / Typecheck + Release Registry
-              - '-files ~= (?i)^(server|packages)/(.*/)?[^/]*(trace|custody|retention|purge|run-log|session|redact|secret|credential|logger|feedback|sanitiz|mask|export)[^/]*$|^server/src/services/heartbeat/run-output\.ts$|^server/src/services/run-evidence-migration\.ts$|^server/src/maintenance/ephemeral-migration-data\.ts$|^server/src/middleware/'
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
-      - check-success = deterministic-check
+      - *det_direct
     merge_conditions: []
 priority_rules:
   - name: revert
