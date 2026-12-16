@@ -58,6 +58,24 @@ interface WriterState {
   admittedSourceCursor: number;
 }
 
+/** How long one publication of admitted log bytes (a flush, the close, the read-back for the digest) may take. It has its
+ * own clock, never the run's signal: a Stop or a shutdown aborts the run's signal, and bytes the store already admitted
+ * must still reach the object store (only NEW writes are refused once the run is aborted). Short enough for the
+ * server's shutdown budget. A writer with no run signal keeps no deadline of its own, as before. */
+const PUBLISH_DEADLINE_MS = 15_000;
+function publishDeadline(state: { signal?: AbortSignal }): { signal: AbortSignal | undefined; clear(): void } {
+  if (!state.signal) return { signal: undefined, clear() {} };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new DOMException("Run log publication deadline", "TimeoutError")), PUBLISH_DEADLINE_MS);
+  timer.unref?.();
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
+async function boundedPublication<T>(state: { signal?: AbortSignal }, operation: (signal: AbortSignal | undefined) => Promise<T>): Promise<T> {
+  const deadline = publishDeadline(state);
+  try { return await operation(deadline.signal); } finally { deadline.clear(); }
+}
+
 export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunLogStore {
   const flushMs = options.flushMs ?? 1000;
   const segmentBytes = options.segmentBytes ?? MAX_SEGMENT_BYTES;
@@ -145,12 +163,13 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     state.flushing = (async () => {
       let release: (() => void) | undefined;
       let published = false;
+      const deadline = publishDeadline(state), publish = deadline.signal;
       try {
-        release = await acquireObjectJournalUpload(state.signal);
+        release = await acquireObjectJournalUpload(publish);
         state.writer = await state.journal.append(
           state.writer,
           bytes,
-          state.signal,
+          publish,
           batch.reduce(
             (cursor, item) => Math.max(cursor, item.sequence),
             state.writer.head.sequence,
@@ -163,13 +182,15 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         if (state.sourcePrefixVerified) {
           try {
             state.writer = await state.journal.recordVerifiedSourcePrefix(
-              state.writer, state.writer.head.sourceCursor, state.signal,
+              state.writer, state.writer.head.sourceCursor, publish,
             );
           } catch (error) {
-            if (!(error instanceof ObjectJournalSourcePrefixProofUnavailableError)) throw error;
+            // A run signal that aborted after the bytes committed is not a reason to fail the writer or lose what is
+            // still pending: it costs only the provenance proof, like an unavailable proof.
+            if (!(error instanceof ObjectJournalSourcePrefixProofUnavailableError) && !state.signal?.aborted) throw error;
             // The byte/index/head append is already committed. Lose only the
             // optional provenance optimization; later appends remain deliverable.
-            state.writer = error.writer;
+            if (error instanceof ObjectJournalSourcePrefixProofUnavailableError) state.writer = error.writer;
             state.sourcePrefixVerified = false;
             state.coverageEligible = false;
           }
@@ -185,6 +206,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         for (const item of [...batch, ...waiting]) item.reject(error);
         throw error;
       } finally {
+        deadline.clear();
         release?.();
         const spanBytes = published ? publishSpanBatches(state, batch, offset) : 0;
         state.pendingBytes -= bytes.length - spanBytes;
@@ -376,7 +398,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         } finally {
           await state.publishingSpanBatches;
         }
-        state.writer = await state.journal.close(state.writer, state.signal);
+        state.writer = await boundedPublication(state, signal => state.journal.close(state.writer, signal));
         const bytes = state.writer.head.end;
         if (finalizeOptions?.computeDigest === false)
           return { bytes, sha256: null, compressed: false };
@@ -388,7 +410,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         let startsAtRecord = tailStart === 0;
         const hash = createHash("sha256");
         for (let start = 0; start < bytes; start += MAX_READ_BYTES) {
-          const chunk = await state.journal.readRange(state.writer.head, start, MAX_READ_BYTES, state.signal);
+          const chunk = await boundedPublication(state, signal => state.journal.readRange(state.writer.head, start, MAX_READ_BYTES, signal));
           hash.update(chunk);
           if (tail) {
             const end = start + chunk.length;
