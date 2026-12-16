@@ -15,6 +15,7 @@ import {
   activityLog,
   agents,
   companies,
+  companyMemberships,
   companySecretBindings,
   companySecretProposals,
   companySecretProviderConfigs,
@@ -25,9 +26,11 @@ import {
   issueComments,
   issueThreadInteractions,
   issues,
+  principalPermissionGrants,
   userSecretDeclarations,
   userSecretDefinitions,
 } from "@paperclipai/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { secretRoutes } from "../routes/secrets.js";
@@ -65,6 +68,8 @@ describeEmbeddedPostgres("secret proposal routes", () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     await db.delete(activityLog);
+    await db.delete(principalPermissionGrants);
+    await db.delete(companyMemberships);
     await db.delete(issueComments);
     await db.delete(companySecretProposals);
     await db.delete(issueThreadInteractions);
@@ -2064,5 +2069,249 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     ]));
     expect(await db.select({ reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, targetAgentId)))
       .toEqual([{ reportsTo: null }]);
+  });
+
+  describe("company setting: accept an agent's secret binding proposal when it holds the configure grant", () => {
+    const POLICY = "autoAcceptAgentSecretBindings";
+
+    async function setPolicy(companyId: string, enabled: boolean) {
+      await db.update(companies)
+        .set({ autoAcceptAgentSecretBindings: enabled })
+        .where(eq(companies.id, companyId));
+    }
+
+    async function seedReport(fixture: Awaited<ReturnType<typeof seedRun>>, reportsTo: string | null) {
+      const id = randomUUID();
+      await db.insert(agents).values({
+        id,
+        companyId: fixture.companyId,
+        name: reportsTo ? "Report" : "Unrelated",
+        role: "engineer",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        permissions: {},
+        status: "idle",
+        reportsTo,
+      });
+      return id;
+    }
+
+    async function grantAgent(
+      fixture: Awaited<ReturnType<typeof seedRun>>,
+      permissionKey: "agents:configure" | "agents:suggest-changes" | null,
+    ) {
+      await db.insert(companyMemberships).values({
+        companyId: fixture.companyId,
+        principalType: "agent",
+        principalId: fixture.agentId,
+        membershipRole: "member",
+      });
+      if (!permissionKey) return;
+      await db.insert(principalPermissionGrants).values({
+        companyId: fixture.companyId,
+        principalType: "agent",
+        principalId: fixture.agentId,
+        permissionKey,
+        scope: null,
+      });
+    }
+
+    async function seedSecret(fixture: Awaited<ReturnType<typeof seedRun>>) {
+      return secretService(db).create(fixture.companyId, {
+        name: "dev/auto-accept/token",
+        key: "AUTO_ACCEPT_TOKEN",
+        provider: "local_encrypted",
+        value: "auto-accept-secret",
+      });
+    }
+
+    const proposeBinding = (
+      fixture: Awaited<ReturnType<typeof seedRun>>,
+      secretId: string,
+      targetAgentId: string,
+    ) => request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "binding",
+        secretId,
+        targetAgentId,
+        configPath: "env.TARGET_TOKEN",
+        justification: "The report needs the credential to do its task",
+      });
+
+    async function targetEnv(agentId: string) {
+      const [row] = await db.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, agentId));
+      return (row?.adapterConfig as Record<string, unknown> | null)?.env ?? null;
+    }
+
+    async function expectTodaysCard(
+      fixture: Awaited<ReturnType<typeof seedRun>>,
+      response: request.Response,
+      targetAgentId: string,
+    ) {
+      expect(response.status).toBe(201);
+      expect(response.body).toMatchObject({ kind: "binding", status: "pending", appliedBindingConfigPath: null });
+      const cards = await db.select().from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.companyId, fixture.companyId));
+      expect(cards).toEqual([expect.objectContaining({
+        id: response.body.interactionId,
+        kind: "request_confirmation",
+        status: "pending",
+        title: "Confirm secret binding",
+      })]);
+      expect(await targetEnv(targetAgentId)).toBeNull();
+      const actions = (await db.select({ action: activityLog.action }).from(activityLog)).map((row) => row.action);
+      expect(actions).not.toContain("secret.proposal.auto_accepted");
+      expect(actions).not.toContain("secret.proposal.approved");
+    }
+
+    it("RED 1: accepts at once, binds the target, makes no card, and logs the policy and the proposer", async () => {
+      const fixture = await seedRun();
+      const targetAgentId = await seedReport(fixture, fixture.agentId);
+      const secret = await seedSecret(fixture);
+      await grantAgent(fixture, "agents:configure");
+      await setPolicy(fixture.companyId, true);
+
+      const response = await proposeBinding(fixture, secret.id, targetAgentId);
+
+      expect(response.status).toBe(201);
+      expect(response.body).toMatchObject({
+        kind: "binding",
+        status: "approved",
+        targetId: targetAgentId,
+        appliedBindingConfigPath: "env.TARGET_TOKEN",
+        interactionId: null,
+      });
+      expect(await targetEnv(targetAgentId)).toMatchObject({
+        TARGET_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" },
+      });
+      expect(await db.select().from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.companyId, fixture.companyId))).toEqual([]);
+      const logged = await db.select().from(activityLog).where(eq(activityLog.entityId, response.body.id));
+      expect(logged.map((row) => row.action)).toEqual(expect.arrayContaining([
+        "secret.proposal.created",
+        "secret.proposal.auto_accepted",
+      ]));
+      expect(logged.map((row) => row.action)).not.toContain("secret.proposal.approved");
+      expect(logged.find((row) => row.action === "secret.proposal.auto_accepted")?.details).toMatchObject({
+        policy: POLICY,
+        proposerAgentId: fixture.agentId,
+      });
+    });
+
+    it("RED 2: with only the suggest-changes grant it stays today's card and makes no binding", async () => {
+      const fixture = await seedRun();
+      const targetAgentId = await seedReport(fixture, fixture.agentId);
+      const secret = await seedSecret(fixture);
+      await grantAgent(fixture, "agents:suggest-changes");
+      await setPolicy(fixture.companyId, true);
+
+      await expectTodaysCard(fixture, await proposeBinding(fixture, secret.id, targetAgentId), targetAgentId);
+    });
+
+    it("RED 3: with the setting off it stays today's card even for a proposer with the configure grant", async () => {
+      const fixture = await seedRun();
+      const targetAgentId = await seedReport(fixture, fixture.agentId);
+      const secret = await seedSecret(fixture);
+      await grantAgent(fixture, "agents:configure");
+      await setPolicy(fixture.companyId, false);
+
+      await expectTodaysCard(fixture, await proposeBinding(fixture, secret.id, targetAgentId), targetAgentId);
+    });
+
+    it("RED 4: a target outside the proposer's chain of command is refused as today, setting on", async () => {
+      const fixture = await seedRun();
+      const outsideAgentId = await seedReport(fixture, null);
+      const secret = await seedSecret(fixture);
+      await grantAgent(fixture, "agents:configure");
+      await setPolicy(fixture.companyId, true);
+
+      const response = await proposeBinding(fixture, secret.id, outsideAgentId);
+
+      expect(response.status).toBe(403);
+      expect(response.body.error).toBe("Binding proposals may target only the proposing agent or its reports");
+      expect(await db.select().from(companySecretProposals)).toEqual([]);
+      expect(await db.select().from(issueThreadInteractions)).toEqual([]);
+      expect(await targetEnv(outsideAgentId)).toBeNull();
+    });
+
+    it("RED 5: a low-trust agent is denied as today, setting on and the configure grant held", async () => {
+      const fixture = await seedRun();
+      const targetAgentId = await seedReport(fixture, fixture.agentId);
+      const secret = await seedSecret(fixture);
+      await grantAgent(fixture, "agents:configure");
+      await db.update(agents).set({
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: {
+            trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, rootIssueId: fixture.issueId },
+          },
+        },
+      }).where(eq(agents.id, fixture.agentId));
+      await setPolicy(fixture.companyId, true);
+
+      const response = await proposeBinding(fixture, secret.id, targetAgentId);
+
+      expect(response.status).toBe(403);
+      expect(await db.select().from(companySecretProposals)).toEqual([]);
+      expect(await db.select().from(issueThreadInteractions)).toEqual([]);
+      expect(await targetEnv(targetAgentId)).toBeNull();
+    });
+
+    it("keeps a binding that waits on a proposed new secret as today's card, setting on and the grant held", async () => {
+      const fixture = await seedRun();
+      const targetAgentId = await seedReport(fixture, fixture.agentId);
+      await grantAgent(fixture, "agents:configure");
+      await setPolicy(fixture.companyId, true);
+      const secretProposal = await request(createAgentApp(fixture)).post("/api/agents/me/secret-proposals")
+        .send({ kind: "secret", name: "dev/auto-accept/new", value: "a-new-secret-value", justification: "Needed" });
+      expect(secretProposal.status).toBe(201);
+
+      const response = await request(createAgentApp(fixture)).post("/api/agents/me/secret-proposals").send({
+        kind: "binding",
+        secretProposalId: secretProposal.body.id,
+        targetAgentId,
+        configPath: "env.TARGET_TOKEN",
+        justification: "Bind the new secret once the board approves it",
+      });
+
+      await expectTodaysCard(fixture, response, targetAgentId);
+      expect(await db.select({ status: companySecretProposals.status }).from(companySecretProposals)
+        .where(eq(companySecretProposals.id, secretProposal.body.id))).toEqual([{ status: "pending" }]);
+      expect(await db.select().from(companySecrets)).toEqual([]);
+    });
+
+    it("leaves a proposal for a new secret value pending, setting on and the grant held", async () => {
+      const fixture = await seedRun();
+      await grantAgent(fixture, "agents:configure");
+      await setPolicy(fixture.companyId, true);
+
+      const response = await request(createAgentApp(fixture)).post("/api/agents/me/secret-proposals")
+        .send({ kind: "secret", name: "dev/auto-accept/value", value: "a-new-secret-value", justification: "Needed" });
+
+      expect(response.status).toBe(201);
+      expect(response.body).toMatchObject({ kind: "secret", status: "pending" });
+      expect(await db.select().from(companySecrets)).toEqual([]);
+      const actions = (await db.select({ action: activityLog.action }).from(activityLog)).map((row) => row.action);
+      expect(actions).not.toContain("secret.proposal.auto_accepted");
+    });
+
+    it("refuses with 409 and keeps no proposal when the target already has that path set to another value", async () => {
+      const fixture = await seedRun();
+      const targetAgentId = await seedReport(fixture, fixture.agentId);
+      const secret = await seedSecret(fixture);
+      await grantAgent(fixture, "agents:configure");
+      await setPolicy(fixture.companyId, true);
+      await db.update(agents).set({ adapterConfig: { env: { TARGET_TOKEN: { type: "plain", value: "already-set" } } } })
+        .where(eq(agents.id, targetAgentId));
+
+      const response = await proposeBinding(fixture, secret.id, targetAgentId);
+
+      expect(response.status).toBe(409);
+      expect(response.body.error).toContain("Agent config path already exists");
+      expect(await db.select().from(companySecretProposals)).toEqual([]);
+      expect(await db.select().from(issueThreadInteractions)).toEqual([]);
+      expect(await targetEnv(targetAgentId)).toEqual({ TARGET_TOKEN: { type: "plain", value: "already-set" } });
+    });
   });
 });
