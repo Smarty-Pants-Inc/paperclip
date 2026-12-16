@@ -22,6 +22,7 @@ import { isInterruptedNativePreparationCandidate } from "./cancelled-native-star
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueService } from "./issues.js";
+import { issueTreeControlService } from "./issue-tree-control.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
@@ -100,6 +101,8 @@ export const FRESH_CONTINUATION_PROGRESS_BOUND_MS = 15 * 60_000;
 export const FRESH_CONTINUATION_SAVED_WORK_BOUND_MS = HELD_RECOVERY_BOUND_MS;
 export const NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS = FRESH_CONTINUATION_PROGRESS_BOUND_MS;
 const EXACT_RECOVERY_RECHECK_MS = 60_000;
+/** The wait reason while a Pause-subtree hold keeps the task's owed save from running. */
+const TREE_HELD_REASON = "tree_held";
 
 const UNFINISHED_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -608,9 +611,17 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     || holds.some(hold => hold.evidence.executionReconciliation && ["pending", "delivered", "delegated"]
       .includes(String(hold.evidence.continuationDelivery)))) return { kind: "successor_exists" };
 
+  // A task under a Pause-subtree hold keeps its saved-work recovery scheduled: the recovery worker passes
+  // it until release. Held time is not idle time, so the wait stays open and its clock restarts at each
+  // check (recordFreshContinuationCheck), which gives the owed save the whole bound after release, before
+  // any fence abandons the epoch it must save from.
+  const recheck = new Date(now.getTime() + EXACT_RECOVERY_RECHECK_MS);
+  if (savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state))
+    && await issueTreeControlService(tx).getActivePauseHoldGate(companyId, issue.id))
+    return { kind: "exact_recovery_pending", reason: TREE_HELD_REASON, retryAt: recheck, progressAt, savedWorkSignature };
+
   // Exact recovery that is still under way keeps its chance, for a bounded
   // number of checks; each owner below also bounds itself.
-  const recheck = new Date(now.getTime() + EXACT_RECOVERY_RECHECK_MS);
   const waits: Array<FreshContinuationResult | null> = [];
   if (adapterExecutionControls.has(run.id)) waits.push(pending("execution_settling", recheck));
   if (coordinator?.leaseOwner || (coordinator?.resultId && coordinator.phase !== "committed")
@@ -982,8 +993,10 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   const prior = object(row?.evidence[FRESH_CONTINUATION_CHECK_KEY]);
   const same = prior.kind === result.kind;
   const checks = same && typeof prior.checks === "number" ? prior.checks + 1 : 1;
+  // A check made while the task is held restarts the wait: held time is never idle time.
+  const held = "reason" in result && result.reason === TREE_HELD_REASON;
   const firstPendingAt = result.kind === "exact_recovery_pending"
-    ? (same && typeof prior.firstPendingAt === "number" ? prior.firstPendingAt : now.getTime()) : null;
+    ? (same && !held && typeof prior.firstPendingAt === "number" ? prior.firstPendingAt : now.getTime()) : null;
   const marker = { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt,
     ...(firstPendingAt !== null ? { firstPendingAt,
       progressAt: result.kind === "exact_recovery_pending" ? result.progressAt ?? null : null,
