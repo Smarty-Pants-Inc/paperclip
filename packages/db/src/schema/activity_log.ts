@@ -78,5 +78,9 @@ export const activityLog = pgTable(
       .on(sql`(${table.details} ->> 'sourceIssueId')`)
       .where(sql`${table.action} in ('project.created', 'company.skill_created')`)
       .concurrently(),
+    companyAgentIssueIdx: index("activity_log_company_agent_issue_idx")
+      .on(table.companyId, table.agentId, table.entityId)
+      .where(sql`${table.entityType} = 'issue' AND ${table.agentId} IS NOT NULL`)
+      .concurrently(),
   }),
 );
