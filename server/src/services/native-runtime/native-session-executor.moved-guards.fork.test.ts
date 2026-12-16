@@ -2892,8 +2892,12 @@ describe("native warm session supervision", () => {
       if (mode === "closed-missing-checkpoint") {
         await expect(followUp).rejects.toThrow("native_runner_checkpoint_missing_after_closed_owner");
         expect(state.execute).toHaveBeenCalledTimes(2); // Initial run + failed attachment; no fresh session.
-        expect(state.createBackend).toHaveBeenCalledTimes(2); // No fallback backend was created.
+        // No fallback backend was created after the dead owner was let go. The attachment
+        // attempt itself may come from the warm fast path, which makes no backend.
         expect(detach).toHaveBeenCalledOnce();
+        const detachedAt = detach.mock.invocationCallOrder[0]!;
+        expect(state.createBackend.mock.invocationCallOrder.filter(order => order > detachedAt)).toEqual([]);
+        expect(state.createBackend.mock.calls.length).toBeLessThanOrEqual(2);
         expect(close).not.toHaveBeenCalled();
         return;
       }
