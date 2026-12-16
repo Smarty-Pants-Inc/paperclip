@@ -292,8 +292,10 @@ describe("a Pi turn lost when runnerd restores the provider", () => {
   }
 
   // A person's steer that Pi accepted but never wrote to history before the loss
-  // is owed to Pi in the continuation, in order and exactly once.
-  it("delivers unread steered messages to Pi inside the prompted continuation text, in order, once", async () => {
+  // is not replayed inside the continuation. Its wake stays queued until Pi has heard
+  // it, so ordinary delivery sends it (complete, with its own settings) after the
+  // continuation. The continuation carries no steer in any field Pi could read.
+  it("does not replay unread steered messages inside a Pi restart continuation", async () => {
     const failure = { code: "provider_turn_lost_on_restore", recoverable: true };
     const steers = [
       { id: "comment-b", text: "B: also update the changelog" },
@@ -341,11 +343,15 @@ describe("a Pi turn lost when runnerd restores the provider", () => {
     })).resolves.toMatchObject({ turnId: "turn-continuation" });
     expect(startTurn).toHaveBeenCalledTimes(2);
     const submitted = startTurn.mock.calls[1]![0] as Parameters<NativeSession["startTurn"]>[0];
+    // Pi prompts only the continuation's `events` text (see piDriverPromptedText).
     const prompted = piDriverPromptedText(submitted.message.text);
-    const b = prompted.indexOf(steers[0]!.text), c = prompted.indexOf(steers[1]!.text);
-    expect(b).toBeGreaterThanOrEqual(0);
-    expect(c).toBeGreaterThan(b);
-    // Exactly once in the whole message: not repeated in a field another driver could also read.
-    for (const steer of steers) expect(submitted.message.text.split(steer.text)).toHaveLength(2);
+    expectRestartContinuationGuidance(submitted.message.text);
+    for (const steer of steers) {
+      expect(prompted).not.toContain(steer.text);
+      expect(submitted.message.text).not.toContain(steer.text);
+    }
+    expect(JSON.parse(submitted.message.text)).not.toHaveProperty("steeredMessages");
+    // Not even read: the server keeps these steers queued for ordinary delivery.
+    expect(getUnreadSteeredMessages).not.toHaveBeenCalled();
   });
 });
