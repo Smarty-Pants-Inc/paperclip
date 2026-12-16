@@ -15,21 +15,26 @@ function record(value: unknown): Record<string, unknown> {
 export type NativeMonitorDelivery = { wakeId: string; successorRunId: string };
 export type NativePreservedMonitorWait = { agentId: string; nextCheckAt: string; resultId: string };
 
+function manualMonitorClear(issue: typeof issues.$inferSelect, agentId: string) {
+  if (issue.workMode !== "standard" || !["in_progress", "in_review"].includes(issue.status) ||
+      issue.assigneeAgentId !== agentId || issue.assigneeUserId !== null ||
+      issue.monitorNextCheckAt !== null || issue.monitorWakeRequestedAt !== null ||
+      record(issue.executionPolicy).monitor != null) return null;
+  const monitor = parseIssueExecutionState(issue.executionState)?.monitor;
+  return monitor?.clearedAt && monitor.status === "cleared" && monitor.nextCheckAt === null &&
+    monitor.clearReason === "manual" && monitor.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME
+    ? { at: Date.parse(monitor.clearedAt), scheduledBy: monitor.scheduledBy } : null;
+}
+
 export function hasClearedNativeMonitorWait(
   issue: typeof issues.$inferSelect,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "resultJson">,
   acceptedAt: Date,
 ): boolean {
-  if (issue.workMode !== "standard" || !["in_progress", "in_review"].includes(issue.status) ||
-      issue.executionRunId !== run.id || (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id) ||
-      issue.assigneeAgentId !== run.agentId || issue.assigneeUserId !== null ||
-      issue.monitorNextCheckAt !== null || issue.monitorWakeRequestedAt !== null ||
-      record(issue.executionPolicy).monitor != null || nativeRunHasStopRequest(run.resultJson)) return false;
-
-  const monitor = parseIssueExecutionState(issue.executionState)?.monitor;
-  return Boolean(monitor?.clearedAt && monitor.status === "cleared" && monitor.nextCheckAt === null &&
-    monitor.clearReason === "manual" && monitor.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME &&
-    Date.parse(monitor.clearedAt) >= acceptedAt.getTime());
+  if (issue.executionRunId !== run.id || (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id) ||
+      nativeRunHasStopRequest(run.resultJson)) return false;
+  const clear = manualMonitorClear(issue, run.agentId);
+  return clear !== null && clear.at >= acceptedAt.getTime();
 }
 
 export async function readNativePreservedMonitorWait(
@@ -47,15 +52,21 @@ export async function readNativePreservedMonitorWait(
 
 type MonitorBinding = { companyId: string; issueId: string; runId: string; agentId: string };
 
-async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding) {
-  const [source] = await db.select({ resultId: nativeRunResults.id, finishedAt: heartbeatRuns.finishedAt, hasReceipt: sql<boolean>`exists (
-    select 1 from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}->'semanticToolReceipts') = 'object'
-      then ${heartbeatRuns.resultJson}->'semanticToolReceipts' else '{}'::jsonb end) receipt
-    where receipt.value->>'operationId' = 'set_task_monitor'
-      and receipt.value->'result'->>'taskId' = ${binding.issueId}
-      and receipt.value->'result'->'monitor'->>'status' = 'scheduled'
-      and jsonb_typeof(receipt.value->'result'->'monitor'->'nextCheckAt') = 'string'
-  )` }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding, lockProof = false) {
+  const query = db.select({ resultId: nativeRunResults.id, finishedAt: heartbeatRuns.finishedAt,
+    startedAt: heartbeatRuns.startedAt, acceptedAt: nativeRunResults.createdAt,
+    monitorWait: sql<boolean>`${nativeRunResults.resultJson} @> '{
+      "result":{"reportedWorkDisposition":"yielded","continuation":{"kind":"monitor"}},
+      "terminal":{"runTerminalState":"succeeded"}}'::jsonb`,
+    hasReceipt: sql<boolean>`exists (
+      select 1 from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}->'semanticToolReceipts') = 'object'
+        then ${heartbeatRuns.resultJson}->'semanticToolReceipts' else '{}'::jsonb end) receipt
+      where receipt.value->>'operationId' = 'set_task_monitor'
+        and receipt.value->'result'->>'taskId' = ${binding.issueId}
+        and receipt.value->'result'->'monitor'->>'status' = 'scheduled'
+        and jsonb_typeof(receipt.value->'result'->'monitor'->'nextCheckAt') = 'string'
+    )`,
+  }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
     eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId),
     eq(nativeRunFinalizations.runId, heartbeatRuns.id),
   )).innerJoin(nativeRunResults, and(
@@ -68,7 +79,8 @@ async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding)
     ...["cancellation", "nativeCancellation", "executionCancellation", "startupCancellation"].map(key =>
       sql`coalesce(${heartbeatRuns.resultJson}->${key}, 'null'::jsonb) = 'null'::jsonb`),
   )).limit(1);
-  return source?.hasReceipt ? source : null;
+  const [source] = await (lockProof ? query.for("share", { of: [heartbeatRuns, nativeRunResults], noWait: true }) : query);
+  return source ?? null;
 }
 
 export type NativeSupersededMonitorWait = {
@@ -80,8 +92,16 @@ export async function readNativeSupersededMonitorWait(db: Db, binding: MonitorBi
   if (issue.companyId !== binding.companyId || issue.id !== binding.issueId ||
       issue.executionRunId === binding.runId || issue.checkoutRunId === binding.runId ||
       scheduledIssueMonitorWait(issue, binding.agentId) !== null) return null;
-  const source = await readCompletedNativeMonitorResult(db, binding);
+  const source = await readCompletedNativeMonitorResult(db, binding, lockProof);
   if (!source?.finishedAt) return null;
+  if (!source.hasReceipt) {
+    // A run can yield to a board-scheduled check without calling set_task_monitor.
+    // A manual clear during that run, before its result was saved, needs a new
+    // action path below. The committer rechecks both proofs under the task lock.
+    const clear = manualMonitorClear(issue, binding.agentId);
+    if (clear?.scheduledBy !== "board" || !source.monitorWait || !source.startedAt ||
+        !(source.startedAt.getTime() <= clear.at && clear.at <= source.acceptedAt.getTime())) return null;
+  }
   const successor = alias(heartbeatRuns, "monitor_superseding_run");
   const query = db.select({ wakeId: agentWakeupRequests.id, commentId: issueComments.id,
     successorRunId: successor.id }).from(agentWakeupRequests).innerJoin(issueComments, and(
