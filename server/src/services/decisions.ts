@@ -20,6 +20,7 @@ import { decisionContinuationService, type DecisionContinuationWake } from "./de
 import { decisionEffectRecoveryService } from "./decision-effect-recovery.js";
 import { decisionExpiryService } from "./decision-expiry.js";
 import { notifyDecisionCreated, writeDecisionChange } from "./decision-work-notifications.js";
+import { maskOutboundText, outboundSecretValues } from "./run-secret-redaction.js";
 
 type Snapshot = { status: string; assigneeAgentId: string | null; assigneeUserId: string | null; updatedAt: string;
   descendantCount?: number; descendantIds?: string[]; childCount?: number; attentionArchive?: unknown };
@@ -72,6 +73,18 @@ function resource(issue: typeof issues.$inferSelect) {
 
 function interpolate(text: string, values: Record<string, string>) {
   return text.replace(/\{\{input\.([A-Za-z0-9_-]+)\}\}/g, (_all, id: string) => values[id] ?? "");
+}
+
+/**
+ * An effect's comment, written for a person's decision: the proposing agent's template is masked with the values
+ * registered for its run and task (withheld, part by part, when they cannot be read), and the person's inputs are
+ * placed in it as they typed them. The person's text is never masked or withheld.
+ */
+async function decisionEffectComment(db: Db, decision: { companyId: string; originRunId: string | null; originIssueId: string | null },
+  template: string, values: Record<string, string>): Promise<string> {
+  const registered = await outboundSecretValues(db, decision.companyId, { runId: decision.originRunId, issueId: decision.originIssueId });
+  return template.split(/(\{\{input\.[A-Za-z0-9_-]+\}\})/).map((part, index) =>
+    index % 2 === 1 ? interpolate(part, values) : part ? maskOutboundText(part, registered) : part).join("");
 }
 
 function canonicalJson(value: unknown): string {
@@ -517,7 +530,8 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
         const values = decision.inputValues ?? {};
         let result: Record<string, unknown>;
         if (effect.type === "comment_on_issue") {
-          const comment = await svc.addComment(target.id, interpolate(effect.bodyMarkdown, values), { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
+          const comment = await svc.addComment(target.id, await decisionEffectComment(tx as unknown as Db, decision, effect.bodyMarkdown, values),
+            { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey, runTextMasked: true }, tx);
           result = { commentId: comment.id };
         } else if (effect.type === "update_issue_status") {
           const updated = await svc.update(
@@ -527,7 +541,8 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
             postCommitActivityPublications,
             postCommitIssueActions,
           );
-          if (effect.comment) await svc.addComment(target.id, interpolate(effect.comment, values), { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
+          if (effect.comment) await svc.addComment(target.id, await decisionEffectComment(tx as unknown as Db, decision, effect.comment, values),
+            { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey, runTextMasked: true }, tx);
           result = { issueId: updated?.id, status: updated?.status };
         } else if (effect.type === "assign_issue") {
           const updated = await svc.update(
@@ -541,7 +556,8 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
             postCommitActivityPublications,
             postCommitIssueActions,
           );
-          if (effect.comment) await svc.addComment(target.id, interpolate(effect.comment, values), { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
+          if (effect.comment) await svc.addComment(target.id, await decisionEffectComment(tx as unknown as Db, decision, effect.comment, values),
+            { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey, runTextMasked: true }, tx);
           result = { issueId: updated?.id };
         } else if (effect.type === "resolve_blocker") {
           const current = await tx.select({ id: issueRelations.issueId }).from(issueRelations).where(and(eq(issueRelations.companyId, decision.companyId), eq(issueRelations.relatedIssueId, target.id), eq(issueRelations.type, "blocks")));
@@ -574,7 +590,8 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
               postCommitIssueActions,
             );
           }
-          await svc.addComment(target.id, interpolate(effect.reasonComment, values), { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey }, tx);
+          await svc.addComment(target.id, await decisionEffectComment(tx as unknown as Db, decision, effect.reasonComment, values),
+            { userId: decidedByUserId, runId: decision.originRunId }, { clientRequestId: lockKey, runTextMasked: true }, tx);
           result = { cancelledIssueIds: cancelled };
         }
         const activity = await effectAudit(tx as unknown as Db, decision, execution.id, effect, "executed", decidedByUserId, originResponsibleUserId, result);
