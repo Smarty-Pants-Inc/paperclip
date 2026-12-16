@@ -35,7 +35,7 @@ import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, 
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
 import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
-import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
+import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -216,7 +216,7 @@ import {
 import { cp, lstat, readFile, readdir, readlink, stat, symlink } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, lockNativeRunnerCheckpointOwner, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { REMOTE_CONTROLLER_LEASE_MS, REMOTE_RUNNER_RECONNECT_GRACE_MS, localRunnerProcessReconnectGraceMs } from "./native-runner-recovery-contract.js";
 import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
 import { basename, dirname, join, posix, resolve } from "node:path";
@@ -316,6 +316,7 @@ import {
   issueDocuments,
   issueThreadInteractions,
   issues,
+  nativeHarnessBackups,
   nativeRunFinalizations,
   nativeRunResults,
 } from "@paperclipai/db";
@@ -442,7 +443,7 @@ import {
 } from "./native-restart-recovery.js";
 
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
-import { recordNativeRunnerRetirementStopped, rememberNativeRunnerIncarnation, stopRetiredRemoteRunner,
+import { readNativeRunnerRetirement, recordNativeRunnerRetirementStopped, rememberNativeRunnerIncarnation, stopRetiredRemoteRunner,
   supersedeNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
 
 type ActiveNativeSession = {
@@ -7349,6 +7350,183 @@ async function readAndSavePluginRunnerCheckpoint(
   savePluginRunnerCheckpoint(root, result.state, identity);
 }
 
+/**
+ * What state migration proved for an unsent attachment after a retired Runner's recorded exit. Host preparation reads
+ * the predecessor's state with it, and the launch fence recomputes it under the claim and requires it unchanged.
+ */
+type UnsentAttachProof = {
+  identity: { runId: string; runnerInstanceId: string; normalizedSessionId: string; environmentLeaseId: string };
+  owner: { bootId: string; controllerGeneration: number; leaseOwner: string; retirementCommandId: string };
+  leaseId: string; providerLeaseId: string; predecessorRunId: string; providerSessionId: string;
+  backupRoot: string; manifestSha256: string; scopeDigest: string; history: { bytes: number; sha256: string };
+  publication: { runId: string; manifestSha256: string } | null;
+};
+
+const NATIVE_RUN_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellation", "startupCancellation",
+  "nativeCancellation", "executionCancellation", "stoppedWhileWaitingForOwner"] as const;
+
+/**
+ * Reads, fresh, everything the unsent-attachment proof needs outside B's journal: the claim's ownership, the exact
+ * retirement with a process exit of its incarnation, no Stop, B's own resumed ephemeral lease, no provider work, A as
+ * the settled predecessor with nothing newer, and the verified backup holding A's suspended record and Pi history.
+ * Returns null if any of it does not hold.
+ */
+async function readUnsentAttachReceipt(db: Pick<Db, "select">, input: {
+  execution: NativeExecutionInput; root: string; identity: UnsentAttachProof["identity"];
+  claim: { leaseOwner: string; controllerGeneration: number; retirementCommandId: string; leaseId: string; providerLeaseId: string };
+}): Promise<UnsentAttachProof | null> {
+  const { execution, identity, claim } = input;
+  const binding = execution.binding;
+  const [owner] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, binding.runId),
+    eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId))).limit(1);
+  const retirement = readNativeRunnerRetirement(owner?.runnerRetirement, identity.runnerInstanceId);
+  if (!owner || owner.resultId || owner.phase !== "observed" || owner.leaseOwner !== claim.leaseOwner
+    || owner.controllerGeneration !== claim.controllerGeneration || !owner.leaseExpiresAt || owner.leaseExpiresAt <= new Date()
+    || !owner.controllerBootId || !retirement || retirement.commandId !== claim.retirementCommandId) return null;
+  // Only a process exit. A sandbox restart, replacement or termination receipt keeps the refusal. Which process it names
+  // is checked against the backup below.
+  const exit = retirement.stopEvidence;
+  if (exit?.kind !== "process_exit") return null;
+  const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+    eq(heartbeatRuns.nativeIssueId, binding.issueId))).limit(1);
+  // Any recorded Stop or cancellation, pending or settled, keeps the refusal.
+  if (!run || run.status !== "running" || hasPendingNativeRunStop(run)
+    || NATIVE_RUN_STOP_RESULT_KEYS.some(key => record(run.resultJson)[key] != null)
+    || run.runnerInstanceId !== identity.runnerInstanceId || run.nativeSessionId !== identity.normalizedSessionId) return null;
+  const predecessorRunId = record(run.runnerProfileJson).inheritedProcessIdentityRunId;
+  // The provider session from B's checkpoint; A's checkpoint, the backup manifest and the Pi header must agree.
+  const checkpointSessionId = (profile: unknown) => record(record(profile).sessionCheckpoint).providerSessionId;
+  const providerSessionId = checkpointSessionId(run.runnerProfileJson);
+  if (typeof predecessorRunId !== "string" || predecessorRunId === binding.runId || typeof providerSessionId !== "string"
+    || !providerSessionId) return null;
+  // B's own lease, ephemeral and the box the acquisition resumed.
+  const [lease] = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, leasePolicy: environmentLeases.leasePolicy })
+    .from(environmentLeases).where(and(
+      eq(environmentLeases.id, claim.leaseId), eq(environmentLeases.companyId, binding.companyId),
+      eq(environmentLeases.heartbeatRunId, binding.runId), eq(environmentLeases.status, "active"),
+      isNull(environmentLeases.releasedAt))).limit(1);
+  if (!lease || lease.leasePolicy !== "ephemeral" || lease.providerLeaseId !== claim.providerLeaseId) return null;
+  const [work] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, binding.companyId), eq(heartbeatRunEvents.runId, binding.runId),
+    or(inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]), isNotNull(heartbeatRunEvents.sourceEventId)))).limit(1);
+  if (work) return null;
+  // A: the settled predecessor with the same Runner, session, provider session and scope, and nothing newer.
+  const [prior] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, predecessorRunId),
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, identity.normalizedSessionId))).limit(1);
+  if (!prior || prior.status !== "succeeded" || !prior.finishedAt || prior.runnerInstanceId !== identity.runnerInstanceId
+    || checkpointSessionId(prior.runnerProfileJson) !== providerSessionId) return null;
+  const priorExecution = parseNativeExecutionInput(record(prior.runnerProfileJson).nativeExecutionInput);
+  if (priorExecution.binding.runId !== prior.id || priorExecution.provider.kind !== execution.provider.kind
+    || nativeSessionScopeKey(priorExecution) !== nativeSessionScopeKey(execution)) return null;
+  const [newer] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.nativeSessionId, identity.normalizedSessionId),
+    notInArray(heartbeatRuns.id, [prior.id, binding.runId]), gt(heartbeatRuns.createdAt, prior.createdAt))).limit(1);
+  if (newer) return null;
+  // The latest verified backup is A's: its suspended Runner record names A, and it holds A's Pi history.
+  const backup = await verifyNativeHarnessBackupStreamed({ root: input.root, execution, runnerInstanceId: identity.runnerInstanceId });
+  if (!backup || backup.manifest.normalizedSessionId !== identity.normalizedSessionId
+    || record(backup.manifest.providerSessionIdentity).providerSessionId !== providerSessionId) return null;
+  if (runnerdAuthorityLifecycle(backup.root, { ...identity, runId: prior.id }) !== "suspended") return null;
+  // The exit names the incarnation the retirement remembered. When B's launch never reached the box none was
+  // remembered, and the successor proved the exit of the process its identity marker names: that marker must be the
+  // one restored with this backup (host preparation then requires the box's copy to match the backup byte for byte).
+  let exited = retirement.incarnation ? { nonce: retirement.incarnation.nonce, pid: retirement.incarnation.pid } : null;
+  if (!exited) {
+    const markerPath = resolve(backup.root, "runner", "runner-process.identity");
+    if (!existsSync(markerPath)) return null;
+    const marker = readBoundedNativeFile(markerPath, 4096, "runner_process_identity_invalid").toString("utf8");
+    const nonce = marker.split("\n")[0] ?? "";
+    const named = /^[a-zA-Z0-9_-]+$/.test(nonce)
+      ? parseRemoteRunnerProcessIdentity(marker, { nonce, runnerInstanceId: identity.runnerInstanceId }) : null;
+    exited = named ? { nonce, pid: named.pid } : null;
+  }
+  if (!exited || exit.nonce !== exited.nonce || exit.pid !== exited.pid) return null;
+  const history = await savedPiHistory({ root: backup.root, normalizedSessionId: identity.normalizedSessionId,
+    providerSessionId, signal: new AbortController().signal });
+  const scopeDigest = createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex");
+  const manifestSha256 = nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json")));
+  const current = await db.select({ runId: nativeHarnessBackups.runId, manifestSha256: nativeHarnessBackups.manifestSha256 })
+    .from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, binding.companyId),
+      eq(nativeHarnessBackups.scopeDigest, scopeDigest), eq(nativeHarnessBackups.status, "current"))).limit(2);
+  if (current.length > 1 || (current.length === 1 && (current[0]!.runId !== prior.id || current[0]!.manifestSha256 !== manifestSha256))
+    || (current.length === 0 && durableNativeHarnessStorage() !== null)) return null;
+  return {
+    identity: { runId: identity.runId, runnerInstanceId: identity.runnerInstanceId, normalizedSessionId: identity.normalizedSessionId,
+      environmentLeaseId: identity.environmentLeaseId },
+    owner: { bootId: owner.controllerBootId, controllerGeneration: owner.controllerGeneration, leaseOwner: claim.leaseOwner,
+      retirementCommandId: retirement.commandId },
+    leaseId: claim.leaseId, providerLeaseId: claim.providerLeaseId, predecessorRunId: prior.id, providerSessionId,
+    backupRoot: backup.root, manifestSha256, scopeDigest, history: { bytes: history.bytes, sha256: history.sha256 },
+    publication: current[0] ? { runId: current[0].runId, manifestSha256: current[0].manifestSha256 } : null,
+  };
+}
+
+/**
+ * A per-turn Pi follow-up B whose Runner never authenticated, re-driven on its own resumed sandbox after its previous
+ * owner retired that Runner and its process exit was recorded: leaveRetiredRunner turned the reattach claim into a
+ * dead-Runner resume. B's first attempt had already rotated authority from the settled predecessor A, so B's journal
+ * holds exactly one run.attach, never sent, while the verified failover backup still holds A's suspended Runner record.
+ * That attach is the one pending step of the rotation the first attempt began; it may be sent under B, once. Every
+ * condition is required, read fresh under this claim; anything else keeps the indeterminate-authority refusal. A is
+ * never taken for B, the fewer-than-four-part bootstrap rule is unchanged, and nothing is rewritten or deleted. The
+ * returned receipt is rechecked by host preparation (ownRotationArchiveOfPredecessor) and at launch.
+ */
+async function provesUnsentAttachAfterRetiredRunnerExit(input: {
+  db: Db;
+  execution: NativeExecutionInput;
+  restartRecovery?: NativeRestartRecoveryClaim;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  retiredRunner: NativeRetiredRunner;
+  root: string;
+  identity: RunnerdDurableIdentity;
+}): Promise<UnsentAttachProof | null> {
+  const { db, execution, identity, root } = input;
+  const binding = execution.binding, claim = input.restartRecovery, target = input.runnerExecutionTarget;
+  if (claim?.kind !== "resume_dead_runner" || claim.runId !== binding.runId || identity.runId !== binding.runId
+    || execution.provider.kind !== "pi_rpc" || execution.session.driverKind !== "pi_rpc"
+    || execution.session.lifecyclePolicy?.mode !== "per_turn"
+    || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask || !target.leaseId) return null;
+  // Only B's own box, resumed as it was: not replaced, restored from older disk, or rebooted.
+  const acquisition = target.sandboxLeaseAcquisition;
+  if (acquisition?.outcome !== "resumed" || acquisition.restoredFromSnapshotAt || acquisition.rebootedAt
+    || acquisition.handledProcessRestartKey) return null;
+  try {
+    // B's journal: one ordinary run.attach, never sent, nothing connected, acknowledged, committed or staged.
+    const localBytes = readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
+      NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large");
+    const control = record(JSON.parse(localBytes.toString("utf8")));
+    const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
+    const attach = commands[0];
+    if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(control.schema)) || control.stagedRunAttachment != null
+      || control.warmTransition != null || control.completedWarmTransition != null || control.connectionCount !== 0
+      || control.ackedSourceSeq !== 0 || !Array.isArray(control.committedEvents) || control.committedEvents.length !== 0
+      || Object.keys(record(control.leases)).length !== 0
+      || Object.values(record(control.tickets)).some(ticket => record(ticket).usedAt != null)
+      || commands.length !== 1 || attach?.type !== "run.attach" || attach.status !== "pending" || attach.result != null
+      || record(attach.payload).paperclipNextAuthority !== undefined) return null;
+    // The canonical checkpoint holds the same journal.
+    const checkpoint = await loadNativeRunnerCheckpoint(db, binding);
+    if (!checkpoint || checkpoint.runId !== binding.runId || checkpoint.recoveryEvidence.authenticatedConnectionCount !== 0
+      || checkpoint.recoveryEvidence.runnerInstanceId !== identity.runnerInstanceId) return null;
+    const canonicalRoot = mkdtempSync(join(tmpdir(), "paperclip-retired-attach-"));
+    try {
+      checkpoint.restoreSessionDirectory(canonicalRoot);
+      const canonical = readBoundedNativeFile(resolve(canonicalRoot, "control-plane", "control-plane-state.json"),
+        NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large");
+      if (canonicalNativeJson(JSON.parse(canonical.toString("utf8"))) !== canonicalNativeJson(control)) return null;
+    } finally { rmSync(canonicalRoot, { recursive: true, force: true }); }
+    // No conflicting direct Runner state.
+    if (runnerdAuthorityLifecycle(root, identity) !== "absent") return null;
+    return await readUnsentAttachReceipt(db, { execution, root, identity, claim: { leaseOwner: claim.leaseOwner,
+      controllerGeneration: claim.controllerGeneration, retirementCommandId: input.retiredRunner.commandId,
+      leaseId: target.leaseId, providerLeaseId: acquisition.providerLeaseId } });
+  } catch {
+    return null;
+  }
+}
+
 async function migrateRunnerdStateRootForExecution(
   input: Omit<Parameters<typeof migrateRunnerdStateRoot>[0], "onPriorOwnerRetired">,
 ): Promise<{ binding?: VerifiedWarmTransitionBinding; priorOwnerRetired: boolean }> {
@@ -7370,6 +7548,9 @@ async function migrateRunnerdStateRoot(input: {
   bootstrapRetryLeaseOwner?: string;
   pluginCheckpointUnavailableConfirmed?: boolean;
   onPriorOwnerRetired?: () => void;
+  /** The retired Runner whose recorded exit turned this run's reattach claim into a dead-Runner resume. */
+  convertedRetiredRunner?: NativeRetiredRunner;
+  onUnsentAttachProven?: (proof: UnsentAttachProof) => void;
 }): Promise<VerifiedWarmTransitionBinding | undefined> {
   const scoped = scopedRunnerdStateRoot(input.execution);
   await restoreWarmRunnerdController(input);
@@ -7536,6 +7717,14 @@ async function migrateRunnerdStateRoot(input: {
         && identity.environmentLeaseId === taskTarget.leaseId
         && runnerdAuthorityLifecycle(scoped, identity) === "absent") {
         await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity);
+      }
+      const unsentAttach = input.convertedRetiredRunner ? await provesUnsentAttachAfterRetiredRunnerExit({ ...input,
+        retiredRunner: input.convertedRetiredRunner, root: scoped, identity }) : null;
+      if (unsentAttach) {
+        input.onUnsentAttachProven?.(unsentAttach);
+        await input.onLog?.("stderr", "[paperclip-runner] follow-up resumes its unsent attachment to the settled predecessor's session\n")
+          .catch(() => undefined);
+        return;
       }
       if (
         await runnerdAuthorityLifecycleWithVerifiedBackup({
@@ -12682,6 +12871,9 @@ async function executePaperclipNativeSessionAttempt(
   // recorded first; the dead-Runner path below then resumes as after a reboot.
   // Staging rebuilds the input from the claim, so this is applied again after it.
   let retiredRunnerExitProven = false;
+  let convertedRetiredRunner: NativeRetiredRunner | undefined;
+  let unsentAttachProof: UnsentAttachProof | undefined;
+  const onUnsentAttachProven = (proof: UnsentAttachProof) => { unsentAttachProof = proof; };
   const leaveRetiredRunner = async () => {
     const claim = input.restartRecovery;
     if (claim?.kind !== "reattach_remote_runner" || !claim.retiredRunner) return;
@@ -12698,6 +12890,7 @@ async function executePaperclipNativeSessionAttempt(
     }
     const onSpawn = input.onSpawn;
     const binding = input.execution.binding;
+    convertedRetiredRunner = retired;
     input = { ...input, restartRecovery: { ...claim, kind: "resume_dead_runner" },
       // The replacement incarnation is now bound to the run: the old retirement has done its work.
       onSpawn: async meta => {
@@ -13131,6 +13324,8 @@ async function executePaperclipNativeSessionAttempt(
       runnerExecutionTarget: input.runnerExecutionTarget,
       bootstrapRetryLeaseOwner: input.leaseOwner,
       pluginCheckpointUnavailableConfirmed,
+      convertedRetiredRunner,
+      onUnsentAttachProven,
     }));
     retainedTransition = migration.binding;
     priorOwnerRetired = migration.priorOwnerRetired;
@@ -13586,6 +13781,8 @@ async function executePaperclipNativeSessionAttempt(
       runnerExecutionTarget: input.runnerExecutionTarget,
       bootstrapRetryLeaseOwner: input.leaseOwner,
       pluginCheckpointUnavailableConfirmed,
+      convertedRetiredRunner,
+      onUnsentAttachProven,
     }));
     retainedTransition = migration.binding;
     priorOwnerRetired = migration.priorOwnerRetired;
@@ -14515,6 +14712,7 @@ async function executePaperclipNativeSessionAttempt(
     };
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
+      unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
@@ -14647,6 +14845,7 @@ async function executePaperclipNativeSessionAttempt(
         persistedWarmSession = loadWarmNativeCheckpoint(input.execution, verifiedConfigDigest, "remote");
         runnerdBackend = await createRunnerdBackend({
           ...input,
+          unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
           retainedPiTurn,
           pluginTaskDescription: undefined,
           onDiagnosticLease: ownDiagnosticLease,
@@ -18328,11 +18527,31 @@ const REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT =
   'if test -L "$fence_log" || { test -e "$fence_log" && test ! -f "$fence_log"; }; then fence_log=/dev/null; fi; ' +
   `node -e "${REMOTE_RUNNER_STALE_LINEAGE_STOP_SCRIPT}" "$1" "$state_dir" $stale_pids 2>>"$fence_log" || exit 75; fi; fi; `;
 
-const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut) =>
+/** The box a follow-up's unsent attachment needs, as digests and fixed names only (see ownRotationArchiveOfPredecessor). */
+type RetiredAttachCut = { archiveKey: string; archive: string; providerFile: string; provider: string; sessionHash: string; history: string };
+type RetiredAttachLaunchFence = <T>(start: (cut: RetiredAttachCut) => Promise<T>) => Promise<T>;
+
+// Run by the detached child after the stale-state fence, just before it starts the Runner: no live Runner state, the
+// one rotation archive with the predecessor's state, and the provider state and Pi history the receipt names.
+function retiredAttachCheck(cut: RetiredAttachCut): string {
+  if (![cut.archive, cut.provider, cut.sessionHash, cut.history].every(value => /^[0-9a-f]{64}$/.test(value))
+    || !/^[0-9a-f]{24}$/.test(cut.archiveKey) || !/^[a-z][a-z-]*\.json$/.test(cut.providerFile)) {
+    throw new Error("runner_retired_attachment_cut_invalid");
+  }
+  const dir = `pi-sessions/${cut.sessionHash}`, epoch = `../authority-epochs/epoch-${cut.archiveKey}`;
+  const check = (file: string, digest: string) =>
+    `p="$state_dir/${file}"; test -f "$p" && test ! -L "$p" && sum=$(sha256sum < "$p") && test "$sum" = "${digest}  -" || exit 74; `;
+  return `test -n "$state_dir" && test ! -L "$state_dir" && test ! -L "$state_dir/pi-sessions" && test ! -L "$state_dir/${dir}" || exit 74; ` +
+    'if test -e "$state_dir/runner-state.json" || test -L "$state_dir/runner-state.json"; then exit 74; fi; ' +
+    `e="$state_dir/../authority-epochs"; test -d "$e" && test ! -L "$e" && test ! -L "$state_dir/${epoch}" && test "$(ls -A -- "$e" | wc -l)" -eq 1 || exit 74; ` +
+    check(`${epoch}/runner-state.json`, cut.archive) + check(cut.providerFile, cut.provider) + check(`${dir}/session.jsonl`, cut.history);
+}
+
+const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut) =>
   'set -eu; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; diagnostics_directory=$4; shift 4; umask 077; ' +
   'test ! -L "$diagnostics_directory"; if test -e "$diagnostics_directory"; then test -d "$diagnostics_directory"; else mkdir -p -- "$diagnostics_directory"; fi; chmod 0700 "$diagnostics_directory"; ' +
   REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT +
-  (cut ? idleTurnCheck(cut) : "") +
+  (cut ? "archiveKey" in cut ? retiredAttachCheck(cut) : idleTurnCheck(cut) : "") +
   'started_at=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"); pid=$$; process_fingerprint=""; if ' +
   REMOTE_RUNNER_PROCESS_FINGERPRINT_SCRIPT +
   '; then :; else process_fingerprint=""; fi; ' +
@@ -18843,6 +19062,8 @@ export function createRemoteRunnerProcessLauncher(input: {
   diskReservePath?: string;
   ensureArtifact?: (spec: RunnerProcessLaunchSpec) => Promise<void>;
   idleTurnFence?: () => IdleTurnLaunchFence | undefined;
+  /** A follow-up's unsent attachment after its retired Runner's exit: rechecked under the claim at dispatch. */
+  retiredAttachFence?: () => RetiredAttachLaunchFence | undefined;
   requireProcessStartFingerprint?: boolean;
   onSpawn?: (meta: {
     pid: number;
@@ -18989,7 +19210,8 @@ export function createRemoteRunnerProcessLauncher(input: {
       // delay the spawn notification until we hold the dispatch fence.
       if (pendingSignal) return cancelledBeforeDispatch();
       const fence = input.idleTurnFence?.();
-      if (!fence) input.onRunnerProcessSpawned?.();
+      const attachFence = fence ? undefined : input.retiredAttachFence?.();
+      if (!fence && !attachFence) input.onRunnerProcessSpawned?.();
       if (pendingSignal) return cancelledBeforeDispatch();
       const identityNonce = randomUUID();
       const remoteArgs = [...spec.args];
@@ -19008,7 +19230,7 @@ export function createRemoteRunnerProcessLauncher(input: {
       // durable PRP state remain the authorities, and the controller monitors
       // the exact persisted process identity below.
       await injectRunnerBindConflictForTest(runner, input.runnerInstanceId, remoteArgs, input.onLog);
-      const launch = async (cut?: IdleTurnCut) => {
+      const launch = async (cut?: IdleTurnCut | RetiredAttachCut) => {
         if (pendingSignal) return null;
         if (cut) input.onRunnerProcessSpawned?.();
         if (pendingSignal) return null;
@@ -19053,7 +19275,7 @@ export function createRemoteRunnerProcessLauncher(input: {
       };
       // Preparation can finish before ticket refresh, tracing and the actual launch. Fence every
       // such dispatch through the child's post-check identity receipt, not only the first preparation.
-      const identity = fence ? await fence(launch) : await launch();
+      const identity = fence ? await fence(launch) : attachFence ? await attachFence(launch) : await launch();
       if (!identity) {
         if (!launchDispatched) return cancelledBeforeDispatch();
         const cleanupStartedAtMs = Date.now();
@@ -19257,6 +19479,8 @@ export async function createRunnerdBackend(input: {
     /** This attempt's loss handler: its close was refused the Runner stop. */
     onOwnerLost?: () => void };
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
+  /** State migration proved this run's unsent attachment after its retired Runner's recorded exit. */
+  unsentAttachAfterRetiredRunnerExit?: UnsentAttachProof;
   execution: NativeExecutionInput;
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
   runnerInstanceId: string;
@@ -21254,6 +21478,117 @@ async function createRunnerdBackendWithinSessionClaim(
     return backup;
   };
 
+  // A follow-up whose first attempt rotated authority from its settled predecessor on this box, and was cut off before
+  // its Runner started, left the predecessor's suspended Runner state in that rotation's archive. Only state migration's
+  // receipt admits this read. It moves and writes nothing: it refuses any live Runner state, a second archive, or any
+  // file that differs from the verified backup, so a missing or changed provider state or Pi history keeps the refusal.
+  // On success the launch is fenced by the same receipt (retiredAttachLaunch).
+  let retiredAttachLaunch: { dispatch: RetiredAttachLaunchFence } | undefined;
+  const ownRotationArchiveOfPredecessor = async (receipt: UnsentAttachProof): Promise<string | null> => {
+    if (!remoteCommandRunner || !remoteStateDirectory || !remoteSessionRoot) return null;
+    const { companyId, issueId, runId } = input.execution.binding;
+    const sha256File = async (path: string) => {
+      const hash = createHash("sha256");
+      for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+      return hash.digest("hex");
+    };
+    const historyInput = { root: receipt.backupRoot, normalizedSessionId: receipt.identity.normalizedSessionId,
+      providerSessionId: receipt.providerSessionId, signal: new AbortController().signal };
+    try {
+      // The verified backup is the one the receipt names.
+      if (nativeHarnessBackupManifestSha256(readFileSync(resolve(receipt.backupRoot, "manifest.json"))) !== receipt.manifestSha256
+        || (await savedPiHistory(historyInput)).sha256 !== receipt.history.sha256) return null;
+      // The archive key hashes the predecessor's control identity exactly as the rotation read it.
+      const source = await loadNativeRunnerCheckpoint(input.db, { companyId, issueId, runId: receipt.predecessorRunId });
+      if (!source) return null;
+      const sourceRoot = mkdtempSync(join(tmpdir(), "paperclip-retired-attach-source-"));
+      let control: Record<string, unknown>;
+      try {
+        source.restoreSessionDirectory(sourceRoot);
+        control = record(JSON.parse(readBoundedNativeFile(resolve(sourceRoot, "control-plane", "control-plane-state.json"),
+          NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
+      } finally { rmSync(sourceRoot, { recursive: true, force: true }); }
+      const sourceIdentity = record(control.identity);
+      if (sourceIdentity.runId !== receipt.predecessorRunId || sourceIdentity.runnerInstanceId !== receipt.identity.runnerInstanceId
+        || sourceIdentity.normalizedSessionId !== receipt.identity.normalizedSessionId
+        || sourceIdentity.environmentLeaseId !== receipt.identity.environmentLeaseId) return null;
+      const archiveKey = createHash("sha256").update(JSON.stringify(control.identity)).digest("hex").slice(0, 24);
+      const providerFile = runnerProviderStateFilename(input.execution);
+      const sessionHash = createHash("sha256").update(receipt.identity.normalizedSessionId).digest("hex");
+      const cut: RetiredAttachCut = { archiveKey, providerFile, sessionHash, history: receipt.history.sha256,
+        archive: await sha256File(resolve(receipt.backupRoot, "runner", "runner-state.json")),
+        provider: await sha256File(resolve(receipt.backupRoot, "runner", providerFile)) };
+      const epochs = posix.join(remoteSessionRoot, "authority-epochs");
+      const archive = posix.join(epochs, `epoch-${archiveKey}`, "runner-state.json");
+      const located = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
+        'set -eu; if test -e "$1" || test -L "$1"; then exit 3; fi; { test -d "$2" && test ! -L "$2"; } || exit 3; '
+        + 'test "$(ls -A -- "$2" | wc -l)" -eq 1 || exit 3; d=${3%/*}; '
+        + '{ test -d "$d" && test ! -L "$d" && test -f "$3" && test ! -L "$3"; } || exit 3; sha256sum -- "$3"', "paperclip-runner-rotation-archive-read",
+        posix.join(remoteStateDirectory, "runner-state.json"), epochs, archive], bypassSession: true, timeoutMs: 10_000 });
+      if (located.exitCode !== 0 || located.timedOut || located.stdout.trim().split(/\s+/)[0] !== cut.archive) return null;
+      // Every other saved file, byte for byte, and nothing else: provider state, Pi history and Runner files.
+      for (const directory of persistenceProfile.directories) {
+        const remoteDirectory = remotePersistencePath(directory);
+        if (!remoteDirectory) return null;
+        const expected: string[] = [];
+        const visit = async (current: string, relative: string): Promise<void> => {
+          for (const entry of await readdir(current, { withFileTypes: true })) {
+            const path = resolve(current, entry.name), rel = `${relative}/${entry.name}`;
+            if (entry.isDirectory()) await visit(path, rel);
+            else if (entry.isSymbolicLink()) expected.push(`link ${rel} ${await readlink(path)}`);
+            else if (entry.isFile()) {
+              if (directory.location === "runner" && rel === "./runner-state.json") continue;
+              expected.push(`${await sha256File(path)}  ${rel}`);
+            } else throw new Error("runner_harness_backup_unsupported_entry");
+          }
+        };
+        await visit(resolve(receipt.backupRoot, directory.name), ".");
+        // The provider state and the Pi history are present as regular files with the receipt's digests.
+        if (directory.location === "runner" && (!expected.includes(`${cut.provider}  ./${providerFile}`)
+          || !expected.includes(`${cut.history}  ./pi-sessions/${sessionHash}/session.jsonl`))) return null;
+        const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+        const pruned = directory.excludeEntries.length
+          ? `\\( ${directory.excludeEntries.map(entry => `-path ${quote(`./${entry}`)}`).join(" -o ")} \\) -prune -o ` : "";
+        const listed = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
+          `set -eu; cd -- "$1"; find . ${pruned}-type f -exec sha256sum -- {} + -o -type l `
+          + `-exec sh -c 'for l do printf "link %s %s\\n" "$l" "$(readlink -- "$l")"; done' sh {} + -o ! -type d -exec printf 'other %s\\n' {} +`,
+          "paperclip-runner-rotation-archive-compare", remoteDirectory], bypassSession: true, timeoutMs: 60_000 });
+        if (listed.exitCode !== 0 || listed.timedOut) return null;
+        const found = listed.stdout.split("\n").filter(line => line.length > 0).sort();
+        if (found.length !== expected.length || expected.sort().some((line, index) => line !== found[index])) return null;
+      }
+      // At launch: one transaction holds the claim's coordinator row, then the scope's publication lock, recomputes the
+      // receipt and requires it unchanged; the detached child then rechecks the box just before it starts the Runner.
+      retiredAttachLaunch = { dispatch: start => input.db.transaction(async tx => {
+        const changed = () => new Error("runner_harness_state_mismatch: retired_attachment_source_changed");
+        const holdOwner = async () => {
+          const row = await lockNativeRunnerCheckpointOwner(tx, { companyId, issueId, runId, authorityRunId: runId,
+            bootId: receipt.owner.bootId, generation: receipt.owner.controllerGeneration, leaseOwner: receipt.owner.leaseOwner });
+          if (row.phase !== "observed" || row.leaseOwner !== receipt.owner.leaseOwner || row.resultId || !row.leaseExpiresAt
+            || row.leaseExpiresAt <= new Date(row.now)) throw changed();
+        };
+        // Lock order: the coordinator, then the publisher's scope lock, then the run row a Stop must also lock.
+        await holdOwner();
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${receipt.scopeDigest}`}, 0))`);
+        await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+          eq(heartbeatRuns.companyId, companyId))).for("share");
+        const now = await readUnsentAttachReceipt(tx, { execution: input.execution, root, identity: receipt.identity,
+          claim: { leaseOwner: receipt.owner.leaseOwner, controllerGeneration: receipt.owner.controllerGeneration,
+            retirementCommandId: receipt.owner.retirementCommandId, leaseId: receipt.leaseId, providerLeaseId: receipt.providerLeaseId } })
+          .catch(() => null);
+        if (!now || canonicalNativeJson(now) !== canonicalNativeJson(receipt)) throw changed();
+        await holdOwner();
+        return start(cut);
+      }) };
+      await input.onLog?.("stdout", "[paperclip-runner] Resuming the unsent attachment from the predecessor state this run's "
+        + "first attempt archived on this box; it matches the verified backup.\n").catch(() => undefined);
+      return archive;
+    } catch (error) {
+      logger.warn({ err: error, runId: input.execution.binding.runId }, "own rotation archive was not proven");
+      return null;
+    }
+  };
+
   const ensureRemoteRunner = async (launchScope: "launch" | "recovery" | "none" = "launch") => {
     await measureNativeRunnerSpan(
       input.trace,
@@ -21343,6 +21678,17 @@ async function createRunnerdBackendWithinSessionClaim(
                       bytesTransferred: 0,
                     },
                   });
+                  if (input.unsentAttachAfterRetiredRunnerExit) {
+                    // Granted by migration for this exact resumed box only. Any other branch, or a failed read of the
+                    // archived predecessor state, refuses here rather than reusing or restoring the box in place.
+                    const archived = sandboxLeaseAcquisition?.outcome === "resumed"
+                      && sandboxLeaseAcquisition.providerLeaseId === input.unsentAttachAfterRetiredRunnerExit.providerLeaseId
+                      && !adoptedProcess && !exitedIdlePredecessor
+                      && !replacesUnansweredLiveRunner && !stagedRecovery && !archivedRotationRunnerStatePath
+                      ? await ownRotationArchiveOfPredecessor(input.unsentAttachAfterRetiredRunnerExit) : null;
+                    if (!archived) throw new Error("runner_harness_state_mismatch: retired_attachment_source_unproven");
+                    archivedRotationRunnerStatePath = archived;
+                  }
                   if (sandboxLeaseAcquisition?.outcome === "resumed" && adoptedProcess &&
                       (input.restartRecovery?.kind === "reattach_remote_runner" || input.remoteWarmRecovery)) {
                     // Active recovery and a verified idle warm handoff adopt the
@@ -21396,6 +21742,10 @@ async function createRunnerdBackendWithinSessionClaim(
                       !state.runnerState ||
                       !state.providerSessionIdentity
                     ) {
+                      // The archived predecessor state was proven above; never restore or bootstrap in its place.
+                      if (input.unsentAttachAfterRetiredRunnerExit) {
+                        throw new Error("runner_harness_state_mismatch: retired_attachment_source_unproven");
+                      }
                       const provenRestart = restartableBootstrapState(state) && !backupAvailable
                         && await moveInterruptedBootstrapSessionAside()
                         && takeRemoteBootstrapRestartProof(input.execution.binding.runId);
@@ -21960,6 +22310,11 @@ async function createRunnerdBackendWithinSessionClaim(
           runnerInstanceId: input.runnerInstanceId,
           diskReservePath: remoteRunnerDiskReservePath(remoteTarget),
           idleTurnFence: () => savedIdleProof?.dispatch,
+          // With a granted receipt the launch always goes through its fence; without host preparation's proof it refuses.
+          retiredAttachFence: () => input.unsentAttachAfterRetiredRunnerExit
+            ? retiredAttachLaunch?.dispatch ?? (async () => {
+              throw new Error("runner_harness_state_mismatch: retired_attachment_source_unproven");
+            }) : undefined,
           ensureArtifact: spec => {
             const sourceRun = spec.nativeRunner && spec.nativeRunner.identity.runId !== input.execution.binding.runId;
             const isolatedCodex = input.execution.provider.kind === "codex"
