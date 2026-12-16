@@ -26,7 +26,6 @@ import {
   costEvents,
 } from "@paperclipai/db";
 import { conflict, notFound, unprocessable } from "../errors.js";
-import { COMPANY_DELETING_STATUS, companyDeletionIsStillReversible, deletionRunsElsewhere } from "./company-deletion-fence.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { notifyCloudOfPrimaryCompanyLifecycleChange } from "./cloud-lifecycle-sync.js";
 import {
@@ -91,6 +90,29 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       ));
 
     return { agentsPauseRequested: agentCount.value, runsCancellationRequested: runCount.value };
+  }
+
+  /** The archive itself, for a caller that holds the company row: status, the doorbells, the cascade and the agent fence. */
+  async function archiveInTransaction(tx: CompanyTx, id: string) {
+    await notifyRunDispatch(tx, { companyId: id });
+    await notifyGitHubCompanyChange(tx, id);
+    await notifyDeferredExecutionEligibility(tx, { companyId: id });
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
+    await notifyExternalObjectRefresh(tx, id);
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+    await notifyStatusCardIssueChange(tx, id);
+    await notifyCompanyRetentionWork(tx, id);
+    await notifyChatInboundWakeNotices(tx, { companyId: id });
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, id);
+    await tx
+      .update(companies)
+      .set({ status: "archived", updatedAt: new Date() })
+      .where(eq(companies.id, id));
+    const cascade = await applyArchiveCascadeInTx(tx, id);
+    await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, id, "archived");
+    return cascade;
   }
 
   async function finalizeArchive(
@@ -320,7 +342,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       data: Partial<Omit<typeof companies.$inferInsert, "lastResumedAt">> & { logoAssetId?: string | null },
       actor: CompanyActivityActor = SYSTEM_COMPANY_ACTOR,
       /** Set when the caller was not checked for the archive role. The status is read again under the row lock. */
-      options: { refuseStatusChangeIfArchived?: boolean; deletionOwner?: boolean } = {},
+      options: { refuseStatusChangeIfArchived?: boolean } = {},
     ) => {
       const budgetPublications: ActivityPublication[] = [];
       const result = await db.transaction(async (tx) => {
@@ -331,15 +353,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
-        // Nothing lifts the status of a company that is being deleted (see deleteCompany).
-        if (data.status !== undefined && existing.status === COMPANY_DELETING_STATUS && !options.deletionOwner) {
-          // A company stuck in deleting after a crash may be given a status back, but not while a deleter runs, and not once
-          // anything a deletion cannot take back has happened.
-          if (await deletionRunsElsewhere(tx, id)) throw conflict("This organization is already being deleted.", { code: "company_deletion_in_progress" });
-          if (!(await companyDeletionIsStillReversible(tx, id))) {
-            throw conflict("Part of this organization's deletion cannot be undone. Delete it again to finish.", { code: "company_deletion_incomplete" });
-          }
-        }
         if (options.refuseStatusChangeIfArchived && data.status !== undefined && existing.status === "archived") {
           throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
         }
@@ -525,31 +538,9 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .for("no key update")
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
-        if (existing.status === COMPANY_DELETING_STATUS) throw conflict("This organization is being deleted.", { code: "company_deleting" });
 
         const wasAlreadyArchived = existing.status === "archived";
-
-        if (!wasAlreadyArchived) {
-          await notifyRunDispatch(tx, { companyId: id });
-          await notifyGitHubCompanyChange(tx, id);
-          await notifyDeferredExecutionEligibility(tx, { companyId: id });
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
-          await notifyExternalObjectRefresh(tx, id);
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-          await notifyStatusCardIssueChange(tx, id);
-          await notifyCompanyRetentionWork(tx, id);
-          await notifyChatInboundWakeNotices(tx, { companyId: id });
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, id);
-          await tx
-            .update(companies)
-            .set({ status: "archived", updatedAt: new Date() })
-            .where(eq(companies.id, id));
-        }
-
-        const cascade = wasAlreadyArchived ? null : await applyArchiveCascadeInTx(tx, id);
-        if (!wasAlreadyArchived) await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, id, "archived");
+        const cascade = wasAlreadyArchived ? null : await archiveInTransaction(tx, id);
 
         const row = await getCompanyQuery(tx)
           .where(eq(companies.id, id))
@@ -572,6 +563,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
       return result.company;
     },
+
+    archiveInTransaction,
 
     remove: (id: string, actorUserId?: string | null) => deleteCompany(db, id, actorUserId),
 

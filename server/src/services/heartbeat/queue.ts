@@ -1,5 +1,5 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
-import { companyIsBeingDeleted } from "../company-deletion-fence.js";
+import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -6503,8 +6503,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       await tx.execute(
         sql`select id from agents where id = ${agentId} and company_id = ${agent.companyId} for update`,
       );
-      // A company that is being deleted admits no run (see deleteCompany). The unlocked status read above is only the cheap path.
-      if (await companyIsBeingDeleted(tx, agent.companyId)) return { kind: "skipped" as const };
+      // A company that is not active admits no run, and a deletion archives its company first (see deleteCompany). The unlocked
+      // status read above is only the cheap path.
+      if (!(await companyAdmitsRuns(tx, agent.companyId))) return { kind: "skipped" as const };
 
       const dailyCapBlock = await getHeartbeatDailyCapBlock(
         agent,

@@ -447,7 +447,6 @@ export {
   type OAuthEndpointUrlRejection,
 } from "./oauth-endpoint-url.js";
 export {
-  COMPANY_SETTABLE_STATUSES,
   COMPANY_STATUSES,
   DEPLOYMENT_MODES,
   DEPLOYMENT_EXPOSURES,

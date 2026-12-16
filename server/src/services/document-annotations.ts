@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { assertCompanyAcceptsWork } from "./company-deletion-fence.js";
 import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import type { Db } from "@paperclipai/db";
@@ -725,8 +724,6 @@ export function documentAnnotationService(db: Db) {
         input.actor.actorType === "user" &&
         input.target.kind === "issue"
       ) {
-        // The wake this reaction asks for could never run while the company is being deleted: refuse the reaction, visibly.
-        await assertCompanyAcceptsWork(tx, thread.companyId);
         const [issue] = await tx
           .select({
             id: issues.id,

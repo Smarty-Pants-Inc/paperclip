@@ -11,7 +11,6 @@ import {
 } from "@paperclipai/db";
 import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
-import { COMPANY_DELETING_STATUS } from "./company-deletion-fence.js";
 import { logger } from "../middleware/logger.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { logActivity } from "./activity-log.js";
@@ -213,8 +212,6 @@ export async function emergencyStopCompany(
       .where(eq(companies.id, companyId))
       .for("update");
     if (!existing) throw notFound("Company not found");
-    // Stopping would set the status a deletion in progress keeps (see deleteCompany).
-    if (existing.status === COMPANY_DELETING_STATUS) throw conflict("This organization is being deleted.", { code: "company_deleting" });
     if (input.refuseIfArchived && existing.status === "archived") {
       throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
     }
