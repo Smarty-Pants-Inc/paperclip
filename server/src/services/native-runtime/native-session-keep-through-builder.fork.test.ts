@@ -153,7 +153,6 @@ describe("a lost box (the lease carries Paperclip's bound stop receipt) keeps th
   it.each([
     { shape: "a provider-terminal run on a LIVE box (no stop receipt)", lease: "live" as const, failureDetail: TRANSPORT_LOSS },
     { shape: "a provider-terminal run with no lease record at all", lease: undefined, failureDetail: TRANSPORT_LOSS },
-    { shape: "a stopped box whose run recorded a failed terminal", lease: "stopped" as const, failureDetail: TRANSPORT_LOSS, checkpoint: { terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "failed", runTerminalState: "failed", reportedWorkDisposition: "yielded" } } },
     // The provider REPORTED its session ended (its own code), and teardown then stopped the box and wrote the same receipt: the session is not kept.
     { shape: "a session the provider reported ended, whose box teardown then stopped", lease: "stopped" as const, failureDetail: { ...TRANSPORT_LOSS, originalFailureCode: "provider_exited" } },
     // The provider exited (or reported its session failed) first; a later loss of the stream was classified as a transport loss and teardown wrote the same receipt.

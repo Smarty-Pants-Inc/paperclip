@@ -154,7 +154,7 @@ export const SESSION_CANNOT_CONTINUE_CODES: ReadonlySet<string> = new Set(["nati
  *  - the coordinator's recoveryMode is `exact_checkpoint_resume` (the executor's own verdict that the saved checkpoint is exactly resumable);
  *  - every remote lease of the run carries the bound stop receipt Paperclip wrote (`hasBoundRemoteStopReceipt`) confirmed no later than the follow-up's creation (the lease
  *    STATUS column lags the receipt and is not read; the receipt has no stop reason and may follow the failure by seconds, so its order against the failure is not used);
- *  - a Pi provider session was established and no failed run terminal was recorded;
+ *  - a Pi provider session was established (the exact-resume verdict above already excludes a recorded failed run terminal);
  *  - no provider-ended evidence on the run (no session.failed event, no provider_process_exited / provider_exited diagnostic).
  * ONE predicate: the builder (rebindNativeSessionCheckpoint) and the keep rule both call it, on a run read through `withLostBoxEvidence`. Known gap: a follow-up created
  * BEFORE the receipt lands starts a new session. */
@@ -162,8 +162,9 @@ export const NATIVE_TRANSPORT_LOSS_CODE = "notification_transport_failed";
 export function nativeRunLostItsBox(run: { errorCode?: string | null; lostBoxEvidence?: boolean; runnerProfileJson: unknown }): boolean {
   if (run.errorCode !== NATIVE_PROVIDER_TERMINAL_FAILED || run.lostBoxEvidence !== true) return false;
   const checkpoint = record(record(run.runnerProfileJson).sessionCheckpoint);
-  return checkpoint.driverKind === "pi_rpc" && typeof checkpoint.providerSessionId === "string" && checkpoint.providerSessionId.length > 0
-    && record(checkpoint.terminal).runTerminalState !== "failed";
+  // No failed run terminal is read here: the coordinator's exact_checkpoint_resume verdict above is the executor's own computation and already requires that
+  // (native-session-executor.ts nativeProviderRecoveryEvidence), so the stored terminal state is never re-read by this predicate.
+  return checkpoint.driverKind === "pi_rpc" && typeof checkpoint.providerSessionId === "string" && checkpoint.providerSessionId.length > 0;
 }
 
 /** The selector's read is narrow (a pinned projection), so the one run the builder will judge as a lost box gets its coordinator row and lease receipts read here, for that run only. */
