@@ -154,10 +154,12 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       run = await recordStartupRefusalBeforeProviderTurn(tx, run, coordinator);
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
       && run.runnerProfileJson?.nativeWorkspaceSync == null) run = await recordRefusedTurnBeforeProviderTurn(tx, run);
+    // Where the hold is first created, a run that never sent its Runner a command is also excused its own
+    // initial save (remote-workspace-unchanged-proof.ts, excuseNeverRanInitialSave).
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
       && run.runnerProfileJson?.nativeWorkspaceSync == null
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
-        workspaceId: currentReference.workspaceId, runId: run.id })) return;
+        workspaceId: currentReference.workspaceId, runId: run.id, excuseNeverRanInitialSave: true })) return;
     // A host-synced workspace whose run the provider refused before any session opened
     // is still the host's saved version: nothing ran there, so its descriptor is settled
     // with the run and nothing is held (#23884). A run that opened a session or ran a

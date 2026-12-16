@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
-  executionWorkspaceRepositories, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunnerCheckpoints,
-  nativeRunResults, workspaceOperations, type Db,
+  executionWorkspaceRepositories, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
+  nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
@@ -48,8 +48,12 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   callerOwnsWriter?: boolean;
   /** The caller is the recovery/save path itself and will settle any restore hold. */
   allowWithRequiredWorkspaceRecovery?: boolean;
+  /** Only where a failed run's restore hold is first created: a native run that never sent its Runner a command
+   * changed nothing after its own initial save (see neverRan). */
+  excuseNeverRanInitialSave?: boolean;
   isSavedRepository: (repository: Repository) => boolean;
-}): Promise<{ proven: true; baseline: UnchangedBaseline } | { proven: false; reason: UnchangedProofRefusal }> {
+}): Promise<{ proven: true; baseline: UnchangedBaseline; excused?: "never_ran_initial_save" }
+  | { proven: false; reason: UnchangedProofRefusal }> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
   const baseline = readUnchangedBaseline(workspace.metadata);
@@ -62,7 +66,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     status: heartbeatRuns.status, processPid: heartbeatRuns.processPid,
     processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt,
     sessionIdAfter: heartbeatRuns.sessionIdAfter, resultJson: heartbeatRuns.resultJson,
-    runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    runnerProfileJson: heartbeatRuns.runnerProfileJson, runtimeMode: heartbeatRuns.runtimeMode, error: heartbeatRuns.error,
+    errorCode: heartbeatRuns.errorCode,
     ownerFenceHeld: runOwnerFenceHeldSql() }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, runId)));
   if (!run || !ENDED_WITHOUT_RESULT.includes(run.status)) return { proven: false, reason: "writer_not_ended" };
@@ -113,6 +118,15 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   const [commanded] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
     eq(nativeRunnerCheckpoints.companyId, workspace.companyId), eq(nativeRunnerCheckpoints.runId, runId))).limit(1);
   if (commanded && !beforeProviderTurn) return { proven: false, reason: "runner_commanded" };
+  // Never ran: the controller writes a checkpoint before every Runner command and none exists, and no command can
+  // be journaled later, because checkpoint writes are fenced on the coordinator's lease and it is terminal with no
+  // lease owner. That holds because a remote workspace's initial save needs a remote target
+  // (requireRemoteWorkspaceTarget), and the executor gives every remote target checkpoint persistence. Only the
+  // interruption causes a restart writes qualify. The unavailable-listener failure (same cause) is excluded only
+  // to be conservative: it too fails before any command, but it is a different fault and keeps today's hold.
+  const neverRan = input.excuseNeverRanInitialSave === true && run.runtimeMode === "native" && !commanded
+    && NEVER_RAN_CAUSES.includes(run.errorCode ?? "")
+    && await neverRanCoordinator(tx, workspace.companyId, runId, run.error);
   // Provisioning and saves record their operation before they touch files.
   const [operation] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
@@ -120,7 +134,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
     // A writer whose provider refused its session before any turn changed no file after its own first save,
     // which produced the baseline version by capturing the folder. Every other writer keeps that save counted.
-    ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
+    // So did a run that never ran (see neverRan), where its restore hold is first created.
+    ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE || neverRan ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
       and ${workspaceOperations.status} = 'succeeded' and ${workspaceOperations.metadata}->>'boundary' = 'initial'
       and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
       and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []))).limit(1);
@@ -139,5 +154,22 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   if (repositories.some(row => !row.pinnedCommit || !input.isSavedRepository({ id: row.id, relativePath: row.relativePath,
     repoUrl: row.repoUrl, ref: row.requestedRef === "HEAD" ? null : row.requestedRef, pinnedCommit: row.pinnedCommit })))
     return { proven: false, reason: "repository_unsaved" };
-  return { proven: true, baseline };
+  return { proven: true, baseline, ...(neverRan ? { excused: "never_ran_initial_save" as const } : {}) };
+}
+
+const LISTENER_UNAVAILABLE = "local_runtime_api_listener_unavailable";
+/** A session interruption (the executor's own end after a restart) or a blocked restart recovery. */
+const NEVER_RAN_CAUSES = ["native_session_interrupted", "native_restart_recovery_blocked"];
+
+/** The coordinator is terminal with no lease owner and with no result, and the run did not fail on the unavailable
+ * local runtime listener (by the run's error or the coordinator's record). A missing coordinator proves nothing. */
+async function neverRanCoordinator(tx: Pick<Db, "select">, companyId: string, runId: string, error: string | null) {
+  if (error?.includes(LISTENER_UNAVAILABLE)) return false;
+  const [coordinator] = await tx.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner,
+    resultId: nativeRunFinalizations.resultId, failureCode: nativeRunFinalizations.failureCode,
+    failureDetail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId))).limit(1);
+  return Boolean(coordinator && coordinator.phase === "terminal_failure" && coordinator.leaseOwner === null && coordinator.resultId === null
+    && NEVER_RAN_CAUSES.includes(coordinator.failureCode ?? "")
+    && !JSON.stringify(coordinator.failureDetail ?? null).includes(LISTENER_UNAVAILABLE));
 }
