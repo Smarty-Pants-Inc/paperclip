@@ -19,9 +19,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import type { NativeExecutionInputV3 } from "@paperclipai/paperclip-runner";
 import {
   canonicalNativeRuntimeContextDigest,
-  type NativeExecutionInputV3,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -125,10 +125,12 @@ describe("a warm Pi Runner across a new company skill version", () => {
     if (previousHome === undefined) delete process.env.PAPERCLIP_HOME;
     else process.env.PAPERCLIP_HOME = previousHome;
     vi.restoreAllMocks();
+    // Staged bundles are sealed read-only, as on a real box.
+    spawnSync("chmod", ["-R", "u+w", home]);
     await rm(home, { recursive: true, force: true });
   });
 
-  async function scenario(name: string, nextDescription: string) {
+  async function scenario(name: string, nextDescription: string, options: { launchedWithLinks?: boolean; failStaging?: boolean } = {}) {
     const local = join(home, "server-bundles");
     const bundle = async (label: string, content: string) => {
       const root = join(local, label);
@@ -153,7 +155,8 @@ describe("a warm Pi Runner across a new company skill version", () => {
     const newDirectory = `0-${after.skills[0]!.bundle.digest.slice(0, 12)}`;
     const link = join(skills, "0-live");
     const presented = (context: NativeRuntimeContextSnapshot) => ({ ...context,
-      skills: context.skills.map(skill => ({ ...skill, bundle: { ...skill.bundle, rootPath: link } })) });
+      skills: context.skills.map(skill => ({ ...skill, bundle: { ...skill.bundle,
+        rootPath: options.launchedWithLinks === false ? join(skills, oldDirectory) : link } })) });
     // The box as the first Pi launch leaves it.
     await mkdir(join(skills, oldDirectory), { recursive: true });
     await writeFile(join(skills, oldDirectory, "SKILL.md"), skillFile("Org rules", "Old body."), { mode: 0o444 });
@@ -174,6 +177,12 @@ describe("a warm Pi Runner across a new company skill version", () => {
     } as NativeExecutionInputV3;
     const next = { ...first, binding: { ...first.binding, runId: `${name}-two` }, runtimeContext: after } as NativeExecutionInputV3;
     const runner = boxRunner();
+    if (options.failStaging) {
+      const execute = runner.execute;
+      runner.execute = async input => (input.args ?? []).some(argument => argument.includes("base64 -d"))
+        ? { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "staging refused", pid: null, startedAt: new Date().toISOString() }
+        : execute(input);
+    }
     const target = { kind: "remote" as const, transport: "sandbox" as const, environmentId: name, remoteCwd, runner,
       sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: name } };
     const session = { close: vi.fn(async () => undefined) };
@@ -207,6 +216,17 @@ describe("a warm Pi Runner across a new company skill version", () => {
     // The saved runtime context on the box names what the live Runner now reads.
     expect(s.saved.aggregateDigest).toBe(s.after.aggregateDigest);
     expect(s.saved.skills).toEqual([{ ...s.after.skills[0], bundle: { ...s.after.skills[0]!.bundle, rootPath: s.link } }]);
+  });
+
+  it.each([
+    ["its Pi was launched reading the bundle directory, not a link", "unlinked", { launchedWithLinks: false }],
+    ["the new bundle cannot be staged", "staging-failed", { failStaging: true }],
+  ] as const)("retires the live Runner as before when %s", async (_case, label, options) => {
+    const s = await scenario(`skill-version-${label}`, "Org rules", options);
+    expect(s.session.close).toHaveBeenCalledWith({ reason: "warm native session configuration changed" });
+    expect(s.attached).toEqual([undefined, undefined]);
+    expect(await readlink(s.link)).toBe(s.oldDirectory);
+    expect(s.saved.aggregateDigest).toBe(s.before.aggregateDigest);
   });
 
   it("retires the live Runner as before when the new version changes the skill's description", async () => {

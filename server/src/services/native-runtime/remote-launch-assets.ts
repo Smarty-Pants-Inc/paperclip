@@ -8,6 +8,7 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
+import { piSkillLinkProgram, type PiSkillLink } from "./pi-skill-links.js";
 import { remoteStagingFailure } from "./remote-runner-disk-reserve.js";
 
 type StageAsset = {
@@ -97,6 +98,8 @@ type LaunchAssetsInput = {
     source: NativeRuntimeContextSnapshot;
     target: NativeRuntimeContextSnapshot;
     filesystemRoot: string;
+    /** Fork: a Pi launch reads each skill through a stable link to its staged bundle; set each one after staging. */
+    skillLinks?: readonly PiSkillLink[];
   } | null;
   caBundleMapping: { sourcePath: string; targetPath: string } | null;
   stageFile: (input: StageAsset) => Promise<void>;
@@ -625,6 +628,11 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       } else {
         // Callers without runtime-bundle staging stay unchanged.
         await stageDirectories(assets);
+      }
+      if (context.skillLinks?.length) {
+        const linked = await input.runner.execute({ command: "node", args: ["-e", piSkillLinkProgram, JSON.stringify(context.skillLinks)],
+          bypassSession: true, timeoutMs: 30_000 });
+        if (linked.exitCode !== 0 || linked.timedOut) throw remoteStagingFailure("runner_remote_directory_staging_failed", linked);
       }
       await input.stageFile({
         sourcePath: resolve(input.root, "runtime-context.json"),

@@ -489,6 +489,7 @@ import {
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
 import { recordNativeRunnerRetirementStopped, rememberNativeRunnerIncarnation, stopRetiredRemoteRunner,
   supersedeNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
+import { piSkillFrontmatter, piSkillLinkProgram, piSkillLinkSwapCompatible, piSkillsRoot, presentPiSkillLinks } from "./pi-skill-links.js";
 
 type ActiveNativeSession = {
   session: NativeSession;
@@ -1219,6 +1220,8 @@ type WarmNativeSession = {
   session: NativeSession;
   ownerToken: symbol;
   configDigest: string;
+  /** Fork: the admitted runtime context this owner's provider reads (configDigest includes its aggregate). */
+  runtimeContext?: NativeRuntimeContextSnapshot;
   processConfigDigest?: string;
   ownerScope: string;
   normalizedSessionId: string;
@@ -10629,6 +10632,76 @@ function canReuseNativeProcess(input: Parameters<typeof executePaperclipNativeSe
   return input.refreshTools !== true && typeof processConfigDigest === "string" && processConfigDigest === nativeProcessReuseKey(input);
 }
 
+/**
+ * Fork: keep a warm remote Pi owner across a new version of a selected skill. It applies only when the owner's
+ * configuration differs from this run's by nothing but the runtime context, and that difference is a new version of
+ * one or more skills whose SKILL.md frontmatter is unchanged (piSkillLinkSwapCompatible). The new bundles are staged
+ * on the owner's box, each skill's link is swapped, and the box's saved runtime context is replaced; the box refuses
+ * unless the live Pi was launched reading those links. Only then does the owner take this run's configuration digest
+ * and runtime context, so what the owner is recorded to hold stays what its Pi reads. Any refusal or failure leaves
+ * the owner unchanged, and the caller retires it as before.
+ */
+async function keepWarmPiAcrossSkillVersions(
+  input: Parameters<typeof executePaperclipNativeSession>[0],
+  entry: WarmNativeSession,
+  configDigest: string,
+): Promise<void> {
+  const { execution } = input;
+  const target = input.runnerExecutionTarget;
+  const previous = entry.runtimeContext;
+  if (execution.provider.kind !== "pi_rpc" || !("runtimeContext" in execution) || !previous || entry.released
+    || target?.kind !== "remote" || (entry.busy && entry.instructionPreparationRunId !== execution.binding.runId)) return;
+  if (nativeSessionConfigDigest({ ...execution, runtimeContext: previous } as NativeExecutionInput, "remote") !== entry.configDigest) return;
+  const runner = target.transport === "sandbox" ? (target.runnerTask ? undefined : target.runner)
+    : target.spec ? createNativeSshCommandRunner({ spec: target.spec, defaultCwd: target.remoteCwd }) : undefined;
+  if (!runner) return;
+  const log = { runId: execution.binding.runId, ownerRunId: entry.runId, issueId: execution.binding.issueId };
+  const busy = entry.busy;
+  // An idle close must not stop the owner while its box is being changed.
+  entry.busy = true;
+  try {
+    const current = await (await prepareRuntimeContextSource(input.db, execution.binding, execution.runtimeContext,
+      { deferUntilStaged: false })).forStaging();
+    const frontmatter = new Map<string, string | null>();
+    const read = async (skill: NativeRuntimeContextSnapshot["skills"][number]) => {
+      if (frontmatter.has(skill.bundle.digest)) return;
+      frontmatter.set(skill.bundle.digest, await piSkillFrontmatter(skill.bundle.rootPath)
+        ?? await piSkillFrontmatter(join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "bundles", skill.bundle.digest)));
+    };
+    for (const [index, skill] of previous.skills.entries()) {
+      const next = current.skills[index];
+      if (next && next.key === skill.key && next.versionId !== skill.versionId) { await read(skill); await read(next); }
+    }
+    const decision = piSkillLinkSwapCompatible(previous, current, digest => frontmatter.get(digest) ?? null);
+    if (!decision.compatible) {
+      logger.info({ ...log, reason: decision.reason }, "Warm Pi Runner not kept across a skill change");
+      return;
+    }
+    const filesystemRoot = remoteRunnerFilesystemRootFor(target.remoteCwd, nativeSessionKey(execution));
+    const staged = stagedRemoteRuntimeContext(current, filesystemRoot);
+    const { presented, links } = presentPiSkillLinks(staged, filesystemRoot);
+    await stageRemoteRuntimeBundles({ target, runner, assets: decision.changed.map(index => ({
+      sourcePath: current.skills[index]!.bundle.rootPath, targetPath: staged.skills[index]!.bundle.rootPath, mode: 0o555 })) });
+    const swapped = await runner.execute({ command: "node", args: ["-e", piSkillLinkProgram, JSON.stringify(links),
+      JSON.stringify({ runtimeContextPath: posix.join(filesystemRoot, "runtime-context.json") })],
+    stdin: `${JSON.stringify(presented)}\n`, bypassSession: true, timeoutMs: 30_000 });
+    if (swapped.exitCode !== 0 || swapped.timedOut) {
+      const code = /^pi_skill_link_[a-z_]+$/.exec(swapped.stderr.trim())?.[0] ?? (swapped.timedOut ? "timed_out" : "failed");
+      logger.warn({ ...log, code }, "Warm Pi Runner skill link swap refused");
+      return;
+    }
+    entry.configDigest = configDigest;
+    entry.runtimeContext = execution.runtimeContext;
+    logger.info({ ...log, changedSkills: decision.changed.length }, "Warm Pi Runner kept across a skill version change");
+  } catch (error) {
+    // Only a code: a staging failure's text can name box paths.
+    const code = error instanceof Error ? /^[a-z][a-z0-9_]*/.exec(error.message)?.[0] ?? "unknown" : "unknown";
+    logger.warn({ ...log, code }, "Warm Pi Runner skill link swap failed");
+  } finally {
+    entry.busy = busy;
+  }
+}
+
 function loadWarmNativeCheckpoint(
   execution: NativeExecutionInput,
   configDigest: string,
@@ -15016,20 +15089,23 @@ async function executePaperclipNativeSessionAttempt(
       }
     }
     if (entry) {
-      if (
+      const retiredByOtherThanConfiguration = () =>
         (entry.providerLeaseId !== undefined && entry.providerLeaseId !== sandboxProviderLeaseId(input.runnerExecutionTarget)) ||
         (entry.pluginTaskId !== undefined && (input.runnerExecutionTarget?.kind !== "remote" || input.runnerExecutionTarget.transport !== "sandbox" ||
           entry.pluginTaskId !== input.runnerExecutionTarget.sandboxLeaseAcquisition?.providerLeaseId)) ||
         entry.closeOnReleaseReason !== undefined ||
-        entry.configDigest !== warmConfigDigest ||
         !canReuseNativeProcess(input, entry.processConfigDigest) ||
         (entry.pluginTaskId !== undefined && pluginTaskDescription?.configuredEnvironmentVersion === 1
           && pluginTaskSessionOwners.get(entry.session)?.configuredEnvironmentDelivered() === false
           && Object.keys(pluginTaskConfiguredEnvironment(input.runnerEnvironment)).length > 0) ||
         Boolean(entry.githubAccess) !== needsCoreGitHubAccess(input) ||
         entry.githubAccess?.ready === false ||
-        (entry.githubAccess !== undefined && entry.githubAccess.duplexRequested !== adapterExecutionTargetEnablesSandboxDuplexBridge(input.runnerExecutionTarget))
-      ) {
+        (entry.githubAccess !== undefined && entry.githubAccess.duplexRequested !== adapterExecutionTargetEnablesSandboxDuplexBridge(input.runnerExecutionTarget));
+      // Fork: a new version of a selected skill can reach a live Pi without retiring it.
+      if (entry.configDigest !== warmConfigDigest && !retiredByOtherThanConfiguration()) {
+        await keepWarmPiAcrossSkillVersions(input, entry, warmConfigDigest);
+      }
+      if (entry.configDigest !== warmConfigDigest || retiredByOtherThanConfiguration()) {
         if (usedCachedEntryDescription) pluginTaskDescription = undefined;
         await retireWarmEntry(warmSessionId, entry);
       } else {
@@ -16208,6 +16284,7 @@ async function executePaperclipNativeSessionAttempt(
                   existing.ingressOwner = ingress ? { ...input.execution.binding, ingress,
                     controllerBootId: controller.bootId, controllerGeneration } : undefined;
                   existing.session = session;
+                  existing.runtimeContext = "runtimeContext" in input.execution ? input.execution.runtimeContext : undefined;
                   existing.sandboxRunner = warmSandboxRunner(input.runnerExecutionTarget);
                   existing.closeFailureEvidenceLogged = false;
                   existing.runId = input.execution.binding.runId;
@@ -16241,6 +16318,7 @@ async function executePaperclipNativeSessionAttempt(
                     session,
                     ownerToken: warmSessionOwnerToken,
                     configDigest: warmConfigDigest,
+                    runtimeContext: "runtimeContext" in input.execution ? input.execution.runtimeContext : undefined,
                     processConfigDigest: controllerCompatibility.processConfigDigest ?? undefined,
                     observabilityCompatibilityKey: input.observability?.compatibilityKey,
                     ownerScope: nativeSessionOwnerScope(
@@ -19721,6 +19799,22 @@ function remoteRunnerStateDirectory(remoteCwd: string, normalizedSessionId: stri
     createHash("sha256").update(normalizedSessionId).digest("hex"), "runner");
 }
 
+function remoteRunnerFilesystemRootFor(remoteCwd: string, normalizedSessionId: string) {
+  return posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
+    createHash("sha256").update(normalizedSessionId).digest("hex"), "filesystem");
+}
+
+/** The runtime context as staged in a remote session's filesystem: each bundle at its directory under context/. */
+function stagedRemoteRuntimeContext(source: NativeRuntimeContextSnapshot, filesystemRoot: string): NativeRuntimeContextSnapshot {
+  return {
+    ...source,
+    instructions: { ...source.instructions,
+      bundle: { ...source.instructions.bundle, rootPath: posix.join(filesystemRoot, "context", "instructions") } },
+    skills: source.skills.map((skill, index) => ({ ...skill,
+      bundle: { ...skill.bundle, rootPath: posix.join(piSkillsRoot(filesystemRoot), `${index}-${skill.bundle.digest.slice(0, 12)}`) } })),
+  };
+}
+
 /** A settled box may have suspended after the server saved its warm checkpoint. */
 class RemoteWarmRunnerSuspendedError extends Error {
   constructor() {
@@ -21958,33 +22052,14 @@ async function createRunnerdBackendWithinSessionClaim(
   const sourceRuntimeContext = runtimeContextSource?.described ?? null;
   const remoteRuntimeContext: NativeRuntimeContextSnapshot | null =
     remoteRunnerFilesystemRoot && sourceRuntimeContext
-      ? {
-          ...sourceRuntimeContext,
-          instructions: {
-            ...sourceRuntimeContext.instructions,
-            bundle: {
-              ...sourceRuntimeContext.instructions.bundle,
-              rootPath: posix.join(
-                remoteRunnerFilesystemRoot,
-                "context",
-                "instructions",
-              ),
-            },
-          },
-          skills: sourceRuntimeContext.skills.map((skill, index) => ({
-            ...skill,
-            bundle: {
-              ...skill.bundle,
-              rootPath: posix.join(
-                remoteRunnerFilesystemRoot,
-                "context",
-                "skills",
-                `${index}-${skill.bundle.digest.slice(0, 12)}`,
-              ),
-            },
-          })),
-        }
+      ? stagedRemoteRuntimeContext(sourceRuntimeContext, remoteRunnerFilesystemRoot)
       : sourceRuntimeContext;
+  // Fork: a remote Pi staged by this launch reads each skill through a stable link to its staged bundle, so a later
+  // version with the same frontmatter can reach the live Pi by swapping the link (keepWarmPiAcrossSkillVersions).
+  // Staging still targets the content-addressed bundle directories.
+  const piSkillPresentation = input.execution.provider.kind === "pi_rpc" && remoteCommandRunner && !pluginTask
+    && remoteRunnerFilesystemRoot && remoteRuntimeContext && remoteRuntimeContext.skills.length > 0
+    ? presentPiSkillLinks(remoteRuntimeContext, remoteRunnerFilesystemRoot) : null;
   let remotePrepared = false;
   // Set by this run's own runnerd verification (fixed install or staged
   // binary). The first host preparation after it does not repeat that exec.
@@ -23214,7 +23289,8 @@ async function createRunnerdBackendWithinSessionClaim(
               targetPath: remotePersistencePath(directory),
             })),
             runtimeContext: remoteRunnerFilesystemRoot && runtimeContextSource && remoteRuntimeContext
-              ? { source: await runtimeContextSource.forStaging(), target: remoteRuntimeContext, filesystemRoot: remoteRunnerFilesystemRoot }
+              ? { source: await runtimeContextSource.forStaging(), target: remoteRuntimeContext, filesystemRoot: remoteRunnerFilesystemRoot,
+                  ...(piSkillPresentation ? { skillLinks: piSkillPresentation.links } : {}) }
               : null,
             caBundleMapping: remoteCaBundleMapping,
             stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
@@ -24189,7 +24265,7 @@ async function createRunnerdBackendWithinSessionClaim(
           "runtimeContext" in input.execution
             ? input.execution.runtimeContext
             : null,
-        runnerRuntimeContext: remoteRuntimeContext,
+        runnerRuntimeContext: piSkillPresentation?.presented ?? remoteRuntimeContext,
         baseInstructions: recoveryContext?.baseInstructions,
         runnerFilesystemRoot: remoteRunnerFilesystemRoot ?? undefined,
         resumeWorkingDirectory: runnerExecution.workspace.cwd,

@@ -859,6 +859,9 @@ export function nativeRuntimeContextsMatch(
  * Key, runtime name and every other runtime-context input must still match;
  * unversioned skills keep their exact bundle. Only a cold resume may use this:
  * a live warm process still holds its admitted lease and is never reattached.
+ * (A live remote Pi reads each skill through a link instead; the executor's
+ * keepWarmPiAcrossSkillVersions moves that link and the owner's admitted
+ * context together, or retires the owner.)
  */
 export function piSkillVersionsOnlyChanged(
   previous: NativeRuntimeContextSnapshot,

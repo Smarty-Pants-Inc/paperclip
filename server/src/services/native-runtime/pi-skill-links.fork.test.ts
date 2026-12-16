@@ -127,4 +127,77 @@ describe("Pi skill links: the in-box link program", () => {
     expect((await run([{ link: path.join(skills, "2-live"), target: "2-missing" }])).status).not.toBe(0);
     await expect(fs.lstat(path.join(skills, "2-live"))).rejects.toMatchObject({ code: "ENOENT" });
   });
+
+  it("swaps a live Pi's links only when its saved runtime context presents them, then replaces that context", async () => {
+    const skills = path.join(root, "context", "skills");
+    const saved = path.join(root, "runtime-context.json");
+    await fs.mkdir(path.join(skills, "0-aaaaaaaaaaaa"), { recursive: true });
+    await fs.mkdir(path.join(skills, "0-cccccccccccc"), { recursive: true });
+    const link = path.join(skills, "0-live");
+    await fs.symlink("0-aaaaaaaaaaaa", link);
+    const swap = async (presentedPath: string) => {
+      await fs.writeFile(saved, `${JSON.stringify({ skills: [{ bundle: { rootPath: presentedPath } }] })}\n`);
+      const { piSkillLinkProgram } = await piSkillLinks();
+      return spawnSync(process.execPath, ["-e", piSkillLinkProgram, JSON.stringify([{ link, target: "0-cccccccccccc" }]),
+        JSON.stringify({ runtimeContextPath: saved })], { encoding: "utf8", input: "{\"next\":true}\n" });
+    };
+    // A Pi launched reading the bundle directory itself would not see a swapped link: refused, nothing changed.
+    const refused = await swap(path.join(skills, "0-aaaaaaaaaaaa"));
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr.trim()).toBe("pi_skill_link_not_presented");
+    expect(await fs.readlink(link)).toBe("0-aaaaaaaaaaaa");
+    expect(JSON.parse(await fs.readFile(saved, "utf8")).skills[0].bundle.rootPath).toBe(path.join(skills, "0-aaaaaaaaaaaa"));
+    const swapped = await swap(link);
+    expect(swapped.status).toBe(0);
+    expect(await fs.readlink(link)).toBe("0-cccccccccccc");
+    expect(await fs.readFile(saved, "utf8")).toBe("{\"next\":true}\n");
+    expect((await fs.readdir(root)).filter(name => name.includes(".swap-"))).toEqual([]);
+  });
+});
+
+describe("Pi skill links: a remote launch", () => {
+  let root: string;
+  beforeEach(async () => { root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "pi-skill-launch-"))); });
+  afterEach(async () => {
+    spawnSync("chmod", ["-R", "u+w", root]);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("links each staged skill before the runtime context that names the links is staged", async () => {
+    const { stageRemoteLaunchAssets } = await import("./remote-launch-assets.js");
+    const { presentPiSkillLinks } = await piSkillLinks();
+    const local = path.join(root, "server"), filesystemRoot = path.join(root, "box", "filesystem");
+    await fs.mkdir(path.join(local, "instructions"), { recursive: true });
+    await fs.writeFile(path.join(local, "instructions", "AGENTS.md"), "Instructions.\n");
+    await fs.mkdir(path.join(local, "skill"), { recursive: true });
+    await fs.writeFile(path.join(local, "skill", "SKILL.md"), "---\nname: org\ndescription: Org rules\n---\nBody.\n");
+    const source = context([{ ...skill(0, "org", "v1", "a"), bundle: { ...skill(0, "org", "v1", "a").bundle, rootPath: path.join(local, "skill") } }]);
+    source.instructions.bundle.rootPath = path.join(local, "instructions");
+    const target = { ...source,
+      instructions: { ...source.instructions, bundle: { ...source.instructions.bundle, rootPath: path.join(filesystemRoot, "context", "instructions") } },
+      skills: source.skills.map((entry, index) => ({ ...entry, bundle: { ...entry.bundle,
+        rootPath: path.join(filesystemRoot, "context", "skills", `${index}-${entry.bundle.digest.slice(0, 12)}`) } })) };
+    const { presented, links } = presentPiSkillLinks(target, filesystemRoot);
+    await fs.writeFile(path.join(local, "runtime-context.json"), `${JSON.stringify(presented)}\n`);
+    const linkAtContextStage: string[] = [];
+    await stageRemoteLaunchAssets({
+      root: local, transport: "sandbox", persistenceDirectories: [], caBundleMapping: null,
+      runtimeContext: { source, target, filesystemRoot, skillLinks: links },
+      runner: { execute: async input => {
+        const result = spawnSync(input.command, input.args ?? [], { input: input.stdin ?? undefined, encoding: "utf8" });
+        return { exitCode: result.status ?? 1, signal: null, pid: null, startedAt: new Date().toISOString(), timedOut: false,
+          stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+      } },
+      stageDirectory: async ({ sourcePath, targetPath }) => { await fs.cp(sourcePath, targetPath, { recursive: true }); },
+      stageFile: async ({ sourcePath, targetPath }) => {
+        if (targetPath.endsWith("runtime-context.json")) linkAtContextStage.push(await fs.readlink(links[0]!.link));
+        await fs.mkdir(path.dirname(targetPath), { recursive: true });
+        await fs.copyFile(sourcePath, targetPath);
+      },
+    });
+    expect(linkAtContextStage).toEqual([links[0]!.target]);
+    expect(await fs.readFile(path.join(links[0]!.link, "SKILL.md"), "utf8")).toContain("Body.");
+    const saved = JSON.parse(await fs.readFile(path.join(filesystemRoot, "runtime-context.json"), "utf8")) as NativeRuntimeContextSnapshot;
+    expect(saved.skills.map(entry => entry.bundle.rootPath)).toEqual([links[0]!.link]);
+  });
 });
