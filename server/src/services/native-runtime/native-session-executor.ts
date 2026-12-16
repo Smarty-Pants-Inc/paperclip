@@ -21523,6 +21523,8 @@ async function createRunnerdBackendWithinSessionClaim(
   // The receipt serves this run's first dispatch only. Until that dispatch has started the Runner, no failure may
   // replace the session; afterwards, later Runner recovery within the run follows the ordinary rules.
   let retiredAttachConsumed = false;
+  // Set just before the receipt's first dispatch starts a Runner, whatever that start then returns.
+  let retiredAttachStartCalled = false;
   const unsentAttachPending = () => !!input.unsentAttachAfterRetiredRunnerExit && !retiredAttachConsumed;
   const ownRotationArchiveOfPredecessor = async (receipt: UnsentAttachProof): Promise<string | null> => {
     if (!remoteCommandRunner || !remoteStateDirectory || !remoteSessionRoot) return null;
@@ -21622,6 +21624,7 @@ async function createRunnerdBackendWithinSessionClaim(
         if (!now || canonicalNativeJson(now) !== canonicalNativeJson(pinned) || !live
           || !unsentAttachLiveJournalHolds(live, receipt.identity, attach)) throw changed();
         await holdOwner();
+        retiredAttachStartCalled = true;
         const started = await start(cut);
         if (started) retiredAttachConsumed = true;
         return started;
@@ -21985,6 +21988,14 @@ async function createRunnerdBackendWithinSessionClaim(
   const checkpointRemoteRunner = async (
     settlement: "settled" | "unsettled",
   ) => {
+    // Until the receipt's first dispatch has called start, this run started no Runner and changed nothing on the box:
+    // the verified backup is the whole conversation. A checkpoint from the box could then only replace that backup
+    // with state that is not this run's (for example a live Runner state the archive read refused), so save nothing.
+    if (unsentAttachPending() && !retiredAttachStartCalled) {
+      await Promise.resolve(input.onLog?.("stdout", "[paperclip-runner] Kept the verified backup: this run started "
+        + "no Runner for its unsent attachment.\n")).catch(() => undefined);
+      return;
+    }
     // The recovered predecessor received no turn. Keep its verified save current rather than
     // repeat a failing archive after switching the on-box journals to suspended. The next backend
     // resumes in place and must prove the complete history before it can replace this save.
