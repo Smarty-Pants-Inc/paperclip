@@ -39,14 +39,16 @@ function memory() {
 }
 const run = { companyId: "company", agentId: "agent", runId: "run" };
 const event = (seq: number, chunk = `line ${seq}`) => ({ stream: "stdout" as const, chunk, ts: "2026-10-30T00:00:00Z", seq });
-const store = (m: ReturnType<typeof memory>, flushMs: number, publishAdmittedBytesPastAbort = true) =>
-  createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs", flushMs, publishAdmittedBytesPastAbort, assertWriterAuthority: async () => undefined });
+const store = (m: ReturnType<typeof memory>, flushMs: number) =>
+  createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs", flushMs, assertWriterAuthority: async () => undefined });
+// The execution that owns a handle opts in per handle (heartbeat/run-output.ts); a repair or a reader does not.
+const execution = (signal: AbortSignal, extra: Record<string, unknown> = {}) => ({ ...run, signal, publishAdmittedBytesPastAbort: true, ...extra });
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 describe("object run log bytes admitted before the run's signal aborts", () => {
   it("a batch admitted just before Stop is saved by finalize, with its size and digest", async () => {
     const m = memory(), s = store(m, 1000), stop = new AbortController();
-    const handle = await s.begin({ ...run, signal: stop.signal });
+    const handle = await s.begin(execution(stop.signal));
     const queued = await s.enqueue!(handle, event(1));
     const committed = queued.committed.then(() => "committed", () => "lost");
     await pause(300);
@@ -60,7 +62,7 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
 
   it("a flush whose timer fires after Stop still publishes", async () => {
     const m = memory(), s = store(m, 100), stop = new AbortController();
-    const handle = await s.begin({ ...run, signal: stop.signal });
+    const handle = await s.begin(execution(stop.signal));
     const queued = await s.enqueue!(handle, event(1));
     const committed = queued.committed.then(() => "committed", () => "lost");
     stop.abort(new Error("Stop"));
@@ -73,7 +75,7 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
 
   it("a shutdown that aborts every run first, then flushes in-flight tails, loses nothing", async () => {
     const m = memory(), s = store(m, 10_000), stops = [new AbortController(), new AbortController()];
-    const handles = await Promise.all(stops.map((stop, i) => s.begin({ ...run, runId: `run-${i}`, signal: stop.signal })));
+    const handles = await Promise.all(stops.map((stop, i) => s.begin(execution(stop.signal, { runId: `run-${i}` }))));
     const queued = await Promise.all(handles.map((handle, i) => s.enqueue!(handle, event(i + 1))));
     const committed = queued.map(item => item.committed.then(() => "committed", () => "lost"));
     for (const stop of stops) stop.abort(new Error("shutdown"));
@@ -84,7 +86,7 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
 
   it("still refuses a NEW write once the run's signal has aborted", async () => {
     const m = memory(), s = store(m, 1000), stop = new AbortController();
-    const handle = await s.begin({ ...run, signal: stop.signal });
+    const handle = await s.begin(execution(stop.signal));
     await s.append(handle, event(1));
     stop.abort(new Error("Stop"));
     await expect(s.append(handle, event(2))).rejects.toThrow("Stop");
@@ -94,9 +96,9 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
     expect((await s.read(handle)).content).not.toContain("line 2");
   }, 30_000);
 
-  // The option is the execution caller's: with it off the store keeps upstream's contract, where the run's signal also cancels publication.
-  it("keeps upstream's contract by default: an aborted run's pending batch is not published", async () => {
-    const m = memory(), s = store(m, 1000, false), stop = new AbortController();
+  // The opt-in is the execution handle's: a handle that does not set it (a repair, a reader) keeps upstream's contract, where the signal also cancels publication.
+  it("keeps upstream's contract for a handle that does not opt in: an aborted handle's pending batch is not published", async () => {
+    const m = memory(), s = store(m, 1000), stop = new AbortController();
     const handle = await s.begin({ ...run, signal: stop.signal });
     const queued = await s.enqueue!(handle, event(1));
     const committed = queued.committed.then(() => "committed", () => "lost");
@@ -120,7 +122,7 @@ describe("object run log bytes admitted before the run's signal aborts", () => {
     const handles = [];
     for (let i = 0; i < writers; i++) {
       stops.push(new AbortController());
-      handles.push(await s.begin({ ...run, runId: `wave-${i}`, signal: stops[i]!.signal }));
+      handles.push(await s.begin(execution(stops[i]!.signal, { runId: `wave-${i}` })));
     }
     const slots = objectJournalUploadSlots();
     expect(writers).toBeGreaterThan(slots);
