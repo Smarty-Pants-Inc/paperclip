@@ -58,6 +58,7 @@ const { WebSocket, WebSocketServer } = require("ws") as {
 
 import { authorizationService, issuePrivacyMode, type AuthorizationActor } from "../services/authorization.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
+import { withUncachedMembershipReads } from "../services/membership-read-cache.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 
 interface UpgradeContext {
@@ -340,8 +341,11 @@ export function setupLiveEventsWebSocketServer(
     })).allowed;
     function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       const useSessionReads = context!.actor.source === "session" && issuePrivacyMode() !== "shadow";
+      // A signed-in page's company check goes through access.decide, not the direct
+      // membership read other sockets make: read it uncached, as every read set must
+      // see a revocation written before the set opened.
       return useSessionReads
-        ? withFreshAuthorizationReads(() => authorizeVisibleEvent(event, reads, useSessionReads))
+        ? withUncachedMembershipReads(() => withFreshAuthorizationReads(() => authorizeVisibleEvent(event, reads, useSessionReads)))
         : authorizeVisibleEvent(event, reads, useSessionReads);
     }
     async function authorizeVisibleEvent(event: LiveEvent, reads: LiveDeliveryReads, useSessionReads: boolean): Promise<LiveEvent | null> {

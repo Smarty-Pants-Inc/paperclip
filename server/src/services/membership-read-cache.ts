@@ -492,13 +492,25 @@ function pruneBucket<T>(bucket: CacheBucket<T>, now: number): void {
   }
 }
 
+const uncachedReads = new AsyncLocalStorage<boolean>();
+
+/**
+ * Fork: permission reads made inside `work` go to the database; they neither use
+ * nor fill this cache. Live delivery reads a page's permission once per read set,
+ * after the set opened, so a revocation stops every event queued after it, whether
+ * or not this process saw the write.
+ */
+export function withUncachedMembershipReads<T>(work: () => Promise<T>): Promise<T> {
+  return uncachedReads.run(true, work);
+}
+
 function readFromBucket<T>(
   db: object,
   selectBucket: (store: MembershipReadCacheStore) => CacheBucket<T>,
   key: string,
   load: () => Promise<T>,
 ): Promise<T> {
-  if (!db || typeof db !== "object" || isDatabaseTransaction(db)) return load();
+  if (!db || typeof db !== "object" || isDatabaseTransaction(db) || uncachedReads.getStore()) return load();
   const ttlMs = cacheTtlMs();
   if (ttlMs <= 0) return load();
 
