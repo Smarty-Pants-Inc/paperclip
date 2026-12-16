@@ -50,7 +50,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
 
   /** A Pi run that ended on a transient failure, the way staging leaves it, with its own sealed checkpoint and the task's saved session pointing at it. */
   async function failedPiRun(options: { driverKind?: string | null; errorCode?: string; context?: Record<string, unknown>; resultJson?: Record<string, unknown>;
-    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string; error?: string; resultJson?: Record<string, unknown> } } = {}) {
+    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string; error?: string; resultJson?: Record<string, unknown> }; fillers?: number } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
     const errorCode = options.errorCode ?? "native_session_interrupted";
@@ -87,6 +87,11 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
       await db.insert(heartbeatRuns).values({ id: earlier, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded", driverKind: "pi_rpc",
         nativeSessionId: sessionId, createdAt: new Date(finishedAt.getTime() - 31 * 60_000), startedAt: new Date(finishedAt.getTime() - 30 * 60_000),
         finishedAt: new Date(finishedAt.getTime() - 20 * 60_000), contextSnapshot: { issueId }, runnerProfileJson: checkpoint(earlier) });
+      // Many harmless no-work attempts earlier in the interval: the veto must be found over the WHOLE interval, not in the first window.
+      if (options.fillers) await db.insert(heartbeatRuns).values(Array.from({ length: options.fillers }, (_, index) => ({ companyId, agentId, issueId, nativeIssueId: issueId,
+        runtimeMode: "native" as const, status: "cancelled", driverKind: "pi_rpc", nativeSessionId: sessionId, errorCode: "workspace_busy",
+        createdAt: new Date(finishedAt.getTime() - 29 * 60_000 + index * 1_000), finishedAt: new Date(finishedAt.getTime() - 29 * 60_000 + index * 1_000),
+        contextSnapshot: { issueId }, runnerProfileJson: checkpoint(randomUUID()) })));
       await db.insert(heartbeatRuns).values({ id: cancelled, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: options.middle?.status ?? "cancelled", driverKind: "pi_rpc",
         nativeSessionId: sessionId, errorCode: options.middle?.errorCode ?? "workspace_busy", ...(options.middle?.error ? { error: options.middle.error } : {}),
         ...(options.middle?.resultJson ? { resultJson: options.middle.resultJson } : {}), createdAt: new Date(finishedAt.getTime() - 15 * 60_000), finishedAt: new Date(finishedAt.getTime() - 14 * 60_000),
@@ -159,7 +164,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
   }
 
   // An unstarted refusal in between is skipped by session selection like a workspace-busy cancellation, but it refused this session.
-  it.each(["runner_task_admission_rejected", "native_checkpoint_resume_refused", "native_event_replay_conflict"])("a no-work run between that carries %s vetoes the keep", async errorCode => {
+  it.each(["runner_task_admission_rejected", "native_checkpoint_resume_refused", "native_event_replay_conflict", "native_provider_startup_rejected"])("a no-work run between that carries %s vetoes the keep", async errorCode => {
     const context = await continuationOf(await failedPiRun({ chain: true, errorCode: "native_continuation_requires_reconciliation", middle: { status: "failed", errorCode } }));
     expect(context.forceFreshSession).toBe(true);
     expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
@@ -176,6 +181,13 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(context.forceFreshSession).toBe(true);
     expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
   }, 60_000);
+
+  it("finds a refusal at the END of a long interval of harmless no-work attempts (more than one page)", async () => {
+    const context = await continuationOf(await failedPiRun({ chain: true, errorCode: "native_continuation_requires_reconciliation", fillers: 140,
+      middle: { status: "failed", errorCode: "native_checkpoint_resume_refused" } }));
+    expect(context.forceFreshSession).toBe(true);
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
+  }, 120_000);
 
   // A run whose context carries both the stamp and a fresh request (what the startup requeue, scheduled retries and saved-input promotion produce) did not
   // resume: its failure can still be resumed once.
