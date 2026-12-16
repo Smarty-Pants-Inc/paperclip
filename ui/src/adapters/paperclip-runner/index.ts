@@ -950,7 +950,10 @@ function parsePaperclipRunnerLine(line: string, ts: string, state: PaperclipRunn
       return firstSeenAt ? markHeldTail({ ...entry, firstSeenAt }, heldTailMessage(entry)) : entry;
     });
     // The rows of an assistant delta end with its provider message, for that message's held tail to join.
-    const message = text(event.eventType) === "item.delta" && id ? assistantMessageKey(id, record(event.payload)) : undefined;
+    const payload = record(event.payload);
+    const named = text(payload.providerItemId, text(record(payload.update).providerItemId));
+    const message = id && (text(event.eventType) === "item.delta" || (text(event.eventType) === "item.completed" && named))
+      ? assistantMessageKey(id, payload) : undefined;
     const entries = parsePrpEvent(event, ts, state);
     const contentVersion = canonicalRunnerContentVersion(event);
     // An empty assistant start has no painted row in either projection.

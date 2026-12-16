@@ -59,10 +59,16 @@ export function appendTranscriptEntry(entries: TranscriptEntry[], entry: Transcr
   }
   // Completion carries the authoritative text and channel for a streamed item.
   if (entry.kind === "assistant" && !entry.delta && entry.itemId) {
-    const matches = (item: TranscriptEntry) => item.kind === "assistant" && item.itemId === entry.itemId;
+    const ofItem = (item: TranscriptEntry) => item.kind === "assistant" && item.itemId === entry.itemId;
+    // One item can carry several provider messages: a completion replaces only its own message's rows (the item's
+    // latest message when it names none), never an earlier message's.
+    const latest = entries.findLast(ofItem);
+    const message = rowMessages.get(entry) ?? (latest ? rowMessages.get(latest) : undefined);
+    const matches = (item: TranscriptEntry) => ofItem(item) && (message === undefined || rowMessages.get(item) === message);
     const first = entries.findIndex(matches);
     if (first >= 0) {
       entries[first] = entry;
+      if (message !== undefined) rowMessages.set(entry, message);
       for (let index = entries.length - 1; index > first; index -= 1) {
         if (matches(entries[index]!)) entries.splice(index, 1);
       }

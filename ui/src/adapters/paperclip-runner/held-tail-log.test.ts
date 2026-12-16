@@ -40,6 +40,18 @@ describe("paperclip runner log transcript: settled output tails", () => {
     ])).toEqual(["tool_call", "assistant: Done."]);
   });
 
+  // A message held whole, a tool call, then the next message, whose start settles the first one's tail; the item then
+  // completes with the next message's text. The completion replaces only that message's rows.
+  it("keeps a message held whole before the tool call when the item completes with the next message", () => {
+    const next = line("item.delta", { kind: "agentMessage", channel: "progress", text: "Done.",
+      update: { kind: "agentMessage", channel: "progress", providerItemId: "msg_b", text: "Done.", delta: "Done." },
+      outputTails: [tail("msg_a", "check_status.")] }, "message-1");
+    expect(rows([
+      message("msg_a", ""), tool, next,
+      line("item.completed", { kind: "agentMessage", channel: "progress", text: "Done." }, "message-1"),
+    ])).toEqual(["assistant: check_status.", "tool_call", "assistant: Done."]);
+  });
+
   // A later message's tail joins that message, after the tool call; the earlier message is unchanged.
   it("adds a later message's tail to that message only", () => {
     expect(rows([message("msg_a", "Done."), tool, message("msg_b", "Checked "), cancelled([tail("msg_b", "check_status.")])]))
