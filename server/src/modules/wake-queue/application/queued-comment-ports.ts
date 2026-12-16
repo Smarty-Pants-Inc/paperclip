@@ -63,6 +63,8 @@ export type QueuedCommentRunRow = {
   runtimeMode: string | null;
   runtimeModeResolvedAt?: Date | null;
   runnerProfileJson?: Record<string, unknown> | null;
+  /** Ours: the run's receipts, so a view can tell which steers a live Pi run already holds. */
+  resultJson?: Record<string, unknown> | null;
   contextSnapshot: Record<string, unknown>;
 };
 

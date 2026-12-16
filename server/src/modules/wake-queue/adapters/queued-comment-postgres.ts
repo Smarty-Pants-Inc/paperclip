@@ -51,9 +51,10 @@ function toWakeRow(row: WakeRow): QueuedCommentWakeRow {
   return { id: row.id, agentId: row.agentId, status: row.status, runId: row.runId, payload: parseObject(row.payload) };
 }
 
-function toRunRow(row: Pick<RunRow, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot">): QueuedCommentRunRow {
+function toRunRow(row: Pick<RunRow, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot"> & Partial<Pick<RunRow, "resultJson">>): QueuedCommentRunRow {
   return { id: row.id, status: row.status, runtimeMode: row.runtimeMode,
     runtimeModeResolvedAt: row.runtimeModeResolvedAt, runnerProfileJson: row.runnerProfileJson,
+    ...(row.resultJson !== undefined ? { resultJson: row.resultJson } : {}),
     contextSnapshot: parseObject(row.contextSnapshot) };
 }
 

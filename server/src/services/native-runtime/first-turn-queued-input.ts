@@ -93,12 +93,31 @@ function parkedInputBodySha256(run: { id: string; contextSnapshot?: unknown }): 
   return opening.runId === run.id ? record(opening.bodySha256) : {};
 }
 
+/** Ours: the run drives Pi (the Pi proxy), whose steer Heard evidence arrives after its acknowledgement. */
+export function isPiNativeRun(run: { runnerProfileJson?: unknown } | null | undefined): boolean {
+  return record(record(record(run?.runnerProfileJson).nativeExecutionInput).provider).kind === "pi_rpc";
+}
+
+/**
+ * Ours: steers a live Pi run acknowledged. Pi may lose one before it enters the
+ * conversation, so its wake is kept until the run's userMessage entry for it exists
+ * (queued-comment-delivery.ts, deliveredQueuedCommentIds). Until then the live run
+ * has the message, so queue views and automatic delivery treat it as taken.
+ */
+function piAcknowledgedSteerIds(run: { runnerProfileJson?: unknown; resultJson?: unknown }): string[] {
+  if (!isPiNativeRun(run)) return [];
+  return Object.entries(record(record(run.resultJson).queuedSteeringAcknowledgements))
+    .filter(([, receipt]) => record(receipt).status === "acknowledged").map(([id]) => id);
+}
+
 /** Message ids a live run already took into its first turn; queue views hide them. */
-export function firstTurnClaimedCommentIds(run: { id: string; status?: string | null; contextSnapshot?: unknown } | null | undefined): Set<string> {
+export function firstTurnClaimedCommentIds(run: {
+  id: string; status?: string | null; contextSnapshot?: unknown; runnerProfileJson?: unknown; resultJson?: unknown;
+} | null | undefined): Set<string> {
   if (!run || (run.status !== undefined && run.status !== "running")) return new Set();
   const receipt = readFirstTurnQueuedInputReceipt(run);
   return new Set([...(receipt?.commentIds ?? []), ...(receipt?.interactionIds ?? []), ...parkedInputOpeningIds(run),
-    ...parkedInputTakenIds(run)]);
+    ...parkedInputTakenIds(run), ...piAcknowledgedSteerIds(run)]);
 }
 
 export class ParkedOpeningNotSealedError extends Error {
