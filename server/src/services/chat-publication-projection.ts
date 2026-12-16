@@ -219,8 +219,7 @@ function sanitizeUrls(input: string): string {
   return output.replace(UNSAFE_SCHEME_RE, "[link removed]");
 }
 
-/** Credentials found by their shape or label (`token: value`), as the projection masks them. */
-export function sanitizeCredentialText(input: string): string {
+function sanitizeCredentialText(input: string): string {
   return redactSensitiveText(input)
     .replace(PRIVATE_KEY_RE, "[REDACTED]")
     .replace(KNOWN_CREDENTIAL_RE, "[REDACTED]")

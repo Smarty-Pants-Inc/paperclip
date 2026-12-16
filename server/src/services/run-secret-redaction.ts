@@ -7,7 +7,6 @@ import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { secretOutputForms } from "./agent-identity-redaction.js";
-import { sanitizeCredentialText } from "./chat-publication-projection.js";
 import { readRunFailureCause, withoutSqlStatementText } from "@paperclipai/shared";
 
 /**
@@ -480,106 +479,4 @@ export function createRunSecretRedactionRegistry(db: Db) {
     redactForIssue: async <T>(companyId: string, issueId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await valuesForIssue(companyId, issueId)),
   };
-}
-
-/** Published in place of a run's outbound text when the values it must not hold could not be read. */
-export const OUTBOUND_TEXT_WITHHELD = "[withheld: this run's secrets could not be read]";
-/**
- * Shown in place of an interaction's field that both credential detectors found something in, and as the whole chat
- * card of such an interaction: it is answered in Paperclip, never from chat. Plain words with no label or value shape,
- * so a later scan leaves it as it is.
- */
-export const OUTBOUND_FIELD_WITHHELD = "Part of this request is not shown in chat. Review it in Paperclip.";
-/** The error code of an outbound send refused, with nothing queued, because its run's secrets could not be read. */
-export const OUTBOUND_SECRETS_UNREADABLE = "outbound_secrets_unreadable";
-
-/**
- * The values text that leaves the company from a task's run must not hold: the run's, in both registries (tool values,
- * and output secrets with its environment secrets), and every value registered for the task's runs, so a value read in
- * one turn and repeated in a later one is masked too. Fails closed: a failed read gives null (withhold the text). The
- * read runs in its own transaction or savepoint, so a failure never aborts the caller's transaction.
- */
-export async function outboundSecretValues(
-  db: Db,
-  companyId: string,
-  scope: { runId?: string | null; issueId?: string | null },
-): Promise<string[] | null> {
-  const runId = scope.runId && UUID_RE.test(scope.runId) ? scope.runId : null;
-  const issueId = scope.issueId && UUID_RE.test(scope.issueId) ? scope.issueId : null;
-  if (!runId && !issueId) return [];
-  try {
-    return await db.transaction(async (tx) => {
-      const registry = createRunSecretRedactionRegistry(tx as unknown as Db);
-      const run = runId ? await registry.registeredRunValues(companyId, runId) : [];
-      const task = issueId ? await registry.redactionValuesForIssue(companyId, issueId) : [];
-      return [...new Set([...run, ...task])].sort((left, right) => right.length - left.length);
-    });
-  } catch {
-    return null;
-  }
-}
-
-/** The fields of a publication payload that people read; ids, urls and protocol fields are never in this list. */
-const OUTBOUND_DISPLAY_KEYS = new Set(["text", "title", "body", "label", "submitLabel", "description", "prompt", "helpText", "placeholder",
-  "acceptLabel", "rejectLabel", "rejectReasonLabel", "declineReasonPlaceholder", "detailsMarkdown"]);
-
-/**
- * A publication payload with those values masked in its display text only (text, titles, labels, descriptions), or
- * that text withheld when they could not be read (null). Ids, urls and protocol fields are kept, so buttons, actions
- * and lookups still match their records.
- */
-export function maskOutboundDisplayText<T>(value: T, values: string[] | null, key?: string): T {
-  if (typeof value === "string") return (key && OUTBOUND_DISPLAY_KEYS.has(key) ? maskOutboundText(value, values) : value) as T;
-  if (Array.isArray(value)) return value.map((item) => maskOutboundDisplayText(item, values, key)) as T;
-  if (!value || typeof value !== "object" || value instanceof Date) return value;
-  return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) =>
-    [entryKey, maskOutboundDisplayText(entry, values, entryKey)])) as T;
-}
-
-/**
- * An interaction with those values masked in its own display text (its title, and the prompts, labels and descriptions
- * of its payload), so a card built from it, which cuts long titles and labels, never cuts a value in two. Ids and its
- * result are kept. Unchanged when the values could not be read: the card built from it is withheld.
- */
-export function maskInteractionDisplayText<T extends { title?: string | null; payload: unknown }>(interaction: T,
-  values: string[] | null): T {
-  return maskInteractionDisplay(interaction, values).interaction;
-}
-
-/**
- * As `maskInteractionDisplayText`, and whether a field was withheld whole. A card with a withheld field is not answered
- * from chat: its decision could be made without its question.
- */
-export function maskInteractionDisplay<T extends { title?: string | null; payload: unknown }>(interaction: T,
-  values: string[] | null): { interaction: T; withheld: boolean } {
-  if (!values) return { interaction, withheld: false };
-  let withheld = false;
-  // Both detectors read the text as written: the projection's credential scan (labels such as "token: value", token
-  // shapes) and the registered values. Run one after the other, each can hide what the other finds: a registered
-  // label word ("token") hides the credential after it, and a credential masked to its first word leaves the rest of a
-  // registered passphrase. A field both detectors find something in is withheld whole; otherwise the one that found
-  // something masks it.
-  const mask = (text: string) => {
-    const registered = redactRegisteredSecretValues(text, values);
-    const scanned = sanitizeCredentialText(text);
-    if (registered !== text && scanned !== text) {
-      withheld = true;
-      return OUTBOUND_FIELD_WITHHELD;
-    }
-    return registered !== text ? registered : scanned;
-  };
-  const visit = (value: unknown, key?: string): unknown => {
-    if (typeof value === "string") return key && OUTBOUND_DISPLAY_KEYS.has(key) ? mask(value) : value;
-    if (Array.isArray(value)) return value.map((item) => visit(item, key));
-    if (!value || typeof value !== "object" || value instanceof Date) return value;
-    return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => [entryKey, visit(entry, entryKey)]));
-  };
-  const masked = { ...interaction, ...(typeof interaction.title === "string" ? { title: mask(interaction.title) } : {}),
-    payload: visit(interaction.payload) };
-  return { interaction: masked, withheld };
-}
-
-/** Outbound text with those values masked, or withheld whole when they could not be read. */
-export function maskOutboundText(text: string, values: string[] | null): string {
-  return values ? redactRegisteredSecretValues(text, values) : OUTBOUND_TEXT_WITHHELD;
 }

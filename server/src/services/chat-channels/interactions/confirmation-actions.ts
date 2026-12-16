@@ -24,7 +24,6 @@ import {
 } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
-import { maskInteractionDisplayText, maskOutboundDisplayText, outboundSecretValues } from "../../run-secret-redaction.js";
 
 import {
   chatActions,
@@ -511,12 +510,6 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       interaction.status === "accepted" ? "Accepted" : interaction.kind === "connection_intent" ? "Declined" : "Rejected";
     const resolvedByThisProviderAction =
       action.result?.code === "confirmation_resolution_committed_by_provider";
-    // The resolution card repeats the agent's text (its title, labels, created task titles, the service name): it holds
-    // none of the values registered for the run or the task's runs, masked before titles are cut, or withheld when they
-    // cannot be read. Ids are kept.
-    const resolvedValues = await outboundSecretValues(db, issue.companyId,
-      { runId: interaction.sourceRunId ?? null, issueId: issue.id });
-    const shown = maskInteractionDisplayText(interaction, resolvedValues);
     return db.transaction(async (tx) => {
       const [completed] = await tx
         .update(chatActions)
@@ -580,17 +573,17 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
           conversationId: conversation.id,
           issueId: issue.id,
           idempotencyKey: `interaction-resolution:${interaction.id}:${action.endpointId}`,
-          payload: maskOutboundDisplayText(projectSafeChatPublication({
+          payload: projectSafeChatPublication({
             classification: "external",
             source: "issue_interaction",
-            text: `${resolutionLabel}: ${chatInteractionPresentation(shown).title}`,
+            text: `${resolutionLabel}: ${chatInteractionPresentation(interaction).title}`,
             interaction: {
               id: interaction.id,
               card: {
                 kind: "confirmation",
-                title: chatInteractionPresentation(shown).title,
-                body: shown.kind === "request_checkbox_confirmation" && shown.status === "accepted"
-                  ? `Saved checks: ${shown.payload.options.filter(option => shown.result?.selectedOptionIds?.includes(option.id)).map(option => option.label).join("; ") || "none selected"}`
+                title: chatInteractionPresentation(interaction).title,
+                body: interaction.kind === "request_checkbox_confirmation" && interaction.status === "accepted"
+                  ? `Saved checks: ${interaction.payload.options.filter(option => interaction.result?.selectedOptionIds?.includes(option.id)).map(option => option.label).join("; ") || "none selected"}`
                   : interaction.kind === "suggest_tasks"
                     ? (interaction.status === "rejected"
                         ? "Dismissed — no tasks created."
@@ -606,7 +599,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
                 actions: [],
               },
             },
-          }), resolvedValues),
+          }),
           state: "pending",
         })
         .onConflictDoNothing();
