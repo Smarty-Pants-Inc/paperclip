@@ -125,7 +125,11 @@ export function nativeWorkspaceExportSources(db: Db, lease: WorkspaceSourceLease
   }).from(environmentLeases).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, environmentLeases.companyId),
     eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))).leftJoin(executionWorkspaces, and(
       eq(executionWorkspaces.companyId, heartbeatRuns.companyId),
-      sql`${executionWorkspaces.id}::text = ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}'`,
+      // The key, not its text: casting the column to text cannot use the key's index, and every lease row of a sandbox then scanned the
+      // company's workspaces (about 170 ms per row on a busy instance). The pattern makes the text a canonical uuid, which is exactly
+      // what `id::text` could equal, so the same rows join.
+      sql`${executionWorkspaces.id} = case when ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        then (${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}')::uuid end`,
     )).where(and(eq(environmentLeases.provider, lease.provider!), eq(environmentLeases.providerLeaseId, lease.providerLeaseId!),
       canStillHoldUnsavedFiles()));
 }

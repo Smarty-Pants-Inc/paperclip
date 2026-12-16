@@ -113,7 +113,7 @@ describe("native workspace export sources of one sandbox", () => {
     }
     const plan = JSON.stringify(await db.execute(sql.raw(`explain (format json) ${text}`)));
     expect(plan).toContain("execution_workspaces_pkey");
-    expect(plan).not.toContain("::text");
+    expect(plan).not.toContain("(id)::text");
     const sources = await nativeWorkspaceExportSources(db, next.row);
     expect(sources).toHaveLength(6);
     expect(sources.every(source => source.workspace?.id === workspace!.id)).toBe(true);
