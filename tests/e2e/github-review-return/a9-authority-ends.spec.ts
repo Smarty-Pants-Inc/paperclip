@@ -128,14 +128,27 @@ test.describe("A9: opt-in and authority changes end open returns", () => {
   });
 
   test("an ended return is not resurrected by restoring the authority", async () => {
-    const rows = await stack.db`select id, status, result from chat_actions where endpoint_id=${stack.endpointId}
-      and kind='github_review_writer_return' and payload->>'disposition'='deliver'`;
-    const snapshot = JSON.stringify(rows);
+    // Self-contained: it creates and ends its own return, so it reads a real row however it is selected.
+    await restore(stack);
+    const c = await reviewCase(stack, { label: "a9 resurrection", busyWriter: true, nativeWriter: true, assess: (h) => assessment(h, { score: 2, findings: [finding("rz")] }) });
+    await until("the return row is open", async () => {
+      const rows = await returnRows(stack, c.reviewId);
+      return rows.length === 1 && OPEN_STATES.includes(rows[0].result?.state) ? rows[0] : null;
+    }, 120_000);
+    await setReturn(stack, false);
+    await c.busy?.release();
+    const ended = await until("the row ends", async () => {
+      const [row] = await returnRows(stack, c.reviewId);
+      return row?.result?.final === true ? row : null;
+    }, 120_000);
+    expect(TERMINAL).toContain(ended.result.state);
+    const snapshot = JSON.stringify(await returnRows(stack, c.reviewId));
     await restore(stack);
     await new Promise((resolve) => setTimeout(resolve, 5_000)); // test-budget:allow-sleep: a negative reading (no resurrection) needs the drain to have had time to act
-    const after = await stack.db`select id, status, result from chat_actions where endpoint_id=${stack.endpointId}
-      and kind='github_review_writer_return' and payload->>'disposition'='deliver'`;
+    const after = await returnRows(stack, c.reviewId);
+    expect(after, "the ended return is still the one row").toHaveLength(1);
     expect(JSON.stringify(after)).toBe(snapshot);
+    expect(after[0].id).toBe(ended.id);
   });
 });
 

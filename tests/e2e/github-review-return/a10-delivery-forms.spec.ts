@@ -41,7 +41,7 @@ const cases: { name: string; assess: (head: string) => Assessment; policy?: Reco
   {
     name: "one oversized finding: later, smaller findings are kept",
     assess: (h) => assessment(h, { score: 1, findings: [
-      ...Array.from({ length: 8 }, (_, i) => big(`big${i}`, "error", 12_000, expanding)),
+      big("big0", "error", 12_000, expanding),
       finding("small-last", { severity: "info", body: "a short finding after the large ones" }),
     ] }),
     expect: { state: "delivered_partial", partial: true, omitted: (ordinals, row) => {

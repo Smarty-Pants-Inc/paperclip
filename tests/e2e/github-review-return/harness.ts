@@ -11,7 +11,7 @@
 // `payload.disposition` deliver|retire, mutable state in `result.state`, a final end state with
 // `result.final = true`.
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -31,7 +31,7 @@ export const OPEN_STATES = ["received", "parked", "admitted", "sealed"];
 // The shared modules are plain ESM without types; this is the slice used here.
 type Sql = ((strings: TemplateStringsArray, ...values: unknown[]) => Promise<any[]>) & { json(value: unknown): unknown };
 type Shared = {
-  sql: Sql; home: string; stop(): Promise<void>;
+  sql: Sql; home: string; instance: { databaseUrl: string }; stop(): Promise<void>;
   api(route: string, body?: unknown, method?: string): Promise<any>;
   until<T>(label: string, read: () => Promise<T>, ms?: number, every?: number): Promise<NonNullable<T>>;
 };
@@ -58,11 +58,34 @@ let shared: Promise<Shared> | undefined;
 export async function ensureShared(): Promise<Shared> {
   shared ??= (async () => {
     lib = (await import(pathToFileURL(path.join(FIXTURES, "harness.mjs")).href)) as Lib;
-    return lib.startStack({ home: mkdtempSync(path.join(tmpdir(), "grr-home-")), serverDir: path.join(REPO_ROOT, "server") });
+    // A disposable instance, never the checkout's own: the config path is pinned inside the new home (a file that does not
+    // exist, so no `.paperclip/config.json` of the worktree is found), and no database URL comes from the environment.
+    const home = realpathSync(mkdtempSync(path.join(tmpdir(), "grr-home-")));
+    process.env.PAPERCLIP_CONFIG = path.join(home, "config.json");
+    process.env.PAPERCLIP_INSTANCE_ID = "grr-fixture";
+    delete process.env.DATABASE_URL;
+    delete process.env.DATABASE_MIGRATION_URL;
+    const stack = await lib.startStack({ home, serverDir: path.join(REPO_ROOT, "server") });
+    await assertDisposableDatabase(stack, home);
+    return stack;
   })();
   return shared;
 }
 const fx = () => lib!.fx;
+
+/** Refuse any database that is not the instance's own embedded one: on loopback, with its data directory inside `home`. */
+async function assertDisposableDatabase(stack: Shared, home: string) {
+  const url = new URL(stack.instance.databaseUrl);
+  if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(url.hostname)) {
+    await stack.stop();
+    throw new Error(`the stack's database is not on loopback (${url.hostname}); refusing to run`);
+  }
+  const [row] = await stack.sql`select current_setting('data_directory') as dir`;
+  if (!realpathSync(String(row.dir)).startsWith(home + path.sep)) {
+    await stack.stop();
+    throw new Error("the stack's database is not inside the disposable home; refusing to run");
+  }
+}
 
 /** Stops the worker's stack when the worker ends. */
 export const test = base.extend<object, { stackLifecycle: void }>({
