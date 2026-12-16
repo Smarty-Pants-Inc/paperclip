@@ -1,4 +1,5 @@
 import { markCloudBootstrapReady, measureCloudBootstrapPhase, observeCloudBootstrapHealth } from "../services/cloud-bootstrap-diagnostics.js";
+import { isGoogleSignInConfigured } from "../auth/google-sign-in.js";
 import { supportsHostedGoogleAiLogin, supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
@@ -454,6 +455,8 @@ export function healthRoutes(
       bootstrapInviteActive,
       features: {
         companyDeletionEnabled: opts.companyDeletionEnabled,
+        // The sign-in page offers "Continue with Google" only when the server has it configured.
+        googleSignInEnabled: isGoogleSignInConfigured(process.env),
       },
       serverInfo,
       startupRecovery,

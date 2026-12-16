@@ -190,6 +190,14 @@ export const authApi = {
     await authPost("/sign-up/email", input);
   },
 
+  /** Starts Google sign-in; resolves to the Google address the browser must go to. */
+  startGoogleSignIn: async (input: { callbackURL: string; errorCallbackURL: string }): Promise<string> => {
+    const payload = await authPost("/sign-in/social", { provider: "google", ...input });
+    const url = payload && typeof payload === "object" ? (payload as { url?: unknown }).url : null;
+    if (typeof url !== "string" || !url) throw new Error("Google sign-in could not be started.");
+    return url;
+  },
+
   getProfile: async (): Promise<CurrentUserProfile> => {
     const res = await fetch("/api/auth/profile", {
       credentials: "include",

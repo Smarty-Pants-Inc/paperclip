@@ -93,6 +93,17 @@ Paperclip now treats **bind** as a separate concern from auth:
 - Better Auth request rate limiting is off by default for private mode to keep local/LAN repair loops from locking out the operator; set `PAPERCLIP_AUTH_RATE_LIMIT_ENABLED=true` to opt in
 - bind can be `loopback`, `lan`, `tailnet`, or `custom`
 
+## Google sign-in for existing users
+
+An `authenticated` instance can offer "Continue with Google" to people who already have an account. It is off unless all
+three are set: `PAPERCLIP_AUTH_GOOGLE_CLIENT_ID`, `PAPERCLIP_AUTH_GOOGLE_CLIENT_SECRET` (from your secret store) and
+`PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN` (one Workspace domain, for example `example.com`). The Google OAuth client needs
+`<public URL>/api/auth/callback/google` as an authorized redirect URI.
+
+It never creates a user. It signs in only the existing user whose email Google reports as verified and is the same as the
+user's email, and only when Google's signed `hd` claim and the email are both in the allowed domain. Anyone else is sent back
+to the sign-in page with one plain sentence.
+
 ## `authenticated + public`
 
 - login required

@@ -47,6 +47,7 @@ export type HealthStatus = {
   warmStandby?: boolean;
   features?: {
     companyDeletionEnabled?: boolean;
+    googleSignInEnabled?: boolean;
   };
   serverInfo?: ServerInfoSnapshot;
   devServer?: DevServerHealthStatus;

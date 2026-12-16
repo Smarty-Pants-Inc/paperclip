@@ -27,6 +27,9 @@ export function AuthPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const errorId = "auth-error";
+  // Google sends a refused person back here with `?google=refused`. One plain sentence for every refusal: it must not tell
+  // which of "no such account", "other domain" or "email not verified" it was.
+  const googleRefused = searchParams.get("google") === "refused";
 
   const nextPath = useMemo(
     () => tenantSignInReturnPath(searchParams.get("next") || getRememberedInvitePath() || "/"),
@@ -52,6 +55,19 @@ export function AuthPage() {
   useEffect(() => {
     if (session) clearCloudSignInAttempt();
   }, [session]);
+
+  const googleMutation = useMutation({
+    mutationFn: async () => {
+      const url = await authApi.startGoogleSignIn({
+        callbackURL: nextPath,
+        errorCallbackURL: "/auth?google=refused",
+      });
+      window.location.assign(url);
+    },
+    onError: (err) => {
+      setError(describeError(err).body);
+    },
+  });
 
   const mutation = useMutation({
     mutationFn: async () => {
@@ -197,6 +213,12 @@ export function AuthPage() {
                 aria-describedby={error ? errorId : undefined}
               />
             </div>
+            {googleRefused && !error && (
+              <p role="alert" className="text-xs text-destructive">
+                Google could not sign you in. Use the Google account of your organization whose email is the one on your
+                account here, or sign in with your email and password.
+              </p>
+            )}
             {error && (
               <p id={errorId} role="alert" className="text-xs text-destructive">
                 {error}
@@ -215,6 +237,18 @@ export function AuthPage() {
                   : "Create Account"}
             </Button>
           </form>
+
+          {mode === "sign_in" && healthQuery.data?.features?.googleSignInEnabled && (
+            <Button
+              type="button"
+              variant="outline"
+              className="mt-3 w-full"
+              disabled={googleMutation.isPending || mutation.isPending}
+              onClick={() => googleMutation.mutate()}
+            >
+              {googleMutation.isPending ? "Working…" : "Continue with Google"}
+            </Button>
+          )}
 
           <div className="mt-5 text-sm text-muted-foreground">
             {mode === "sign_in" ? "Need an account?" : "Already have an account?"}{" "}

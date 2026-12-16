@@ -11,6 +11,11 @@ import {
   authVerifications,
 } from "@paperclipai/db";
 import type { Config } from "../config.js";
+import {
+  buildGoogleSocialProvider,
+  refuseUserCreateFromSocialSignIn,
+  resolveGoogleSignInConfig,
+} from "./google-sign-in.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
 import {
   workspaceLoginHandoffPlugin,
@@ -262,6 +267,9 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     publicUrl,
   });
 
+  // Off unless all three Google settings are present.
+  const googleSignIn = resolveGoogleSignInConfig(process.env);
+
   const authConfig = {
     baseURL: baseUrl,
     secret,
@@ -279,8 +287,14 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       additionalFields: {
         issuer: { type: "string" as const, required: false, input: false, returned: false },
       },
+      // Google may sign in the existing user with the same verified email. Google is deliberately not a trusted
+      // provider, so the library itself refuses to link an email Google does not report as verified. Local users
+      // do not verify email at sign-up, so the local-verified requirement would refuse every one of them.
+      ...(googleSignIn ? { accountLinking: { enabled: true, requireLocalEmailVerified: false } } : {}),
     },
+    ...(googleSignIn ? { socialProviders: { google: buildGoogleSocialProvider(googleSignIn) } } : {}),
     databaseHooks: {
+      ...(googleSignIn ? { user: { create: { before: refuseUserCreateFromSocialSignIn } } } : {}),
       account: {
         create: {
           before: async (account: { providerId: string; issuer?: unknown }) => ({
