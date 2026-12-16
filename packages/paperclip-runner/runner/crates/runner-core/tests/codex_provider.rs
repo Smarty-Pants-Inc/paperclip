@@ -5183,6 +5183,72 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
 }
 
 #[test]
+fn restart_lost_pi_turn_is_continuable_not_a_terminal_failure() {
+    // The Pi proxy restores the same conversation after runner loss (thread/resume reopens
+    // the same Pi session file), like the local Codex app-server and OpenCode. A Pi turn
+    // that vanished meanwhile must be a recoverable restart interruption, not a terminal
+    // failure with no cause.
+    let directory = temporary_directory("restart-lost-pi-turn");
+    let mut config = provider_config(
+        &directory,
+        &["--durable-turn-ids", "--linger-after-turn-start"],
+    );
+    config.provider = "pi_rpc".to_owned();
+    config.driver = "pi_rpc".to_owned();
+    config.provider_version = "pi-rpc-v1".to_owned();
+    config.model = Some("openai/fixture".to_owned());
+    let mut first = CodexCommandExecutor::new(&directory);
+    first
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config}),
+        ))
+        .unwrap();
+    first
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    first
+        .execute(&command(
+            "start",
+            3,
+            "turn.start",
+            json!({"text": "Run the long tool step."}),
+        ))
+        .unwrap();
+    drop(first);
+    fs::write(
+        directory.join("fake-state.json"),
+        serde_json::to_vec(&json!({
+            "threadId": "codex-thread-1", "activeTurnId": null, "nextTurn": 1,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut restored = CodexCommandExecutor::new(&directory);
+    restored
+        .execute(&command("snapshot", 4, "session.snapshot", json!({})))
+        .unwrap();
+    let events = poll_and_ack(&mut restored).unwrap();
+    let turn = events
+        .iter()
+        .find(|event| event.event_type == "turn.failed")
+        .expect("the lost Pi turn is reported");
+    assert_eq!(
+        turn.payload["error"]["code"],
+        "provider_turn_lost_on_restore"
+    );
+    assert_eq!(turn.payload["error"]["recoverable"], true);
+    assert!(!events.iter().any(|event| matches!(
+        event.event_type.as_str(),
+        "run.result.proposed" | "run.terminal" | "session.failed"
+    )));
+    restored.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn restart_continuation_ignores_late_usage_for_the_turn_lost_on_restore() {
     // RC-20c: a resumed Codex thread reported the cumulative usage of the turn
     // lost to the restart after it accepted the continuation turn. The runner
