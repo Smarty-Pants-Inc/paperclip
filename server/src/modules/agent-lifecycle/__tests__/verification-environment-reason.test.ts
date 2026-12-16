@@ -96,13 +96,18 @@ describe.skipIf(!support.supported)("verification keeps why its test environment
     expect(retried.lifecycleOperation).not.toHaveProperty("environmentCheck");
   }, 120_000);
 
-  it("guard: once the environment is available, verification passes and keeps no stale reason", async () => {
+  it.each(["an automatic retry", "a person's Retry now"] as const)(
+    "guard: once the environment is available, %s verifies the agent and keeps no stale reason", async (how) => {
     await db.update(environments).set({ status: "archived" }).where(eq(environments.driver, "sandbox"));
     await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: true } as never);
     const f = await hire(await localEnvironment());
     expect((await f.pass()).lifecycleState).toBe("verifying");
     await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: false } as never);
-    const ready = await f.pass();
-    expect(ready).toMatchObject({ lifecycleState: "ready", lifecycleError: null });
+    if (how === "a person's Retry now") {
+      // The store command the Retry now route (POST /agents/:id/lifecycle/retry) runs.
+      await createAgentLifecycle(db).retry(f.agentId);
+      await f.work.process(f.agentId);
+    } else await f.pass();
+    expect(await f.current()).toMatchObject({ lifecycleState: "ready", lifecycleError: null });
   }, 120_000);
 });
