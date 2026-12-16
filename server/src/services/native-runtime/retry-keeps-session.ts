@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
+import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
@@ -54,6 +54,26 @@ async function canResumeLostContinuation(tx: Db, run: typeof heartbeatRuns.$infe
     .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, intentId),
       eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"))).limit(1);
   return parent?.context != null && !keptSessionOnRetry(parent.context);
+}
+
+/** Context key an AUTOMATIC continuation carries when it kept the task's session: one resume per failed chain, so a continuation of a kept-session
+ * continuation is fresh (a restore that fails once is never retried in a loop). */
+export const KEPT_SESSION_CONTINUATION_KEY = "keptSessionContinuation" as const;
+
+/** Ours (a transient failure must not cost the agent its completed turns). The system's continuation of a failed run keeps the task's Pi session under
+ * exactly the rule a person's Retry of the same run does (`retryKeepsSession`: the run's own sealed checkpoint and the task's saved session pointer name the
+ * same session, no refusal or cannot-continue code, no external chat), and only once per chain: the source run must not itself be a kept-session
+ * continuation, and a workspace reconstruction chain stays fresh. It only withdraws the continuation's own fresh request: stock preparation, checkpoint
+ * selection, the sandbox and the provider still decide whether the session resumes. */
+export async function continuationKeepsSession(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }): Promise<boolean> {
+  const [agent] = await tx.select({ adapterType: agents.adapterType }).from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId))).limit(1);
+  const [source] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
+  if (!agent || !source) return false;
+  const context = record(source.context);
+  if (context[KEPT_SESSION_CONTINUATION_KEY] === true || typeof context.workspaceReconstructionActionId === "string") return false;
+  return retryKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, adapterType: agent.adapterType,
+    sourceRunId: input.sourceRunId });
 }
 
 /** Ours. The caller holds the issue lock and has already authenticated the task Retry
