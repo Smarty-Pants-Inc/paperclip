@@ -15,7 +15,7 @@ use crate::durable::QualifiedLaunchArtifact;
 use crate::durable::{redact_text, CursorCloudLaunchProfile, OpenCodeLaunchProfile};
 use crate::local_runner::LocalRunnerError;
 use crate::process_supervisor::{
-    is_node_interpreter, BoundedLogBuffer, ProcessExitFact, ProcessOutput, SupervisedProcess,
+    is_node_interpreter, ProcessExitFact, ProcessOutput, SupervisedProcess,
     VerifiedProcessArgument, VerifiedProcessLaunch,
 };
 use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, PendingToolCall, ToolResult};
@@ -147,8 +147,6 @@ const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "PAPERCLIP_NATIVE_RUNTIME_CONTEXT_PATH",
 ];
 const TRUSTED_OPENCODE_EXECUTABLE_ARG: &str = "--paperclip-trusted-opencode-executable";
-const MAX_PROVIDER_STDERR_LINES: usize = 32;
-const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
 const MAX_DEFERRED_TOOL_REQUESTS: usize = 8;
@@ -876,7 +874,6 @@ enum AmbiguousTurnMessage {
 pub struct CodexProvider {
     process: SupervisedProcess,
     _stdio_mcp: Option<crate::stdio_mcp::StdioMcpSession>,
-    stderr_tail: BoundedLogBuffer,
     config: CodexProviderConfig,
     authorized_tools: Vec<AuthorizedTool>,
     next_request_id: u64,
@@ -1336,10 +1333,6 @@ impl CodexProvider {
         let mut provider = Self {
             process,
             _stdio_mcp: stdio_mcp,
-            stderr_tail: BoundedLogBuffer::new(
-                MAX_PROVIDER_STDERR_LINES,
-                MAX_PROVIDER_STDERR_BYTES,
-            ),
             config: config.clone(),
             authorized_tools,
             next_request_id: 1,
@@ -4299,9 +4292,8 @@ impl CodexProvider {
             }
             match self.process.recv_timeout(remaining) {
                 Ok(ProcessOutput::Stdout(line)) => return Ok(Some(line)),
-                Ok(ProcessOutput::Stderr(line)) => {
-                    self.stderr_tail.push(redact_text(&line));
-                }
+                // Ours: counted by the supervisor; the text is not kept.
+                Ok(ProcessOutput::Stderr(_)) => {}
                 Ok(ProcessOutput::StdoutError(message)) => {
                     return Err(LocalRunnerError::invalid(message));
                 }
@@ -4324,9 +4316,8 @@ impl CodexProvider {
                 break;
             }
             match self.process.recv_timeout(remaining) {
-                Ok(ProcessOutput::Stderr(line)) => {
-                    self.stderr_tail.push(redact_text(&line));
-                }
+                // Ours: counted by the supervisor; the text is not kept.
+                Ok(ProcessOutput::Stderr(_)) => {}
                 Ok(ProcessOutput::StderrClosed)
                 | Err(mpsc::RecvTimeoutError::Timeout)
                 | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -4337,12 +4328,15 @@ impl CodexProvider {
         }
     }
 
+    /// Ours: an error names how much the provider wrote on stderr for this
+    /// turn, never what. Stderr can carry credentials no redaction in the
+    /// Runner can recognise, and these errors are saved and reported.
     fn provider_diagnostic_suffix(&self) -> String {
-        let diagnostics = self.stderr_tail.snapshot().lines.join("\n");
-        if diagnostics.is_empty() {
+        let (lines, bytes, _, _) = self.process.exit_stream_facts();
+        if lines == 0 {
             String::new()
         } else {
-            format!(" stderrTail={diagnostics:?}")
+            format!(" stderrLines={lines} stderrBytes={bytes}")
         }
     }
 }
