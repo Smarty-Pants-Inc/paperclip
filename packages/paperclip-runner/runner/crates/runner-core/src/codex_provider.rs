@@ -2442,6 +2442,8 @@ impl CodexProvider {
         let prior_buffered_message_count = self.pending_messages.len();
         self.ambiguous_turn_start_pending = true;
         let runtime_request_scope = new_runtime_request_scope()?;
+        // Ours: the exit diagnostic's stderr record covers this turn only.
+        self.process.begin_turn_stderr_record();
         match self.request_classified("thread/compact/start", json!({"threadId": self.thread_id})) {
             Ok(_) => {}
             Err(ProviderRequestError::Rejected(error)) => {
@@ -2891,17 +2893,24 @@ impl CodexProvider {
     /// every stderr line any reader took for this turn, in arrival order, each
     /// redacted and whole (a longer line is withheld, never cut): the lines
     /// read by the turn's polling as well as those read while waiting for a
-    /// reply. Whole lines are dropped, oldest first, to fit 4 KiB.
+    /// reply. Whole lines are dropped, oldest first, until the joined tail,
+    /// redacted again as a whole (as every later save of the event redacts its
+    /// strings), fits 4 KiB untruncated, so no later redaction cuts it.
     pub(crate) fn recent_stderr_tail(&mut self) -> String {
         self.drain_provider_diagnostics(Duration::from_millis(200));
         let lines = self.process.recent_stderr();
-        let mut first = 0;
-        let mut length = lines.iter().map(|line| line.len() + 1).sum::<usize>();
-        while length > 4096 + 1 && first < lines.len() {
-            length -= lines[first].len() + 1;
-            first += 1;
+        let fits = |text: &str| text.len() <= 4096;
+        for first in 0..lines.len() {
+            let joined = lines[first..].join("\n");
+            if !fits(&joined) {
+                continue;
+            }
+            let redacted = redact_text(&joined);
+            if fits(&redacted) && fits(&redact_text(&redacted)) {
+                return redacted;
+            }
         }
-        lines[first..].join("\n")
+        String::new()
     }
 
     /// Diagnostic only: milliseconds since the provider last wrote a stdout line.
