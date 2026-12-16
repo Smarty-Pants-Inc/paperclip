@@ -9,6 +9,13 @@ export const GITHUB_REVIEW_EVENTS = [
 ] as const;
 export type GitHubReviewEvent = (typeof GITHUB_REVIEW_EVENTS)[number];
 
+export const DEFAULT_GITHUB_REVIEW_CHECK_NAME = "Paperclip Review";
+
+export function resolveGitHubReviewCheckName(checkName?: string | null): string {
+  const trimmed = checkName?.trim();
+  return trimmed ? trimmed : DEFAULT_GITHUB_REVIEW_CHECK_NAME;
+}
+
 export interface GitHubReviewPolicy {
   invocation: "mentions_only" | "linked_authors" | "allowed_authors";
   events: GitHubReviewEvent[];
@@ -20,6 +27,8 @@ export interface GitHubReviewPolicy {
    * pull request's registered writer task, as untrusted data. Absent means off.
    */
   returnFailuresToRegisteredTask?: boolean;
+  /** Optional custom GitHub check run name; defaults to "Paperclip Review". */
+  checkName?: string;
   reviewDrafts: boolean;
   reviewBotAuthors: boolean;
   includeAuthors: string[];

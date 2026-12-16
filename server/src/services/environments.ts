@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -205,7 +206,11 @@ export interface ManagedSandboxEnvironmentReconcileResult {
 
 function cloneRecord(value: unknown, fallback: Record<string, unknown> | null = null): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return fallback;
-  return { ...(value as Record<string, unknown>) };
+  const record = value as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(record, "__proto__")) {
+    return { ...record };
+  }
+  return Object.assign({}, record);
 }
 
 function readEnum<T extends string>(value: string | null, allowed: readonly T[], fieldName: string): T | null {
@@ -233,8 +238,8 @@ function toEnvironment(row: EnvironmentRow): Environment {
     description: row.description ?? null,
     driver: readEnum(row.driver, ENVIRONMENT_DRIVERS, "environment driver") ?? "local",
     status: readEnum(row.status, ENVIRONMENT_STATUSES, "environment status") ?? "active",
-    config: cloneRecord(row.config, {}) ?? {},
-    envVars: cloneRecord(row.envVars, {}) ?? {},
+    config: cloneRecord(row.config) ?? {},
+    envVars: cloneRecord(row.envVars) ?? {},
     metadata: cloneRecord(row.metadata),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -1492,31 +1497,45 @@ export function environmentService(db: Db) {
       environmentId: string,
       filters: {
         status?: string;
-        reusableScope?: {
-          executionWorkspaceId: string | null;
-          issueId: string | null;
-          agentId: string;
-          heartbeatRunId: string;
-        };
+        companyId?: string;
+        leasePolicy?: string;
+        reusableForRunId?: string;
+        executionWorkspaceId?: string | null;
+        issueId?: string | null;
+        agentId?: string;
+        excludeKeptAfterReplacement?: boolean;
       } = {},
     ): Promise<EnvironmentLease[]> => {
-      const conditions = [eq(environmentLeases.environmentId, environmentId)];
+      const conditions: SQL[] = [eq(environmentLeases.environmentId, environmentId)];
+      if (filters.companyId) conditions.push(eq(environmentLeases.companyId, filters.companyId));
       if (filters.status) conditions.push(eq(environmentLeases.status, filters.status));
-      if (filters.reusableScope) {
-        const scope = filters.reusableScope;
+      if (filters.leasePolicy) conditions.push(eq(environmentLeases.leasePolicy, filters.leasePolicy));
+      if (filters.excludeKeptAfterReplacement) {
+        conditions.push(reusableSandboxNotKeptAfterReplacementSql());
+      }
+      if (filters.reusableForRunId) {
         conditions.push(
-          eq(environmentLeases.leasePolicy, "reuse_by_environment"),
-          scope.executionWorkspaceId === null
-            ? isNull(environmentLeases.executionWorkspaceId)
-            : eq(environmentLeases.executionWorkspaceId, scope.executionWorkspaceId),
-          sql`${environmentLeases.metadata}->'agentId' = ${JSON.stringify(scope.agentId)}::jsonb`,
           or(
             inArray(environmentLeases.status, ["released", "retained"]),
-            and(eq(environmentLeases.status, "active"), eq(environmentLeases.heartbeatRunId, scope.heartbeatRunId)),
+            and(
+              eq(environmentLeases.status, "active"),
+              eq(environmentLeases.heartbeatRunId, filters.reusableForRunId),
+            ),
           )!,
         );
-        if (scope.executionWorkspaceId === null) conditions.push(scope.issueId === null
-          ? isNull(environmentLeases.issueId) : eq(environmentLeases.issueId, scope.issueId));
+      }
+      if (filters.executionWorkspaceId !== undefined) {
+        if (filters.executionWorkspaceId !== null) {
+          conditions.push(eq(environmentLeases.executionWorkspaceId, filters.executionWorkspaceId));
+        } else {
+          conditions.push(isNull(environmentLeases.executionWorkspaceId));
+          if (filters.issueId) {
+            conditions.push(eq(environmentLeases.issueId, filters.issueId));
+          }
+        }
+      }
+      if (filters.agentId) {
+        conditions.push(sql`${environmentLeases.metadata}->>'agentId' = ${filters.agentId}`);
       }
       const rows = await db
         .select()
