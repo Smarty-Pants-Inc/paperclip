@@ -121,10 +121,26 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     portableTask: runsAsPortableTask(agent.adapterType, selectedEnvironmentForConfig?.driver),
   }) : null;
   const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
-  const latestAgentConfigRevision = await getLatestAgentConfigRevision(
-    agent.companyId,
-    agent.id,
-  );
+  const willForceFreshForToolRefresh = (() => {
+    if (context.refreshTools !== true || agent.adapterType === "paperclip_runner") return false;
+    const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
+    const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
+    return !canRefresh;
+  })();
+  const earlyResetTaskSession =
+    context.workspaceSelectionChanged === true ||
+    willForceFreshForToolRefresh ||
+    shouldResetTaskSessionForWake(context);
+  const runContentDeletedPromise =
+    !earlyResetTaskSession && taskSession?.lastRunId
+      ? runContentDeleted(db, agent.companyId, taskSession.lastRunId)
+      : Promise.resolve(false);
+  runContentDeletedPromise.catch(() => {});
+
+  const [latestAgentConfigRevision, managedInstructions] = await Promise.all([
+    getLatestAgentConfigRevision(agent.companyId, agent.id),
+    agentInstructionsService(db).getManagedEntryFingerprint({ ...agent, adapterConfig: runtimeConfig }),
+  ]);
   const piSession = agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc";
   const piModelSelection = piSession && agent.adapterConfig.provider === "pi_rpc";
   const sessionConfigMetadataInput = {
@@ -132,7 +148,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       agentIdentityKeyId: agentIdentity?.keyId,
       adapterType: agent.adapterType,
       effectiveAdapterConfig: runtimeConfig,
-      managedInstructions: await agentInstructionsService(db).getManagedEntryFingerprint({ ...agent, adapterConfig: runtimeConfig }),
+      managedInstructions,
       managedAiHome: managedAiRuntime?.home,
       agentRuntimeConfig: agent.runtimeConfig,
       issueOverrides: issueAssigneeOverrides,
@@ -267,10 +283,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
-  if (context.refreshTools === true && agent.adapterType !== "paperclip_runner") {
-    const capability = getServerAdapter(agent.adapterType).supportsToolRefreshOnResume;
-    const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
-    if (!canRefresh) context.forceFreshSession = true;
+  if (willForceFreshForToolRefresh) {
+    context.forceFreshSession = true;
   }
   const wakeSessionResetReason = describeSessionResetReason(context);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
@@ -303,7 +317,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     sessionResetReasons.push(wakeSessionResetReason);
   }
   // Upstream (run content deletion): a run whose content was deleted never hands its session on, for any provider.
-  if (!resetTaskSession && await runContentDeleted(db, agent.companyId, taskSession?.lastRunId)) {
+  // The lookup started early (upstream overlap); it reads false when an earlier reset already applies.
+  if (!resetTaskSession && await runContentDeletedPromise) {
     resetTaskSession = true;
     sessionResetReasons.push(DELETED_RUN_CONTENT_RESET_REASON);
   }
@@ -313,7 +328,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // proves the saved session itself resumed, so a new thread is never reported as kept.
   const skillVersionsReplayed = !resetTaskSession && keptBySkillVersionReplay ? skillVersionChanges ?? [] : [];
   // Only a candidate, as for skills: the native layer must still prove a cold resume.
-  const instructionsReplayed = !resetTaskSession && sessionConfigFreshness.keptChangedCategories.includes("instructions");
+  // A freshness decision without the fork's kept list (upstream's shape) keeps nothing.
+  const instructionsReplayed = !resetTaskSession && (sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions");
   const taskSessionCredentialCompatible = !managedAiRuntime || (managedAiSession
     ? managedAiSession.compatible
     : managedAiSessionIdentityCompatible(

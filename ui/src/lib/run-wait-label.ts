@@ -28,7 +28,6 @@ export function runWaitLabel(
   if (continuation?.kind === "delegated_issue") return "Waiting for the delegated task.";
   if (continuation?.kind === "same_agent") return "Waiting to continue.";
   if (continuation?.kind === "retry") return "Waiting to retry.";
-  if (continuation?.kind === "case_handoff" || reason === "case_handoff_waiting_for_release") return "Waiting for the handoff.";
   const reasons: Record<string, string> = {
     native_child_completion_pending: "Waiting for the child task.",
     durable_dependency_blocker_bound: "Waiting for dependencies.",

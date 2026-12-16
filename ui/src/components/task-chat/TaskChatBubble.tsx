@@ -1,4 +1,6 @@
 import { TaskChatPlacedAnswer, TaskChatRetainedContent, useTaskChatAnswerIdentity, useTaskChatAnswerTarget } from "./TaskChatAnswerPlacement";
+import { QuestionResponseSummary } from "./QuestionAnswerValue";
+import { questionSetForInteraction, questionResponseForInteraction } from "@/lib/question-card";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
 import { useAgentChatRead } from "@/hooks/useAgentChatRead";
 import { Link } from "@/lib/router";
@@ -52,7 +54,6 @@ import { RunFileCardsContext } from "./RunFileCardsContext";
 import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
 import type { TaskChatMessageItem } from "./task-chat-model";
-import { useCancelledCaseHandoffNote } from "./case-handoff-notes";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
 interface TaskChatBubbleProps {
@@ -178,12 +179,12 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   onImageClick?: (src: string) => void;
   children?: ReactNode;
 }) {
+  const questions = item.questionReceipt && questionSetForInteraction(item.questionReceipt);
+  const response = item.questionReceipt && questions && questionResponseForInteraction(item.questionReceipt, questions);
   const human = item.author === "human";
   const ownMessage = human && item.isCurrentUser === true;
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
-  // A settled run can render the saved comment body without a bubble shell.
-  const cancelledHandoff = useCancelledCaseHandoffNote(item.id);
-  const body = (
+  return (
     <div
       data-conversation-text={ownMessage ? "human" : progress ? "progress" : "final"}
       data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
@@ -199,23 +200,16 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
           : "w-full bg-transparent px-1 text-foreground",
       )}
     >
-      <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
+      {questions && response ? <div data-testid="question-answer-receipt" className="grid gap-2">
+        <p>Answered questions</p>
+        <QuestionResponseSummary onAccent={ownMessage && !unheard} questionSet={questions} response={response} />
+      </div> : <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
         softBreaks invisibleConstructs={!human} linkIssueReferences onImageClick={onImageClick}
         replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
         {text}
-      </MarkdownBody>
+      </MarkdownBody>}
       {children}
     </div>
-  );
-  return (
-    <>
-      {body}
-      {cancelledHandoff ? (
-        <span className="block px-1 text-xs text-muted-foreground" data-testid="task-chat-case-handoff-cancelled">
-          {cancelledHandoff}
-        </span>
-      ) : null}
-    </>
   );
 }
 
@@ -306,8 +300,8 @@ function TaskChatBubbleContent({
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
   const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } =
-    extractAttachmentRefs(item.text);
-  const embeddedImageRefs = extractImageRefs(bodyWithoutAttachmentLinks);
+    item.questionReceipt ? { refs: [], text: item.text } : extractAttachmentRefs(item.text);
+  const embeddedImageRefs = item.questionReceipt ? [] : extractImageRefs(bodyWithoutAttachmentLinks);
   const bodyText = stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(

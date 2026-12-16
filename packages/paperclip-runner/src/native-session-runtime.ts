@@ -30,6 +30,7 @@ import {
   NativeRunnerClosedBeforeAttachmentError,
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
+  causeChainMatches,
   isEnvironmentTaskRunnerRevisionMismatch,
   providerStartupCrashSignal,
   type HarnessThreadGoal,
@@ -2965,6 +2966,16 @@ export async function executeNativeSession(
             reason: "driver does not support recovery",
           };
     if (!recovery.recovered || !recovery.session) {
+      // Server-owned listener-close errors come from @paperclipai/server across the package boundary.
+      const listenerClosed = causeChainMatches(
+        recovery.cause,
+        (entry) => entry instanceof Error && entry.name === "LocalRuntimeApiListenerClosedError",
+      );
+      if (options.startup?.signal?.aborted || listenerClosed) {
+        throw recovery.cause instanceof Error
+          ? recovery.cause
+          : new Error(`native_session_recovery_failed: ${recovery.reason ?? "unknown"}`, { cause: recovery.cause });
+      }
       // The reason hides a typed provider refusal behind "Provider request
       // failed". Keep it as evidence for the host's log and failure record,
       // not as a fresh startup failure discoverable through the cause chain.

@@ -158,13 +158,17 @@ export function confirmNeverStartedUserStop(result: Record<string, unknown>, at:
     acknowledgedAt: at.toISOString() } };
 }
 
+/** Proofs that a legacy Stop settled before or without provider work: the fork's settled
+ * preparation, and upstream's acknowledgement of a run cancelled before it started. */
+const LEGACY_USER_STOP_PROOFS = new Set(["preparation_settled", "cancelled_before_start"]);
+
 /** Presentation of a settled operator Stop; this does not grant replay authority. */
 export function isAcknowledgedLegacyUserStop(run: Pick<Run, "status" | "resultJson"> & Partial<Pick<Run, "runtimeMode" | "finishedAt">>): boolean {
   const cancellation = recordedUserStop(run);
   const receipt = run.resultJson?.executionCancellation as Record<string, unknown> | undefined;
   return run.status === "cancelled" && run.runtimeMode === "legacy" && Boolean(run.finishedAt)
     && cancellation?.source === "operator" && cancellation.expected
-    && receipt?.state === "acknowledged" && receipt.proof === "preparation_settled";
+    && receipt?.state === "acknowledged" && typeof receipt.proof === "string" && LEGACY_USER_STOP_PROOFS.has(receipt.proof);
 }
 
 /** The same bounded Stop evidence from already-extracted `cancellation` and `executionCancellation` fields. */
