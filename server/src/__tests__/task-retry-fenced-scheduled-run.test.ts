@@ -48,11 +48,25 @@ describeDatabase("Retry on a scheduled run that Stop has fenced", () => {
     await prepareMaintenanceRuntime();
   }, 150_000);
 
-  retryTest("is answered as stale, saves nothing, and a new click after Stop runs once", async ({ databaseUrl }) => {
+  // A failed source run and its scheduled successor, which is not due during the test.
+  async function scheduledRun(databaseUrl: string) {
     const files = await createMaintenanceArtifacts();
     const server = await startMaintenanceServer(databaseUrl);
     const db = createDb(databaseUrl, { maxConnections: 3 });
     const sql = db.$client;
+    const dispose = async () => {
+      // Closing the gate connection first also frees the server on assertion failure.
+      try { await sql.end({ timeout: 1 }); } finally {
+        try { await server.stop(); } finally { await files.dispose(); }
+        if (externalDatabaseUrl) {
+          const cleanup = createDb(databaseUrl, { maxConnections: 1 });
+          try {
+            await cleanup.$client.unsafe(`drop trigger if exists retry_expedite_gate on heartbeat_runs;
+              drop trigger if exists retry_fence_gate on heartbeat_runs; drop function if exists held_retry_gate()`);
+          } finally { await cleanup.$client.end(); }
+        }
+      }
+    };
     try {
       await server.settled(100);
       const company = await server.api<{ id: string }>("POST", "/companies", { name: "Fenced Retry" });
@@ -98,6 +112,21 @@ describeDatabase("Retry on a scheduled run that Stop has fenced", () => {
         });
         return { status: response.status, receipt: await response.json() as { accepted: boolean; requestId: string | null; stale?: boolean } };
       };
+      // A new click on the stopped run runs once, for the person who clicked.
+      const runsOnce = async (scheduledId: string) => {
+        const again = await click(scheduledId);
+        expect(again.status, JSON.stringify(again.receipt)).toBe(202);
+        expect(again.receipt.accepted).toBe(true);
+        const id = again.receipt.requestId!;
+        await until("Retry outcome", async () => ["cancelled", "skipped", "failed"].includes((await read(id))?.status) ||
+          (await runs()).some(row => row.retry === id && ["succeeded", "failed", "cancelled"].includes(row.status)));
+        const rows = await runs();
+        const receipt = await read(id);
+        expect(receipt).toMatchObject({ status: "coalesced", run_id: expect.any(String) });
+        expect(rows.filter(row => row.retry === id)).toMatchObject([{ id: receipt!.run_id, status: "succeeded", actor: other, identity: other,
+          identity_status: "accepted", cause: "task_retry", stdout_excerpt: expect.stringContaining("fenced-retry-proof") }]);
+        expect(rows.find(row => row.id === scheduledId)).toMatchObject({ status: "cancelled", started_at: null });
+      };
 
       const source = await server.api<{ id: string }>("POST", `/agents/${agent!.id}/heartbeat/invoke`, { payload: { issueId: task!.id } });
       await until("source completion", async () => (await sql`select 1 from heartbeat_runs h, agents a, issues i
@@ -107,7 +136,16 @@ describeDatabase("Retry on a scheduled run that Stop has fenced", () => {
       const backoff = await heartbeatService(db).scheduleBoundedRetry(source.id, { delayMs: 3_600_000 });
       expect(backoff).toMatchObject({ outcome: "scheduled", run: { status: "scheduled_retry", retryOfRunId: source.id } });
       const scheduledId = (backoff as { run: { id: string } }).run.id;
+      return { server, sql, gate, waiting, runs, read, click, runsOnce, scheduledId, dispose };
+    } catch (error) {
+      await dispose();
+      throw error;
+    }
+  }
 
+  retryTest("is answered as stale, saves nothing, and a new click after Stop runs once", async ({ databaseUrl }) => {
+    const { server, sql, gate, waiting, runs, read, click, runsOnce, scheduledId, dispose } = await scheduledRun(databaseUrl);
+    try {
       // Hold Stop's settlement, with the scheduled row locked, after its fence committed.
       await sql.unsafe(`create trigger retry_expedite_gate before update on heartbeat_runs
         for each row when (old.status='scheduled_retry' and new.status<>'scheduled_retry') execute function held_retry_gate('13680445')`);
@@ -126,32 +164,44 @@ describeDatabase("Retry on a scheduled run that Stop has fenced", () => {
       const saved = answer.receipt.requestId ? await read(answer.receipt.requestId) : null;
       expect({ answer, stopped, saved }).toMatchObject({ answer: { status: 200, receipt: { accepted: false, stale: true, requestId: null } },
         stopped: { status: "cancelled", started_at: null }, saved: null });
-
-      // A new click on the stopped run runs once, for the person who clicked.
-      const again = await click(scheduledId);
-      expect(again.status, JSON.stringify(again.receipt)).toBe(202);
-      expect(again.receipt.accepted).toBe(true);
-      const id = again.receipt.requestId!;
-      await until("Retry outcome", async () => ["cancelled", "skipped", "failed"].includes((await read(id))?.status) ||
-        (await runs()).some(row => row.retry === id && ["succeeded", "failed", "cancelled"].includes(row.status)));
-      const rows = await runs();
-      const receipt = await read(id);
-      expect(receipt).toMatchObject({ status: "coalesced", run_id: expect.any(String) });
-      expect(rows.filter(row => row.retry === id)).toMatchObject([{ id: receipt!.run_id, status: "succeeded", actor: other, identity: other,
-        identity_status: "accepted", cause: "task_retry", stdout_excerpt: expect.stringContaining("fenced-retry-proof") }]);
-      expect(rows.find(row => row.id === scheduledId)).toMatchObject({ status: "cancelled", started_at: null });
+      await runsOnce(scheduledId);
     } finally {
-      // Closing the gate connection first also frees the server on assertion failure.
-      try { await sql.end({ timeout: 1 }); } finally {
-        try { await server.stop(); } finally { await files.dispose(); }
-        if (externalDatabaseUrl) {
-          const cleanup = createDb(databaseUrl, { maxConnections: 1 });
-          try {
-            await cleanup.$client.unsafe(`drop trigger if exists retry_expedite_gate on heartbeat_runs;
-              drop function if exists held_retry_gate()`);
-          } finally { await cleanup.$client.end(); }
-        }
-      }
+      await dispose();
+    }
+  }, 150_000);
+
+  retryTest("joins the run while Stop has only requested cancellation, as the promotion guard still would", async ({ databaseUrl }) => {
+    const { server, sql, gate, waiting, runs, read, click, runsOnce, scheduledId, dispose } = await scheduledRun(databaseUrl);
+    try {
+      // Hold Stop after its first transaction: executionCancellation is committed, the startupCancellation fence is not.
+      await sql.unsafe(`create trigger retry_fence_gate before update on heartbeat_runs
+        for each row when (old.status='scheduled_retry' and new.result_json ? 'startupCancellation'
+          and not coalesce(old.result_json ? 'startupCancellation', false)) execute function held_retry_gate('13680446')`);
+      const fence = await gate(13680446);
+      const stop = server.api<{ status: string }>("POST", `/heartbeat-runs/${scheduledId}/cancel`, {});
+      await waiting(13680446);
+      expect((await sql`select status, result_json->'executionCancellation'->>'state' as requested,
+        result_json ? 'startupCancellation' as fenced from heartbeat_runs where id=${scheduledId}`)[0])
+        .toMatchObject({ status: "scheduled_retry", requested: "requested", fenced: false });
+      // Promotion would still take this run, so admission joins the click to it and commits the receipt. The route
+      // then asks to start the joined run now; that write waits on the run row behind Stop's fence transaction.
+      let answered = false;
+      const pending = click(scheduledId).finally(() => { answered = true; });
+      // A click refused before it joins answers at once; the assertions below report it.
+      await until("joined receipt and its waiting start", async () => answered || (await sql`select 1 from agent_wakeup_requests
+        where run_id=${scheduledId} and reason='task_retry' and status='coalesced'`).length > 0 &&
+        (await sql`select 1 from pg_locks where locktype='transactionid' and not granted`).length > 0);
+      // Stop then fences and settles the run it was asked to stop; the joined click is ordered before it.
+      await fence();
+      const answer = await pending;
+      expect((await stop).status).toBe("cancelled");
+      await sql.unsafe(`drop trigger retry_fence_gate on heartbeat_runs`);
+      expect(answer, JSON.stringify(answer.receipt)).toMatchObject({ status: 202, receipt: { accepted: true, stale: false } });
+      expect(await read(answer.receipt.requestId!)).toMatchObject({ status: "coalesced", run_id: scheduledId });
+      expect((await runs()).find(row => row.id === scheduledId)).toMatchObject({ status: "cancelled", started_at: null });
+      await runsOnce(scheduledId);
+    } finally {
+      await dispose();
     }
   }, 150_000);
 });
