@@ -71,7 +71,7 @@ type Observation = {
    * real checkpoint writer, with one unused ticket refresh. The same check on the local file (now only the projection),
    * and on the live state with a connection.
    */
-  dispatch: { live: boolean; localFile: boolean; connected: boolean } | null;
+  dispatch: { live: boolean; localFile: boolean; connected: boolean; unusedTickets: number } | null;
   passedMigration: boolean;
   error: string | null;
   errorName: string | null;
@@ -298,10 +298,14 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       try {
         await registerNativeRunnerCheckpoint({ db, binding, bootId: controller.bootId, authority: live });
         live.issueBootstrapTicket();
+        // Under external persistence the state read is the published snapshot: publish the refresh first, as launch does.
+        await live.flushCheckpoint();
         const state = live.store.state as unknown as Record<string, unknown>;
+        const tickets = Object.values((state.tickets ?? {}) as Record<string, { usedAt?: unknown }>);
         const localFile = JSON.parse(readFileSync(join(root, "control-plane", "control-plane-state.json"), "utf8"));
         dispatch = attach ? { live: holds(state, identity, attach), localFile: holds(localFile, identity, attach),
-          connected: holds({ ...state, connectionCount: 1 }, identity, attach) } : null;
+          connected: holds({ ...state, connectionCount: 1 }, identity, attach),
+          unusedTickets: tickets.filter(ticket => ticket.usedAt == null).length } : null;
       } finally { await live.stop(); }
     }
     const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, b));
@@ -340,7 +344,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect(o.logs.some(line => line.includes("resumes its unsent attachment to the settled predecessor's session"))).toBe(true);
     // Once registered, the local file is only the projection: the launch fence must read the live core, which holds
     // B's one pending attachment with an unused refreshed ticket, and refuses a connection.
-    expect(o.dispatch).toEqual({ live: true, localFile: false, connected: false });
+    expect(o.dispatch).toEqual({ live: true, localFile: false, connected: false, unusedTickets: 1 });
   }, 120_000);
 
   it("RED: the same, when B's launch never reached the box and the exit names the restored marker", async () => {
@@ -352,7 +356,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect({ error: o.error, quarantined: o.quarantined, passedMigration: o.passedMigration })
       .toEqual({ error: PROBE, quarantined: false, passedMigration: true });
     expect(o.logs.some(line => line.includes("resumes its unsent attachment to the settled predecessor's session"))).toBe(true);
-    expect(o.dispatch).toEqual({ live: true, localFile: false, connected: false });
+    expect(o.dispatch).toEqual({ live: true, localFile: false, connected: false, unusedTickets: 1 });
   }, 120_000);
 
   it("control (a): the same claim with a B-bound verified Runner record passes migration", async () => {
