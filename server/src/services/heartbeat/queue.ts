@@ -5926,8 +5926,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (explicitContinuation) {
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
+            // Ours: a person's MESSAGE that releases the hold of a failed Pi run asks the keep rule (the one a restored hold and a person's Retry ask); a Retry
+            // keeps through its own marker below, and a wake that asked for a new session (a person's /new, an accepted plan) is never withdrawn.
             if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
-              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
+              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) {
+              if (!opts.taskRetryRequestId && !opts.failedRunId && enrichedContextSnapshot.forceFreshSession !== true && !enrichedContextSnapshot.explicitStartFresh
+                  && await (await import("../native-runtime/retry-keeps-session.js")).continuationKeepsSession(tx as unknown as Db,
+                    { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: explicitContinuation.previousRunId, releasedByPerson: opts.requestedByActorType === "user" ? opts.requestedByActorId : null }))
+                enrichedContextSnapshot.keptSessionContinuation = true;
+              else enrichedContextSnapshot.forceFreshSession = true;
+            }
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
