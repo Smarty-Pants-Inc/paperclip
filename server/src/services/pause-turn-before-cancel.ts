@@ -183,6 +183,21 @@ export const keptPersonPauseMessageSql = sql`(${personWaitingWakeSql} and (${ord
   and (coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
     or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null))`;
 
+/** The lifted pause sends only the task assignee's saved messages. */
+const agentsOwnTaskSql = sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
+  and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
+  and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`;
+
+/**
+ * Every person's message a temporary pause keeps for its stopping agent: a chat receipt or an Interrupt's
+ * queue (kept as it is), or a comment on the agent's own task, still queued (the pause's stop saves it,
+ * `savePauseMessages`) or already saved for the lifted pause. A budget Stop that lands while the agent is
+ * pausing (run-control.ts, `cancelPendingWakeupsForBudgetScope`) spares the same messages; the lifted
+ * pause admits each once through normal admission, which refuses it while a budget hold stands.
+ */
+export const pauseKeepsPersonMessageSql = sql`(${keptPersonPauseMessageSql} or (${personWaitingCommentSql}
+  and (${ordinaryCompanyPauseSql} or ${otherTemporaryPauseSql}) and ${agentsOwnTaskSql}))`;
+
 /**
  * A pause of any cause but an archived company is temporary, and an accepted message is
  * not a terminal outcome (work-intent-outbox.ts). A person's comment saved behind the run this pause
@@ -200,10 +215,7 @@ export async function savePauseMessages(tx: Db, agentIds: string[]) {
   if (agentIds.length === 0) return 0;
   const owedBy = (pause: SQL) => and(inArray(agentWakeupRequests.agentId, agentIds), personWaitingCommentSql, pause,
     sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') <> 'pause_lifted'`,
-    // The lifted pause sends only the task assignee's saved messages.
-    sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
-      and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
-      and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);
+    agentsOwnTaskSql);
   const rows = await tx.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
     .from(agentWakeupRequests).where(or(owedBy(ordinaryCompanyPauseSql), owedBy(otherTemporaryPauseSql)))
     .orderBy(asc(agentWakeupRequests.id)).for("update");
