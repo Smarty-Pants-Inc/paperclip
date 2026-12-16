@@ -600,6 +600,19 @@ function RunnerTurnContent({
       content: <TaskChatCompactWorkRow row={row} turnId={turnId} history={workHistory} />,
     });
   }
+  // A yielded run that wrote only progress prose has no answer to carry its work. Until its full history is
+  // read, each span of that work is one fold at its place around the prose, which stays drawn as live.
+  // Once its work rows are read, the turn draws them as live does.
+  const proseWorkFolds = terminal && !personStopped && !carriesTaskCards &&
+    !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0) ? workHistory?.aroundProse : undefined;
+  if (proseWorkFolds && workHistory) for (const [index, span] of proseWorkFolds.entries()) {
+    const laterIndex = parts.findIndex(part => part.authoredAtMs !== undefined && part.authoredAtMs > span.atMs);
+    parts.splice(laterIndex < 0 ? parts.length : laterIndex, 0, {
+      key: `prose-work:${index}`, authoredAtMs: span.atMs, timeline: true, placement: placeWorkAt(span.atMs),
+      content: <TaskChatRunnerTimeline turnId={`${turnId}:prose-work:${index}`} rows={[]} completed
+        history={{ ...workHistory, label: span.label }} renderChild={() => null} />,
+    });
+  }
   // Earlier saved answers remain in this segment when a newer final arrives.
   // Their native first-authored times choose insertion points independently of
   // the current final's completion clock or the order of persistence receipts.

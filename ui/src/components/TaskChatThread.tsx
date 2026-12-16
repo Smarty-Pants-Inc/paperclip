@@ -3643,7 +3643,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const answerlessYield = sourceYielded && source.status === "succeeded" &&
         !sourceYieldedResponse && !sourceHasPresentationComment &&
         !entries.some(entry => entry.kind === "assistant" && entry.text.trim().length > 0);
-      const inspectableHistory = sourceIsPaperclipRunner && (!sourceYielded || answerlessYield && finishedWithWork) &&
+      // A yielded run that wrote only progress prose (it explained, then asked) has no answer either. Its
+      // prose stays drawn as live; its work is offered around that prose.
+      const proseOnlyYield = sourceYielded && source.status === "succeeded" &&
+        !sourceYieldedResponse && !sourceHasPresentationComment && !answerlessYield;
+      // A yielded run whose prose is drawn as its answer (an explanation before its card) is an answered
+      // run: its work stays openable above that answer, as live.
+      const inspectableHistory = sourceIsPaperclipRunner &&
+        (!sourceYielded || Boolean(sourceYieldedResponse) || (answerlessYield || proseOnlyYield) && finishedWithWork) &&
         (source.status === "succeeded" || hasFinalTranscript || finishedWithWork) &&
         (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id));
       const historyReadFailed = !entries.length && nativeTranscriptErrorsByRun.has(source.id) &&
@@ -4179,10 +4186,24 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const lastProjectedSegment = segmentIndex === projectedSegments.length - 1;
         const failedWorkSegment = failed && !personStopped && lastProjectedSegment;
         const yieldedWorkSegment = answerlessYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
-        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment : savedReplySegment || finalResponse || failedWorkSegment) &&
+        const proseWorkSegment = proseOnlyYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
+        // Split the segment's work at each sentence the run wrote, so each fold sits where its work was.
+        const proseBounds = proseWorkSegment ? [startMs, ...segment.entries.flatMap(entry =>
+          entry.kind === "assistant" && entry.text.trim() && Number.isFinite(toMs(entry.ts)) ? [toMs(entry.ts)] : [])
+          .sort((a, b) => a - b), endMs] : [];
+        const aroundProse = proseBounds.slice(0, -1).flatMap((start, index) => {
+          const end = proseBounds[index + 1]!;
+          const label = compactWorkLabel(meta?.workPreview, start, end);
+          const first = (meta?.workPreview ?? []).find(mark => mark.kind !== "compaction" &&
+            Date.parse(mark.at) >= start && Date.parse(mark.at) < end);
+          return label && first ? [{ label, atMs: Date.parse(first.at) }] : [];
+        });
+        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment || finalResponse || aroundProse.length > 0
+          : savedReplySegment || finalResponse || failedWorkSegment) &&
           workHistory ? {
           ...workHistory,
           ...(yieldedWorkSegment ? { withoutAnswer: true } : {}),
+          ...(aroundProse.length ? { aroundProse } : {}),
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
           ...(segmentCompactions.length ? {
