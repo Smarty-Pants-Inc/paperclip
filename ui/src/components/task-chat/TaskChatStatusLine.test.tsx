@@ -39,9 +39,10 @@ describe("TaskChatStatusLine avatar", () => {
     expect(avatar.getAttribute("aria-label")).toBe("Runner");
     expect(line.querySelector('[role="status"]')?.textContent).toBe("Reading a file");
     expect(line.querySelector(".task-chat-status-shimmer")?.textContent).toBe("Reading a file");
-    expect(line.querySelector(".task-chat-status-clock")?.textContent).toBe("3m 38s");
+    // 218 s in, the live clock trails the browser by one second (answer-clock.ts).
+    expect(line.querySelector(".task-chat-status-clock")?.textContent).toBe("3m 37s");
     act(() => vi.advanceTimersByTime(1_000));
-    expect(line.querySelector(".task-chat-status-clock")?.textContent).toBe("3m 39s");
+    expect(line.querySelector(".task-chat-status-clock")?.textContent).toBe("3m 38s");
   });
 
   it("uses the supplied running agent and updates its appearance without changing wording", () => {

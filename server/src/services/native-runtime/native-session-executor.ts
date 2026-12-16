@@ -334,6 +334,7 @@ import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { traceSearchReady } from "./trace-search-tool.js";
 import { dispatchToolCallback, recoverToolCallback, type SemanticInputAdmission } from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
@@ -346,7 +347,7 @@ import {
   NATIVE_CURRENT_WAKE_COMMENTS_UNREAD,
   resolveCurrentWakeCommentsBinding,
 } from "./current-wake-comments.js";
-import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { claimFirstTurnQueuedInputInTransaction } from "./first-turn-queued-input.js";
 import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import {
@@ -14973,11 +14974,9 @@ async function executePaperclipNativeSessionAttempt(
             // no wake attachments, queued messages or handoff text join it (upstream).
             prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : input.prepareAttachmentPrompt,
             getFirstTurnQueuedInput: async () => {
-              // Stop and dispatch share issue -> run ownership. This reservation
-              // commit, NOT turn.submitted, is the delivery boundary: after it,
-              // Stop interrupts the reserved turn. claimFirstTurnQueuedInput seals
-              // durable input before runtime startTurn; revoking only the fence
-              // afterwards would strand that receipt. No provider I/O under locks.
+              // Stop and dispatch share issue -> run ownership. Seal the exact
+              // first-turn input in the dispatch commit. Only provider acceptance
+              // settles an answer. No provider I/O under locks.
               // Commit settlement before throwing so returned input survives.
               const admitted = await input.db.transaction(async tx => {
                 const binding = input.execution.binding;
@@ -15004,16 +15003,18 @@ async function executePaperclipNativeSessionAttempt(
                   sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
                     and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
                 )).returning({ id: heartbeatRuns.id });
-                return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
+                if (!reserved) return null;
+                if (isAntigravitySwarmExecution(input.execution)) return { text: null };
+                try {
+                  return { text: await claimFirstTurnQueuedInputInTransaction(tx as unknown as Db, binding) };
+                } catch (error) {
+                  if (run && parkedInputOpeningIds(run).length) throw new ParkedOpeningNotSealedError(binding.runId, error);
+                  throw error;
+                }
               }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
                 error => { input.afterFirstTurnAdmitted?.(false); throw error; });
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
-              if (isAntigravitySwarmExecution(input.execution)) return null;
-              return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
-                if (admitted.parkedOpening) throw new ParkedOpeningNotSealedError(input.execution.binding.runId, error);
-                logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
-                return null;
-              });
+              return admitted.text;
             },
             getUnreadSteeredMessages: () => readUnreadSteeredMessages(input.db, {
               companyId: input.execution.binding.companyId,
@@ -19857,6 +19858,8 @@ async function createRunnerdBackendWithinSessionClaim(
   if (preparedPluginTaskOwner.status === "rejected") throw preparedPluginTaskOwner.reason;
   const assignedMcpTools = preparedAssignedMcp.value;
   input.executionContext?.signal.throwIfAborted();
+  // The tool catalog is fixed when the session starts, so trace search loads first when it is enabled.
+  await traceSearchReady();
   const authority = new PaperclipRunnerToolAuthority(input.db, {
     // Hiring follows the saved configuration, not a pool's runtime override.
     hireProvider: nativeRunnerHireProvider(savedCaller?.config),
@@ -22467,10 +22470,11 @@ async function createRunnerdBackendWithinSessionClaim(
   const diagnosticOwner = { companyId: input.execution.binding.companyId,
     runId: input.execution.binding.runId, sessionScope: nativeSessionScopeKey(input.execution) };
   const diagnostics = new NativeSessionDiagnostics(diagnosticOwner, diagnosticOwner,
-    (owner, diagnosticKind, close) => {
+    (owner, diagnosticKind, detail) => {
       const attributes = { companyId: owner.companyId, runId: owner.runId, diagnosticKind };
-      if (close) {
-        logger.info({ ...attributes, ...close, normalizedSessionId: nativeSessionKey(input.execution),
+      if (diagnosticKind === "runner_replaced") logger.warn({ ...attributes, ...detail }, "Native session Runner was replaced in-run");
+      else if (detail) {
+        logger.info({ ...attributes, ...detail, normalizedSessionId: nativeSessionKey(input.execution),
           sessionScopeDigest: createHash("sha256").update(owner.sessionScope).digest("hex") }, "Native session transport close requested");
       } else logger.info(attributes, "Native session diagnostic without an active run recorder");
     },
@@ -22698,6 +22702,7 @@ async function createRunnerdBackendWithinSessionClaim(
         onDiagnostic: message => diagnostics.record(
           `[paperclip-runner] runnerd diagnostic: ${redactSensitiveText(message).slice(-4_096)}\n`,
         ),
+        onRunnerReplaced: exit => diagnostics.runnerReplaced(exit),
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
         runtimeContext:
           "runtimeContext" in input.execution

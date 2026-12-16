@@ -1,5 +1,6 @@
-import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
+import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -811,6 +812,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
       inArray(agentWakeupRequests.requestedByActorType, ["user", "system"]),
+      notStopHeldAnswer,
       requestId ? eq(agentWakeupRequests.id, requestId) : undefined,
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
     )).orderBy(...wakeDispatchOrder).limit(50);
@@ -942,7 +944,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   async function resumeSavedComments(companyId: string, queueId: string, interrupted = false, opts?: { retryCleanup?: boolean }) {
     const [wake] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.id, queueId), eq(agentWakeupRequests.companyId, companyId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), notStopHeldAnswer,
     ));
     if (!wake) return;
     const payload = parseObject(wake.payload);
@@ -1137,6 +1139,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       ))), eq(agentWakeupRequests.status, "deferred_issue_execution"),
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
+        notStopHeldAnswer,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
         lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
         notInArray(issues.status, ["done", "cancelled"])))
@@ -1369,10 +1372,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
     await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId });
     const cancellable = (ids: string[]) => and(
+      eq(agentWakeupRequests.companyId, scope.companyId),
       inArray(agentWakeupRequests.id, ids),
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
       isNull(agentWakeupRequests.runId),
+      notStopHeldAnswer,
       scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
+      // A person's message a temporary pause of its agent keeps is the pause's to send once it lifts
+      // (pause-turn-before-cancel.ts), which still refuses it while this budget hold stands.
+      sql`not ${pauseKeepsPersonMessageSql}`,
     );
     // A routed Stop locks a task's queued wakes in id order (then the run): take them in that order too.
     // Lock only the wakes this pause cancels, and write only those: a wake past the cutoff is not waited for.
@@ -2277,6 +2285,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           // lift (work-intent outbox), so the pause's own stop keeps it.
           options.preservePauseDeferred ? sql`not (${agentWakeupRequests.status} = 'deferred_issue_execution'
             and coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') = 'pause_lifted')` : undefined,
+          // Revoking execution (including termination) does not discard a saved answer.
+          notStopHeldAnswer,
           options.preservePauseDeferred ? notKeptByCompanyPauseSql : undefined,
           options.preservePauseDeferred ? sql`not ${keptWhilePausingSql}` : undefined,
           // A person's chat receipt or Interrupt queue waiting when any temporary pause stops the agent resumes
@@ -2291,8 +2301,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const cancelled = await tx.update(agentWakeupRequests).set({
         status: "cancelled", finishedAt: now, error: reason, updatedAt: now,
       }).where(and(
+        inArray(agentWakeupRequests.companyId, [...new Set(wakeups.map(row => row.companyId))]),
         inArray(agentWakeupRequests.id, wakeups.map(row => row.id)),
-        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), notStopHeldAnswer,
         isNull(agentWakeupRequests.runId),
       )).returning({ id: agentWakeupRequests.id });
       return cancelled.length;

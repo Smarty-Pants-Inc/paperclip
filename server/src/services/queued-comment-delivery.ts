@@ -13,12 +13,13 @@ export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
  * Call again under the task lock before adopting IDs into a new run.
  */
 export async function undeliveredLegacyUserCommentIds(
-  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], authorUserId?: string,
 ): Promise<string[]> {
   if (!commentIds.length) return [];
   const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
     inArray(issueComments.id, commentIds), eq(issueComments.authorType, "user"),
+    authorUserId ? eq(issueComments.authorUserId, authorUserId) : undefined,
     isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
     sql`nullif(trim(${issueComments.body}), '') is not null`,
     sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
