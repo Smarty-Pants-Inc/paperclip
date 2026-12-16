@@ -10,7 +10,7 @@ import { withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-cont
 import { heartbeatService } from "../heartbeat.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { requestInterruptedNativeTurnRetry } from "./restart-interrupted-turn.js";
-import { retryKeepsSession } from "../native-runtime/retry-keeps-session.js";
+import { continuationKeepsSession } from "../native-runtime/retry-keeps-session.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -24,7 +24,7 @@ afterAll(async () => { await db?.$client.end(); await postgres?.cleanup(); });
  * A remote runner killed before the follow-up's turn started (the run failed with a reattachment loss) leaves the session of the earlier turns intact in the
  * checkpoint the follow-up inherited. The restart lane's automatic Retry of that follow-up must keep that session, not start a new one.
  */
-async function lostFollowUp(options: { driverKind?: string | null; checkpointRun?: "earlier" | "source"; earlierFailedWith?: string; pointerOn?: "earlier" | "source" } = {}) {
+async function lostFollowUp(options: { stamp?: boolean; driverKind?: string | null; checkpointRun?: "earlier" | "source"; earlierFailedWith?: string; pointerOn?: "earlier" | "source" } = {}) {
   const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), actor = "local-board";
   const earlier = randomUUID(), source = randomUUID(), wakeId = randomUUID(), comment = randomUUID(), sessionId = randomUUID();
   const at = new Date(Date.now() - 30_000);
@@ -49,7 +49,7 @@ async function lostFollowUp(options: { driverKind?: string | null; checkpointRun
     driverKind: options.driverKind === undefined ? "pi_rpc" : options.driverKind, nativeSessionId: sessionId, errorCode: "native_session_interrupted",
     error: "runner_remote_process_identity_unavailable", startedAt: at, finishedAt: new Date(), createdAt: at,
     resultJson: { remoteRunnerRecovery: { stage: "process_verification", reason: "process_not_running", runnerSettled: true, runnerLifecycle: "ready" } },
-    contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentIds: [comment], wakeCommentId: comment },
+    contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentIds: [comment], wakeCommentId: comment, ...(options.stamp ? { keptSessionContinuation: true } : {}) },
     // Paperclip rebinds the checkpoint to the follow-up (identity.runId = the follow-up, cursor null) while the saved pointer still names the earlier run;
     // an older shape carries the earlier run's identity as inherited.
     runnerProfileJson: { sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId, providerSessionId: "provider-session", cursor: null, identity: { companyId, agentId, issueId, runId: options.checkpointRun === "earlier" ? earlier : source, sessionId } } } });
@@ -73,10 +73,11 @@ async function retriedContext(f: { companyId: string; source: string }) {
   return queued[0]!.contextSnapshot as Record<string, unknown>;
 }
 
-it.each(["source", "earlier"] as const)("the restart lane's automatic Retry of a follow-up killed before its turn keeps the task's session (checkpoint bound to the %s run)", async checkpointRun => {
+// The restart lane's automatic Retry is O2's own: every automatic Retry starts a new session. (The keep applies to a stamped continuation only.)
+it.each(["source", "earlier"] as const)("the restart lane's automatic Retry of a follow-up killed before its turn still starts a new session, as before (checkpoint bound to the %s run)", async checkpointRun => {
   const context = await retriedContext(await lostFollowUp({ checkpointRun }));
   expect(context.taskRetryRequestId).toEqual(expect.any(String));
-  expect(context.forceFreshSession).not.toBe(true);
+  expect(context.forceFreshSession).toBe(true);
 }, 60_000);
 
 it("a run that is not a Pi run still retries in a fresh session", async () => {
@@ -89,9 +90,9 @@ it("a run that is not a Pi run still retries in a fresh session", async () => {
 // The pointer can name the follow-up itself (the failure record writes it), while the checkpoint's real owner is the earlier refused run: the owner is checked
 // whatever the pointer names.
 it.each(["native_event_replay_conflict", "native_checkpoint_resume_refused"])("a refused earlier run (%s) is not kept even when the pointer names the follow-up", async earlierFailedWith => {
-  const f = await lostFollowUp({ checkpointRun: "source", earlierFailedWith, pointerOn: "source" });
+  const f = await lostFollowUp({ stamp: true, checkpointRun: "source", earlierFailedWith, pointerOn: "source" });
   const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.source));
-  expect(await retryKeepsSession(db, { companyId: f.companyId, issueId: f.issueId, agentId: source!.agentId, adapterType: "paperclip_runner", sourceRunId: f.source })).toBe(false);
+  expect(await continuationKeepsSession(db, { companyId: f.companyId, issueId: f.issueId, agentId: source!.agentId, sourceRunId: f.source })).toBe(false);
 }, 60_000);
 
 it.each(["native_event_replay_conflict", "native_checkpoint_resume_refused", "native_provider_state_incompatible"])("an earlier run that ended %s is not kept through its follow-up", async earlierFailedWith => {
@@ -102,7 +103,7 @@ it.each(["native_event_replay_conflict", "native_checkpoint_resume_refused", "na
 // A later kept Retry C failed after provider progress with an exact-resume refusal and the saved pointer names C: a late reconciliation of the no-work follow-up B
 // must not nominate C's refused session.
 it("a pointer on a LATER refused run is not kept through the earlier no-work follow-up", async () => {
-  const f = await lostFollowUp({ checkpointRun: "source" });
+  const f = await lostFollowUp({ stamp: true, checkpointRun: "source" });
   const later = randomUUID();
   const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.source));
   await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: source!.agentId, id: later, issueId: f.issueId, nativeIssueId: f.issueId, runtimeMode: "native",
@@ -111,5 +112,5 @@ it("a pointer on a LATER refused run is not kept through the earlier no-work fol
     runnerProfileJson: { sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId: source!.nativeSessionId, providerSessionId: "provider-session", cursor: null,
       identity: { companyId: f.companyId, agentId: source!.agentId, issueId: f.issueId, runId: later, sessionId: source!.nativeSessionId } } } });
   await db.update(agentTaskSessions).set({ lastRunId: later }).where(eq(agentTaskSessions.taskKey, f.issueId));
-  expect(await retryKeepsSession(db, { companyId: f.companyId, issueId: f.issueId, agentId: source!.agentId, adapterType: "paperclip_runner", sourceRunId: f.source })).toBe(false);
+  expect(await continuationKeepsSession(db, { companyId: f.companyId, issueId: f.issueId, agentId: source!.agentId, sourceRunId: f.source })).toBe(false);
 }, 60_000);

@@ -4,8 +4,11 @@ import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, hear
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
-import { SESSION_CANNOT_CONTINUE_CODES, findNativeSessionResumeRun, nativeRunBlocksResume, nativeRunHasNoProviderWork, nativeRunLostItsBox, withLostBoxEvidence } from "./native-session-resume.js";
+import { SESSION_CANNOT_CONTINUE_CODES as SHARED_SESSION_CANNOT_CONTINUE_CODES, findNativeSessionResumeRunForKeep, nativeRunBlocksResume, nativeRunHasNoProviderWork, nativeRunLostItsBox, withLostBoxEvidence } from "./native-session-resume.js";
 
+/** A stopped run that says its own session can never be loaded again (O2's own list, used by `retryKeepsSession`). */
+const SESSION_CANNOT_CONTINUE_CODES = new Set(["native_provider_state_incompatible", "native_provider_side_effect_pending",
+  "native_session_cleanup_quarantined"]);
 const RETAINED_BINDING_MISSING = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -24,15 +27,22 @@ const INTERVAL_PAGE_LIMIT = 200;
  * sandbox binding, and a turn the provider refused at startup for its model (which rotated the Runner's authority, and no resume takes a refused attach back). */
 async function sessionVetoed(tx: Db, run: typeof heartbeatRuns.$inferSelect, asOf: Date): Promise<boolean> {
   const judged = await withLostBoxEvidence(tx, run, asOf, { keptSession: true }) ?? run;
-  return SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? "")
+  return SHARED_SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? "")
     // The provider ended the session terminally: Paperclip's own selection treats that as an unresumable barrier (native-session-resume.ts), EXCEPT a run the executor
     // lost its BOX (positive evidence: the lease's bound stop receipt, nativeRunLostItsBox, the same predicate the builder uses). Every other veto still applies to it.
     || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !nativeRunLostItsBox(judged)
     || record(run.resultJson).nativeExactResumeRefusal !== undefined
     || currentRunFailureText(run)?.trim() === RETAINED_BINDING_MISSING
+    // A controller restore that failed (a missing journal, an invalid recovery digest) left the owner unusable: a follower that failed on it did no provider work, but a
+    // continuation of it would select the same unusable owner again.
+    || currentRunFailureText(run)?.trim().startsWith(CONTROLLER_RECOVERY_MISSING_EVIDENCE) === true
+    // The provider ended (exited, or reported its session failed with its own cause) under ANY outer failure code: a provider exit followed by a runner exit or a stream loss
+    // surfaces as another code, and teardown writes the same receipts.
+    || judged.providerEnded === true
     || isPiChatStartupModelRejection(run, run.driverKind, await readPiChatTerminalAttempt(tx, run));
 }
 
+const CONTROLLER_RECOVERY_MISSING_EVIDENCE = "native_controller_recovery_missing_evidence";
 const NATIVE_PROVIDER_TERMINAL_FAILED = "native_provider_terminal_failed";
 
 /** The kept-session stamp counts only on a context that did not also ask for a fresh session: a run that starts fresh did not resume, so it spent nothing. One
@@ -90,19 +100,22 @@ export const KEPT_SESSION_CONTINUATION_KEY = "keptSessionContinuation" as const;
  * same session, no refusal or cannot-continue code, no external chat), and only once per chain: the source run must not itself be a kept-session
  * continuation, and a workspace reconstruction chain stays fresh. It only withdraws the continuation's own fresh request: stock preparation, checkpoint
  * selection, the sandbox and the provider still decide whether the session resumes. */
-export async function continuationKeepsSession(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string; asOf?: Date }): Promise<boolean> {
+export async function continuationKeepsSession(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string; asOf?: Date; releasedByPerson?: string;
+  /** A hook for a caller that accepts a stopped source that is not `failed` (a sealed system cancel): called only for such a source; every other check of the rule still applies. */
+  acceptStoppedSource?: (run: typeof heartbeatRuns.$inferSelect) => Promise<boolean> }): Promise<boolean> {
   const [agent] = await tx.select({ adapterType: agents.adapterType }).from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId))).limit(1);
   const [source] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
   if (!agent || !source) return false;
   const context = record(source.context);
   if (typeof context.workspaceReconstructionActionId === "string") return false;
-  return retryKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, adapterType: agent.adapterType,
-    sourceRunId: input.sourceRunId, ...(input.asOf ? { asOf: input.asOf } : {}) });
+  return keepsSessionAfterStoppedRun(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, adapterType: agent.adapterType,
+    sourceRunId: input.sourceRunId, ...(input.asOf ? { asOf: input.asOf } : {}), ...(input.releasedByPerson !== undefined ? { releasedByPerson: input.releasedByPerson } : {}),
+    ...(input.acceptStoppedSource ? { acceptStoppedSource: input.acceptStoppedSource } : {}) });
 }
 
-/** Ours. The caller holds the issue lock and has already authenticated the task Retry
- * (a person's click, or the sweeper pressing it under a board user's Retry grant).
+/** The keep rule for a STAMPED continuation (the system's, or a person's message): the extended rule. A person's or the restart lane's Retry does NOT use it: it asks
+ * `retryKeepsSession` below, O2's own rule.
  * True only when the stopped run is the assignee's failed Pi run of this task, its own checkpoint names its own
  * session, the task's saved session pointer was written by that run and names that same session, no exact resume of
  * it was refused, the task has no external chat, and no earlier resume of that session failed too (one resume per
@@ -110,24 +123,29 @@ export async function continuationKeepsSession(tx: Db, input: { companyId: strin
  * older pointer, or a session already refused as unusable, leaves Retry stock.
  * It only withdraws the Retry's own fresh request: stock preparation (workspace, configuration, credential identity,
  * deleted content), checkpoint selection, the sandbox and the provider still decide whether the session resumes. */
-export async function retryKeepsSession(tx: Db, input: {
+async function keepsSessionAfterStoppedRun(tx: Db, input: {
   companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string;
   /** The time the lost-box receipt must precede: the successor's creation. The decision is taken before the successor exists, so callers leave it unset (now); a test that
    * models an existing successor names its creation. */
   asOf?: Date;
+  /** A person's wake delivers this continuation: the session is kept only for the person the held run was responsible to (another person's move-forward starts new). */
+  releasedByPerson?: string;
+  acceptStoppedSource?: (run: typeof heartbeatRuns.$inferSelect) => Promise<boolean>;
 }): Promise<boolean> {
   if (input.adapterType !== "paperclip_runner") return false;
   const asOf = input.asOf ?? new Date();
   const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
   const sessionId = source?.nativeSessionId;
-  if (!source || !sessionId || source.status !== "failed" || source.driverKind !== "pi_rpc"
+  if (!source || !sessionId || (source.status !== "failed" && !(input.acceptStoppedSource && await input.acceptStoppedSource(source))) || source.driverKind !== "pi_rpc"
       || (source.nativeIssueId ?? source.issueId) !== input.issueId
       // Every run that ends the session's use (a session that cannot be loaded, a refused exact resume, a retained binding that is missing, a refused Pi startup
       // model) is vetoed by ONE function, applied to the source and to every run between it and the checkpoint's owner.
       || nativeRunBlocksResume(await withLostBoxEvidence(tx, source, asOf, { keptSession: true }) ?? source) || await sessionVetoed(tx, source, asOf)
       // A workspace reconstruction chain stays fresh for every path (its dispatch requires it).
       || typeof record(source.contextSnapshot).workspaceReconstructionActionId === "string") return false;
+  // A person's wake that delivers the continuation keeps only the session of the person the held run was responsible to (owner equality does not hold on a non-chat task).
+  if (input.releasedByPerson !== undefined && source.responsibleUserId !== input.releasedByPerson) return false;
   const checkpoint = record(record(record(source.runnerProfileJson).sessionCheckpoint).identity);
   // A follow-up killed before it did any provider work (nativeRunHasNoProviderWork) leaves its session intact in the checkpoint of an earlier run: it either
   // carries that checkpoint as it inherited it (identity.runId names the earlier run), or Paperclip rebound the checkpoint to the follow-up while the task's saved
@@ -138,9 +156,12 @@ export async function retryKeepsSession(tx: Db, input: {
   const noWork = checkpoint.sessionId === sessionId && await nativeRunHasNoProviderWork(tx,
     { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId }, source.id, { allowDispatchHandoff: true, allowProcessStartup: true });
   // The search starts strictly OLDER than the source: a later run is never taken for its owner, and the source needs no skipping to be passed.
-  const selected = noWork ? await findNativeSessionResumeRun(tx, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId,
+  const selected = noWork ? await findNativeSessionResumeRunForKeep(tx, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId,
     normalizedSessionId: sessionId, beforeCreatedAt: new Date(Date.now() + 60_000), olderThanRunId: source.id }) : null;
   const inheritedFrom = noWork && checkpoint.runId !== source.id && typeof checkpoint.runId === "string" ? checkpoint.runId : null;
+  // A follower that failed before any provider work is judged only as the second hop of a chain: it must itself carry the stamp (it was a kept continuation). An unstamped
+  // one starts a new session at once, as before the keep rule.
+  if (noWork && !spentKeptStamp(record(source.contextSnapshot))) return false;
   if (noWork && (selected === null || selected.id === source.id)) return false;
   if ((checkpoint.runId !== source.id && inheritedFrom === null) || checkpoint.sessionId !== sessionId) return false;
   // A turn the provider refused at startup for its model left its own failure as the session pointer's run
@@ -148,7 +169,7 @@ export async function retryKeepsSession(tx: Db, input: {
   // takes a refused attach back. Its model Retry starts a fresh session, as the next message and recovery do.
   // One resume per failed chain: stock's own continuation, or an earlier Retry that kept the session (or a bounded
   // retry that copied that Retry's context), already tried it. Stock's own Retry context always asks for fresh.
-  // One exception (smarty-dev#23133): this person's Retry may resume after the automatic continuation when that
+  // One exception (tracker 23133): this person's Retry may resume after the automatic continuation when that
   // continuation ended by process loss with its session backup current; a lost process does not show the session
   // is unusable. Only a person's Retry reaches this check; automatic retries stay fresh.
   // A kept-session stamp is spent only by a run that took the session up: a stamped continuation that failed before any provider work (noWork: the resume was
@@ -213,4 +234,52 @@ export async function retryKeepsSession(tx: Db, input: {
   // The saved pointer LAGS the checkpoint: a retryable failure returns before the failure record is written, so a follow-up that resumed the session and
   // failed owns the checkpoint while the pointer still names the settled run before it. That run must itself be settled.
   return await settled(savedRunId, checkpointOwner);
+}
+
+/** Ours. The caller holds the issue lock and has already authenticated the task Retry
+ * (a person's click, or the sweeper pressing it under a board user's Retry grant).
+ * True only when the stopped run is the assignee's failed Pi run of this task, its own checkpoint names its own
+ * session, the task's saved session pointer was written by that run and names that same session, no exact resume of
+ * it was refused, the task has no external chat, and no earlier resume of that session failed too (one resume per
+ * failed chain, unless that resume was the automatic continuation and it ended by process loss). An empty or
+ * older pointer, or a session already refused as unusable, leaves Retry stock.
+ * It only withdraws the Retry's own fresh request: stock preparation (workspace, configuration, credential identity,
+ * deleted content), checkpoint selection, the sandbox and the provider still decide whether the session resumes. */
+export async function retryKeepsSession(tx: Db, input: {
+  companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string;
+}): Promise<boolean> {
+  if (input.adapterType !== "paperclip_runner") return false;
+  const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
+  const sessionId = source?.nativeSessionId;
+  if (!source || !sessionId || source.status !== "failed" || source.driverKind !== "pi_rpc"
+      || (source.nativeIssueId ?? source.issueId) !== input.issueId
+      || SESSION_CANNOT_CONTINUE_CODES.has(source.errorCode ?? "")
+      // An exact resume of this session was already refused; `error` then holds a composite text, the refusal is kept apart.
+      || record(source.resultJson).nativeExactResumeRefusal !== undefined
+      || currentRunFailureText(source)?.trim() === RETAINED_BINDING_MISSING) return false;
+  const checkpoint = record(record(record(source.runnerProfileJson).sessionCheckpoint).identity);
+  if (checkpoint.runId !== source.id || checkpoint.sessionId !== sessionId) return false;
+  // A turn the provider refused at startup for its model left its own failure as the session pointer's run
+  // (run-completion's failure upsert), but its reopen had already rotated the Runner's authority to it, and no resume
+  // takes a refused attach back. Its model Retry starts a fresh session, as the next message and recovery do.
+  if (isPiChatStartupModelRejection(source, source.driverKind, await readPiChatTerminalAttempt(tx, source))) return false;
+  // One resume per failed chain: stock's own continuation, or an earlier Retry that kept the session (or a bounded
+  // retry that copied that Retry's context), already tried it. Stock's own Retry context always asks for fresh.
+  // One exception (tracker 23133): this person's Retry may resume after the automatic continuation when that
+  // continuation ended by process loss with its session backup current; a lost process does not show the session
+  // is unusable. Only a person's Retry reaches this check; automatic retries stay fresh.
+  if (keptSessionOnRetry(source.contextSnapshot)) return false;
+  if (await isFailedTurnContinuationRun(tx, source, input.issueId)
+      && !await canResumeLostContinuation(tx, source, input.issueId)) return false;
+  // A task bound to an external chat continues a Board Retry in a fresh session as the person who pressed it, never
+  // with the external requester's authority (doc/connections/GITHUB.md): it stays stock.
+  const [connected] = await tx.select({ id: chatConversations.id }).from(chatConversations).where(and(
+    eq(chatConversations.companyId, input.companyId), eq(chatConversations.issueId, input.issueId))).limit(1);
+  if (connected) return false;
+  const [saved] = await tx.select({ params: agentTaskSessions.sessionParamsJson, lastRunId: agentTaskSessions.lastRunId })
+    .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId),
+      eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType),
+      eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
+  return saved?.lastRunId === source.id && record(saved.params).sessionId === sessionId;
 }
