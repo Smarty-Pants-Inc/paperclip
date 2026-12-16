@@ -170,9 +170,7 @@ async function removeAgent(api: SetupApi, agentId: string, pollMs: number): Prom
   try {
     await api.delete(`/api/agents/${agentId}`, { allowNotFound: true });
   } catch (error) {
-    // An agent with cost history or saved run history is kept terminated, never deleted.
-    if (!(error instanceof ChaosApiError && error.status === 409 &&
-        (error.message.includes("agent_cost_history_retained") || error.message.includes("agent_run_history_retained")))) throw error;
+    if (!(error instanceof ChaosApiError && error.status === 409 && error.message.includes("agent_cost_history_retained"))) throw error;
   }
 }
 

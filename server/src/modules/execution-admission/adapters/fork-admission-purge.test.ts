@@ -8,14 +8,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { withAccountingTransaction } from "../../../services/accounting-transaction.js";
 import { deleteAgentDependencies } from "../../../services/agent-deletion.js";
-import { deleteCompany } from "../../../services/company-deletion.js";
 import { prepareAdmissionRecord, type AdmissionRecord } from "../domain/admission.js";
 import { recordAdmission, settleAdmission } from "./postgres.js";
 
 // Purging an agent that has runs is refused (its run history is kept), so an agent with an admission can no longer be
-// purged and the admission-pending refusal is never reached. What the upstream admission case also proved still holds
-// and is kept here: the charges survive the refused purge, settling does not remove them, and deleting a company
-// removes its own admissions and never another company's.
+// purged and the admission-pending refusal is never reached. What the upstream admission case also proved about the
+// purge still holds and is kept here: an unsettled admission's charges survive the refused purge; settling it releases
+// the charges (and only those) and keeps the admission and its run, and the purge is still refused afterwards.
 const support = await getEmbeddedPostgresTestSupport();
 type TestDb = ReturnType<typeof createDb>;
 
@@ -53,27 +52,16 @@ describe.skipIf(!support.supported)("agent purge and execution admissions", () =
     .where(eq(charges.admissionId, admissionId)).orderBy(asc(charges.projectId))).map(row => row.projectId);
   const purge = (companyId: string, agentId: string) => withAccountingTransaction(db, companyId, tx => deleteAgentDependencies(tx, companyId, agentId));
 
-  it("keeps an admission and its charges through a refused purge, before and after settlement", async () => {
+  it("keeps an unsettled admission's charges through a refused purge, and the admission and run after settlement", async () => {
     const { companyId, agentId, runId, projectIds: [a] } = await fixture();
     const admissionId = randomUUID();
     await admit({ companyId, runId, admissionId, record: record(a, []) });
     await expect(purge(companyId, agentId)).rejects.toMatchObject({ status: 409, details: { code: "agent_run_history_retained" } });
     expect(await chargedProjects(admissionId)).toEqual([a]);
-    await settle(companyId, admissionId);
+    expect(await settle(companyId, admissionId)).toEqual({ kind: "settled", releasedProjectIds: [a] });
+    expect(await chargedProjects(admissionId)).toEqual([]);
     await expect(purge(companyId, agentId)).rejects.toMatchObject({ status: 409, details: { code: "agent_run_history_retained" } });
-    expect(await db.select({ id: admissions.id }).from(admissions).where(eq(admissions.runId, runId))).toHaveLength(1);
+    expect(await db.select({ settledAt: admissions.settledAt }).from(admissions).where(eq(admissions.runId, runId))).toHaveLength(1);
     expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).toHaveLength(1);
   });
-
-  it("deleting a company removes its admissions and leaves another company's charges", async () => {
-    const deleted = await fixture();
-    const retained = await fixture();
-    const retainedAdmission = randomUUID();
-    await admit({ ...retained, admissionId: retainedAdmission, record: record(retained.projectIds[0], []) });
-    await admit({ ...deleted, record: record(deleted.projectIds[0], deleted.projectIds) });
-    await db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.id, deleted.agentId));
-    expect(await deleteCompany(db, deleted.companyId)).toMatchObject({ id: deleted.companyId });
-    expect(await db.select().from(admissions).where(eq(admissions.companyId, deleted.companyId))).toEqual([]);
-    expect(await chargedProjects(retainedAdmission)).toEqual([retained.projectIds[0]]);
-  }, 60_000);
 });

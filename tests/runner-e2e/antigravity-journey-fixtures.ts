@@ -373,7 +373,6 @@ export async function cleanupAntigravityJourney(input: {
       if (!["done", "cancelled"].includes(issue.status)) await api.patch(`/api/issues/${issue.id}`, { status: "cancelled" });
     }
     if (["pending", "retirement_unconfirmed"].includes(resources.setupProbe)) throw new ConnectionFailure("setup_probe_retirement_unconfirmed");
-    let keptForRunHistory = false;
     if (!config.retainAgent) {
       // Purge is allowed only after the ordinary lifecycle owner completes termination.
       await api.post(`/api/agents/${agent.id}/terminate`);
@@ -385,20 +384,13 @@ export async function cleanupAntigravityJourney(input: {
         if (Date.now() >= terminateDeadline) throw new ConnectionFailure("cleanup_agent_termination_unconfirmed");
         await connectionDelay(250);
       }
-      try {
-        await api.delete(`/api/agents/${agent.id}`);
-      } catch (error) {
-        // The purge refuses an agent that has saved run history (the client reports only the status), and this journey
-        // has just made runs: the agent stays terminated, as retained, and is not an error.
-        if (!(error instanceof ConnectionFailure && error.message === "api_status_409" && resources.runIds.length > 0)) throw error;
-        keptForRunHistory = true;
-      }
+      await api.delete(`/api/agents/${agent.id}`);
     } else {
       const retained = await api.get<Row>(`/api/agents/${agent.id}`);
       if (retained.id !== agent.id || retained.companyId !== resources.companyId || retained.name !== resources.agentName || retained.status !== "paused")
         throw new ConnectionFailure("cleanup_retained_agent_pause_unconfirmed");
     }
-    resources.retained = config.retainAgent || keptForRunHistory;
+    resources.retained = config.retainAgent;
     cleanup.agent = true;
   } else {
     if (resources.runIds.length) throw new ConnectionFailure("cleanup_agent_removed_before_retirement_verification");
