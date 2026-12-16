@@ -7364,15 +7364,36 @@ type UnsentAttachReceipt = {
 /** The receipt with B's one pending attachment: its command id and the digest of its payload. */
 type UnsentAttachProof = UnsentAttachReceipt & { attach: { commandId: string; payloadSha256: string } };
 
-/** B's single pending, unanswered run.attach in the controller journal under root, or null. */
-function soleUnsentRunAttach(root: string): UnsentAttachProof["attach"] | null {
-  const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
-    NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
+/**
+ * B's single pending, unanswered run.attach in a controller journal state, or null. Read it from the journal migration
+ * validated against the canonical checkpoint, or from the live core: once its checkpoint is registered, the local file
+ * holds only the external projection (schema and identity), never the commands.
+ */
+export function soleUnsentRunAttachOf(control: Record<string, unknown>): UnsentAttachProof["attach"] | null {
   const commands = Array.isArray(control.commands) ? control.commands.map(record) : [];
   const attach = commands[0];
   if (commands.length !== 1 || attach?.type !== "run.attach" || attach.status !== "pending" || attach.result != null
     || typeof attach.commandId !== "string" || !attach.commandId) return null;
   return { commandId: attach.commandId, payloadSha256: nativeSha256(attach.payload ?? null) };
+}
+
+/**
+ * The launch fence's journal check, on the live registered core: B's identity and the same one pending attachment,
+ * with nothing connected, delivered, acknowledged, committed, staged or warm, and no ticket used. Unused tickets (a
+ * refresh before launch) are allowed.
+ */
+export function unsentAttachLiveJournalHolds(live: Record<string, unknown>, identity: UnsentAttachReceipt["identity"],
+  attach: UnsentAttachProof["attach"]): boolean {
+  const liveIdentity = record(live.identity);
+  const pending = soleUnsentRunAttachOf(live);
+  return liveIdentity.runId === identity.runId && liveIdentity.runnerInstanceId === identity.runnerInstanceId
+    && liveIdentity.normalizedSessionId === identity.normalizedSessionId
+    && liveIdentity.environmentLeaseId === identity.environmentLeaseId
+    && !!pending && pending.commandId === attach.commandId && pending.payloadSha256 === attach.payloadSha256
+    && live.connectionCount === 0 && live.ackedSourceSeq === 0
+    && Array.isArray(live.committedEvents) && live.committedEvents.length === 0
+    && live.stagedRunAttachment == null && live.warmTransition == null && live.completedWarmTransition == null
+    && Object.values(record(live.tickets)).every(ticket => record(ticket).usedAt == null && record(ticket).warmTransitionId == null);
 }
 
 const NATIVE_RUN_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellation", "startupCancellation",
@@ -7532,7 +7553,7 @@ async function provesUnsentAttachAfterRetiredRunnerExit(input: {
     } finally { rmSync(canonicalRoot, { recursive: true, force: true }); }
     // No conflicting direct Runner state.
     if (runnerdAuthorityLifecycle(root, identity) !== "absent") return null;
-    const pending = soleUnsentRunAttach(root);
+    const pending = soleUnsentRunAttachOf(control);
     const receipt = pending ? await readUnsentAttachReceipt(db, { execution, root, identity, claim: { leaseOwner: claim.leaseOwner,
       controllerGeneration: claim.controllerGeneration, retirementCommandId: input.retiredRunner.commandId,
       leaseId: target.leaseId, providerLeaseId: acquisition.providerLeaseId } }) : null;
@@ -21596,10 +21617,10 @@ async function createRunnerdBackendWithinSessionClaim(
             retirementCommandId: receipt.owner.retirementCommandId, leaseId: receipt.leaseId, providerLeaseId: receipt.providerLeaseId } })
           .catch(() => null);
         const { attach, ...pinned } = receipt;
-        // B's journal still holds the same one pending attachment (its tickets may have been refreshed since).
-        const pending = (() => { try { return soleUnsentRunAttach(root); } catch { return null; } })();
-        if (!now || canonicalNativeJson(now) !== canonicalNativeJson(pinned) || !pending
-          || pending.commandId !== attach.commandId || pending.payloadSha256 !== attach.payloadSha256) throw changed();
+        // The live registered core, never the local file: once registered, that holds only the external projection.
+        const live = runnerControlPlane ? record(runnerControlPlane.store.state) : null;
+        if (!now || canonicalNativeJson(now) !== canonicalNativeJson(pinned) || !live
+          || !unsentAttachLiveJournalHolds(live, receipt.identity, attach)) throw changed();
         await holdOwner();
         const started = await start(cut);
         if (started) retiredAttachConsumed = true;

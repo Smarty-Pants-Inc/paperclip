@@ -32,7 +32,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import * as ex from "./native-session-executor.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from "./native-restart-recovery.js";
-import { insertMigratedNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
+import { insertMigratedNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated, registerNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_RUNNER_RETIREMENT_SCHEMA } from "./native-runner-retirement.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -66,6 +66,12 @@ type Observation = {
   productProvesNeverAuthenticated: boolean;
   /** B's controller journal as migration found it (live root or its quarantined copy). */
   journal: { owner: string; connections: unknown; acked: unknown; committed: number | null; commands: string[] } | null;
+  /**
+   * The launch fence's journal check after migration passed: B's journal reopened in a real core, registered with the
+   * real checkpoint writer, with one unused ticket refresh. The same check on the local file (now only the projection),
+   * and on the live state with a connection.
+   */
+  dispatch: { live: boolean; localFile: boolean; connected: boolean } | null;
   passedMigration: boolean;
   error: string | null;
   errorName: string | null;
@@ -283,6 +289,21 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       commands: Array.isArray(journalState.commands)
         ? journalState.commands.map((cmd: Record<string, unknown>) => `${String(cmd.type)}:${String(cmd.status)}`) : [],
     } : null;
+    let dispatch: Observation["dispatch"] = null;
+    const holds = (ex as { unsentAttachLiveJournalHolds?: typeof ex.unsentAttachLiveJournalHolds }).unsentAttachLiveJournalHolds;
+    if (passedMigration && holds && journalState) {
+      const attach = ex.soleUnsentRunAttachOf(journalState);
+      const live = new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"), expectedRunnerVersion: "0.3.0",
+        expectedRunnerDigest: `sha256:${createHash("sha256").update("probe").digest("hex")}`, identity });
+      try {
+        await registerNativeRunnerCheckpoint({ db, binding, bootId: controller.bootId, authority: live });
+        live.issueBootstrapTicket();
+        const state = live.store.state as unknown as Record<string, unknown>;
+        const localFile = JSON.parse(readFileSync(join(root, "control-plane", "control-plane-state.json"), "utf8"));
+        dispatch = attach ? { live: holds(state, identity, attach), localFile: holds(localFile, identity, attach),
+          connected: holds({ ...state, connectionCount: 1 }, identity, attach) } : null;
+      } finally { await live.stop(); }
+    }
     const [runAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, b));
     const [coordAfter] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, b),
       eq(nativeRunFinalizations.companyId, companyId)));
@@ -292,6 +313,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       historyCommandMatches: history?.retiredRunnerCommandId === commandId,
       ownCheckpointParts: Number(parts[0]?.n ?? 0), productProvesNeverAuthenticated: neverAuthenticated, journal,
       passedMigration, error, errorName, witness, quarantined, logs,
+      dispatch,
       after: { runStatus: runAfter!.status, runErrorCode: runAfter!.errorCode ?? null, phase: coordAfter?.phase ?? null,
         failureCode: coordAfter?.failureCode ?? null },
     };
@@ -316,6 +338,9 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       .toEqual({ error: PROBE, quarantined: false, passedMigration: true });
     // B's pending attachment is left as it was, for B's own Runner to receive once.
     expect(o.logs.some(line => line.includes("resumes its unsent attachment to the settled predecessor's session"))).toBe(true);
+    // Once registered, the local file is only the projection: the launch fence must read the live core, which holds
+    // B's one pending attachment with an unused refreshed ticket, and refuses a connection.
+    expect(o.dispatch).toEqual({ live: true, localFile: false, connected: false });
   }, 120_000);
 
   it("RED: the same, when B's launch never reached the box and the exit names the restored marker", async () => {
@@ -327,6 +352,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect({ error: o.error, quarantined: o.quarantined, passedMigration: o.passedMigration })
       .toEqual({ error: PROBE, quarantined: false, passedMigration: true });
     expect(o.logs.some(line => line.includes("resumes its unsent attachment to the settled predecessor's session"))).toBe(true);
+    expect(o.dispatch).toEqual({ live: true, localFile: false, connected: false });
   }, 120_000);
 
   it("control (a): the same claim with a B-bound verified Runner record passes migration", async () => {
