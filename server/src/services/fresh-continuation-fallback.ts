@@ -16,6 +16,7 @@ import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCo
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { personStopOutcome } from "./person-stop-result.js";
+import { continuationKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
@@ -171,7 +172,8 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
   if (!head) return;
   const payload = object(head.payload);
-  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), forceFreshSession: true, previousRunId: input.sourceRunId,
+  const keepsSession = await continuationKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, sourceRunId: input.sourceRunId });
+  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(keepsSession ? { keptSessionContinuation: true } : { forceFreshSession: true }), previousRunId: input.sourceRunId,
     [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));

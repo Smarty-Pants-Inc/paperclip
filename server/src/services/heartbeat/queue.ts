@@ -4590,7 +4590,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               opts.requestedByActorId !== "execution-recovery" ||
               opts.idempotencyKey !== `execution-reconciliation:${actionId}` ||
               enrichedContextSnapshot.source !== "execution.reconciled" ||
-              enrichedContextSnapshot.forceFreshSession !== true ||
+              // The delivery asks for a fresh session, or is the chain's one kept-session continuation (continuationKeepsSession).
+              (enrichedContextSnapshot.forceFreshSession !== true && enrichedContextSnapshot.keptSessionContinuation !== true) ||
               payload?.issueId !== issue.id ||
               payload?.recoveryActionId !== actionId ||
               issue.assigneeAgentId !== agentId ||
@@ -4789,7 +4790,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const continuationToDeliver = !systemWake && !executionReconciliationWake && !executionBlocker
             ? await undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }) : null;
           if (continuationToDeliver)
-            Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
+            Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot,
+              await (await import("../native-runtime/retry-keeps-session.js")).continuationKeepsSession(tx as unknown as Db,
+                { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: continuationToDeliver.sourceRunId })));
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {
