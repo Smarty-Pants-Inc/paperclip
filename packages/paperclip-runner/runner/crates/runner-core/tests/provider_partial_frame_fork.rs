@@ -121,7 +121,10 @@ impl Harness {
     /// Polls until `done` holds for a polled event, or the executor fails.
     fn poll_until(&mut self, done: impl Fn(&PolledEvent) -> bool) -> Result<(), String> {
         for _ in 0..500 {
-            let batch = self.executor.poll_events().map_err(|error| error.to_string())?;
+            let batch = self
+                .executor
+                .poll_events()
+                .map_err(|error| error.to_string())?;
             self.executor.acknowledge_events(batch.len()).unwrap();
             let finished = batch.iter().any(&done);
             self.events.extend(batch);
@@ -130,7 +133,10 @@ impl Harness {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        Err(format!("timed out; events: {:?}", event_summary(&self.events)))
+        Err(format!(
+            "timed out; events: {:?}",
+            event_summary(&self.events)
+        ))
     }
 
     /// The restored provider no longer reports the lost turn as active.
@@ -204,7 +210,8 @@ fn assert_exit_then_restore(label: &str, tail: &str, note: &str) {
         .find(|event| event.event_type == "turn.failed")
         .unwrap();
     assert_eq!(
-        lost.payload["error"]["code"], "provider_turn_lost_on_restore",
+        lost.payload["error"]["code"],
+        "provider_turn_lost_on_restore",
         "events: {:?}",
         harness.summary()
     );
@@ -244,23 +251,26 @@ fn a_provider_exit_without_an_unusable_frame_still_fails_the_session() {
     let mut harness = Harness::start("plain-exit", "true");
     let failed = harness.poll_until(|event| event.event_type == "session.failed");
     assert_eq!(failed, Ok(()));
-    assert!(harness.events.iter().any(|event| event.event_type == "session.failed"
-        && event.payload["code"] == "provider_exited"));
+    assert!(harness
+        .events
+        .iter()
+        .any(|event| event.event_type == "session.failed"
+            && event.payload["code"] == "provider_exited"));
 }
 
 #[test]
 fn a_complete_final_frame_without_a_newline_is_still_read() {
-    // A provider may end its last complete frame without a newline; it is read as before,
-    // and the exit that follows takes today's path.
+    // A provider may end its last complete frame without a newline; it is read as a
+    // frame, as before. This one names a method outside the execution identity, so
+    // reading it shows up as the runner's identity rejection of that method.
     let mut harness = Harness::start(
         "complete-final-frame",
         "printf '{\"jsonrpc\":\"2.0\",\"method\":\"paperclip/fork-test-ignored\",\"params\":{}}'",
     );
-    let failed = harness.poll_until(|event| event.event_type == "session.failed");
-    assert_eq!(failed, Ok(()), "events: {:?}", harness.summary());
-    assert!(!harness
-        .events
-        .iter()
-        .any(|event| event.payload.to_string().contains("ended mid-frame")
-            || event.payload.to_string().contains("not valid JSON-RPC")));
+    let read = harness.poll_until(|event| event.payload["method"] == "paperclip/fork-test-ignored");
+    assert_eq!(read, Ok(()), "the complete final frame is read");
+    assert!(!harness.events.iter().any(|event| {
+        let text = event.payload.to_string();
+        text.contains("ended mid-frame") || text.contains("not valid JSON-RPC")
+    }));
 }
