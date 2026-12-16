@@ -1,0 +1,312 @@
+name: Refresh Lockfile (fix-line)
+
+# Keeps fix-line's lockfiles in step with its manifests. Master has its own refresh
+# (refresh-lockfile.yml); this one is for fix-line only and differs from it in three ways:
+# - It holds no bot key, no environment and no admin merge. The pull request it opens is a
+#   draft that goes through normal review and the fix-line merge queue.
+# - It never force-pushes. The refresh branch is created from fix-line, or an existing
+#   fix-line refresh pull request gets one new commit that merges the current fix-line in.
+# - It stops while a refresh pull request for another base branch is open, because the
+#   master refresh force-pushes the same branch name.
+#
+# The pull request must come from branch chore/refresh-lockfile and be authored by
+# github-actions[bot] (the author of a pull request opened with github.token), because
+# .github/scripts/lockfile-trust.mjs lets only that pair change lock content.
+# Events caused by github.token do not start other workflows, so a maintainer starts the
+# pull request checks by adding the upstream-merge label (pr.yml runs on that label).
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix-line
+    paths:
+      - "**/package.json"
+      - "**/pnpm-workspace.yaml"
+
+concurrency:
+  group: refresh-lockfile-fix-line-ongoing
+  cancel-in-progress: false
+
+env:
+  BASE_BRANCH: fix-line
+  REFRESH_BRANCH: chore/refresh-lockfile
+  # Every lockfile this workflow owns: the root one, then the sandbox providers' own
+  # lockfiles. Keep it equal to LOCKFILES in .github/scripts/lockfile-trust.mjs and in
+  # refresh-lockfile.yml.
+  LOCKFILES: pnpm-lock.yaml scripts/typecheck-sandbox-providers/pnpm-lock.yaml packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml
+  PROOF_FILES: tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch
+  SDK_PINS: tests/runner-e2e/source-sdk-public-inputs.json
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # A dispatch can pick any branch that has this file. Only fix-line may run it.
+      - name: Require fix-line
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/$BASE_BRANCH" ]; then
+            echo "::error title=Fix-line lockfile refresh refused::This workflow runs on $BASE_BRANCH only, not $GITHUB_REF."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      # The master refresh force-pushes the same branch name. Stop early, and again before
+      # publishing, while a pull request for another base branch uses it.
+      - name: Stop while another base branch uses the refresh branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          other="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f head="$REPO_OWNER:$REFRESH_BRANCH" -f per_page=100 \
+            --jq ".[] | select(.base.ref != \"$BASE_BRANCH\") | \"#\(.number) into \(.base.ref)\"")"
+          if [ -n "$other" ]; then
+            echo "::error title=Fix-line lockfile refresh stopped::An open $REFRESH_BRANCH pull request targets another base branch ($other). The master refresh owns the branch while it is open. Run this again after that pull request closes."
+            exit 1
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9.15.4
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          # Resolution-only installs do not populate the package store. Do not
+          # claim the shared cache key with an empty archive before full installs.
+          package-manager-cache: false
+
+      - name: Refresh pnpm lockfile
+        run: pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+
+      # Sandbox providers stay out of the root workspace. The shared typecheck
+      # workspace has its own pnpm-workspace.yaml, and Daytona installs alone.
+      - name: Refresh sandbox provider lockfiles
+        run: |
+          pnpm --dir scripts/typecheck-sandbox-providers install --resolution-only --ignore-scripts --no-frozen-lockfile
+          pnpm --dir packages/plugins/sandbox-providers/daytona install --ignore-workspace --resolution-only --ignore-scripts --no-frozen-lockfile
+
+      # The committed lock must already be the one the proof reviews. If it is not, the
+      # updater refuses and this run fails instead of vouching for an unreviewed lock.
+      - name: Refresh reviewed eval report dependency proof
+        run: node tests/runner-e2e/prepare-report-lock.mjs --refresh
+
+      - name: Fail on unexpected file changes
+        id: guard
+        run: |
+          changed="$(git status --porcelain)"
+          if [ -z "$changed" ]; then
+            echo "Lockfile is already up to date."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          unexpected="$(printf '%s\n' "$changed" | awk -v allowed="$LOCKFILES $PROOF_FILES" '
+            BEGIN { n = split(allowed, files, " "); for (i = 1; i <= n; i++) ok[files[i]] = 1 }
+            !($2 in ok) { print }')"
+          if [ -n "$unexpected" ]; then
+            echo "Unexpected files changed during lockfile refresh:"
+            echo "$changed"
+            exit 1
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      # The SDK public source proof pins the committed lock blob and the report-lock
+      # output hash. Resync those pins from the refresh commit and check them.
+      - name: Commit the refresh and resync SDK lock pins
+        id: commit
+        if: steps.guard.outputs.changed == 'true'
+        run: |
+          fail() { echo "::error title=Fix-line lockfile refresh stopped::$1"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c refresh-candidate
+          # The path lists are space-separated, so they must split.
+          # shellcheck disable=SC2086
+          git add $LOCKFILES $PROOF_FILES
+          git commit -qm "chore(lockfile): refresh fix-line pnpm lockfiles"
+          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --write
+          # shellcheck disable=SC2086
+          git add -- $SDK_PINS
+          git commit -q --amend --no-edit
+          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --check
+          if ! git diff --quiet || ! git diff --cached --quiet; then fail "uncommitted changes after the refresh commit"; fi
+          # The candidate changes lock content and nothing else, as regular files.
+          mapfile -t refreshed < <(git diff --name-only "$GITHUB_SHA" HEAD)
+          for file in "${refreshed[@]}"; do
+            case " $LOCKFILES $PROOF_FILES $SDK_PINS " in *" $file "*) ;; *) fail "unexpected file in the refresh: $file" ;; esac
+          done
+          git ls-tree -r HEAD -- "${refreshed[@]}" | awk '$1 != "100644" { bad = 1; print } END { exit bad }' || fail "non-regular file mode in the refresh"
+          [ "$(git rev-parse HEAD^)" = "$GITHUB_SHA" ] || fail "the refresh commit is not on $GITHUB_SHA"
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # The same age gate the pull request checks apply to a refresh pull request, run
+      # before anything is published.
+      - name: Check release age of added package versions
+        if: steps.guard.outputs.changed == 'true'
+        run: |
+          base="$RUNNER_TEMP/base-locks"
+          pairs=()
+          for lock in $LOCKFILES; do
+            mkdir -p "$base/$(dirname "$lock")"
+            # A lockfile that fix-line does not have yet has no base, so all of its entries count as added.
+            git show "$GITHUB_SHA:$lock" > "$base/$lock" 2>/dev/null || : > "$base/$lock"
+            pairs+=(--base "$base/$lock" --head "$lock")
+          done
+          node .github/scripts/check-lockfile-release-age.mjs "${pairs[@]}" \
+            --min-age-days 3 --require-eligible --report "$RUNNER_TEMP/release-age-report.md"
+          cat "$RUNNER_TEMP/release-age-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify reporting-lock proof and SDK pins
+        if: steps.guard.outputs.changed == 'true'
+        run: |
+          : > "$RUNNER_TEMP/proof-output"
+          GITHUB_OUTPUT="$RUNNER_TEMP/proof-output" node .github/scripts/check-refresh-report-proof.mjs \
+            --base "$GITHUB_SHA" --head "$(git rev-parse HEAD)" --sdk-checker tests/runner-e2e/source-sdk-public-inputs.mjs
+          grep -qx 'verified=true' "$RUNNER_TEMP/proof-output"
+
+      - name: Frozen install of the refreshed tree
+        if: steps.guard.outputs.changed == 'true'
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          # pnpm marks a package's bin targets executable, which is a mode change, not a content change.
+          git -c core.fileMode=false diff --quiet HEAD || { echo "::error::The frozen install changed the refreshed tree"; exit 1; }
+
+      - name: Open or update the draft pull request
+        if: steps.guard.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          HEAD_SHA: ${{ steps.commit.outputs.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          fail() { echo "::error title=Fix-line lockfile refresh stopped::$1"; exit 1; }
+          remote_sha() { git ls-remote origin "refs/heads/$1" | cut -f1; }
+
+          # fix-line may have moved while this ran. That is fine unless the move touched
+          # something the refresh depends on. The next run starts from the new tip.
+          tip="$(remote_sha "$BASE_BRANCH")"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$tip"
+            # shellcheck disable=SC2086
+            git diff --quiet "$GITHUB_SHA" "$tip" -- $LOCKFILES $PROOF_FILES $SDK_PINS patches .npmrc \
+              ':(glob)**/package.json' ':(glob)**/pnpm-workspace.yaml' ||
+              fail "$BASE_BRANCH moved to $tip and changed lock inputs while this ran. Run it again."
+          fi
+
+          # The pull requests on the refresh branch from this repository.
+          open="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f head="$REPO_OWNER:$REFRESH_BRANCH" -f per_page=100 \
+            --jq '.[] | [.number, .base.ref, .user.login, .head.repo.full_name, .head.sha] | @tsv')"
+          other="$(printf '%s\n' "$open" | awk -F'\t' -v base="$BASE_BRANCH" 'NF && $2 != base { print "#" $1 " into " $2 }')"
+          [ -z "$other" ] || fail "An open $REFRESH_BRANCH pull request targets another base branch ($other). The master refresh owns the branch while it is open."
+          count="$(printf '%s\n' "$open" | grep -c . || true)"
+          [ "$count" -le 1 ] || fail "More than one open $REFRESH_BRANCH pull request exists."
+          branch_sha="$(remote_sha "$REFRESH_BRANCH")"
+
+          if [ "$count" = 1 ]; then
+            IFS=$'\t' read -r number _ author repo old <<< "$open"
+            if [ "$author" != "github-actions[bot]" ] || [ "$repo" != "$GITHUB_REPOSITORY" ]; then
+              fail "Open pull request #$number is not a github-actions[bot] pull request from this repository."
+            fi
+            [ "$branch_sha" = "$old" ] || fail "$REFRESH_BRANCH is at $branch_sha, not the head $old of pull request #$number."
+            git fetch --no-tags --depth=1 origin "$old"
+            if [ "$(git rev-parse "$old^{tree}")" = "$(git rev-parse "$HEAD_SHA^{tree}")" ]; then
+              echo "Pull request #$number already holds this refresh." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            # A push that changes workflow files needs a token scope this workflow does not hold.
+            [ -z "$(git diff --name-only "$old" "$HEAD_SHA" -- .github/workflows)" ] ||
+              fail "$BASE_BRANCH changed workflow files since pull request #$number was opened. Close it and delete $REFRESH_BRANCH, then run this again."
+            # No force push: merge fix-line into the branch with one new commit whose tree is the refresh.
+            merge="$(git commit-tree "$HEAD_SHA^{tree}" -p "$old" -p "$HEAD_SHA" -m "Merge $BASE_BRANCH into $REFRESH_BRANCH")"
+            git push origin "$merge:refs/heads/$REFRESH_BRANCH"
+            gh pr comment "$number" --body "Refreshed from $RUN_URL. The lock content now matches $BASE_BRANCH at $GITHUB_SHA (head $merge). This changes lock content only."
+            echo "Updated pull request #$number at $merge." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # No open pull request. A branch left behind is stale, unless the master refresh
+          # pushed it moments ago and has not opened its pull request yet.
+          if [ -n "$branch_sha" ]; then
+            pushed="$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch_sha" --jq .commit.committer.date)"
+            [ "$(date -u +%s)" -ge $(( $(date -u -d "$pushed" +%s) + 900 )) ] ||
+              fail "$REFRESH_BRANCH was pushed less than 15 minutes ago and has no pull request yet. Run this again later."
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$REFRESH_BRANCH" --silent ||
+              fail "Could not delete the stale $REFRESH_BRANCH."
+          fi
+          # GitHub refuses a new-branch push that carries fix-line history, so create the
+          # branch at fix-line's tip by API. Create-only: it fails if the branch exists.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$REFRESH_BRANCH" -f sha="$GITHUB_SHA" --silent ||
+            fail "Could not create $REFRESH_BRANCH at $GITHUB_SHA."
+          # Withdraw the branch on a later failure, only while it still holds one of our commits.
+          trap '[ $? = 0 ] || case "$(remote_sha "$REFRESH_BRANCH")" in "$GITHUB_SHA"|"$HEAD_SHA") git push --quiet origin ":refs/heads/$REFRESH_BRANCH" || true ;; esac' EXIT
+          git push origin "$HEAD_SHA:refs/heads/$REFRESH_BRANCH"
+
+          body="$RUNNER_TEMP/pr-body.md"
+          cat > "$body" <<PR_BODY
+          ## Thinking Path
+
+          > - Paperclip uses a dependency lock for reproducible builds.
+          > - Dependency changes on $BASE_BRANCH need matching lock entries.
+          > - Paid eval reports also pin a reviewed offline correction.
+          > - Reports must install before paid model work starts.
+          > - This automated draft keeps the lock and report proof together.
+
+          ## Linked Issues or Issue Description
+
+          **What happened?**
+
+          Dependency manifests on $BASE_BRANCH changed after the last committed lock refresh.
+
+          **Expected behavior**
+
+          Frozen installs must match those manifests. Eval reports must retain matching offline lock proof.
+
+          **Steps to reproduce**
+
+          Run a frozen install before and after this lock refresh.
+
+          ## What Changed
+
+          - Source run: $RUN_URL, on $BASE_BRANCH at $GITHUB_SHA.
+          - Refresh the dependency lock and the sandbox provider lockfiles from the manifests on $BASE_BRANCH.
+          - Include the matching offline report correction and the resynced SDK lock pins.
+          - This changes lock content only: no manifest, source or workflow file.
+
+          ## Verification
+
+          - Pinned pnpm resolution completed with lifecycle scripts disabled.
+          - The report proof refresh accepted the reviewed committed baseline.
+          - The workflow rejected changes outside the lock, report proof and SDK pin files.
+          - The release-age gate, the reporting-lock proof check and a frozen install passed before this opened.
+
+          ## Risks
+
+          This workflow holds no bot key and does not merge. The pull request is a draft and goes through review and the normal merge queue. Add the upstream-merge label to start the pull request checks. This update changes no permissions or paid enable gates.
+
+          ## Model Used
+
+          None — generated by pnpm and the deterministic report-lock updater.
+
+          ## Checklist
+
+          - [x] Thinking path and problem description included
+          - [x] Generated lock and matching report proof included
+          - [x] Lock content only, opened as a draft
+          PR_BODY
+          pr_url="$(gh pr create --draft --base "$BASE_BRANCH" --head "$REFRESH_BRANCH" \
+            --title "chore(lockfile): refresh fix-line pnpm lockfiles" --body-file "$body")"
+          number="${pr_url##*/}"
+          # The fields lockfile-trust.mjs classifies, plus the draft flag.
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$number" \
+            --jq '[.base.ref, .head.ref, .head.sha, .user.login, .head.repo.full_name, .draft] | @tsv' > "$RUNNER_TEMP/pr.tsv"
+          printf '%s\t%s\t%s\tgithub-actions[bot]\t%s\ttrue\n' "$BASE_BRANCH" "$REFRESH_BRANCH" "$HEAD_SHA" "$GITHUB_REPOSITORY" | cmp -s - "$RUNNER_TEMP/pr.tsv" ||
+            { cat "$RUNNER_TEMP/pr.tsv"; fail "$pr_url is not the expected draft refresh pull request."; }
+          echo "Opened draft $pr_url at $HEAD_SHA on $BASE_BRANCH $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
