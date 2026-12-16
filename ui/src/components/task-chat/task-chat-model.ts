@@ -220,7 +220,8 @@ export interface TaskChatWorkHistory {
   spans?: Array<{ label?: string; divider?: TaskChatMarkerItem }>;
   inspect: () => void;
   message?: string;
-  /** The run wrote no answer (it yielded to a card): its work opens from the disclosure on its own. */
+  /** No answer carries this work (the run yielded to a card, or the work comes before one of its own notes): its
+   * work opens from the disclosure on its own. */
   withoutAnswer?: boolean;
   /** Text-free work marks for one settled segment until its full history is available. */
   compact?: {

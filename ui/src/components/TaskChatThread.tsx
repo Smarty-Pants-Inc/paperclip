@@ -466,14 +466,17 @@ type RunnerTimeSegment = ReturnType<typeof splitTranscriptAtAnchors>[number];
  * the rest below it, live and settled alike (#26942). A note splits only where the turn has activity on both sides
  * of it and before the turn's final, so a slot's last part always holds its final and its saved replies.
  * `slotOf` keeps each part's steering slot (every slot-keyed lookup reads it); `idSuffix` names a part before a note.
+ * `workMs` are the run's saved work marks: a compact read (after a reload) leaves the work out of the transcript, but
+ * its marks still say on which side of a note the work happened, so it splits where the full read does (#27265).
  */
-function splitRunnerAtOwnNotes(slotSegments: readonly RunnerTimeSegment[], noteMs: readonly number[]) {
+function splitRunnerAtOwnNotes(slotSegments: readonly RunnerTimeSegment[], noteMs: readonly number[], workMs: readonly number[] = []) {
   const segments: RunnerTimeSegment[] = [];
   const slotOf: number[] = [];
   const idSuffix: string[] = [];
   for (const [slot, segment] of slotSegments.entries()) {
     const at = (entry: TranscriptEntry) => Date.parse(entry.ts);
-    const times = segment.entries.map(at).filter(Number.isFinite);
+    const times = [...segment.entries.map(at), ...workMs.filter(ms => ms >= segment.startMs && ms < segment.endMs)]
+      .filter(Number.isFinite);
     const finalMs = Math.min(...segment.entries.filter(entry => entry.kind === "assistant" && entry.channel === "final")
       .map(at).filter(Number.isFinite));
     const inside = noteMs.filter(ms => ms > segment.startMs && ms < segment.endMs && ms < finalMs &&
@@ -2612,15 +2615,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     comments, commentsById, linkedRunMetaById, runs, requestCommentByRun, openingInputsByRun]);
 
   // The run's own saved notes: its agent comments that are not a reply to the person (no native reply key or
-  // placement, not the text of an authored final). They split its turn (splitRunnerAtOwnNotes).
+  // placement). Paperclip names them in the run's result (`report_progress` receipts); until the result carries one,
+  // a note is any such comment that is not the text of an authored final. They split its turn (splitRunnerAtOwnNotes).
   const ownNoteMs = useCallback((runId: string, runEntries: readonly TranscriptEntry[]) => {
+    const recorded = semanticProgressCommentIds(linkedRunMetaById.get(runId)?.resultJson);
     const finals = new Set(runEntries.flatMap(entry => entry.kind === "assistant" && entry.channel === "final"
       ? [normalizedMessageText(entry.text)] : []));
     return (replyCommentsByRun.get(runId) ?? []).filter(comment => !replyPlacementByCommentId.has(comment.id) &&
       !nativeReplyKeysByCommentId.has(comment.id) && !comment.clientRequestId?.startsWith(`native-final:${runId}:`) &&
-      !finals.has(normalizedMessageText(comment.body)))
+      (recorded.size ? recorded.has(comment.id) : !finals.has(normalizedMessageText(comment.body))))
       .map(comment => toMs(comment.createdAt)).filter(Number.isFinite).sort((a, b) => a - b);
-  }, [replyCommentsByRun, replyPlacementByCommentId, nativeReplyKeysByCommentId]);
+  }, [replyCommentsByRun, replyPlacementByCommentId, nativeReplyKeysByCommentId, linkedRunMetaById]);
+  // The run's saved work marks (its compact work preview), for a split that a compact read must still make.
+  const workMarkMs = useCallback((runId: string) => (linkedRunMetaById.get(runId)?.workPreview ?? [])
+    .flatMap(mark => mark.kind === "compaction" ? [] : [Date.parse(mark.at)]), [linkedRunMetaById]);
 
   // Execution time belongs to the run, not to any message or steering segment.
   const runClocksById = useMemo(() => new Map(runs.flatMap(run => {
@@ -3845,7 +3853,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         steeringSlotsByRun.get(source.id)?.map(slot => slot.afterEventSeq),
       );
       const { segments, slotOf, idSuffix } = sourceIsPaperclipRunner
-        ? splitRunnerAtOwnNotes(slotSegments, ownNoteMs(source.id, entries))
+        ? splitRunnerAtOwnNotes(slotSegments, ownNoteMs(source.id, entries), workMarkMs(source.id))
         : { segments: slotSegments, slotOf: slotSegments.map((_, index) => index), idSuffix: slotSegments.map(() => "") };
       const firstOfSlot = (index: number) => index === 0 || slotOf[index - 1] !== slotOf[index];
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
@@ -4179,10 +4187,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const lastProjectedSegment = segmentIndex === projectedSegments.length - 1;
         const failedWorkSegment = failed && !personStopped && lastProjectedSegment;
         const yieldedWorkSegment = answerlessYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
-        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment : savedReplySegment || finalResponse || failedWorkSegment) &&
+        // A part before one of the run's notes carries no answer either: its work opens from its own disclosure.
+        const noteWorkSegment = sourceIsPaperclipRunner && !ownsSlotReplies(segmentIndex);
+        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment : savedReplySegment || finalResponse || failedWorkSegment || noteWorkSegment) &&
           workHistory ? {
           ...workHistory,
-          ...(yieldedWorkSegment ? { withoutAnswer: true } : {}),
+          ...(yieldedWorkSegment || noteWorkSegment ? { withoutAnswer: true } : {}),
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
           ...(segmentCompactions.length ? {
@@ -4510,6 +4520,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     openingInputsByRun,
     runnerSegmentId,
     ownNoteMs,
+    workMarkMs,
     continuousReplyPlacements,
     replyPlacementByCommentId,
     nativeReplyKeysByCommentId,
