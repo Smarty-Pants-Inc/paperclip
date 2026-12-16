@@ -6,6 +6,10 @@
 # ordinary fix-line rules: a labelled PR that touches no trace-handling path may land on the Paperclip
 # Review check while `review` has not failed. A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
+#
+# The fix-line rules other than fix-line-revert also need the switchover-fix label. fix-line feeds the
+# next serving build, so it takes only a fix that build's daily use needs; the label is set
+# by the line's merger after reading the PR's "Necessary for:" line. Other work targets future-line.
 queue_rules:
   # `size` is reported on each head but no longer required: fork-growth accounting does not hold a fix.
   # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
@@ -38,6 +42,7 @@ queue_rules:
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
+      - label = switchover-fix
       - label = solo
       - check-success = boat-image
       - check-success = boat-real-run
@@ -60,6 +65,7 @@ queue_rules:
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
+      - label = switchover-fix
       - &review_first
         or:
           - label = full-check
@@ -99,6 +105,7 @@ queue_rules:
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
+      - label = switchover-fix
       - not: *review_first
       - check-success = boat-image
       - check-success = boat-real-run
