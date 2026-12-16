@@ -2864,11 +2864,19 @@ impl CodexProvider {
     }
 
     /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
-    /// The provider's own stderr buffer is the one this provider fills; after an
-    /// exit, read the lines still queued (bounded wait, ends at stderr close).
+    /// After an exit, first read the lines still queued (bounded wait, ends at
+    /// stderr close). Ours: then report the supervisor's record, which keeps
+    /// every stderr line any reader took, in arrival order: the lines read by
+    /// the turn's polling as well as those read while waiting for a reply.
     pub(crate) fn recent_stderr_tail(&mut self) -> String {
         self.drain_provider_diagnostics(Duration::from_millis(200));
-        let joined = self.stderr_tail.snapshot().lines.join("\n");
+        let joined = self
+            .process
+            .recent_stderr()
+            .iter()
+            .map(|line| redact_text(line))
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut start = joined.len().saturating_sub(4096);
         while !joined.is_char_boundary(start) {
             start += 1;
