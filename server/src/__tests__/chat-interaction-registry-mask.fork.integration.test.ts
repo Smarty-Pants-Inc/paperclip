@@ -178,6 +178,21 @@ describeEmbeddedPostgres("an agent's chat card masked by its run's registry", ()
     for (const button of buttons) expect(actions.map(action => action.providerActionId)).toContain(button);
   });
 
+  // A card cuts a long title or label to its limit. The value is masked before the cut, so the card never ends in the
+  // first characters of a value.
+  it("masks a value that a card's limit would cut in two", async () => {
+    const fixture = await seedBoundIssue(["slack"]);
+    const value = "synthetic-granted-secret-a7d4";
+    // The title is cut at 160 characters: five of the value would be left.
+    const prompt = `${"Review the rollout plan before we continue. ".repeat(4).slice(0, 154)} ${value} and continue?`;
+    const { publications } = await confirmationFromRun(fixture, prompt, async runId => {
+      await createRunSecretRedactionRegistry(db).register(fixture.companyId, runId, value);
+    });
+    expect(publications).toHaveLength(1);
+    const shown = JSON.stringify(publications[0]!.payload);
+    for (let size = 4; size <= value.length; size++) expect(shown).not.toContain(value.slice(0, size));
+  });
+
   // A card whose values cannot be read is withheld. It keeps its interaction and has no buttons, so the board's
   // answer still settles it and wakes the agent.
   it("withholds a card whose values cannot be read, and still wakes the agent on the board's answer", async () => {

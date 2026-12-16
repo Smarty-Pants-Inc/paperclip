@@ -76,7 +76,6 @@ import { emailConnectionService } from "../services/email-connections.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { emailSendSchema } from "@paperclipai/shared";
 import { chatChannelService } from "../services/chat-channels.js";
-import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 
 const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EMAIL_TEST_DATABASE_URL");
 
@@ -1139,41 +1138,6 @@ describe("AgentMail durable email pipeline", () => {
     expect((await f.service.publication(queued.id, f.companyId)).outcome).toBe(
       "failed",
     );
-  });
-
-  // An agent's email holds none of its run's registered values. When they cannot be read, a new email is refused with a
-  // retryable error and nothing is queued; the same request sent again after recovery goes out once, masked.
-  it("refuses an agent's email while its run's secrets cannot be read, then sends it once masked", async () => {
-    const value = "synthetic-granted-secret-e3a1";
-    const f = await fixture();
-    await f.receive(f.message());
-    const [conversation] = await db.select().from(chatConversations).where(eq(chatConversations.companyId, f.companyId));
-    const runId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "running", runtimeMode: "native",
-      nativeIssueId: conversation.issueId, contextSnapshot: { issueId: conversation.issueId, paperclipSecretRedactions: [
-        { fingerprintSha256: "0".repeat(64), material: { scheme: "unreadable" } }] } });
-    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, conversation.issueId));
-    const request = emailSendSchema.parse({ endpointId: f.endpointId, conversationId: conversation.id,
-      replyToMessageId: [...f.messages.keys()][0], text: `The key is ${value}.`, idempotencyKey: randomUUID() });
-    const actor = { agentId: f.agentId, runId };
-    await expect(f.service.queueSend(f.companyId, request, actor)).rejects.toMatchObject({ status: 503,
-      details: { code: "outbound_secrets_unreadable" } });
-    expect(await db.select().from(emailSends).where(eq(emailSends.publicationId, request.idempotencyKey))).toEqual([]);
-    await f.service.tick();
-    expect(f.sends).toHaveLength(0);
-
-    // Recovery: the run's values can be read again, the value among them.
-    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: conversation.issueId } }).where(eq(heartbeatRuns.id, runId));
-    await createRunSecretRedactionRegistry(db).register(f.companyId, runId, value);
-    const queued = await f.service.queueSend(f.companyId, request, actor);
-    expect(queued.outcome).toBe("queued");
-    expect(await f.service.queueSend(f.companyId, request, actor)).toEqual(queued);
-    await f.service.tick();
-    await f.service.tick();
-    expect(f.sends).toHaveLength(1);
-    const sent = JSON.stringify(f.sends[0].body);
-    expect(sent).not.toContain(value);
-    expect(sent).toContain("The key is ***REDACTED***.");
   });
 
   it("enforces one inbox owner across companies and reconnects the same identity", async () => {

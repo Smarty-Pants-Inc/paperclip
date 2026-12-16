@@ -36,7 +36,7 @@ import type {
   SafeExternalChatCardAction,
 } from "@paperclipai/shared";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
-import { OUTBOUND_TEXT_WITHHELD, maskOutboundDisplayText, outboundSecretValues } from "./run-secret-redaction.js";
+import { OUTBOUND_TEXT_WITHHELD, maskInteractionDisplayText, maskOutboundDisplayText, outboundSecretValues } from "./run-secret-redaction.js";
 import { publicChatTaskUrl } from "./chat-task-url.js";
 import {
   chatQuestionFormActionRecords,
@@ -270,6 +270,8 @@ export async function enqueueIssueInteractionChatPublications(
   // task's runs. A failed read publishes a withheld notice in place of the card.
   const outboundValues = await outboundSecretValues(db as Db, interaction.companyId,
     { runId: interaction.sourceRunId, issueId: interaction.issueId });
+  // Masked before the card is built, so a title or label cut to its limit never ends in part of a value.
+  interaction = maskInteractionDisplayText(interaction, outboundValues);
   const bindings = await db
     .select({
       conversation: chatConversations,
