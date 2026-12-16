@@ -88,7 +88,7 @@ jobs:
           other="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f head="$REPO_OWNER:$REFRESH_BRANCH" -f per_page=100 \
             --jq ".[] | select(.base.ref != \"$BASE_BRANCH\") | \"#\(.number) into \(.base.ref)\"")"
           if [ -n "$other" ]; then
-            echo "::error title=Future-line lockfile refresh stopped::An open $REFRESH_BRANCH pull request targets another base branch ($other). That refresh owns the branch while it is open. This workflow runs once, so a maintainer must run the refresh by hand after that pull request closes."
+            echo "::error title=Future-line lockfile refresh stopped::An open $REFRESH_BRANCH pull request targets another base branch ($other). That refresh owns the branch while it is open. Nothing was written. Stop and tell the lines role."
             exit 1
           fi
           # The fix-line refresh workflow writes the same branch name: stop while one of its runs is active.
@@ -193,7 +193,6 @@ jobs:
           done
           node .github/scripts/check-lockfile-release-age.mjs "${pairs[@]}" \
             --min-age-days 3 --require-eligible --report "$RUNNER_TEMP/release-age-report.md"
-          cat "$RUNNER_TEMP/release-age-report.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify reporting-lock proof and SDK pins
         if: steps.guard.outputs.changed == 'true'
@@ -220,21 +219,45 @@ jobs:
         run: |
           fail() { echo "::error title=Future-line lockfile refresh stopped::$1"; exit 1; }
           remote_sha() { git ls-remote origin "refs/heads/$1" | cut -f1; }
-          # The fix-line refresh workflow writes the same branch name. Run this right before every write.
-          require_no_fix_line_refresh() {
+          # The fix-line refresh workflow writes the same branch name. Every mutation below (the branch create, delete,
+          # update and push, the pull request create, and the cleanup after a failure) runs this check first.
+          fix_line_refresh_busy() { # prints the reason and returns 0 when a write must not happen
             local status active
             for status in queued in_progress waiting requested pending; do
               active="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" -f status="$status" -f per_page=100 \
-                --jq '[.workflow_runs[] | select(.path == ".github/workflows/refresh-lockfile-fix-line-ongoing.yml")] | length')" ||
-                fail "Could not read the fix-line refresh runs. Nothing was written."
-              [ "$active" = 0 ] || fail "The fix-line lockfile refresh has a $status run, and it writes the same branch. Nothing was written."
+                --jq '[.workflow_runs[] | select(.path == ".github/workflows/refresh-lockfile-fix-line-ongoing.yml")] | length')" || {
+                echo "Could not read the fix-line refresh runs."; return 0; }
+              if [ "$active" != 0 ]; then echo "The fix-line lockfile refresh has a $status run, and it writes the same branch."; return 0; fi
             done
+            return 1
+          }
+          require_no_fix_line_refresh() {
+            local reason
+            if reason="$(fix_line_refresh_busy)"; then fail "$reason Nothing was written. Stop and tell the lines role."; fi
           }
           # Every write to the shared branch name holds an exact lease to the sha this run read. If the branch moved,
           # the push is refused, and the run stops and says so. Nothing is written.
           leased_push() { # leased_push <expected sha> <refspec>
+            require_no_fix_line_refresh
             git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$1" origin "$2" ||
-              fail "$REFRESH_BRANCH is no longer at $1 (another writer changed it). Nothing was written; run the refresh again by hand."
+              fail "$REFRESH_BRANCH is no longer at $1 (another writer changed it). Nothing was written. Stop and tell the lines role."
+          }
+          create_branch() {
+            require_no_fix_line_refresh
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$REFRESH_BRANCH" -f sha="$GITHUB_SHA" --silent ||
+              fail "Could not create $REFRESH_BRANCH at $GITHUB_SHA. Nothing was written. Stop and tell the lines role."
+          }
+          # Cleanup after a failure is a write too: it runs the same check and holds a lease to the sha this run wrote
+          # (the candidate, else the base tip), so a later writer's ref stays. If the check blocks it, nothing is written.
+          withdraw() {
+            local reason sha
+            if reason="$(fix_line_refresh_busy)"; then
+              echo "::warning title=Future-line lockfile refresh::$reason The cleanup of $REFRESH_BRANCH was not written. Stop and tell the lines role."
+              return 0
+            fi
+            for sha in "$HEAD_SHA" "$GITHUB_SHA"; do
+              git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$sha" origin ":refs/heads/$REFRESH_BRANCH" && break
+            done || true
           }
 
           # future-line may have moved while this ran. That is fine unless the move touched
@@ -245,7 +268,7 @@ jobs:
             # shellcheck disable=SC2086
             git diff --quiet "$GITHUB_SHA" "$tip" -- $LOCKFILES $PROOF_FILES $SDK_PINS patches .npmrc \
               ':(glob)**/package.json' ':(glob)**/pnpm-workspace.yaml' ||
-              fail "$BASE_BRANCH moved to $tip and changed lock inputs while this ran. Run it again."
+              fail "$BASE_BRANCH moved to $tip and changed lock inputs while this ran. Nothing was written. Stop and tell the lines role."
           fi
 
           # The pull requests on the refresh branch from this repository.
@@ -265,18 +288,16 @@ jobs:
             [ "$branch_sha" = "$old" ] || fail "$REFRESH_BRANCH is at $branch_sha, not the head $old of pull request #$number."
             git fetch --no-tags --depth=1 origin "$old"
             if [ "$(git rev-parse "$old^{tree}")" = "$(git rev-parse "$HEAD_SHA^{tree}")" ]; then
-              echo "Pull request #$number already holds this refresh." >> "$GITHUB_STEP_SUMMARY"
+              echo "Pull request #$number already holds this refresh."
               exit 0
             fi
             # A push that changes workflow files needs a token scope this workflow does not hold.
             [ -z "$(git diff --name-only "$old" "$HEAD_SHA" -- .github/workflows)" ] ||
-              fail "$BASE_BRANCH changed workflow files since pull request #$number was opened. Close it and delete $REFRESH_BRANCH, then run this again."
+              fail "$BASE_BRANCH changed workflow files since pull request #$number was opened. Nothing was written. Stop and tell the lines role."
             # No force push: merge future-line into the branch with one new commit whose tree is the refresh.
             merge="$(git commit-tree "$HEAD_SHA^{tree}" -p "$old" -p "$HEAD_SHA" -m "Merge $BASE_BRANCH into $REFRESH_BRANCH")"
-            require_no_fix_line_refresh
             leased_push "$old" "$merge:refs/heads/$REFRESH_BRANCH"
-            gh pr comment "$number" --body "Refreshed from $RUN_URL. The lock content now matches $BASE_BRANCH at $GITHUB_SHA (head $merge). This changes lock content only."
-            echo "Updated pull request #$number at $merge." >> "$GITHUB_STEP_SUMMARY"
+            echo "Updated pull request #$number."
             exit 0
           fi
 
@@ -285,18 +306,14 @@ jobs:
           if [ -n "$branch_sha" ]; then
             pushed="$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch_sha" --jq .commit.committer.date)"
             [ "$(date -u +%s)" -ge $(( $(date -u -d "$pushed" +%s) + 900 )) ] ||
-              fail "$REFRESH_BRANCH was pushed less than 15 minutes ago and has no pull request yet. Run this again later."
+              fail "$REFRESH_BRANCH was pushed less than 15 minutes ago and has no pull request yet. Nothing was written. Stop and tell the lines role."
             # Delete only the exact commit read above: the lease refuses if the branch moved since.
-            require_no_fix_line_refresh
             leased_push "$branch_sha" ":refs/heads/$REFRESH_BRANCH"
           fi
-          require_no_fix_line_refresh
           # GitHub refuses a new-branch push that carries future-line history, so create the
           # branch at future-line's tip by API. Create-only: it fails if the branch exists.
-          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$REFRESH_BRANCH" -f sha="$GITHUB_SHA" --silent ||
-            fail "Could not create $REFRESH_BRANCH at $GITHUB_SHA."
-          # Withdraw with a lease to the sha this run wrote (the candidate, else the base tip): a later writer's ref stays.
-          trap '[ $? = 0 ] || for sha in "$HEAD_SHA" "$GITHUB_SHA"; do git push --porcelain --force-with-lease="refs/heads/$REFRESH_BRANCH:$sha" origin ":refs/heads/$REFRESH_BRANCH" && break; done || true' EXIT
+          create_branch
+          trap '[ $? = 0 ] || withdraw' EXIT
           leased_push "$GITHUB_SHA" "$HEAD_SHA:refs/heads/$REFRESH_BRANCH"
 
           body="$RUNNER_TEMP/pr-body.md"
@@ -351,6 +368,7 @@ jobs:
           - [x] Generated lock and matching report proof included
           - [x] Lock content only, opened as a draft
           PR_BODY
+          require_no_fix_line_refresh
           pr_url="$(gh pr create --draft --base "$BASE_BRANCH" --head "$REFRESH_BRANCH" \
             --title "chore(lockfile): refresh $BASE_BRANCH pnpm lockfiles" --body-file "$body")"
           number="${pr_url##*/}"
@@ -359,4 +377,4 @@ jobs:
             --jq '[.base.ref, .head.ref, .head.sha, .user.login, .head.repo.full_name, .draft] | @tsv' > "$RUNNER_TEMP/pr.tsv"
           printf '%s\t%s\t%s\tgithub-actions[bot]\t%s\ttrue\n' "$BASE_BRANCH" "$REFRESH_BRANCH" "$HEAD_SHA" "$GITHUB_REPOSITORY" | cmp -s - "$RUNNER_TEMP/pr.tsv" ||
             { cat "$RUNNER_TEMP/pr.tsv"; fail "$pr_url is not the expected draft refresh pull request."; }
-          echo "Opened draft $pr_url at $HEAD_SHA on $BASE_BRANCH $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          echo "Opened draft #$number; a maintainer marks it ready after review." >> "$GITHUB_STEP_SUMMARY"
