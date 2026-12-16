@@ -228,6 +228,10 @@ const assignedEnvironment = {
   PAPERCLIP_NATIVE_MCP_TOKEN: "private-stop-token",
 };
 
+// Upstream's warm attach (#25490) rebinds a rotated assigned-MCP token and skips rediscovery for a follow-up on the same
+// assigned gateway, so a follow-up that must wait in the discovery queue names a different assigned MCP server.
+const followUpEnvironment = { ...assignedEnvironment, PAPERCLIP_NATIVE_MCP_NAME: "paperclip-assigned-followup" };
+
 /** Start a run whose bootstrap listing holds the last queue place. */
 async function queuedBootstrap(current: NativeExecutionInputV1, persistence: ReturnType<typeof runDb>,
   extra: Record<string, unknown> = {}) {
@@ -335,7 +339,7 @@ describe("local lease loss of a reused warm session waiting for a tool-discovery
       return originalRenewal(input);
     });
     const persistence = runDb(followUp);
-    const { saturated, listing, running } = await queuedBootstrap(followUp, persistence);
+    const { saturated, listing, running } = await queuedBootstrap(followUp, persistence, { runnerEnvironment: followUpEnvironment });
     try {
       expect(lost).toBeDefined();
       expect(idleWarmNativeSessionOwners().map(owner => owner.normalizedSessionId)).not.toContain(warm.session.normalizedSessionId);
