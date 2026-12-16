@@ -444,8 +444,13 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
       const result = await collectStopped({ companyId: row.companyId, runId: row.runId });
       if (result && isAgentDirectoryCopy(result) && completed.has(result.state)) await directories.release(result);
     } else if (row.receipt?.warm === true) {
+      const refusedSave = row.receipt?.refusedSave as { setAsideRoot?: unknown; copyRoot?: unknown; verified?: unknown } | undefined;
       const unavailable = await patch(row, { state: "unavailable", errorCode: "AGENT_FILES_FINAL_COLLECTION_UNAVAILABLE",
-        errorMessage: "The last completed checkpoint remains saved. Files changed afterwards could not be collected after remote termination.", nextAttemptAt: null });
+        errorMessage: "The last completed checkpoint remains saved. Files changed afterwards could not be collected after remote termination."
+          + (!refusedSave ? "" : refusedSave.verified === true
+            ? ` This run's refused agent-file changes were not saved; they were kept aside in the sandbox at ${String(refusedSave.setAsideRoot)}.`
+            : ` This run's refused agent-file changes were not saved; they are in the sandbox copy at ${String(refusedSave.copyRoot)} and/or set aside at ${String(refusedSave.setAsideRoot)} (not verified).`),
+        nextAttemptAt: null });
       if (isAgentDirectoryCopy(unavailable)) {
         await directories.release(await patch(unavailable, { processStoppedAt: unavailable.processStoppedAt ?? new Date() }));
       }

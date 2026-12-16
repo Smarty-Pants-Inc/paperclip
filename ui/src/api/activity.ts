@@ -6,11 +6,15 @@ export type { RunLivenessState } from "@paperclipai/shared";
 export type RunWorkMark = { at: string } & (
   | { kind: "tool" | "check" | "progress"; name: string | null; eventSeq?: number }
   | { kind: "reasoning"; name: null }
+  /** A context compaction that divides the run's work (body-free: its token sizes only). */
+  | { kind: "compaction"; name: null; eventSeq?: number; preTokens?: number | null; postTokens?: number | null }
 );
 
 export interface RunForIssue {
   runId: string;
   workPreview?: RunWorkMark[];
+  /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
+  nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
