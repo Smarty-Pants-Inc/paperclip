@@ -25,7 +25,7 @@ process.env.GRR_PORT ??= String(20000 + Math.floor(Math.random() * 20000));
 pinDisposableEnvironment({ port: Number(process.env.GRR_PORT) });
 process.env.PAPERCLIP_MIGRATION_AUTO_APPLY ??= "true";
 process.env.PAPERCLIP_ANNOUNCEMENTS_ENABLED ??= "false";
-process.env.PAPERCLIP_TELEMETRY_ENABLED ??= "false";
+// Telemetry is switched off in disposable-env.ts (PAPERCLIP_TELEMETRY_DISABLED, DO_NOT_TRACK).
 
 // One project per spec file, so each file gets its own worker and so its own stack. Two specs in one stack would
 // connect a second GitHub endpoint with the fixture's one App, which the product refuses (409): one App, one bot.

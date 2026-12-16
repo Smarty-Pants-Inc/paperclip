@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -33,7 +33,15 @@ const CLEARED = [
   "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE",
   "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN",
   "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  // Telemetry and error reporting: nothing is sent anywhere. (The two switches that turn it off are set below; the OTEL_ and
+  // SENTRY_ families are cleared by prefix.)
+  "PAPERCLIP_TELEMETRY_ENDPOINT", "PAPERCLIP_TELEMETRY_BACKEND_URL", "PAPERCLIP_TELEMETRY_BACKEND_TOKEN",
+  "PAPERCLIP_FEEDBACK_EXPORT_BACKEND_URL", "PAPERCLIP_FEEDBACK_EXPORT_BACKEND_TOKEN",
+  // Playwright overwrites this file with its last-run summary when it is set.
+  "PLAYWRIGHT_LAST_RUN_OUTPUT_FILE",
 ] as const;
+const CLEARED_PREFIXES = ["OTEL_", "SENTRY_"] as const;
+const clearedByPrefix = () => Object.keys(process.env).filter((name) => CLEARED_PREFIXES.some((p) => name.startsWith(p)));
 
 /**
  * Background jobs that back up, prune, expire, migrate or re-home files and rows they find by name or age, not by instance.
@@ -60,6 +68,8 @@ const PINNED_IN_HOME = {
   PAPERCLIP_WORKTREES_DIR: "worktrees",
   PAPERCLIP_OPENCODE_STORAGE_DIR: "opencode-storage",
   RUN_LOG_BASE_PATH: "run-logs",
+  // Every workspace operation's finalization appends <base>/<company>/<operation>.ndjson, with or without a Runner.
+  WORKSPACE_OPERATION_LOG_BASE_PATH: "workspace-operation-logs",
   PAPERCLIP_STORAGE_LOCAL_DIR: "storage",
   // The native Runner's writable state: its durable sessions and the harness state it keeps per run (the server derives
   // the first from the instance root when it is not given; the runner takes the second from the environment). A spec that
@@ -78,17 +88,37 @@ export const disposablePort = () => Number(process.env.GRR_PORT);
  * and gives the fixture a private log in a fresh temp directory; the workers inherit that.
  */
 function pinFixtureLog() {
-  if (process.env.GRR_FIXTURE_LOG_PINNED === "1") return;
+  // The marker is the log's own path, and it counts only if that file's directory is one this user made privately (owned by
+  // this user, closed to group and others, named as below): an inherited marker or a look-alike name is not trusted.
+  if (process.env.GRR_FIXTURE_LOG_PINNED && process.env.GRR_FIXTURE_LOG_PINNED === process.env.GH_FIXTURE_LOG && isPrivateFixtureLog(process.env.GH_FIXTURE_LOG)) return;
   delete process.env.PAPERCLIP_HOME;
   delete process.env.GH_FIXTURE_LOG;
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "grr-fixture-log-")));
   process.env.GH_FIXTURE_LOG = path.join(dir, "github-requests.jsonl");
-  process.env.GRR_FIXTURE_LOG_PINNED = "1";
+  process.env.GRR_FIXTURE_LOG_PINNED = process.env.GH_FIXTURE_LOG;
+}
+
+function isPrivateFixtureLog(log: string | undefined) {
+  if (!log) return false;
+  const dir = path.dirname(log);
+  if (!path.basename(dir).startsWith("grr-fixture-log-") || path.basename(log) !== "github-requests.jsonl") return false;
+  try {
+    if (realpathSync(dir) !== dir || !inside(realpathSync(tmpdir()), log)) return false;
+    const st = statSync(dir);
+    return st.isDirectory() && st.uid === process.getuid?.() && (st.mode & 0o077) === 0;
+  } catch {
+    return false;
+  }
 }
 
 export function pinDisposableEnvironment(o: { port: number; home?: string }) {
   pinFixtureLog();
-  for (const name of CLEARED) delete process.env[name];
+  for (const name of [...CLEARED, ...clearedByPrefix()]) delete process.env[name];
+  // No telemetry (both documented switches), and no Vite dev middleware: it would start a bundler whose optimizer removes
+  // stale files from a cache directory that is not the instance's.
+  process.env.PAPERCLIP_TELEMETRY_DISABLED = "1";
+  process.env.DO_NOT_TRACK = "1";
+  process.env.PAPERCLIP_UI_DEV_MIDDLEWARE = "false";
   // Local-disk storage, always (the provider may otherwise be switched to S3 from the environment).
   process.env.PAPERCLIP_STORAGE_PROVIDER = "local_disk";
   for (const name of DISABLED_JOBS) process.env[name] = "false";
@@ -131,7 +161,7 @@ export function assertRunnerStateInsideHome(home: string) {
 
 /** Refuse, before the server starts, any setting that could name a database, a configuration or a store other than the instance's own. */
 export function assertNoExternalDatabaseConfig(home: string) {
-  const set = CLEARED.filter((name) => process.env[name] !== undefined && name !== "GH_FIXTURE_EXPOSE_DATABASE_URL");
+  const set = [...CLEARED, ...clearedByPrefix()].filter((name) => process.env[name] !== undefined && name !== "GH_FIXTURE_EXPOSE_DATABASE_URL");
   if (set.length) throw new Error(`refusing to start: ${set.join(", ")} is set`);
   if (process.env.PAPERCLIP_DISABLE_CWD_ENV_FILE !== "true") throw new Error("refusing to start: the working directory's .env would be read");
   const on = DISABLED_JOBS.filter((name) => process.env[name] !== "false");
@@ -139,8 +169,9 @@ export function assertNoExternalDatabaseConfig(home: string) {
   const live = DRY_RUN_JOBS.filter((name) => process.env[name] !== "true");
   if (live.length) throw new Error(`refusing to start: ${live.join(", ")} is not a dry run`);
   if (process.env.PAPERCLIP_STORAGE_PROVIDER !== "local_disk") throw new Error("refusing to start: the storage provider is not local_disk");
-  const log = process.env.GH_FIXTURE_LOG;
-  if (!log || !inside(realpathSync(tmpdir()), log) || !path.basename(path.dirname(log)).startsWith("grr-fixture-log-"))
+  if (process.env.PAPERCLIP_TELEMETRY_DISABLED !== "1" || process.env.DO_NOT_TRACK !== "1") throw new Error("refusing to start: telemetry is not switched off");
+  if (process.env.PAPERCLIP_UI_DEV_MIDDLEWARE !== "false") throw new Error("refusing to start: the UI dev middleware is not switched off");
+  if (!isPrivateFixtureLog(process.env.GH_FIXTURE_LOG))
     throw new Error("refusing to start: the GitHub fixture's request log is not a private file made for this run");
   const outside = Object.keys(PINNED_IN_HOME).filter((name) => !inside(home, process.env[name]));
   if (outside.length) throw new Error(`refusing to start: ${outside.join(", ")} is not inside the disposable home`);
