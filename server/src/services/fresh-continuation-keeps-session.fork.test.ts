@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentTaskSessions, agents, authUsers, chatConversations, chatEndpoints, companies, createDb, heartbeatRuns, issueRecoveryActions, issues,
+  agentTaskSessions, agents, authUsers, heartbeatRunEvents, chatConversations, chatEndpoints, companies, createDb, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -50,7 +50,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
 
   /** A Pi run that ended on a transient failure, the way staging leaves it, with its own sealed checkpoint and the task's saved session pointing at it. */
   async function failedPiRun(options: { driverKind?: string | null; errorCode?: string; context?: Record<string, unknown>; resultJson?: Record<string, unknown>;
-    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string; error?: string; resultJson?: Record<string, unknown> }; fillers?: number } = {}) {
+    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string; error?: string; resultJson?: Record<string, unknown> }; fillers?: number; pointerOnSource?: boolean; subMs?: boolean; sameMsFillers?: number; sourceProgress?: boolean } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
     const errorCode = options.errorCode ?? "native_session_interrupted";
@@ -67,6 +67,8 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
       ? { runId, companyId, issueId, phase: "retryable_failure", attempt: 1, recoveryState: "resuming_session", nextAttemptAt: new Date(Date.now() - 120_000),
         failureCode: "native_session_interrupted", failureDetail: { recoveryMode: "exact_checkpoint_resume", recoverable: true, providerSessionEstablished: true, checkpointExists: true }, leaseOwner: null }
       : { runId, companyId, issueId, phase: "terminal_failure", recoveryState: "blocked", failureCode: "native_continuation_requires_reconciliation", leaseOwner: null });
+    // The source took at least one turn (the completed turns the keep protects), except in a chain where it is the no-work follow-up.
+    if (!options.chain || options.sourceProgress) await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, eventType: "turn.completed", seq: 1 });
     let pointerRunId = runId;
     if (options.lagging) {
       // The original shape: A settled the earlier turns; the follow-up B resumed the session, took its own checkpoint and failed with a scheduled same-run resume.
@@ -97,7 +99,22 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
         ...(options.middle?.resultJson ? { resultJson: options.middle.resultJson } : {}), createdAt: new Date(finishedAt.getTime() - 15 * 60_000), finishedAt: new Date(finishedAt.getTime() - 14 * 60_000),
         contextSnapshot: { issueId }, runnerProfileJson: checkpoint(cancelled) });
       await db.update(heartbeatRuns).set({ runnerProfileJson: checkpoint(runId) }).where(eq(heartbeatRuns.id, runId));
-      pointerRunId = earlier;
+      pointerRunId = options.pointerOnSource ? runId : earlier;
+      const at = (id: string, micro: string) => db.execute(sql`update heartbeat_runs set created_at = date_trunc('second', ${new Date(finishedAt.getTime() - 11 * 60_000).toISOString()}::timestamptz) + ${micro}::interval where id = ${id}::uuid`);
+      if (options.subMs) {
+        // Microsecond stamps inside ONE millisecond: a refusal at .123100 sits before the source at .123900 (a JS Date sees both as .123).
+        await db.execute(sql`update heartbeat_runs set created_at = date_trunc('second', ${new Date(finishedAt.getTime() - 40 * 60_000).toISOString()}::timestamptz) where id = ${earlier}::uuid`);
+        await at(cancelled, '123100 microseconds');
+        await at(runId, '123900 microseconds');
+      }
+      if (options.sameMsFillers) {
+        const ids = (await db.insert(heartbeatRuns).values(Array.from({ length: options.sameMsFillers }, () => ({ companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: 'native' as const,
+          status: 'cancelled', driverKind: 'pi_rpc', nativeSessionId: sessionId, errorCode: 'workspace_busy', finishedAt: new Date(), contextSnapshot: { issueId },
+          runnerProfileJson: checkpoint(randomUUID()) }))).returning({ id: heartbeatRuns.id })).map(row => row.id);
+        for (const [index, id] of ids.entries()) await db.execute(sql`update heartbeat_runs set created_at = date_trunc('second', ${new Date(finishedAt.getTime() - 11 * 60_000).toISOString()}::timestamptz) + interval '100000 microseconds' + ${String(index)}::int * interval '1 microsecond' where id = ${id}::uuid`);
+        await at(cancelled, '100900 microseconds');
+        await at(runId, '100999 microseconds');
+      }
     }
     if (options.pointer !== false)
       await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: { sessionId }, lastRunId: pointerRunId });
@@ -181,6 +198,29 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(context.forceFreshSession).toBe(true);
     expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
   }, 60_000);
+
+  // The fast path must not skip the scan: a no-work follow-up that is itself the session's barrier has an unproven ancestry when the selector's bounded window is
+  // exhausted before the settled run (a refusal hides behind many harmless attempts); the pointer on the follow-up must not make it keep.
+  it.each([30, 140])("declines the keep when the pointer names the no-work follow-up and the selector's window is exhausted (%i harmless attempts, then a refusal)", async fillers => {
+    const context = await continuationOf(await failedPiRun({ chain: true, pointerOnSource: true, fillers, errorCode: "native_continuation_requires_reconciliation",
+      middle: { status: "failed", errorCode: "native_provider_startup_rejected" } }));
+    expect(context.forceFreshSession).toBe(true);
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
+  }, 120_000);
+
+  // Timestamps keep microseconds in the database; a millisecond Date would put a refusal at .123100 outside an interval that ends at a source stamped .123900.
+  it("a refusal and the source inside ONE millisecond are ordered at the database's precision", async () => {
+    // Straight at the rule: the fallback's own eligibility reads run times at millisecond precision, which would make this fixture's outcome depend on random ids.
+    const f = await failedPiRun({ chain: true, subMs: true, errorCode: "native_continuation_requires_reconciliation",
+      middle: { status: "failed", errorCode: "native_checkpoint_resume_refused" } });
+    expect(await continuationKeepsSession(db, { companyId, issueId: f.issueId, agentId, sourceRunId: f.runId })).toBe(false);
+  }, 60_000);
+
+  it("keeps the session through more than one page of harmless attempts that share one millisecond", async () => {
+    // The source took a turn itself (a resumed follow-up that failed), the pointer lags on the settled run: the whole interval is scanned.
+    const f = await failedPiRun({ chain: true, sourceProgress: true, sameMsFillers: 150, errorCode: "native_continuation_requires_reconciliation" });
+    expect(await continuationKeepsSession(db, { companyId, issueId: f.issueId, agentId, sourceRunId: f.runId })).toBe(true);
+  }, 120_000);
 
   it("finds a refusal at the END of a long interval of harmless no-work attempts (more than one page)", async () => {
     const context = await continuationOf(await failedPiRun({ chain: true, errorCode: "native_continuation_requires_reconciliation", fillers: 140,

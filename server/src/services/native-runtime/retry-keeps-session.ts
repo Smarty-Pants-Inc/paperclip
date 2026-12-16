@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, isNotNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, isNotNull, ne, or, sql } from "drizzle-orm";
 import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
@@ -169,27 +169,35 @@ export async function retryKeepsSession(tx: Db, input: {
   // cancelled or unstarted attempt that never took a turn changes nothing).
   const settled = async (runId: string) => {
     const [owner] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId))).limit(1);
-    if (!owner || owner.createdAt >= source.createdAt || owner.status !== "succeeded" || await sessionVetoed(tx, owner)) return false;
-    // The WHOLE interval, not a window: progress in one SQL test, vetoes page by page in (createdAt, id) order to the end. An interval too long to finish
-    // is not trusted (the keep is refused).
+    if (!owner || owner.status !== "succeeded" || await sessionVetoed(tx, owner)) return false;
+    // Every bound is taken from the rows themselves, at the database's own precision (never through a JS Date, which keeps milliseconds): the owner must be strictly
+    // earlier than the source, and the interval is (owner, source) in (created_at, id) order.
+    const ownerAt = sql`(select hr.created_at from heartbeat_runs hr where hr.id = ${runId}::uuid)`;
+    const sourceAt = sql`(select hr.created_at from heartbeat_runs hr where hr.id = ${source.id}::uuid)`;
+    const [earlier] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), sql`${heartbeatRuns.createdAt} < ${sourceAt}`)).limit(1);
+    if (!earlier) return false;
+    // The WHOLE interval: progress in one SQL test, vetoes page by page in (created_at, id) order to the end. An interval too long to finish is not trusted.
     const interval = and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, runId), ne(heartbeatRuns.id, source.id),
-      gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt));
+      sql`${heartbeatRuns.createdAt} > ${ownerAt} and ${heartbeatRuns.createdAt} < ${sourceAt}`);
     const [progressed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(interval, or(isNotNull(heartbeatRuns.sessionIdAfter),
       sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
         and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`))).limit(1);
     if (progressed) return false;
-    let cursor: { createdAt: Date; id: string } | null = null;
+    let lastId: string | null = null;
     for (let page = 0; page < INTERVAL_PAGE_LIMIT; page++) {
-      const rows: Array<typeof heartbeatRuns.$inferSelect> = await tx.select().from(heartbeatRuns).where(cursor ? and(interval, or(gt(heartbeatRuns.createdAt, cursor.createdAt),
-        and(eq(heartbeatRuns.createdAt, cursor.createdAt), gt(heartbeatRuns.id, cursor.id)))) : interval)
+      const rows: Array<typeof heartbeatRuns.$inferSelect> = await tx.select().from(heartbeatRuns).where(lastId ? and(interval,
+        sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select hr.created_at, hr.id from heartbeat_runs hr where hr.id = ${lastId}::uuid)`) : interval)
         .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(INTERVAL_PAGE_SIZE);
       for (const run of rows) if (await sessionVetoed(tx, run)) return false;
       if (rows.length < INTERVAL_PAGE_SIZE) return true;
-      cursor = { createdAt: rows[rows.length - 1]!.createdAt, id: rows[rows.length - 1]!.id };
+      lastId = rows[rows.length - 1]!.id;
     }
     return false;
   };
+  // A follow-up that did no provider work but is itself the session's barrier has an UNPROVEN ancestry: selection looks at a bounded window of runs, so a window
+  // exhausted before the settled run returns the follow-up too. Without proof of whose checkpoint it carries, the keep is declined (a fresh session).
+  if (noWork && selected !== null && selected.id === source.id && inheritedFrom === null) return false;
   if (checkpointOwner !== null && !await settled(checkpointOwner)) return false;
   if (savedRunId === source.id || savedRunId === checkpointOwner) return true;
   // The saved pointer LAGS the checkpoint: a retryable failure returns before the failure record is written, so a follow-up that resumed the session and
