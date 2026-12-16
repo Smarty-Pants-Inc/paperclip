@@ -204,6 +204,23 @@ suite("streamed output split across deltas", () => {
     expect(read.stored).toBe(`${masked}${fields}, "end": "kept"}\nNext.\n`);
   }, 60_000);
 
+  // Past the bound the value is dropped up to a delimiter. A registered value the drop stops inside (at its space) is
+  // dropped to its end: no part of it is emitted, as the known-value hold never emits one.
+  it.each([
+    ["split inside the value", (line: string) => [line.slice(0, 16_000), line.slice(16_000, 16_420), line.slice(16_420, 16_440), line.slice(16_440)]],
+    ["split before the value", (line: string) => [line.slice(0, 16_000), line.slice(16_000, 16_405), line.slice(16_405, 16_430), line.slice(16_430)]],
+  ] as const)("drops a registered value the bound's drop stops inside, %s", async (_case, split) => {
+    const registered = "synthetic registered tail-SYNTH-9f3k";
+    const line = `password=${"x".repeat(16_400)}${registered} and done\n`;
+    // The stream has already emitted text, as a long-running item has.
+    const read = await stream(["Starting.\n", ...split(line), "Next.\n"], [registered]);
+    for (const copy of [read.stored, read.served, read.logged]) {
+      expect(copy).not.toContain("tail-SYNTH-9f3k");
+      expect(copy).not.toContain("registered tail");
+    }
+    expect(read.stored).toBe("Starting.\npassword=***REDACTED*** and done\nNext.\n");
+  }, 60_000);
+
   // The server's held end comes from text it received before the runner's own held end of the same item.
   it("puts the server's held end before the runner's own tail", async () => {
     const read = await stream(["Checked the config_value"], [], "item", [], " and the runner's end");

@@ -65,7 +65,29 @@ function sensitiveStart(line: string): { index: number; name: number; value: Val
  * name, the spaces, an optional scheme word ("Bearer"), then a quoted value to its closing quote or an unquoted one to
  * the next space or delimiter. The text after the value is streamed as usual, so only the value is lost.
  */
-type ValueDrop = { phase: "gap" | "scheme" | "afterScheme" | "value" | "quoted"; word: string; quote: string; escapedQuote: boolean };
+type ValueDrop = {
+  phase: "gap" | "scheme" | "afterScheme" | "value" | "quoted"; word: string; quote: string; escapedQuote: boolean;
+  /** The end of what was dropped, to find a known value the drop stopped inside. */
+  dropped: string;
+  /** The rest of a known value the drop stopped inside, dropped as it arrives. */
+  knownRest: string;
+};
+
+/**
+ * How far past `stop` the drop must go so that no known value it stopped inside is emitted in part: the known value's
+ * rest when it is there, or the part still to arrive.
+ */
+function knownStraddle(dropped: string, after: string, candidates: readonly string[]): { extra: number; rest: string } {
+  for (const value of candidates) {
+    for (let size = Math.min(value.length - 1, dropped.length); size >= 1; size--) {
+      if (!dropped.endsWith(value.slice(0, size))) continue;
+      const rest = value.slice(size);
+      if (after.startsWith(rest)) return { extra: rest.length, rest: "" };
+      if (rest.startsWith(after)) return { extra: after.length, rest: rest.slice(after.length) };
+    }
+  }
+  return { extra: 0, rest: "" };
+}
 const AUTH_SCHEMES = new Set(["bearer", "basic", "token", "digest"]);
 const VALUE_END_RE = /[\s,;)}\]"'<>]/;
 
@@ -335,15 +357,29 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     // name and the value, or the whole token, in one text; a chunk boundary would otherwise split them.
     chunk(stream: string, chunk: string, shapes = false): string {
       let text = (pending.get(stream) ?? "") + chunk;
+      const candidates = [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
       const overflow = shapes ? overflowing.get(stream) : undefined;
       if (overflow) {
-        // The rest of a sensitive value that passed the bound: dropped (already marked) up to where it ends.
-        const stop = dropValue(overflow, text);
-        if (stop === -1) { pending.delete(stream); return ""; }
-        overflowing.delete(stream);
-        text = text.slice(stop);
+        // The rest of a sensitive value that passed the bound: dropped (already marked) up to where it ends. A known
+        // value the drop stops inside is dropped to its end, so no part of it is emitted.
+        pending.delete(stream);
+        if (overflow.knownRest) {
+          const taken = Math.min(overflow.knownRest.length, text.length);
+          overflow.knownRest = overflow.knownRest.slice(taken);
+          if (overflow.knownRest) return "";
+          overflowing.delete(stream);
+          text = text.slice(taken);
+        } else {
+          const stop = dropValue(overflow, text);
+          const longest = candidates[0]?.length ?? 0;
+          overflow.dropped = longest ? (overflow.dropped + (stop === -1 ? text : text.slice(0, stop))).slice(-longest) : "";
+          if (stop === -1) return "";
+          const straddle = knownStraddle(overflow.dropped, text.slice(stop), candidates);
+          if (straddle.rest) { overflow.knownRest = straddle.rest; return ""; }
+          overflowing.delete(stream);
+          text = text.slice(stop + straddle.extra);
+        }
       }
-      const candidates = [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
       const resumes = options.maskResumedSuffixes === true && !seenStreams.has(stream);
       const resumed = Math.max(resumes ? resumedSuffixLength(text, candidates) : 0, maskedPending.get(stream) ?? 0);
       if (resumes && resumed === 0 && text.length > 0 && text.length < MIN_RESUMED_SUFFIX_LENGTH
@@ -419,7 +455,7 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       maskedPending.delete(stream);
       const released = shapeMask(stream, output) + REDACTED_EVENT_VALUE;
       shapeContext.set(stream, ((shapeContext.get(stream) ?? "") + REDACTED_EVENT_VALUE).slice(-SHAPE_CONTEXT_CHARS));
-      overflowing.set(stream, { phase: overflowFrom.value, word: "", quote: "", escapedQuote: false });
+      overflowing.set(stream, { phase: overflowFrom.value, word: "", quote: "", escapedQuote: false, dropped: "", knownRest: "" });
       return released + redactor.chunk(stream, text.slice(overflowFrom.index), true);
     },
     // An interrupted partial secret must not be flushed as plaintext.
