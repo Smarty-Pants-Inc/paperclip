@@ -940,6 +940,8 @@ async function ownRetryTheDrainPromotes(tx: Db, deps: WakeQueuePostgresAdapterDe
   const parked = own ? await tx.select({ id: agentWakeupRequests.id, own: sql<boolean>`coalesce(${own}, false)`,
     actor: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+    // A passive receipt saved input that no run starts for (the retry's first turn claims it); it is not another wake to promote.
+    sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(2) : [];
   const w = parked.length === 1 && parked[0]!.own && parked[0]!.actor?.startsWith("native-status-wake-dispatch:") ? parked[0]! : null;
   if (!w) return null;
