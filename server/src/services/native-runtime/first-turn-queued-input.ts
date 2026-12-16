@@ -99,6 +99,19 @@ export function isPiNativeRun(run: { runnerProfileJson?: unknown } | null | unde
 }
 
 /**
+ * Ours: the narrow queue-state run read carries no result, so a Pi run gets its acknowledged
+ * steers added here (one small read, Pi runs only) for the queue view to hide what Pi holds.
+ */
+export async function withPiSteerAcknowledgements<T extends { id: string; runnerProfileJson?: unknown; resultJson?: unknown }>(
+  db: Pick<Db, "select">, run: T | null,
+): Promise<T | null> {
+  if (!run || run.resultJson !== undefined || !isPiNativeRun(run)) return run;
+  const [row] = await db.select({ acknowledgements: sql<unknown>`${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'` })
+    .from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+  return { ...run, resultJson: { queuedSteeringAcknowledgements: row?.acknowledgements ?? {} } };
+}
+
+/**
  * Ours: steers a live Pi run acknowledged. Pi may lose one before it enters the
  * conversation, so its wake is kept until the run's userMessage entry for it exists
  * (queued-comment-delivery.ts, deliveredQueuedCommentIds). Until then the live run

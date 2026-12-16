@@ -404,11 +404,6 @@ const heartbeatRunIssueControlColumns = {
       || case when ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'provider'->>'kind' = 'pi_rpc'
         then jsonb_build_object('nativeExecutionInput', jsonb_build_object('provider', jsonb_build_object('kind', 'pi_rpc'))) else '{}'::jsonb end
     else null end`,
-  // Ours: the steers a live Pi run holds, so the queue view hides what Pi already has (a Pi run only).
-  resultJson: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'provider'->>'kind' = 'pi_rpc'
-      and jsonb_typeof(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements') = 'object'
-    then jsonb_build_object('queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements')
-    else null end`,
 } as const;
 
 const heartbeatRunIssueSummaryColumns = {
