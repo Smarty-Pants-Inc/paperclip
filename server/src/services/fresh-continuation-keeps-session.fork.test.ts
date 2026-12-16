@@ -50,7 +50,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
 
   /** A Pi run that ended on a transient failure, the way staging leaves it, with its own sealed checkpoint and the task's saved session pointing at it. */
   async function failedPiRun(options: { driverKind?: string | null; errorCode?: string; context?: Record<string, unknown>; resultJson?: Record<string, unknown>;
-    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string; error?: string; resultJson?: Record<string, unknown> }; fillers?: number; pointerOnSource?: boolean; subMs?: boolean; sameMsFillers?: number; sourceProgress?: boolean } = {}) {
+    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string; error?: string; resultJson?: Record<string, unknown> }; fillers?: number; pointerOnSource?: boolean; subMs?: boolean; sameMsFillers?: number; sourceProgress?: boolean; tie?: boolean } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
     const errorCode = options.errorCode ?? "native_session_interrupted";
@@ -83,7 +83,10 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     if (options.chain) {
       // A real chain: A settled the earlier turns; a later attempt was cancelled before any work (workspace busy); the failed run took no turn and carries a
       // checkpoint Paperclip rebound to it; the saved pointer still names A.
-      const earlier = randomUUID(), cancelled = randomUUID();
+      const earlier = randomUUID();
+      // A tie at the source's own timestamp needs the run to sort BEFORE it by id (uuid order is the lowercase hex order).
+      let cancelled = randomUUID();
+      if (options.tie) while (cancelled >= runId) cancelled = randomUUID();
       const checkpoint = (id: string) => ({ sessionCheckpoint: { backendKind: "pi_rpc", driverKind: "pi_rpc", sessionId, providerSessionId: "provider-session", cursor: null,
         identity: { companyId, agentId, issueId, runId: id, sessionId } } });
       await db.insert(heartbeatRuns).values({ id: earlier, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded", driverKind: "pi_rpc",
@@ -101,6 +104,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
       await db.update(heartbeatRuns).set({ runnerProfileJson: checkpoint(runId) }).where(eq(heartbeatRuns.id, runId));
       pointerRunId = options.pointerOnSource ? runId : earlier;
       const at = (id: string, micro: string) => db.execute(sql`update heartbeat_runs set created_at = date_trunc('second', ${new Date(finishedAt.getTime() - 11 * 60_000).toISOString()}::timestamptz) + ${micro}::interval where id = ${id}::uuid`);
+      if (options.tie) await db.execute(sql`update heartbeat_runs set created_at = (select hr.created_at from heartbeat_runs hr where hr.id = ${runId}::uuid) where id = ${cancelled}::uuid`);
       if (options.subMs) {
         // Microsecond stamps inside ONE millisecond: a refusal at .123100 sits before the source at .123900 (a JS Date sees both as .123).
         await db.execute(sql`update heartbeat_runs set created_at = date_trunc('second', ${new Date(finishedAt.getTime() - 40 * 60_000).toISOString()}::timestamptz) where id = ${earlier}::uuid`);
@@ -207,6 +211,27 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
     expect(context.forceFreshSession).toBe(true);
     expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
   }, 120_000);
+
+  // The selector's window (32 runs) is used up by harmless attempts: the keep must resolve the checkpoint's owner BEYOND it, not forget a healthy session.
+  it.each([30, 140])("keeps the session when %i harmless no-work attempts fill the selector's window and nothing refused (pointer on the follow-up)", async fillers => {
+    const context = await continuationOf(await failedPiRun({ chain: true, pointerOnSource: true, fillers, errorCode: "native_continuation_requires_reconciliation" }));
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBe(true);
+    expect(context.forceFreshSession).toBeUndefined();
+  }, 120_000);
+
+  // Equal timestamps at the END of the interval: a refusal with exactly the source's created_at and a lower id is inside the interval, as in the selector's order.
+  it("a refusal tied with the source's timestamp (lower id) is inside the interval", async () => {
+    const f = await failedPiRun({ chain: true, tie: true, errorCode: "native_continuation_requires_reconciliation",
+      middle: { status: "failed", errorCode: "native_checkpoint_resume_refused" } });
+    expect(await continuationKeepsSession(db, { companyId, issueId: f.issueId, agentId, sourceRunId: f.runId })).toBe(false);
+  }, 60_000);
+
+  // The fallback's own "something already follows this run" test: an earlier run inside the SAME millisecond is not a successor (it compared a database timestamp
+  // with a millisecond Date, saw the earlier row as newer, and a stuck task followed).
+  it("an earlier attempt in the source's own millisecond is not a successor", async () => {
+    const f = await failedPiRun({ chain: true, subMs: true, errorCode: "native_continuation_requires_reconciliation", middle: { status: "cancelled", errorCode: "workspace_busy" } });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" })).toMatchObject({ kind: "continued" });
+  }, 60_000);
 
   // Timestamps keep microseconds in the database; a millisecond Date would put a refusal at .123100 outside an interval that ends at a source stamped .123900.
   it("a refusal and the source inside ONE millisecond are ordered at the database's precision", async () => {
