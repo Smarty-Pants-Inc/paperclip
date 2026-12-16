@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { chatActions, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { GitHubReviewAssessment } from "@paperclipai/shared";
 import { conflict, HttpError } from "../../../errors.js";
 import type { GitHubReviewReturnAuthority } from "../../chat-github-client.js";
@@ -265,4 +265,23 @@ export async function stageReviewWriterReturn(
   }).onConflictDoNothing().returning({ id: chatActions.id });
   if (row && !retire) await notifyReviewWriterReturns(tx, { companyId: input.companyId, returnId: row.id });
   return row?.id ?? null;
+}
+
+/**
+ * Whether `runId` is one of this ledger's own attempt runs (its wake carries the
+ * attempt key) for a return that is still open. Optionally for one return only.
+ */
+export async function openReviewReturnAttempt(
+  tx: Pick<Db, "select">,
+  input: { companyId: string; runId: string; returnId?: string },
+): Promise<{ returnId: string; attempt: number } | null> {
+  const [attemptRun] = await tx.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot,
+    idempotencyKey: agentWakeupRequests.idempotencyKey })
+    .from(heartbeatRuns)
+    .leftJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId))
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+  const ref = attemptRun ? reviewReturnOwnsRun(attemptRun, attemptRun.idempotencyKey) : null;
+  if (!ref || (input.returnId && ref.returnId !== input.returnId)) return null;
+  const row = await readReviewReturn(tx, ref.returnId);
+  return row && row.companyId === input.companyId && isReviewReturnOpen(row.result?.state) && row.result?.final !== true ? ref : null;
 }

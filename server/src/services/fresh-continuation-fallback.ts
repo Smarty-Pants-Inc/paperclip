@@ -21,6 +21,7 @@ import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { notifyReviewWriterReturns, openReviewReturnAttempt } from "./chat-channels/github/review-writer-return.js";
 import { issueService } from "./issues.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
@@ -485,6 +486,25 @@ async function gitStateRetryReceipt(tx: Db, input: { companyId: string; issueId:
     || (state.intentId === null && activeAt !== null && activeAt > retry.requestedAt.getTime())));
 }
 
+/**
+ * The person-owned reason a failed run stopped, or null: a failure code only a
+ * person can act on (or one not classified as the system's), or a Stop a person
+ * (or an agent acting on the task) asked for, which is never undone.
+ */
+export function personOwnedRunFailure(run: typeof heartbeatRuns.$inferSelect, options: { ignoreFailureCode?: boolean } = {}): string | null {
+  if (!options.ignoreFailureCode && (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run))))
+    return run.errorCode!;
+  const cancellation = readRunCancellation(run.resultJson);
+  if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
+    || object(run.resultJson).operatorInterrupted === true
+    || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
+    // A cancellation that recorded neither its cause nor a system initiator may
+    // be a person's Stop saved by an older release; it is never undone.
+    || (!cancellation && !run.errorCode))))
+    return "stopped_on_request";
+  return null;
+}
+
 export async function continueFreshInTransaction(tx: Db, input: Input): Promise<FreshContinuationResult> {
   const now = input.now && Number.isFinite(input.now.getTime()) ? input.now : new Date();
   const { companyId } = input;
@@ -504,7 +524,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (!UNFINISHED_STATUSES.includes(run.status) || !run.finishedAt) return { kind: "not_applicable", reason: "run_not_unfinished" };
   if (!issue.assigneeAgentId || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId
     || ["done", "cancelled"].includes(issue.status)) return { kind: "not_applicable", reason: "task_changed" };
-
   const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
     eq(issueRecoveryActions.sourceIssueId, issue.id),
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${run.id}`)))
@@ -658,25 +677,28 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (companyPause && !preservedAfterCompanyPause)
     return { kind: "person_owned", reason: await personOwnedTaskWait(tx, { companyId, issue, run }) ?? "execution_reconciliation_required" };
 
-  // (b) Causes that are the person's.
-  if (!preservedAfterCompanyPause && (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run))))
-    return { kind: "person_owned", reason: run.errorCode! };
-  // A Stop a person (or an agent acting on the task) asked for is never undone.
-  const cancellation = readRunCancellation(run.resultJson);
-  if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
-    || object(run.resultJson).operatorInterrupted === true
-    || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
-    // A cancellation that recorded neither its cause nor a system initiator may
-    // be a person's Stop saved by an older release; it is never undone.
-    || (!cancellation && !run.errorCode))))
-    return { kind: "person_owned", reason: "stopped_on_request" };
-  // A task in review waits for its reviewer.
-  if (issue.status === "in_review") return { kind: "person_owned", reason: "in_review" };
+  // (b) Causes that are the person's, and a Stop a person asked for.
+  const personFailure = personOwnedRunFailure(run, { ignoreFailureCode: preservedAfterCompanyPause });
+  if (personFailure) return { kind: "person_owned", reason: personFailure };
   // A recorded operator reconciliation that already delivered a continuation
   // was handled above (successor_exists); any other human gate stays.
-  if (holds.some(hold => blocksExecution(hold) && isHumanGate(hold) && !hold.evidence.executionReconciliation)
-    || holds.some(hold => hold.ownerUserId || hold.evidence.ownerGoneAttestation || hold.evidence.explicitUserContinuation))
-    return { kind: "person_owned", reason: "operator_decision_recorded" };
+  const humanGate = holds.some(hold => blocksExecution(hold) && isHumanGate(hold) && !hold.evidence.executionReconciliation)
+    || holds.some(hold => hold.ownerUserId || hold.evidence.ownerGoneAttestation || hold.evidence.explicitUserContinuation);
+  // A failed attempt run of an open review-writer return whose failure is not a
+  // person's to act on (those return above, and the ledger's admission then ends
+  // the return): the ledger owns its successor. It re-admits the return and,
+  // inside that admission, settles this run's holds itself (delivery
+  // "caller_owns"), so no other successor starts. Its holds wait for that
+  // admission. Once the return closes, the next check continues the task as usual.
+  if (input.delivery !== "caller_owns" && !humanGate && await openReviewReturnAttempt(tx, { companyId, runId: run.id })) {
+    await notifyReviewWriterReturns(tx, { companyId, issueId: issue.id });
+    return { kind: "exact_recovery_pending", reason: "review_return_owns_successor",
+      retryAt: new Date(now.getTime() + EXACT_RECOVERY_RECHECK_MS) };
+  }
+  // A task in review waits for its reviewer; a review return's own admission is
+  // the delivery that task is waiting for.
+  if (issue.status === "in_review" && input.delivery !== "caller_owns") return { kind: "person_owned", reason: "in_review" };
+  if (humanGate) return { kind: "person_owned", reason: "operator_decision_recorded" };
   const taskWait = await personOwnedTaskWait(tx, { companyId, issue, run });
   // A person's refused Git-state Retry still restores the last saved files while
   // the agent's question or an approval waits: restoring starts no turn and

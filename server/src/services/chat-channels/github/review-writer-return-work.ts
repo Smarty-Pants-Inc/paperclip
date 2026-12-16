@@ -11,7 +11,7 @@ import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "../../native-runtime/native-run-pa
 import { revalidateReturn } from "./review-writer-return-revalidate.js";
 import {
   REVIEW_RETURN_CONTEXT_KEY, REVIEW_RETURN_MAX_ATTEMPTS, REVIEW_RETURN_WAKE_REASON, REVIEW_WRITER_RETURN_KIND,
-  annotateReviewReturn, isReviewReturnDelivered, isReviewReturnOpen, readReviewReturnAdmissionError, reviewReturnWakeKey,
+  annotateReviewReturn, isReviewReturnDelivered, isReviewReturnOpen, openReviewReturnAttempt, readReviewReturnAdmissionError, reviewReturnWakeKey,
   settleReviewReturn, throwReviewReturnDecision,
   type ReviewReturnResult, type ReviewReturnRow, type ReviewReturnTerminalReason,
 } from "./review-writer-return.js";
@@ -180,7 +180,10 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
 
     // 2. Readiness, before any GitHub request.
     const readiness = await issueExecutionReadiness(db, { companyId: row.companyId, issueId: owner.issueId, agentId: owner.agentId });
-    if (!readiness.ready) return park(row, readiness.reason, { waitingOnRunId: readiness.waitingOnRunId, owner });
+    // A hold left by this return's own failed attempt is the ledger's to settle, in its admission.
+    const ownPredecessor = !readiness.ready && readiness.waitingOnRunId
+      && await openReviewReturnAttempt(db, { companyId: row.companyId, runId: readiness.waitingOnRunId, returnId: row.id });
+    if (!readiness.ready && !ownPredecessor) return park(row, readiness.reason, { waitingOnRunId: readiness.waitingOnRunId, owner });
 
     // 3. Freshness: the read-only token, the check run, then the pull last.
     if (!row.payload.checkId) return end(row, "delivery_failed", "check_missing");
@@ -201,6 +204,7 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
 
     // 4. Admission, with a pre-assigned receipt id for this attempt.
     const wakeId = randomUUID();
+    let predecessorSettled = false;
     const requestedAt = new Date();
     await settleReviewReturn(db, row, { state: row.result!.state, attempt, wakeId, runId: null, requests, owner, issueStatusVersion });
     crashPoint("review_return.worker.after_wake_id_before_admission");
@@ -229,6 +233,7 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
               attempt, expectedIssueStatusVersion: issueStatusVersion });
             if (decision.kind !== "ok") throwReviewReturnDecision(decision);
           },
+          onPredecessorSettled: () => { predecessorSettled = true; },
           onAdmitted: async (tx, receipt) => {
             await settleReviewReturn(tx, row, { state: "admitted", runId: receipt.runId, wakeId, attempt,
               admittedAt: new Date().toISOString(), nextAttemptAt: later(POLL_ADMITTED_MS) });
@@ -243,7 +248,8 @@ export function reviewWriterReturnService(db: Db, options: { heartbeat: Heartbea
       return park(row, "admission_error", {}, ERROR_BACKOFF_MS);
     }
     const [after] = await db.select({ result: chatActions.result }).from(chatActions).where(eq(chatActions.id, row.id)).limit(1);
-    if ((after?.result as ReviewReturnResult | null)?.state !== "admitted") return park(row, "not_admitted");
+    if ((after?.result as ReviewReturnResult | null)?.state !== "admitted")
+      return predecessorSettled ? park(row, "predecessor_settled", {}, 0) : park(row, "not_admitted");
   }
 
   async function processOne(row: ReviewReturnRow) {

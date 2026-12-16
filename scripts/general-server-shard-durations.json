@@ -10,9 +10,9 @@
     }
   ],
   "coverage": {
-    "measured": 1695,
-    "withSetup": 1581,
-    "inventory": 1754
+    "measured": 1696,
+    "withSetup": 1582,
+    "inventory": 1755
   },
   "durations": {
     "server/scripts/build-config.test.mjs": 10828,
@@ -1651,6 +1651,7 @@
     "server/src/services/retained-google-credential-cleanup.test.ts": 892,
     "server/src/services/retry-workspace-continuity.test.ts": 9380,
     "server/src/services/reusable-sandbox-resume-retry.test.ts": 7261,
+    "server/src/services/review-return-person-owned.integration.test.ts": 23020,
     "server/src/services/routines-formatter-cache.test.ts": 9265,
     "server/src/services/run-accounting-contention.test.ts": 12056,
     "server/src/services/run-cancellation.test.ts": 813,

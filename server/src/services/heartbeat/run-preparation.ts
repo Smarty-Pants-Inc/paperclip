@@ -793,6 +793,8 @@ export interface ReviewReturnWakeRequest {
   readonly authorize: (tx: Db) => Promise<void>;
   /** Settles `admitted` in admission's commit. */
   readonly onAdmitted: (tx: Db, receipt: { runId: string }) => Promise<void>;
+  /** Admission settled the hold its own previous attempt left and committed only that; re-admit at once. */
+  readonly onPredecessorSettled?: () => void;
 }
 
 export interface WakeupOptions {

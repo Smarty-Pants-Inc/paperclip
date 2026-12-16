@@ -1,6 +1,6 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import {
-  agents, chatActions, chatEndpointResources, chatEndpoints, chatGitHubReviews, companies, issueWorkProducts, issues, type Db,
+  agentWakeupRequests, agents, chatActions, heartbeatRuns, issueRecoveryActions, chatEndpointResources, chatEndpoints, chatGitHubReviews, companies, issueWorkProducts, issues, type Db,
 } from "@paperclipai/db";
 import type { GitHubReviewAssessment } from "@paperclipai/shared";
 import { authorizationService } from "../../authorization.js";
@@ -8,9 +8,11 @@ import {
   githubReviewReturnAuthority, githubReviewReturnAuthorityChange, githubReviewReturnAuthorityUsable,
 } from "../../chat-github-client.js";
 import { githubChatReviewService, readReturnOrder } from "../../chat-github-reviews.js";
+import { failureOwnsBlock } from "../../fresh-continuation-eligibility.js";
+import { personOwnedRunFailure } from "../../fresh-continuation-fallback.js";
 import { resolveRegisteredPullRequestWriter, type RegisteredWriter } from "./review-writer-owner.js";
 import {
-  REVIEW_RETURN_TASK_STATUSES, isReviewReturnOpen, lockReviewReturn,
+  REVIEW_RETURN_MAX_ATTEMPTS, REVIEW_RETURN_TASK_STATUSES, isReviewReturnOpen, lockReviewReturn, reviewReturnWakeKey,
   type ReviewReturnDecision, type ReviewReturnRow,
 } from "./review-writer-return.js";
 
@@ -174,7 +176,19 @@ async function revalidateLocked(
     return { kind: "terminal", reason: "owner_changed", detail: { why: "reassigned" } };
   if (["done", "cancelled"].includes(task.status))
     return { kind: "terminal", reason: "owner_changed", detail: { why: "task_closed" } };
-  if (!REVIEW_RETURN_TASK_STATUSES.includes(task.status))
+  // A task blocked by the failure of this return's own last attempt is the
+  // ledger's to continue: admission settles that attempt's hold, which releases
+  // the block, and admits the next attempt in a fresh session. Any other block waits.
+  // Only while it may still re-admit (fewer than REVIEW_RETURN_MAX_ATTEMPTS failed runs); once it gives up, a
+  // board-owned block stays for the board.
+  // A block from an attempt that failed for a reason only a person can act on
+  // ends the return: the block and its hold stay with that person.
+  const ownBlock = gate !== "claim" && gate !== "seal" && task.status === "blocked"
+    ? await ownAttemptOwnsBlock(tx, { companyId, returnId, issueId: owner.issueId }) : null;
+  if (ownBlock?.personFailure)
+    return { kind: "terminal", reason: "delivery_failed", detail: { why: "attempt_needs_person", failure: ownBlock.personFailure } };
+  if (!REVIEW_RETURN_TASK_STATUSES.includes(task.status)
+      && !(ownBlock && Number(row.result?.failedRuns ?? 0) < REVIEW_RETURN_MAX_ATTEMPTS))
     return { kind: "wait", reason: "task_status" };
   if (gate === "admission" && input.expectedIssueStatusVersion != null && task.statusVersion !== input.expectedIssueStatusVersion)
     return { kind: "wait", reason: "task_changed" };
@@ -193,6 +207,26 @@ async function revalidateLocked(
   if (writer.adapterType !== "paperclip_runner") return { kind: "terminal", reason: "runtime_unsupported" };
 
   return { kind: "ok", value: { row, review, owner, issueStatusVersion: task.statusVersion, issueStatus: task.status } };
+}
+
+/** When the writer task's Blocked status is owned by the failure of this return's latest attempt run: that
+ * failure's person-owned reason, if any. Null when the block is not that attempt's. */
+async function ownAttemptOwnsBlock(tx: Pick<Db, "select">, input: { companyId: string; returnId: string; issueId: string }) {
+  const [attempt] = await tx.select({ run: heartbeatRuns }).from(agentWakeupRequests)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, agentWakeupRequests.runId), eq(heartbeatRuns.companyId, input.companyId)))
+    .where(and(eq(agentWakeupRequests.companyId, input.companyId),
+      sql`${agentWakeupRequests.idempotencyKey} like ${`${reviewReturnWakeKey(input.returnId, 0).slice(0, -1)}%`}`))
+    .orderBy(desc(agentWakeupRequests.createdAt)).limit(1);
+  const run = attempt?.run;
+  if (!run?.finishedAt || !["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) return null;
+  const [issue] = await tx.select({ id: issues.id, status: issues.status, statusVersion: issues.statusVersion,
+    lastStatusDecisionId: issues.lastStatusDecisionId, blockedTransitionAt: issues.blockedTransitionAt })
+    .from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
+  if (issue?.status !== "blocked") return null;
+  const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
+    eq(issueRecoveryActions.sourceIssueId, input.issueId), sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`));
+  if (!holds.length || !failureOwnsBlock(holds, issue, run)) return null;
+  return { personFailure: personOwnedRunFailure(run) };
 }
 
 /** The seal's source check: the stored assessment still matches its bound digest. */

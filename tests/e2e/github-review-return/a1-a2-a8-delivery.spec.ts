@@ -216,6 +216,8 @@ test("A13: a return run that fails after its seal, before turn.start, is re-admi
     where r.company_id=${stack.companyId} and r.retry_of_run_id = any(${[...ledgerRuns]}::uuid[])`;
   test.info().annotations.push({ type: "review-return continuation runs outside the ledger",
     description: JSON.stringify(continuations.map((c: any) => ({ runId: c.id, wakeReason: c.reason, receiptNamesRun: c.receipt_run }))) });
+  // The ledger owns the successor of its failed attempt: no other run continues it.
+  expect(continuations).toHaveLength(0);
   for (const continuation of continuations) {
     expect(ledgerRuns.has(continuation.id)).toBe(false);
     expect(String(continuation.idempotency_key ?? "")).not.toMatch(/^github-review-return:/);
@@ -225,6 +227,68 @@ test("A13: a return run that fails after its seal, before turn.start, is re-admi
   const [failed] = await stack.db`select id from heartbeat_run_events where run_id=${receipts[0].run_id}
     and event_type in ('turn.accepted','turn.started') limit 1`;
   expect(failed).toBeUndefined();
+});
+
+test("A14: a return whose attempts keep failing ends; the ledger releases no block of its own after that", async () => {
+  const stack = await stackOnce();
+  // A writer with no model: every attempt run fails. While the return is open, the ledger alone continues past
+  // a block its own attempt's failure set (its admission settles that hold as caller_owns). Once it gives up it
+  // releases nothing itself; the task returns to Paperclip's normal recovery, whose runs carry no return block,
+  // receipt or wake key.
+  const c = await nativeCase(stack, { assess: (head) => assessment(head, { score: 1, findings: [finding("a14-div")] }) });
+  const row = await until("ended", async () => { const r = (await returnRows(stack, c.reviewId))[0]; return END(r) && r; }, 600_000, 2_000);
+  expect(row.result.state).not.toMatch(/^delivered/);
+  const attempts = await stack.db`select w.idempotency_key, r.id, r.status, r.error_code from agent_wakeup_requests w
+    join heartbeat_runs r on r.id = w.run_id where w.company_id=${stack.companyId}
+    and w.idempotency_key like ${`github-review-return:${row.id}:%`} order by w.created_at`;
+  expect(attempts.length).toBeGreaterThan(0);
+  expect(attempts.length).toBeLessThanOrEqual(3);
+  // Wait until Paperclip's own recovery has acted on the last attempt's hold after the end: it settled the
+  // hold, or recorded a check of its own after the return ended.
+  const endedAt = new Date(row.updated_at).getTime();
+  const lastAttemptId = attempts.at(-1).id;
+  await until("recovery acted after the end", async () => {
+    const lastHolds = await stack.db`select status, evidence->'freshContinuationCheck'->>'checkedAt' as checked_at
+      from issue_recovery_actions where company_id=${stack.companyId} and source_issue_id=${c.tw}
+      and evidence->>'runId' = ${lastAttemptId}`;
+    return lastHolds.length === 0 || lastHolds.some((hold: any) => hold.status !== "active" || Number(hold.checked_at) > endedAt) || null;
+  }, 240_000, 2_000);
+  const ids = attempts.map((a: any) => a.id);
+  const holds = await stack.db`select coalesce(evidence->>'runId', evidence->>'sourceRunId') as run_id, status,
+      evidence->'nativeFailureBlock' as block, evidence->'freshContinuation'->>'delivery' as delivery,
+      evidence->>'continuationDelivery' as continuation_delivery from issue_recovery_actions
+    where company_id=${stack.companyId} and source_issue_id=${c.tw}
+      and (evidence->>'runId' = any(${ids}::text[]) or evidence->>'sourceRunId' = any(${ids}::text[]))`;
+  const [task] = await stack.db`select status from issues where id=${c.tw}`;
+  const lastId = attempts.at(-1).id;
+  const after = await stack.db`select r.id, r.status, r.retry_of_run_id, w.reason, w.idempotency_key,
+      r.context_snapshot ? 'reviewReturn' as has_return, r.context_snapshot ? 'reviewReturnReceipt' as has_receipt
+    from heartbeat_runs r left join agent_wakeup_requests w on w.id = r.wakeup_request_id
+    where r.company_id=${stack.companyId} and (r.issue_id=${c.tw} or r.native_issue_id=${c.tw})
+      and not (r.id = any(${ids}::uuid[])) and r.created_at > ${new Date(row.updated_at).toISOString()}::timestamptz`;
+  test.info().annotations.push({ type: "failing attempts", description: JSON.stringify({ state: row.result.state,
+    failedRuns: row.result.failedRuns, attempts: attempts.map((a: any) => ({ key: a.idempotency_key, status: a.status, error: a.error_code })),
+    lastAttempt: lastId, holds: holds.map((h: any) => ({ run: h.run_id, status: h.status, blocked: h.block !== null,
+      delivery: h.delivery, continuationDelivery: h.continuation_delivery })),
+    taskAfter: task.status, runsAfterEnd: after.map((r: any) => ({ id: r.id, status: r.status, retryOf: r.retry_of_run_id, wake: r.reason,
+      key: r.idempotency_key, hasReturn: r.has_return, hasReceipt: r.has_receipt })) }) });
+  // The ledger released no block of its last attempt: no caller_owns settlement on that attempt's holds.
+  for (const hold of holds.filter((h: any) => h.run_id === lastId)) expect(hold.delivery).not.toBe("caller_owns");
+  // An earlier attempt's block was released only by the ledger's own admission of the next attempt: every
+  // recorded continuation of an earlier attempt is caller_owns.
+  for (const hold of holds.filter((h: any) => h.run_id !== lastId && h.delivery !== null))
+    expect(hold.delivery).toBe("caller_owns");
+  // While the return was open no other run continued an earlier attempt.
+  const earlier = ids.filter((id: string) => id !== lastId);
+  const continued = earlier.length ? await stack.db`select id from heartbeat_runs where company_id=${stack.companyId}
+    and retry_of_run_id = any(${earlier}::uuid[])` : [];
+  expect(continued).toHaveLength(0);
+  // Paperclip's own recovery after the end may continue the task; such a run is not the ledger's.
+  for (const run of after) {
+    expect(String(run.idempotency_key ?? "")).not.toMatch(/^github-review-return:/);
+    expect(run.has_return).toBe(false);
+    expect(run.has_receipt).toBe(false);
+  }
 });
 
 for (const status of ["in_progress", "in_review"] as const) {
