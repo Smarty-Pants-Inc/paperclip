@@ -37,6 +37,7 @@ import { taskInterruptionPresentations } from "../task-interruption-presentation
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
+import { nativeSameRunRetryPendingCondition } from "../native-runtime/native-runner-ownership.js";
 import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
@@ -302,12 +303,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         recoveryState: nativeRunFinalizations.recoveryState, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
         updatedAt: nativeRunFinalizations.updatedAt }).from(nativeRunFinalizations).where(and(
         eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.issueId, ids),
-        isNull(nativeRunFinalizations.resultId),
         // Same native paths as the stranded sweep's active-path check: a
-        // restart recovery the coordinator owns, or a retryable failure it
-        // will finalize — unless a person's Retry already replaced the run.
-        or(inArray(nativeRunFinalizations.recoveryState, NATIVE_PENDING_RECOVERY_STATES),
-          eq(nativeRunFinalizations.phase, "retryable_failure")),
+        // restart recovery the coordinator owns, or a same-run retry that will
+        // run — unless a person's Retry already replaced the run.
+        or(and(isNull(nativeRunFinalizations.resultId), inArray(nativeRunFinalizations.recoveryState, NATIVE_PENDING_RECOVERY_STATES)),
+          nativeSameRunRetryPendingCondition()),
         sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') <> 'explicit_user_continuation'`)),
       database.selectDistinct({ issueId: caseHandoffs.issueId }).from(caseHandoffs).where(and(eq(caseHandoffs.companyId, companyId),
         inArray(caseHandoffs.issueId, ids), eq(caseHandoffs.destinationKind, "agent"),
