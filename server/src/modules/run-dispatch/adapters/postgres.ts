@@ -1616,6 +1616,8 @@ export function createPostgresRunDispatchAdapter(
     // Accounting has committed. Close the separate issue/run ownership race
     // under short row locks, without reacquiring company accounting or awaiting
     // provider work. Mutating budget evaluation never runs in this second phase.
+    // The caller's configuration fence runs here, once, under these final locks
+    // and immediately before the handoff it certifies, for cold and warm turns.
     return withRunOwnershipLocks<DispatchResolvedInteractionOutcome<T>>(input, () => ({ dispatched: false as const,
       cancellation: { outcome: "lost_race" as const } }), async (tx, run) => {
       const claim = parseObject(parseObject(run.usageJson).budgetDispatch);
@@ -1682,7 +1684,7 @@ export function createPostgresRunDispatchAdapter(
       catch (error) { resultPromise = Promise.reject(error); }
       void resultPromise.catch(() => {});
       return { dispatched: true as const, resultPromise };
-    }, "ownership");
+    }, "ownership", "read committed", input.configurationFence);
   }
 
   return {

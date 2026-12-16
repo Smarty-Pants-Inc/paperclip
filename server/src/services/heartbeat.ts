@@ -3519,6 +3519,10 @@ export function heartbeatService(
           expectedStatus: "running",
           reservationId: reservation.id,
           enforceContinuationOwnership,
+          // Every dispatch re-checks the configuration and secrets it consumed
+          // under the final ownership lock. A rotation supersedes (the same wake
+          // is prepared again); a revocation blocks with its named error.
+          configurationFence: executionConfiguration.assertConfigurationCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
           // The gate persists admission under the ownership lock, then invokes
           // this callback after commit so provider I/O holds no accounting lock.
