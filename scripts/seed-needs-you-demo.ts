@@ -109,6 +109,7 @@ import {
 } from "../packages/db/src/index.js";
 import { loadConfig } from "../server/src/config.js";
 import { companyService } from "../server/src/services/companies.js";
+import { fenceCompanyAgainstFirstRuns } from "../server/src/services/company-deletion.js";
 import { accessService } from "../server/src/services/access.js";
 import { issueService } from "../server/src/services/issues.js";
 import { issueThreadInteractionService } from "../server/src/services/issue-thread-interactions.js";
@@ -189,11 +190,14 @@ async function teardown(db: Db) {
     .select({ id: companiesTable.id })
     .from(companiesTable)
     .where(eq(companiesTable.name, DEMO_COMPANY_NAME));
-  // The demo's runs are saved run history, which deleting a company refuses to erase. Say so before the first write:
-  // the deletes below would otherwise strip the demo and then fail at the company.
+  // The demo's runs are saved run history, which deleting a company refuses to erase. Claim every demo company the way the
+  // deletion does, before the first write: the claim checks for runs and run events under the company's lock, and from then on no
+  // first run is admitted. A refusal changes nothing; a company left `deleting` by a failed reseed is finished by the next one.
   for (const company of existing) {
-    const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, company.id)).limit(1);
-    if (run) {
+    try {
+      await fenceCompanyAgainstFirstRuns(db, company.id);
+    } catch (error) {
+      if ((error as { details?: { code?: string } }).details?.code !== "company_run_history_retained") throw error;
       throw new Error(
         `The demo company ${company.id} has saved run history, which deleting a company never erases. ` +
         "Nothing was changed. Seed into a fresh database instead.",
