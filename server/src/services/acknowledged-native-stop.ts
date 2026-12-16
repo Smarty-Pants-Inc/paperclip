@@ -29,6 +29,13 @@ export function hasAcknowledgedNativeRunStopReceipt(run: Parameters<typeof hasAc
     (run.resultJson?.nativeCancellation as Record<string, unknown>).dispatched === true;
 }
 
+/** A subtree pause cancelled this native run before its provider was dispatched, so it did no provider work. */
+export function isSubtreePauseStopBeforeDispatch(run: Parameters<typeof hasAcknowledgedNativeRunStopRequest>[0]): boolean {
+  return run.status === "cancelled" && hasAcknowledgedNativeRunStopRequest(run) &&
+    (run.resultJson?.nativeCancellation as Record<string, unknown>).dispatched === false &&
+    readRunCancellation(run.resultJson)?.reason === "Cancelled by a user's subtree pause";
+}
+
 export function hasAcknowledgedNativeStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
   const result = run.resultJson;
   // Only the issue-comment interrupt records an agent's Stop, and it admits only the run agent's
