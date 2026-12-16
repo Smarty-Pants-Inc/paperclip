@@ -59,13 +59,15 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
   return useMemo(() => {
     // Until the read has drawn a line, the ordinary disclosure stays: it still opens the full history.
     if (!compact || (!reasoning?.length && !proseBreaks)) return undefined;
-    const marks = compact.marks.filter(mark => mark.kind !== "reasoning" && mark.kind !== "compaction");
+    // Read reasoning lines replace the reasoning marks; without them, reasoning is still folded work.
+    const marks = compact.marks.filter(mark => mark.kind !== "compaction" && (mark.kind !== "reasoning" || !reasoning?.length));
+    const seqOf = (mark: RunWorkMark) => "eventSeq" in mark ? mark.eventSeq : undefined;
     const thoughts = (reasoning ?? []).map(({ text, ...position }) => ({
       ...position, kind: "thinking" as const, lines: text.split("\n"),
     }));
     // A cut sorts before work at its own instant: work stamped with the prose follows it.
     const cuts = (proseBreaks ?? []).map(atMs => ({ cut: true as const, atMs, eventSeq: Number.MIN_SAFE_INTEGER }));
-    const ordered = [...marks.map(mark => ({ mark, atMs: Date.parse(mark.at), eventSeq: mark.eventSeq })), ...thoughts, ...cuts]
+    const ordered = [...marks.map(mark => ({ mark, atMs: Date.parse(mark.at), eventSeq: seqOf(mark) })), ...thoughts, ...cuts]
       .filter(row => row.atMs >= compact.startMs && row.atMs < compact.endMs)
       // Older previews have no cursor; keep their timestamp order and reasoning-first ties.
       .sort((a, b) => a.atMs - b.atMs || (a.eventSeq ?? Infinity) - (b.eventSeq ?? Infinity));
@@ -77,8 +79,8 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
       if (!label || !first) return;
       // As in the full fold, the first tool anchors inspection even if other work leads the span.
       const inspect = span.find(mark => mark.kind === "tool") ?? first;
-      const anchor = spanAnchor(inspect.eventSeq, `time:${Date.parse(inspect.at)}`);
-      rows.push({ id: `work:${anchor}`, kind: "work", atMs: Date.parse(first.at), eventSeq: first.eventSeq, anchor, label });
+      const anchor = spanAnchor(seqOf(inspect), `time:${Date.parse(inspect.at)}`);
+      rows.push({ id: `work:${anchor}`, kind: "work", atMs: Date.parse(first.at), eventSeq: seqOf(first), anchor, label });
       span = [];
     };
     for (const entry of ordered) {
