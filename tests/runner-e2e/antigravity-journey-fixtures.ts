@@ -183,6 +183,17 @@ export function parseAntigravityOwnedResources(input: unknown, config: Antigravi
   return v as AntigravityJourneyResources;
 }
 
+const RETAINED_AGENT_CODES = new Set(["agent_cost_history_retained", "agent_run_history_retained"]);
+
+/** A refused purge reads the same again, so repeat the delete once to read its body: true only for a retention code. */
+async function agentPurgeRefusedAsRetained(api: ConnectionApi, agentId: string): Promise<boolean> {
+  const response = await api.request.fetch(`${api.origin}/api/agents/${agentId}`, { method: "DELETE", headers: { Origin: api.origin }, maxRedirects: 0, timeout: 30_000 });
+  if (response.status() !== 409) return false;
+  // The server's error body carries the code at the top level.
+  const body = await response.json().catch(() => null) as { code?: unknown } | null;
+  return typeof body?.code === "string" && RETAINED_AGENT_CODES.has(body.code);
+}
+
 export async function cleanupAntigravityJourney(input: {
   api: ConnectionApi; config: AntigravityJourneyConfig; resources: AntigravityJourneyResources;
   cleanup: AntigravityJourneyEvidence["cleanup"]; persistResources(): Promise<void>;
@@ -373,6 +384,7 @@ export async function cleanupAntigravityJourney(input: {
       if (!["done", "cancelled"].includes(issue.status)) await api.patch(`/api/issues/${issue.id}`, { status: "cancelled" });
     }
     if (["pending", "retirement_unconfirmed"].includes(resources.setupProbe)) throw new ConnectionFailure("setup_probe_retirement_unconfirmed");
+    let keptByHistory = false;
     if (!config.retainAgent) {
       // Purge is allowed only after the ordinary lifecycle owner completes termination.
       await api.post(`/api/agents/${agent.id}/terminate`);
@@ -384,13 +396,20 @@ export async function cleanupAntigravityJourney(input: {
         if (Date.now() >= terminateDeadline) throw new ConnectionFailure("cleanup_agent_termination_unconfirmed");
         await connectionDelay(250);
       }
-      await api.delete(`/api/agents/${agent.id}`);
+      try {
+        await api.delete(`/api/agents/${agent.id}`);
+      } catch (error) {
+        // The client reports only the status, so read the refusal's own body and keep the agent (retained) only for the
+        // two exact retention codes; any other failure, including another 409, still stops the teardown.
+        if (!(error instanceof ConnectionFailure && error.message === "api_status_409" && await agentPurgeRefusedAsRetained(api, agent.id))) throw error;
+        keptByHistory = true;
+      }
     } else {
       const retained = await api.get<Row>(`/api/agents/${agent.id}`);
       if (retained.id !== agent.id || retained.companyId !== resources.companyId || retained.name !== resources.agentName || retained.status !== "paused")
         throw new ConnectionFailure("cleanup_retained_agent_pause_unconfirmed");
     }
-    resources.retained = config.retainAgent;
+    resources.retained = config.retainAgent || keptByHistory;
     cleanup.agent = true;
   } else {
     if (resources.runIds.length) throw new ConnectionFailure("cleanup_agent_removed_before_retirement_verification");
