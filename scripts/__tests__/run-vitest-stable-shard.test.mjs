@@ -420,10 +420,23 @@ test("12 PR without-chat shards plus the dedicated chat and native-runner lanes 
   for (const shard of shards) {
     assert.deepEqual(shard.excludedNightlySuites ?? [], excludedNightly, "nightly exclusions must agree across shards");
   }
-  assert.deepEqual([...files, ...excludedNightly, ...allChatSuites, nativeRunnerSuitePath, ingressRetrySuitePath, "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts", dotRunnerSuitePath, restartRecoverySuitePath, ...restartWaitSuites, cutTurnStartRetrySuitePath, "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts", "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts", usageDeliverySuitePath, warmCheckpointOwnershipSuitePath, warmSuccessorRunnerReleaseSuitePath, pluginWarmOwnerSuitePath, ...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, "server/src/services/native-runtime/plugin-runner-probe.test.ts"].sort(), full.selectedGeneralServerSuites.sort());
+  assert.deepEqual([...files, ...excludedNightly, ...allChatSuites, nativeRunnerSuitePath, ingressRetrySuitePath, "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts", dotRunnerSuitePath, restartRecoverySuitePath, ...restartWaitSuites, cutTurnStartRetrySuitePath, usageDeliverySuitePath, warmCheckpointOwnershipSuitePath, warmSuccessorRunnerReleaseSuitePath, pluginWarmOwnerSuitePath, ...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, "server/src/services/native-runtime/plugin-runner-probe.test.ts"].sort(), full.selectedGeneralServerSuites.sort());
   assert.equal(new Set(files).size, files.length);
   const defaultRun = dryRunJson([], prEnv);
   assert.ok(defaultRun.generalServerSuiteCount === full.generalServerSuiteCount);
+});
+
+test("merge queue general, chat, and native lanes cover each server suite once", () => {
+  // Turbo forwards GITHUB_WORKFLOW to the general server task.
+  const env = { GITHUB_WORKFLOW: "Merge queue checks" };
+  const singleShard = ["--shard-index", "0", "--shard-count", "1"];
+  const full = dryRunJson(["--mode", "general", "--group", "general-server", ...singleShard], env);
+  const general = dryRunJson(["--mode", "general", "--group", "general-server-without-chat", ...singleShard], env);
+  const native = dryRunJson(["--mode", "general", "--group", "general-server-native-runner"], env);
+  assert.ok(!general.selectedGeneralServerSuites.includes(warmCheckpointOwnershipSuitePath));
+  assert.ok(native.selectedGeneralServerSuites.includes(warmCheckpointOwnershipSuitePath));
+  const combined = [...general.selectedGeneralServerSuites, ...allChatSuites, ...native.selectedGeneralServerSuites];
+  assert.deepEqual(combined.sort(), full.selectedGeneralServerSuites.sort());
 });
 
 // The legacy group and local default must remain complete when a caller has
@@ -481,8 +494,6 @@ test("the native-runner lane runs exactly the cargo-dependent suites", () => {
     restartRecoverySuitePath,
     ...restartWaitSuites,
     cutTurnStartRetrySuitePath,
-    "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
-    "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts",
     usageDeliverySuitePath,
     warmCheckpointOwnershipSuitePath,
     warmSuccessorRunnerReleaseSuitePath,
