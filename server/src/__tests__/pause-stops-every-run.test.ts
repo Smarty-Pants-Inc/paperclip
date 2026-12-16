@@ -272,20 +272,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     await db.update(heartbeatRuns).set({ resultJson: { summary: `comment ${marker}` } }).where(eq(heartbeatRuns.id, brokenRunId!));
     await failUpdatesOf("heartbeat_runs", brokenRunId!, `refused ${marker}`);
 
-    // The server's own logger and request logger, writing to a capturing destination.
-    const lines: string[] = [];
-    const streamSym = pino.symbols.streamSym as unknown as keyof typeof logger;
-    const destination = logger[streamSym];
-    (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = { write: (line: string) => { lines.push(line); } };
-    let pause: request.Response;
-    try {
-      const app = express(); app.use(createHttpLogger(logger)); app.use(express.json());
-      app.use((req, _res, next) => { req.actor = { type: "board", userId: "board", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never; next(); });
-      app.use("/api", agentRoutes(db)); app.use(errorHandler);
-      pause = await request(app).post(`/api/agents/${agentId}/pause`);
-    } finally {
-      (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = destination;
-    }
+    const { response: pause, lines } = await loggedStop(companyId, `/api/agents/${agentId}/pause`);
 
     expect(await runStatus(liveRunId!)).toBe("cancelled");
     expect(pause.status).toBe(500);
@@ -296,6 +283,46 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(lines.filter(line => line.includes(marker))).toEqual([]);
     // What it keeps: the run, its agent, and the database error's class and code.
     expect(JSON.parse(requestLine!).errorContext.details).toEqual({ code: "agent_stop_failed", runId: brokenRunId, agentId,
+      errorClass: "DrizzleQueryError", errorCode: "P0001" });
+  }, 90_000);
+
+  // The server's own logger and request logger, writing to a capturing destination.
+  async function loggedStop(companyId: string, path: string) {
+    const lines: string[] = [];
+    const streamSym = pino.symbols.streamSym as unknown as keyof typeof logger;
+    const destination = logger[streamSym];
+    (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = { write: (line: string) => { lines.push(line); } };
+    try {
+      const app = express(); app.use(createHttpLogger(logger)); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", userId: "board", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never; next(); });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+      return { response: await request(app).post(path), lines };
+    } finally {
+      (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = destination;
+    }
+  }
+
+  it("a failed queued wake cancellation keeps database text out of the termination log and answer", async () => {
+    const companyId = await newCompany();
+    const { agentId } = await agentWithRuns(companyId, []);
+    const wakeId = randomUUID();
+    const marker = `PRIVATE-MARKER-${randomUUID()}`;
+    await db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, source: "on_demand", status: "queued",
+      payload: { message: marker } });
+    await failUpdatesOf("agent_wakeup_requests", wakeId, `refused ${marker}`, "new.status = 'cancelled'");
+
+    const path = `/api/agents/${agentId}/terminate`;
+    const { response, lines } = await loggedStop(companyId, path);
+
+    expect(response.status).toBe(500);
+    const requestLine = lines.find(line => line.includes(`${path} 500`));
+    expect(requestLine).toBeDefined();
+    // The driver binds the wake id and PostgreSQL names the private text in its refusal.
+    for (const [label, value] of Object.entries({ marker, wakeId })) {
+      expect(response.text).not.toContain(value);
+      expect.soft(lines.some(line => line.includes(value)), `request log contains ${label}`).toBe(false);
+    }
+    expect(JSON.parse(requestLine!).errorContext.details).toEqual({ code: "agent_stop_failed", agentId,
       errorClass: "DrizzleQueryError", errorCode: "P0001" });
   }, 90_000);
 
