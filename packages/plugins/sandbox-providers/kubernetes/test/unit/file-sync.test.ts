@@ -311,6 +311,42 @@ describe("kubernetes onEnvironmentSyncIn (native single-exec transfer)", () => {
     expect(linkStat.isSymbolicLink()).toBe(true);
   });
 
+  it("applies a directory mapping's mode to every file and the target directory, and re-syncs over a read-only target", async () => {
+    const remoteDir = await makeTmp("k8s-sandbox-");
+    const host = await makeTmp("k8s-host-");
+    const src = path.join(host, "bundle");
+    await fs.mkdir(path.join(src, "sub"), { recursive: true });
+    await fs.writeFile(path.join(src, "AGENTS.md"), "one", { mode: 0o644 });
+    await fs.writeFile(path.join(src, "sub", "data.txt"), "two", { mode: 0o600 });
+    const target = path.join(remoteDir, "bundle");
+    const sync = async () => {
+      const { exec } = makeRealExec();
+      await performSyncIn({
+        exec,
+        remoteDir,
+        timeoutMs: 30_000,
+        operations: [{ operationId: "op", files: [{ sourcePath: src, targetPath: target, kind: "directory", mode: 0o555 }] }],
+      });
+    };
+    const mode = async (name: string) => ((await fs.stat(path.join(target, name))).mode & 0o7777).toString(8);
+    try {
+      await sync();
+      // The SDK contract: the target carries the mapping's mode, not the source's.
+      expect(await mode("AGENTS.md")).toBe("555");
+      expect(await mode("sub/data.txt")).toBe("555");
+      expect(await mode(".")).toBe("555");
+      expect(await fs.readFile(path.join(target, "AGENTS.md"), "utf-8")).toBe("one");
+      // A repeat sync over the read-only target it left still succeeds.
+      await fs.writeFile(path.join(src, "AGENTS.md"), "changed");
+      await sync();
+      expect(await fs.readFile(path.join(target, "AGENTS.md"), "utf-8")).toBe("changed");
+      expect(await mode("AGENTS.md")).toBe("555");
+      expect(await mode(".")).toBe("555");
+    } finally {
+      await fs.chmod(target, 0o755).catch(() => undefined);
+    }
+  });
+
   it("rejects a file mapping whose target escapes the remote dir before any exec runs", async () => {
     const remoteDir = await makeTmp("k8s-sandbox-");
     const host = await makeTmp("k8s-host-");
