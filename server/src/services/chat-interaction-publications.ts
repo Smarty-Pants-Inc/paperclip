@@ -847,6 +847,10 @@ export async function enqueueTerminalIssueInteractionChatPublications(
 
   const copy = terminalNativeInteractionCopy(interaction);
   if (!copy) return [];
+  // The settled card repeats the agent's text (its title, option and item labels): masked with the run's values in its
+  // display text only, or withheld when they cannot be read.
+  const settledValues = providerVisibleOriginals.length ? await outboundSecretValues(db as Db, interaction.companyId,
+    { runId: interaction.sourceRunId ?? null, issueId: interaction.issueId }) : [];
   const inserted: Array<typeof chatPublications.$inferSelect> = [];
   for (const original of providerVisibleOriginals) {
     const card = original.payload.card;
@@ -861,7 +865,7 @@ export async function enqueueTerminalIssueInteractionChatPublications(
           conversationId: original.conversationId,
           issueId: interaction.issueId,
           idempotencyKey: `interaction-resolution:${interaction.id}:${original.endpointId}`,
-          payload: projectSafeChatPublication({
+          payload: maskOutboundDisplayText(projectSafeChatPublication({
             classification: "external",
             source: "issue_interaction",
             text: copy.text,
@@ -874,7 +878,7 @@ export async function enqueueTerminalIssueInteractionChatPublications(
                 actions: [],
               },
             },
-          }),
+          }), settledValues),
           state: "pending",
         })
         .onConflictDoNothing()
