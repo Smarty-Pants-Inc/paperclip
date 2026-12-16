@@ -50,7 +50,7 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
 
   /** A Pi run that ended on a transient failure, the way staging leaves it, with its own sealed checkpoint and the task's saved session pointing at it. */
   async function failedPiRun(options: { driverKind?: string | null; errorCode?: string; context?: Record<string, unknown>; resultJson?: Record<string, unknown>;
-    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string } } = {}) {
+    pointer?: boolean; retryable?: boolean; chain?: boolean; lagging?: boolean; middle?: { status: string; errorCode: string; error?: string; resultJson?: Record<string, unknown> } } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
     const errorCode = options.errorCode ?? "native_session_interrupted";
@@ -88,7 +88,8 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
         nativeSessionId: sessionId, createdAt: new Date(finishedAt.getTime() - 31 * 60_000), startedAt: new Date(finishedAt.getTime() - 30 * 60_000),
         finishedAt: new Date(finishedAt.getTime() - 20 * 60_000), contextSnapshot: { issueId }, runnerProfileJson: checkpoint(earlier) });
       await db.insert(heartbeatRuns).values({ id: cancelled, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: options.middle?.status ?? "cancelled", driverKind: "pi_rpc",
-        nativeSessionId: sessionId, errorCode: options.middle?.errorCode ?? "workspace_busy", createdAt: new Date(finishedAt.getTime() - 15 * 60_000), finishedAt: new Date(finishedAt.getTime() - 14 * 60_000),
+        nativeSessionId: sessionId, errorCode: options.middle?.errorCode ?? "workspace_busy", ...(options.middle?.error ? { error: options.middle.error } : {}),
+        ...(options.middle?.resultJson ? { resultJson: options.middle.resultJson } : {}), createdAt: new Date(finishedAt.getTime() - 15 * 60_000), finishedAt: new Date(finishedAt.getTime() - 14 * 60_000),
         contextSnapshot: { issueId }, runnerProfileJson: checkpoint(cancelled) });
       await db.update(heartbeatRuns).set({ runnerProfileJson: checkpoint(runId) }).where(eq(heartbeatRuns.id, runId));
       pointerRunId = earlier;
@@ -160,6 +161,18 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
   // An unstarted refusal in between is skipped by session selection like a workspace-busy cancellation, but it refused this session.
   it.each(["runner_task_admission_rejected", "native_checkpoint_resume_refused", "native_event_replay_conflict"])("a no-work run between that carries %s vetoes the keep", async errorCode => {
     const context = await continuationOf(await failedPiRun({ chain: true, errorCode: "native_continuation_requires_reconciliation", middle: { status: "failed", errorCode } }));
+    expect(context.forceFreshSession).toBe(true);
+    expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
+  }, 60_000);
+
+  // The source's own vetoes apply to every run in between: a refused Pi startup model, a missing retained sandbox binding.
+  it.each([
+    ["the Pi startup model rejection", { status: "failed", errorCode: "native_provider_model_rejected", resultJson: { providerFailure: { schema: "paperclip.provider-failure.v1",
+      provider: "pi_rpc", phase: "startup", category: "model_unavailable", retryability: "requires_action", message: "pi_model_not_in_catalog" } } }],
+    ["the retained sandbox binding refusal", { status: "failed", errorCode: "native_continuation_requires_reconciliation",
+      error: "native_controller_recovery_missing_evidence:retained_sandbox_binding" }],
+  ] as const)("a no-work run between that ended with %s vetoes the keep", async (_name, middle) => {
+    const context = await continuationOf(await failedPiRun({ chain: true, errorCode: "native_session_interrupted", middle: middle as never }));
     expect(context.forceFreshSession).toBe(true);
     expect(context[KEPT_SESSION_CONTINUATION_KEY]).toBeUndefined();
   }, 60_000);
