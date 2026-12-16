@@ -49,7 +49,31 @@ queue_rules:
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
-      - check-success = deterministic-check
+      # The deterministic jobs, read straight from the PR's CI check runs (GitHub Actions app). Nothing posts a status for
+      # them. ci / policy also passes with the det-exempt label, which the line's merger sets with a reason in the PR, for:
+      #   - a PR that changes a package.json or patches/ (the lockfile step of ci / policy then stops at the lockfile);
+      #   - the daily upstream merge (also labelled upstream-merge, branch merge/upstream-YYYYMMDD): lockfile and migration order.
+      # The Runner support matrix is skipped when the PR touches no pinned input: GitHub then reports ONE check named
+      # with the raw template, so a skipped check of that name counts in place of the two shards.
+      - &det_direct
+        and:
+          - or:
+              - check-success = @github-actions/ci / policy
+              - and:
+                  - label = det-exempt
+                  - files ~= (^|/)package\.json$|^patches/
+              - and:
+                  - label = det-exempt
+                  - label = upstream-merge
+                  - head ~= ^merge/upstream-[0-9]{8}$
+          - check-success = @github-actions/ci / Build
+          - check-success = @github-actions/ci / Typecheck + Release Registry
+          - or:
+              - check-success = @github-actions/ci / Runner support suite (1/2)
+              - check-skipped ~= ^ci / Runner support suite
+          - or:
+              - check-success = @github-actions/ci / Runner support suite (2/2)
+              - check-skipped ~= ^ci / Runner support suite
       # A PR labelled v2-review also needs the Paperclip Review check, in addition to `review`.
       - check-success = review
       - or:
@@ -75,7 +99,7 @@ queue_rules:
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
-      - check-success = deterministic-check
+      - *det_direct
       # A labelled PR may land early on Paperclip Review as on the ordinary rule below, except trace-handling paths.
       - or:
           - and:
@@ -112,7 +136,7 @@ queue_rules:
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
-      - check-success = deterministic-check
+      - *det_direct
       # Every landing here needs the review gate's final verdict on its exact head, not just no failure
       # (one PR merged 6 minutes before its verdict), plus the Paperclip Review check when labelled
       # v2-review. The one exception: a labelled PR may land on the Paperclip Review check while `review`
