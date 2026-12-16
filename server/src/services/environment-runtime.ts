@@ -91,7 +91,7 @@ import {
   type StartupSpanContext,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { ROOT_CONTEXT, isSpanContextValid, trace, type Context } from "@opentelemetry/api";
-import { isOutsideLiveRunScope } from "./execution-preparation-timing.js";
+import { isOutsideLiveRunScope, measureRunPhase } from "./execution-preparation-timing.js";
 import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
@@ -1174,7 +1174,15 @@ async function predecessorStopPassOver(db: Db, input: {
   return newest?.id === input.arbitration.leaseId ? null : input.arbitration.leaseId;
 }
 
-async function waitForSettlingReusableLease(db: Db, input: {
+/** Named in the run's startup steps: it polls the database in 250 ms steps, which no provider call or query span shows. */
+export function waitForSettlingReusableLease(db: Db, input: {
+  companyId: string; environmentId: string; executionWorkspaceId: string | null; issueId: string | null;
+  agentId: string; heartbeatRunId: string; arbitration?: PredecessorStopArbitration;
+}) {
+  return measureRunPhase("environment.acquire.settle_wait", () => settleWait(db, input));
+}
+
+async function settleWait(db: Db, input: {
   companyId: string; environmentId: string; executionWorkspaceId: string | null; issueId: string | null;
   agentId: string; heartbeatRunId: string; arbitration?: PredecessorStopArbitration;
 }) {
