@@ -1,8 +1,10 @@
 //! Ours (fork-only): a provider whose stdout ends in the middle of a JSON-RPC
 //! frame. A provider process that exits while a frame larger than the pipe
 //! buffer is still being written leaves exactly one pipe-full (65,536 bytes on
-//! Linux) of an unterminated line. That truncated frame must end the provider
-//! (its exit is recorded and the turn fails), not the whole runner.
+//! Linux) of an unterminated line. That frame, or a malformed one from a live
+//! provider, must end only the provider: its exit is recorded and the next poll
+//! restores the same conversation, as after a Runner restart. The runner keeps
+//! running, and no terminal session failure is reported.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -77,57 +79,81 @@ fn command(id: &str, sequence: u64, command_type: &str, payload: Value) -> Comma
     }
 }
 
-/// Starts a turn on the wrapped provider and polls until the provider's exit
-/// is reported, or the executor fails.
-fn run_until_provider_exit(label: &str, tail: &str) -> (Result<(), String>, Vec<PolledEvent>) {
-    let directory = temporary_directory(label);
-    let config = wrapped_provider_config(&directory, tail);
-    let mut executor = CodexCommandExecutor::new(&directory);
-    executor
-        .execute(&command(
-            "prepare",
-            1,
-            "run.prepare",
-            json!({"provider": config,
-                "completionContract": {"revision": "contract-1", "criterionIds": ["output"]}}),
-        ))
-        .unwrap();
-    executor
-        .execute(&command("open", 2, "session.open", json!({})))
-        .unwrap();
-    executor
-        .execute(&command(
-            "start",
-            3,
-            "turn.start",
-            json!({"text": "Run the step."}),
-        ))
-        .unwrap();
-    let mut events = Vec::new();
-    let mut outcome = Ok(());
-    for _ in 0..500 {
-        match executor.poll_events() {
-            Ok(batch) => {
-                executor.acknowledge_events(batch.len()).unwrap();
-                let exited = batch.iter().any(|event| {
-                    event.payload["code"] == "provider_process_exited"
-                        || event.event_type == "session.failed"
-                });
-                events.extend(batch);
-                if exited {
-                    break;
-                }
-            }
-            Err(error) => {
-                outcome = Err(error.to_string());
-                break;
-            }
+struct Harness {
+    directory: PathBuf,
+    executor: CodexCommandExecutor,
+    events: Vec<PolledEvent>,
+}
+
+impl Harness {
+    /// Starts a turn on the wrapped provider.
+    fn start(label: &str, tail: &str) -> Self {
+        let directory = temporary_directory(label);
+        let config = wrapped_provider_config(&directory, tail);
+        let mut executor = CodexCommandExecutor::new(&directory);
+        executor
+            .execute(&command(
+                "prepare",
+                1,
+                "run.prepare",
+                json!({"provider": config,
+                    "completionContract": {"revision": "contract-1", "criterionIds": ["output"]}}),
+            ))
+            .unwrap();
+        executor
+            .execute(&command("open", 2, "session.open", json!({})))
+            .unwrap();
+        executor
+            .execute(&command(
+                "start",
+                3,
+                "turn.start",
+                json!({"text": "Run the step."}),
+            ))
+            .unwrap();
+        Self {
+            directory,
+            executor,
+            events: Vec::new(),
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    drop(executor);
-    let _ = fs::remove_dir_all(directory);
-    (outcome, events)
+
+    /// Polls until `done` holds for a polled event, or the executor fails.
+    fn poll_until(&mut self, done: impl Fn(&PolledEvent) -> bool) -> Result<(), String> {
+        for _ in 0..500 {
+            let batch = self.executor.poll_events().map_err(|error| error.to_string())?;
+            self.executor.acknowledge_events(batch.len()).unwrap();
+            let finished = batch.iter().any(&done);
+            self.events.extend(batch);
+            if finished {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err(format!("timed out; events: {:?}", event_summary(&self.events)))
+    }
+
+    /// The restored provider no longer reports the lost turn as active.
+    fn forget_active_turn(&self) {
+        fs::write(
+            self.directory.join("fake-state.json"),
+            serde_json::to_vec(&json!({
+                "threadId": "codex-thread-1", "activeTurnId": null, "nextTurn": 1,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn summary(&self) -> Vec<(String, String)> {
+        event_summary(&self.events)
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
 }
 
 fn event_summary(events: &[PolledEvent]) -> Vec<(String, String)> {
@@ -142,72 +168,99 @@ fn event_summary(events: &[PolledEvent]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The provider's exit takes the ordinary path: a provider_process_exited
-/// diagnostic naming `note`, then session.failed with code provider_exited
-/// (a restorable lifecycle), and the runner keeps running.
-fn assert_provider_exit_names(events: &[PolledEvent], note: &str) {
-    let diagnostic = events
+fn is_exit_diagnostic(event: &PolledEvent) -> bool {
+    event.payload["code"] == "provider_process_exited"
+}
+
+/// The provider's exit names `note`, no terminal session failure is reported,
+/// and the next poll restores the conversation and reports the lost turn,
+/// exactly as after a Runner restart. The runner keeps running throughout.
+fn assert_exit_then_restore(label: &str, tail: &str, note: &str) {
+    let mut harness = Harness::start(label, tail);
+    let exited = harness.poll_until(is_exit_diagnostic);
+    assert_eq!(
+        exited,
+        Ok(()),
+        "an unusable provider frame must not fail the runner"
+    );
+    let diagnostic = harness
+        .events
         .iter()
-        .find(|event| event.payload["code"] == "provider_process_exited")
-        .unwrap_or_else(|| {
-            panic!(
-                "provider exit diagnostic; events: {:?}",
-                event_summary(events)
-            )
-        });
+        .find(|event| is_exit_diagnostic(event))
+        .unwrap();
     assert!(
         diagnostic.payload["stderrTail"]
             .as_str()
             .is_some_and(|tail| tail.contains(note)),
         "the exit diagnostic names the frame; events: {:?}",
-        event_summary(events)
+        harness.summary()
     );
-    assert!(events
+    harness.forget_active_turn();
+    let restored = harness.poll_until(|event| event.event_type == "turn.failed");
+    assert_eq!(restored, Ok(()), "the next poll restores the conversation");
+    let lost = harness
+        .events
         .iter()
-        .any(|event| event.event_type == "session.failed"
-            && event.payload["code"] == "provider_exited"));
+        .find(|event| event.event_type == "turn.failed")
+        .unwrap();
+    assert_eq!(
+        lost.payload["error"]["code"], "provider_turn_lost_on_restore",
+        "events: {:?}",
+        harness.summary()
+    );
+    assert!(
+        !harness
+            .events
+            .iter()
+            .any(|event| event.event_type == "session.failed"),
+        "no terminal session failure; events: {:?}",
+        harness.summary()
+    );
 }
 
 #[test]
-fn provider_stdout_ending_mid_frame_fails_the_provider_not_the_runner() {
+fn provider_stdout_ending_mid_frame_is_restored_not_fatal() {
     // One pipe-full plus a byte of an unterminated frame, then the process exits.
-    let (outcome, events) = run_until_provider_exit(
+    assert_exit_then_restore(
         "mid-frame",
         "printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"text\":\"%s' \"$(head -c 65537 /dev/zero | tr '\\0' x)\"",
+        "ended mid-frame after 65598 bytes",
     );
-    assert_eq!(
-        outcome,
-        Ok(()),
-        "a truncated provider frame must not fail the runner"
-    );
-    assert_provider_exit_names(&events, "ended mid-frame after 65598 bytes");
 }
 
 #[test]
-fn a_malformed_frame_from_a_live_provider_fails_the_provider_not_the_runner() {
+fn a_malformed_frame_from_a_live_provider_is_restored_not_fatal() {
     // A complete, newline-terminated line that is not JSON, from a provider that keeps running.
-    let (outcome, events) =
-        run_until_provider_exit("malformed-live", "printf 'this is not json\\n'; sleep 30");
-    assert_eq!(
-        outcome,
-        Ok(()),
-        "a malformed provider frame must not fail the runner"
+    assert_exit_then_restore(
+        "malformed-live",
+        "printf 'this is not json\\n'; sleep 30",
+        "was not valid JSON-RPC",
     );
-    assert_provider_exit_names(&events, "was not valid JSON-RPC");
+}
+
+#[test]
+fn a_provider_exit_without_an_unusable_frame_still_fails_the_session() {
+    // Pin: an ordinary unclean exit keeps today's path.
+    let mut harness = Harness::start("plain-exit", "true");
+    let failed = harness.poll_until(|event| event.event_type == "session.failed");
+    assert_eq!(failed, Ok(()));
+    assert!(harness.events.iter().any(|event| event.event_type == "session.failed"
+        && event.payload["code"] == "provider_exited"));
 }
 
 #[test]
 fn a_complete_final_frame_without_a_newline_is_still_read() {
-    // A provider may end its last complete frame without a newline; it is read as before.
-    let (outcome, events) = run_until_provider_exit(
+    // A provider may end its last complete frame without a newline; it is read as before,
+    // and the exit that follows takes today's path.
+    let mut harness = Harness::start(
         "complete-final-frame",
         "printf '{\"jsonrpc\":\"2.0\",\"method\":\"paperclip/fork-test-ignored\",\"params\":{}}'",
     );
-    assert_eq!(outcome, Ok(()));
-    assert!(!events
+    let failed = harness.poll_until(|event| event.event_type == "session.failed");
+    assert_eq!(failed, Ok(()), "events: {:?}", harness.summary());
+    assert!(!harness
+        .events
         .iter()
-        .any(|event| event.payload.to_string().contains("ended mid-frame")));
-    assert!(!events
-        .iter()
-        .any(|event| event.payload.to_string().contains("not valid JSON-RPC")));
+        .any(|event| event.payload.to_string().contains("ended mid-frame")
+            || event.payload.to_string().contains("not valid JSON-RPC")));
 }
