@@ -7,6 +7,7 @@ import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { secretOutputForms } from "./agent-identity-redaction.js";
+import { sanitizeCredentialText } from "./chat-publication-projection.js";
 import { readRunFailureCause, withoutSqlStatementText } from "@paperclipai/shared";
 
 /**
@@ -434,7 +435,8 @@ export async function outboundSecretValues(
 }
 
 /** The fields of a publication payload that people read; ids, urls and protocol fields are never in this list. */
-const OUTBOUND_DISPLAY_KEYS = new Set(["text", "title", "body", "label", "submitLabel", "description", "prompt", "helpText", "placeholder"]);
+const OUTBOUND_DISPLAY_KEYS = new Set(["text", "title", "body", "label", "submitLabel", "description", "prompt", "helpText", "placeholder",
+  "acceptLabel", "rejectLabel", "rejectReasonLabel", "declineReasonPlaceholder", "detailsMarkdown"]);
 
 /**
  * A publication payload with those values masked in its display text only (text, titles, labels, descriptions), or
@@ -457,8 +459,17 @@ export function maskOutboundDisplayText<T>(value: T, values: string[] | null, ke
 export function maskInteractionDisplayText<T extends { title?: string | null; payload: unknown }>(interaction: T,
   values: string[] | null): T {
   if (!values) return interaction;
-  return { ...interaction, ...(typeof interaction.title === "string" ? { title: redactRegisteredSecretValues(interaction.title, values) } : {}),
-    payload: maskOutboundDisplayText(interaction.payload, values) };
+  // The projection's credential scan runs on the text as written first: masking a registered word first ("token")
+  // would hide the label it finds a credential by ("token: value").
+  const mask = (text: string) => redactRegisteredSecretValues(sanitizeCredentialText(text), values);
+  const visit = (value: unknown, key?: string): unknown => {
+    if (typeof value === "string") return key && OUTBOUND_DISPLAY_KEYS.has(key) ? mask(value) : value;
+    if (Array.isArray(value)) return value.map((item) => visit(item, key));
+    if (!value || typeof value !== "object" || value instanceof Date) return value;
+    return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => [entryKey, visit(entry, entryKey)]));
+  };
+  return { ...interaction, ...(typeof interaction.title === "string" ? { title: mask(interaction.title) } : {}),
+    payload: visit(interaction.payload) };
 }
 
 /** Outbound text with those values masked, or withheld whole when they could not be read. */

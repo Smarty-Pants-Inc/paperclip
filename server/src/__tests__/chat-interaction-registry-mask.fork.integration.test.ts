@@ -144,14 +144,16 @@ describeEmbeddedPostgres("an agent's chat card masked by its run's registry", ()
 
 
   async function confirmationFromRun(fixture: Awaited<ReturnType<typeof seedBoundIssue>>, prompt: string,
-    prepare: (runId: string) => Promise<void>) {
+    prepare: (runId: string) => Promise<void>,
+    interactionInput?: Omit<Parameters<ReturnType<typeof issueThreadInteractionService>["create"]>[1], "sourceRunId">) {
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId: fixture.companyId, agentId: fixture.agentId, status: "running",
       contextSnapshot: { issueId: fixture.issueId } });
     await prepare(runId);
     const interaction = await issueThreadInteractionService(db).create(
       { id: fixture.issueId, companyId: fixture.companyId },
-      { kind: "request_confirmation", continuationPolicy: "wake_assignee", sourceRunId: runId, payload: { version: 1, prompt } },
+      { ...(interactionInput ?? { kind: "request_confirmation", continuationPolicy: "wake_assignee", payload: { version: 1, prompt } }),
+        sourceRunId: runId } as Parameters<ReturnType<typeof issueThreadInteractionService>["create"]>[1],
       { agentId: fixture.agentId, runId },
     );
     expect(interaction.sourceRunId).toBe(runId);
@@ -188,6 +190,30 @@ describeEmbeddedPostgres("an agent's chat card masked by its run's registry", ()
     const { publications } = await confirmationFromRun(fixture, prompt, async runId => {
       await createRunSecretRedactionRegistry(db).register(fixture.companyId, runId, value);
     });
+    expect(publications).toHaveLength(1);
+    const shown = JSON.stringify(publications[0]!.payload);
+    for (let size = 4; size <= value.length; size++) expect(shown).not.toContain(value.slice(0, size));
+  });
+
+  // The credential scan runs on the text as written: a registered word that is also a credential's label ("token") is
+  // masked after it, so the unregistered credential that follows the label is masked too.
+  it("masks a credential after a label that is itself a registered value", async () => {
+    const fixture = await seedBoundIssue(["slack", "telegram"]);
+    const { publications } = await confirmationFromRun(fixture, "Use token: orchidmint for the deploy?", async runId => {
+      await createRunSecretRedactionRegistry(db).register(fixture.companyId, runId, "token");
+    });
+    expect(publications).toHaveLength(2);
+    for (const publication of publications) expect(JSON.stringify(publication.payload)).not.toContain("orchidmint");
+  });
+
+  // A checkbox review's button label is cut to its limit: the value in it is masked before the cut.
+  it("masks a value in a checkbox review's button label before the label is cut", async () => {
+    const fixture = await seedBoundIssue(["slack"]);
+    const value = "SYNTHk3y9q";
+    const { publications } = await confirmationFromRun(fixture, "", async runId => {
+      await createRunSecretRedactionRegistry(db).register(fixture.companyId, runId, value);
+    }, { kind: "request_checkbox_confirmation", continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Pick the checks",
+      options: [{ id: "lint", label: "Lint" }, { id: "test", label: "Tests" }], acceptLabel: `${"Save these checks now ".repeat(4).slice(0, 70)}${value}` } });
     expect(publications).toHaveLength(1);
     const shown = JSON.stringify(publications[0]!.payload);
     for (let size = 4; size <= value.length; size++) expect(shown).not.toContain(value.slice(0, size));
