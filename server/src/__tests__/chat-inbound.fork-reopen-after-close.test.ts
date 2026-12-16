@@ -9,12 +9,13 @@ import express from "express";
 import request from "supertest";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { resumeDeferredChatWake } from "../services/durable-chat-wakeup.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { type TestDb, boardActor, describeEmbeddedPostgres, makeMessage, makeThread } from "./chat-channels/providers.js";
 import { createChatChannelHarness } from "./chat-channels/harness.js";
 import { createGitHubHarness } from "./chat-channels/github-harness.js";
@@ -77,7 +78,15 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       return { status: task!.status, statusVersionDelta: task!.statusVersion - closed!.statusVersion,
         runs: (await runsAfter()).map(run => run.status), receipt: { status: wake.status, error: wake.error } };
     };
-    return { f, heartbeat, issueId, receipt, readReceipt, state };
+    const [source] = await db.select({ payload: chatActions.payload }).from(chatActions).where(eq(chatActions.id, receipt.id));
+    const commentId = String(source!.payload.commentId);
+    /** What the open task page lists as queued for this task, through the board's own route. */
+    const queuedCommentIds = async () => {
+      const response = await request(board).get(`/api/issues/${issueId}/queued-comments`);
+      expect(response.status).toBe(200);
+      return (response.body.entries as { comment: { id: string } }[]).map(entry => entry.comment.id);
+    };
+    return { f, heartbeat, issueId, receipt, readReceipt, state, commentId, queuedCommentIds, board };
   }
 
   it("the recovery sweep leaves the task cancelled when the message was saved before the person cancelled it", async () => {
@@ -90,6 +99,23 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(after).toEqual({ status: "cancelled", statusVersionDelta: 0, runs: [],
         receipt: { status: "skipped", error: "task_closed" } });
     } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("the sweep tells the open task page when it settles the cancelled task's held message", async () => {
+    const s = await savedThenClosed("cancelled");
+    const updates: string[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(s.f.companyId, event => {
+      if (event.type === "issue.queued_comments.updated") updates.push(String(event.payload.issueId));
+    });
+    try {
+      // The open task page lists the message as held until it is told otherwise.
+      expect(await s.queuedCommentIds()).toContain(s.commentId);
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      expect((await s.state()).receipt).toEqual({ status: "skipped", error: "task_closed" });
+      expect(await s.queuedCommentIds()).not.toContain(s.commentId);
+      // The page refetches only on this event; without it the message stays shown as held.
+      expect(updates).toContain(s.issueId);
+    } finally { unsubscribe(); resetProcessRunAdmissionForTests(); }
   }, 120_000);
 
   it("control: outside the sweep, the production authorization already refuses the cancelled task", async () => {
