@@ -1,4 +1,4 @@
-import { and, eq, gt, lt, ne, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, lt, ne, or, sql } from "drizzle-orm";
 import { agents, agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
@@ -14,7 +14,9 @@ const SESSION_CANNOT_CONTINUE_CODES = new Set(["native_provider_state_incompatib
   // A typed refusal of the exact resume (NATIVE_CHECKPOINT_RESUME_REFUSED): the saved session was refused.
   "native_checkpoint_resume_refused",
   // A typed admission refusal (account binding mismatch, session state unavailable): the saved session was refused by the runner.
-  "runner_task_admission_rejected"]);
+  "runner_task_admission_rejected",
+  // A typed session.open rejection that requires action (authentication, permission, invalid request): the provider refused to start a session; it needs a fresh one.
+  "native_provider_startup_rejected"]);
 const RETAINED_BINDING_MISSING = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -23,6 +25,9 @@ const RUNNER_PROCESS_LOST_CODES = new Set(["native_runner_process_exited", "proc
 /** The Pi driver's own failed turn when its Pi process died on a signal (paperclip-pi-driver pi-rpc-driver.ts). An
  * exit code is not process loss: Pi can exit on its own for a session or provider error. */
 const PI_KILLED_ON_SIGNAL = "^Pi exited unexpectedly \\(SIG[A-Z0-9]+\\)$";
+
+const INTERVAL_PAGE_SIZE = 64;
+const INTERVAL_PAGE_LIMIT = 200;
 
 /** A run that ends the use of its session. ONE list, used for the source of a keep and for every run between it and the checkpoint's owner:
  * a code that says the session can never be loaded, a refused exact resume (`error` then holds a composite text; the refusal is kept apart), a missing retained
@@ -165,20 +170,25 @@ export async function retryKeepsSession(tx: Db, input: {
   const settled = async (runId: string) => {
     const [owner] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId))).limit(1);
     if (!owner || owner.createdAt >= source.createdAt || owner.status !== "succeeded" || await sessionVetoed(tx, owner)) return false;
-    const between = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
-      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
-      ne(heartbeatRuns.id, runId), ne(heartbeatRuns.id, source.id),
-      gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt))).limit(64);
-    for (const run of between) {
-      // A run in between VETOES when it made provider progress, or when it carries any veto of the source (with or without progress: session selection skips an
-      // unstarted failed attempt like a workspace-busy cancellation, but that run may have refused this session).
-      if (run.sessionIdAfter !== null || await sessionVetoed(tx, run)) return false;
-      const [progressed] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, input.companyId),
-        eq(heartbeatRunEvents.runId, run.id),
-        sql`(${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%')`)).limit(1);
-      if (progressed) return false;
+    // The WHOLE interval, not a window: progress in one SQL test, vetoes page by page in (createdAt, id) order to the end. An interval too long to finish
+    // is not trusted (the keep is refused).
+    const interval = and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
+      eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, runId), ne(heartbeatRuns.id, source.id),
+      gt(heartbeatRuns.createdAt, owner.createdAt), lt(heartbeatRuns.createdAt, source.createdAt));
+    const [progressed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(interval, or(isNotNull(heartbeatRuns.sessionIdAfter),
+      sql`exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+        and (${heartbeatRunEvents.eventType} in ('turn.started', 'turn.completed') or ${heartbeatRunEvents.eventType} like 'item.%'))`))).limit(1);
+    if (progressed) return false;
+    let cursor: { createdAt: Date; id: string } | null = null;
+    for (let page = 0; page < INTERVAL_PAGE_LIMIT; page++) {
+      const rows: Array<typeof heartbeatRuns.$inferSelect> = await tx.select().from(heartbeatRuns).where(cursor ? and(interval, or(gt(heartbeatRuns.createdAt, cursor.createdAt),
+        and(eq(heartbeatRuns.createdAt, cursor.createdAt), gt(heartbeatRuns.id, cursor.id)))) : interval)
+        .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(INTERVAL_PAGE_SIZE);
+      for (const run of rows) if (await sessionVetoed(tx, run)) return false;
+      if (rows.length < INTERVAL_PAGE_SIZE) return true;
+      cursor = { createdAt: rows[rows.length - 1]!.createdAt, id: rows[rows.length - 1]!.id };
     }
-    return true;
+    return false;
   };
   if (checkpointOwner !== null && !await settled(checkpointOwner)) return false;
   if (savedRunId === source.id || savedRunId === checkpointOwner) return true;
