@@ -54,6 +54,10 @@ const MAX_TERMINAL_SETTLEMENT_EVENTS: usize = MAX_PENDING_CALLS + MAX_EVENTS_PER
 const MAX_QUEUED_PROVIDER_EVENTS: usize =
     MAX_REGULAR_QUEUED_PROVIDER_EVENTS + MAX_TERMINAL_SETTLEMENT_EVENTS;
 const MAX_RECEIPT_LIMIT_INTERRUPT_ATTEMPTS: u8 = 3;
+/// Ours: unusable stdout frames in a row, with no turn completed between
+/// them, after which the provider is no longer restored: the last one fails
+/// the session as an ordinary unclean provider exit.
+const MAX_UNUSABLE_FRAMES_WITHOUT_PROGRESS: u32 = 3;
 const RECEIPT_LIMIT_INTERRUPT_TERMINAL_DEADLINE_MS: u64 = 2_000;
 const RECEIPT_LIMIT_ACCEPTED_TERMINAL_DEADLINE_MS: u64 = 30_000;
 const GENERIC_INVALID_TOOL_CALL_MESSAGE: &str = "Paperclip rejected this semantic tool call";
@@ -2233,6 +2237,8 @@ pub struct CodexCommandExecutor {
     /// Ours: the provider was dropped for an unusable stdout frame and its
     /// restore has not run yet. A result for its open turn waits for it.
     unusable_frame_restore_owed: bool,
+    /// Ours: unusable-frame exits since this runner last saw a turn complete.
+    unusable_frames_without_progress: u32,
     restore_error: Option<DurableRunnerError>,
     opencode_launch_profile: Option<OpenCodeLaunchProfile>,
     cursor_cloud_launch_profile: Option<CursorCloudLaunchProfile>,
@@ -2266,6 +2272,7 @@ impl CodexCommandExecutor {
             event_identity: None,
             restore_checked: false,
             unusable_frame_restore_owed: false,
+            unusable_frames_without_progress: 0,
             restore_error: None,
             opencode_launch_profile: None,
             cursor_cloud_launch_profile: None,
@@ -6144,6 +6151,11 @@ impl CodexCommandExecutor {
                         .state
                         .as_ref()
                         .is_some_and(|state| goal_continues_after_turn(state, goal_remains_active));
+                    if terminal_event_type.as_deref() == Some("turn.completed") {
+                        // Ours: a completed turn is progress; unusable frames
+                        // after it are counted afresh.
+                        self.unusable_frames_without_progress = 0;
+                    }
                     if terminal_event_type.as_deref() == Some("turn.completed") && !run_continues {
                         self.retain_completed_accounting_tail()?;
                     }
@@ -6431,7 +6443,14 @@ impl CodexCommandExecutor {
                         .as_ref()
                         .and_then(CodexProvider::unusable_frame);
                     self.provider = None;
-                    if let (false, Some((frame_kind, frame_bytes))) = (success, unusable_frame) {
+                    if !success && unusable_frame.is_some() {
+                        self.unusable_frames_without_progress =
+                            self.unusable_frames_without_progress.saturating_add(1);
+                    }
+                    let unusable_frames = self.unusable_frames_without_progress;
+                    let restorable_frame = unusable_frame
+                        .filter(|_| unusable_frames < MAX_UNUSABLE_FRAMES_WITHOUT_PROGRESS);
+                    if let (false, Some((frame_kind, frame_bytes))) = (success, restorable_frame) {
                         // Ours: the provider ended on a stdout frame the Runner
                         // could not use (cut off at EOF, or not JSON-RPC). Treat
                         // it as process loss, as a Runner restart would: record
@@ -6452,7 +6471,11 @@ impl CodexCommandExecutor {
                                 "lastOutputAgeMs": last_output_age_ms,
                                 "stderrTail": stderr_tail,
                                 "processGeneration": process_generation,
-                                "unusableStdoutFrame": { "kind": frame_kind, "bytes": frame_bytes },
+                                "unusableStdoutFrame": {
+                                    "kind": frame_kind,
+                                    "bytes": frame_bytes,
+                                    "withoutProgress": unusable_frames,
+                                },
                             }),
                         });
                         self.unusable_frame_restore_owed = true;
@@ -6467,18 +6490,29 @@ impl CodexCommandExecutor {
                         // Diagnostic only: session.failed does not reach the run's
                         // events, so record the process exit where it does. A
                         // regular, non-fatal push: it never changes the runner's flow.
+                        let mut payload = json!({
+                            "provider": state.config.provider,
+                            "code": "provider_process_exited",
+                            "exitCode": exit_code,
+                            "signal": signal,
+                            "lastOutputAgeMs": last_output_age_ms,
+                            "stderrTail": stderr_tail,
+                            "processGeneration": process_generation,
+                        });
+                        // Ours: an unusable frame past the restore bound fails the
+                        // session here, like any unclean exit; name its cause.
+                        if let Some((frame_kind, frame_bytes)) = unusable_frame {
+                            payload["unusableStdoutFrame"] = json!({
+                                "kind": frame_kind,
+                                "bytes": frame_bytes,
+                                "withoutProgress": unusable_frames,
+                                "restoresExhausted": true,
+                            });
+                        }
                         let _ = state.push_event(NormalizedProviderEvent {
                             event_type: "harness.diagnostic".to_owned(),
                             priority: EventPriority::P0,
-                            payload: json!({
-                                "provider": state.config.provider,
-                                "code": "provider_process_exited",
-                                "exitCode": exit_code,
-                                "signal": signal,
-                                "lastOutputAgeMs": last_output_age_ms,
-                                "stderrTail": stderr_tail,
-                                "processGeneration": process_generation,
-                            }),
+                            payload,
                         });
                         // The durable terminal remains the run outcome. Use the
                         // provider's generation correlation only to decide

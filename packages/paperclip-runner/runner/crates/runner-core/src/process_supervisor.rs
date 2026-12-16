@@ -886,16 +886,22 @@ pub(crate) struct StdoutFragment {
     pub(crate) valid_utf8: bool,
 }
 
+/// Ours: the reader's record of the unterminated final stdout line, bound to
+/// that exact queued item by its ordinal among the stdout items (lines and
+/// read errors) the reader sent, counting from 1.
+type StdoutFragmentSlot = Arc<std::sync::Mutex<Option<(u64, StdoutFragment)>>>;
+
 fn forward_bounded_output<R: io::Read + Send + 'static>(
     reader: R,
     sender: SyncSender<ProcessOutput>,
-    fragment: Option<Arc<std::sync::Mutex<Option<StdoutFragment>>>>,
+    fragment: Option<StdoutFragmentSlot>,
     #[cfg(unix)] wake: Arc<UnixStream>,
     stdout: bool,
     max_line_bytes: usize,
 ) {
     thread::spawn(move || {
         let mut reader = BufReader::new(reader);
+        let mut sent_stdout_items: u64 = 0;
         loop {
             let output = match read_bounded_frame(&mut reader, max_line_bytes) {
                 Ok(BoundedFrame::Line(line)) if stdout => ProcessOutput::Stdout(line),
@@ -908,10 +914,13 @@ fn forward_bounded_output<R: io::Read + Send + 'static>(
                     let decoded = String::from_utf8(bytes);
                     if let Some(fragment) = fragment.as_ref() {
                         if let Ok(mut slot) = fragment.lock() {
-                            *slot = Some(StdoutFragment {
-                                bytes: length,
-                                valid_utf8: decoded.is_ok(),
-                            });
+                            *slot = Some((
+                                sent_stdout_items + 1,
+                                StdoutFragment {
+                                    bytes: length,
+                                    valid_utf8: decoded.is_ok(),
+                                },
+                            ));
                         }
                     }
                     match decoded {
@@ -942,8 +951,15 @@ fn forward_bounded_output<R: io::Read + Send + 'static>(
                 }
             };
             let terminal_output = matches!(&output, ProcessOutput::StdoutError(_));
+            let stdout_item = matches!(
+                &output,
+                ProcessOutput::Stdout(_) | ProcessOutput::StdoutError(_)
+            );
             if sender.send(output).is_err() {
                 return;
+            }
+            if stdout_item {
+                sent_stdout_items += 1;
             }
             // Notify only after enqueueing. A full nonblocking wake socket is
             // already readable; it must never backpressure the output reader.
@@ -1041,7 +1057,10 @@ pub struct SupervisedProcess {
     stdout_closed: Cell<bool>,
     stdout_failed: Cell<bool>,
     /// Ours: set by the stdout reader when the final stdout line ended at EOF.
-    stdout_fragment: Arc<std::sync::Mutex<Option<StdoutFragment>>>,
+    stdout_fragment: StdoutFragmentSlot,
+    /// Ours: how many stdout items (lines and read errors) were received,
+    /// so the fragment record applies only to the item it was made for.
+    received_stdout_items: Cell<u64>,
     /// Diagnostic only: the provider's most recent stderr lines (bounded).
     recent_stderr: RefCell<VecDeque<String>>,
     process_group_id: u32,
@@ -1306,6 +1325,7 @@ impl SupervisedProcess {
             stdout_closed: Cell::new(false),
             stdout_failed: Cell::new(false),
             stdout_fragment,
+            received_stdout_items: Cell::new(0),
             recent_stderr: RefCell::new(VecDeque::new()),
             process_group_id,
             shutdown_grace,
@@ -1387,7 +1407,14 @@ impl SupervisedProcess {
     fn observe_output(&self, output: &ProcessOutput) {
         match output {
             ProcessOutput::StdoutClosed => self.stdout_closed.set(true),
-            ProcessOutput::StdoutError(_) => self.stdout_failed.set(true),
+            ProcessOutput::StdoutError(_) => {
+                self.stdout_failed.set(true);
+                self.received_stdout_items
+                    .set(self.received_stdout_items.get() + 1);
+            }
+            ProcessOutput::Stdout(_) => self
+                .received_stdout_items
+                .set(self.received_stdout_items.get() + 1),
             _ => {}
         }
     }
@@ -1419,9 +1446,16 @@ impl SupervisedProcess {
 
     /// Diagnostic only: the most recent stderr lines seen while reading stdout.
     /// Ours: the typed record of a final stdout line that ended at EOF without
-    /// a newline, if the reader has seen one.
+    /// a newline, only when that line (or its read error) is the stdout item
+    /// most recently received. An earlier line never matches it.
     pub(crate) fn stdout_fragment(&self) -> Option<StdoutFragment> {
-        self.stdout_fragment.lock().ok().and_then(|slot| *slot)
+        let received = self.received_stdout_items.get();
+        self.stdout_fragment
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .filter(|(ordinal, _)| *ordinal == received)
+            .map(|(_, fragment)| fragment)
     }
 
     pub(crate) fn recent_stderr(&self) -> Vec<String> {

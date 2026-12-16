@@ -303,6 +303,49 @@ fn base64_encode(input: &[u8]) -> String {
     encoded
 }
 
+/// Ours: where a trace already written in this run left off, as
+/// `(next frame id, next rust_native debug sequence, captured frame bytes)`.
+/// A missing or unreadable file starts a new trace; a malformed record is
+/// skipped (the trace store's integrity pass classifies it).
+fn provider_trace_resume_point(trace_path: &Path) -> (u64, u64, usize) {
+    use std::io::BufRead;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TraceRecordPosition {
+        kind: Option<String>,
+        frame_id: Option<u64>,
+        byte_length: Option<usize>,
+        debug_channel: Option<String>,
+        debug_sequence: Option<u64>,
+    }
+    let mut next_frame_id = 1;
+    let mut next_debug_sequence = 1;
+    let mut captured_bytes: usize = 0;
+    let Ok(file) = fs::File::open(trace_path) else {
+        return (next_frame_id, next_debug_sequence, captured_bytes);
+    };
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let Ok(record) = serde_json::from_str::<TraceRecordPosition>(&line) else {
+            continue;
+        };
+        if record.kind.as_deref() == Some("frame") {
+            if let Some(frame_id) = record.frame_id {
+                next_frame_id = next_frame_id.max(frame_id.saturating_add(1));
+            }
+            captured_bytes = captured_bytes.saturating_add(record.byte_length.unwrap_or(0));
+        }
+        if record.debug_channel.as_deref() == Some("rust_native") {
+            if let Some(sequence) = record.debug_sequence {
+                next_debug_sequence = next_debug_sequence.max(sequence.saturating_add(1));
+            }
+        }
+    }
+    (next_frame_id, next_debug_sequence, captured_bytes)
+}
+
 struct ProviderTraceSink {
     sender: Option<mpsc::SyncSender<String>>,
     writer: Option<thread::JoinHandle<()>>,
@@ -327,6 +370,11 @@ impl ProviderTraceSink {
     }
 
     fn at_path(trace_path: PathBuf, max_bytes: usize) -> Self {
+        // Ours: a provider restored in the same run appends to the same trace.
+        // Continue its frame ids, debug sequence and capture budget, as the
+        // TypeScript trace sink does, instead of starting them again.
+        let (next_frame_id, next_debug_sequence, captured_bytes) =
+            provider_trace_resume_point(&trace_path);
         // Trace delivery is deliberately bounded and lossy. A full spool or a
         // failed debug writer can mark evidence incomplete, but can never
         // backpressure provider execution or the durable PRP channel.
@@ -362,9 +410,9 @@ impl ProviderTraceSink {
             sender: Some(sender),
             writer: Some(writer),
             writer_error,
-            next_frame_id: 1,
-            next_debug_sequence: 1,
-            captured_bytes: 0,
+            next_frame_id,
+            next_debug_sequence,
+            captured_bytes,
             max_bytes,
             truncated: false,
             incomplete_reason: None,
@@ -3134,13 +3182,14 @@ impl CodexProvider {
                 };
             };
             self.last_stdout_at = Some(std::time::Instant::now());
-            // Ours: the reader's typed record says this final line ended at EOF
-            // without a newline. If it is not a complete JSON-RPC frame, the
-            // provider stopped mid-write: trace its size, not its contents.
+            // Ours: the reader's typed record says this very line (the record is
+            // bound to the item, not matched by size) ended at EOF without a
+            // newline. If it is not a complete JSON-RPC frame, the provider
+            // stopped mid-write: trace its size, not its contents.
             if let Some(fragment) = self
                 .process
                 .stdout_fragment()
-                .filter(|fragment| fragment.valid_utf8 && fragment.bytes == line.len())
+                .filter(|fragment| fragment.valid_utf8)
             {
                 if parse_provider_message(&line).is_err() {
                     self.trace_unterminated_frame(fragment.bytes);
