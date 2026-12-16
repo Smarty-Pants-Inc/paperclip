@@ -1,0 +1,81 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues,
+  nativeRunFinalizations } from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { NativeProviderTerminalFailure } from "../../vendor/paperclip-runner/index.js";
+import * as controllerProcess from "../controller-process-identity.js";
+import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
+
+// A box lost mid-turn, without a Stop. Runner supervision found the box deleted (the provider's inspection of the
+// lease's box answered "destroyed"), and the live turn's notification stream failed closed with that cause. The run's
+// coordinator is written from the classifier's code and its disposition, and the same-run resume is claimed from the
+// database. Before the fix that terminal was permanent: no claim, and the task sat until a person acted.
+// The typed loss runner supervision raises (RunnerSandboxLostError), word for word.
+const BOX_DESTROYED = "runner_sandbox_lost: the box running this conversation was deleted (provider inspection of its lease).";
+const supervisionFailure = (cause: string) => new NativeProviderTerminalFailure("notification_transport_failed", false,
+  `Notification transport failed closed: runner_process_termination_unconfirmed: runnerd process supervision failed: ${cause}`);
+
+describe("a box lost mid-turn without a Stop, in the database", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let db: ReturnType<typeof createDb>;
+  let companyId: string;
+  let agentId: string;
+
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("paperclip-box-lost-claim-");
+    db = createDb(temporary.connectionString);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterAll(async () => temporary?.cleanup());
+  afterEach(async () => { await db.delete(nativeRunFinalizations); });
+  beforeEach(async () => {
+    companyId = randomUUID();
+    agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Box lost", issuePrefix: `BL${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Resume agent", adapterType: "codex_local", status: "running" });
+  });
+
+  /** The failed run and its coordinator as the executor records them for this failure. */
+  async function failedRun(failure: Error) {
+    const code = nativeSessionFailureSourceCode(failure);
+    const disposition = nativeSessionFailureDisposition(1, new Date(), code);
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Box lost mid-turn", status: "in_progress",
+      assigneeAgentId: agentId, workMode: "standard" });
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId, nativeIssueId: issueId, status: "failed", runtimeMode: "native",
+      runtimeModeResolvedAt: new Date(), contextSnapshot: { issueId }, startedAt: new Date(), finishedAt: new Date(),
+      errorCode: code, error: failure.message,
+      runnerProfileJson: {
+        mode: "native",
+        nativeExecutionInput: { schema: "paperclip.native-execution-input.v1", binding: { runId } },
+        sessionCheckpoint: { backendKind: "codex_app_server", sessionId: "persisted-session", identity: { runId },
+          providerSessionId: "provider-session", activeTurnId: "active-turn" },
+      },
+    });
+    const current = await controllerProcess.currentControllerProcess();
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, attempt: 1, controllerHostHash: current.hostHash,
+      phase: disposition.phase, failureCode: code, nextAttemptAt: new Date(0), recoveryState: "resuming_session",
+    } as typeof nativeRunFinalizations.$inferInsert);
+    return { runId, code, phase: disposition.phase };
+  }
+
+  it("claims the same-run resume of a run whose box the provider reported destroyed", async () => {
+    const { runId, code, phase } = await failedRun(supervisionFailure(BOX_DESTROYED));
+    expect({ code, phase }).toEqual({ code: "runner_sandbox_lost", phase: "retryable_failure" });
+    const claims = await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] });
+    expect(claims).toEqual([{ runId, leaseOwner: expect.stringContaining("default:resume:"), attempt: 1 }]);
+    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0])
+      .toMatchObject({ phase: "observed" });
+  });
+
+  it("keeps a supervision failure that is not a proven box loss permanent: no claim", async () => {
+    // Boat answers a missing command with the same 404: not proof the box is gone.
+    const { runId, code, phase } = await failedRun(supervisionFailure("Boat API call failed (404)"));
+    expect({ code, phase }).toEqual({ code: "native_provider_terminal_failed", phase: "terminal_failure" });
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "default", runIds: [runId] })).toEqual([]);
+  });
+});
