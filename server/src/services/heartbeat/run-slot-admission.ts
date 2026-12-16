@@ -2,6 +2,7 @@ import { agents, agentWakeupRequests, companies, heartbeatRuns, issueComments, i
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
+import { countRunsAheadInServerLine, readServerRunningCount } from "./server-run-line.js";
 
 export class AgentRunSlotsFull extends Error {
   constructor(readonly agentId: string, readonly running: number, readonly limit: number) {
@@ -11,6 +12,12 @@ export class AgentRunSlotsFull extends Error {
 }
 
 export class ServerRunSlotsFull extends Error {}
+
+/** The server has a free slot, but it belongs to a company ahead of this claim in the server line. */
+export class ServerRunLineYield extends ServerRunSlotsFull {}
+
+/** A broad dispatch pass's turn in the server line: its first claim takes a free slot without the line check. */
+export type ServerRunTurn = { held: boolean };
 
 export function serverRunLimit(): number | null {
   const value = process.env.PAPERCLIP_SERVER_MAX_RUNNING_RUNS;
@@ -117,14 +124,25 @@ export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: C
   return true;
 }
 
-export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun) {
-  if (await assertAgentLocalRunSlotFree(tx, run)) await assertServerRunSlotFree(tx, run);
+export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun, turn?: ServerRunTurn) {
+  if (await assertAgentLocalRunSlotFree(tx, run)) await assertServerRunSlotFree(tx, run, turn);
 }
 
-export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id">) {
-  if (serverRunLimit() === null) return;
+export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">,
+  run: Pick<ClaimingRun, "id" | "companyId">, turn?: ServerRunTurn) {
+  const limit = serverRunLimit();
+  if (limit === null) return;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
-  // A separate READ COMMITTED statement sees claims committed while we waited.
-  if (await serverRunAtCapacity(tx) && !(await readOwnerChatRunIds(tx, [run.id])).has(run.id))
-    throw new ServerRunSlotsFull("The server has no free run slots.");
+  // Separate READ COMMITTED statements see claims committed while we waited.
+  const free = limit - await readServerRunningCount(tx, limit);
+  const ownerChat = async () => (await readOwnerChatRunIds(tx, [run.id])).has(run.id);
+  if (free <= 0) {
+    if (!(await ownerChat())) throw new ServerRunSlotsFull("The server has no free run slots.");
+    return;
+  }
+  // A freed slot goes to the server line, not to whichever pass claims first: the broad
+  // pass hands out turns in line order, and any other claim gives way to companies ahead.
+  if (turn?.held) return;
+  if (await countRunsAheadInServerLine(tx, run, free) >= free && !(await ownerChat()))
+    throw new ServerRunLineYield("The free server run slots belong to runs ahead in the server line.");
 }
