@@ -466,8 +466,9 @@ type RunnerTimeSegment = ReturnType<typeof splitTranscriptAtAnchors>[number];
  * the rest below it, live and settled alike (#26942). A note splits only where the turn has activity on both sides
  * of it and before the turn's final, so a slot's last part always holds its final and its saved replies.
  * `slotOf` keeps each part's steering slot (every slot-keyed lookup reads it); `idSuffix` names a part before a note.
- * `workMs` are the run's saved work marks: a compact read (after a reload) leaves the work out of the transcript, but
- * its marks still say on which side of a note the work happened, so it splits where the full read does (#27265).
+ * `workMs` are the run's saved work marks: a settled run's compact read (after a reload) leaves the work out of the
+ * transcript, but its marks still say on which side of a note the work happened, so it splits where the full read does.
+ * A live run passes none, so its settled parts and its live tail split alike.
  */
 function splitRunnerAtOwnNotes(slotSegments: readonly RunnerTimeSegment[], noteMs: readonly number[], workMs: readonly number[] = []) {
   const segments: RunnerTimeSegment[] = [];
@@ -3855,7 +3856,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         steeringSlotsByRun.get(source.id)?.map(slot => slot.afterEventSeq),
       );
       const { segments, slotOf, idSuffix } = sourceIsPaperclipRunner
-        ? splitRunnerAtOwnNotes(slotSegments, ownNoteMs(source.id, entries), workMarkMs(source.id))
+        ? splitRunnerAtOwnNotes(slotSegments, ownNoteMs(source.id, entries),
+          isTerminalRunStatus(source.status) && (compactNativeRunIds.has(source.id) || inspectedRunIds.has(source.id))
+            ? workMarkMs(source.id) : [])
         : { segments: slotSegments, slotOf: slotSegments.map((_, index) => index), idSuffix: slotSegments.map(() => "") };
       const firstOfSlot = (index: number) => index === 0 || slotOf[index - 1] !== slotOf[index];
       const activeSegmentIndex = Math.max(0, segments.findLastIndex((segment, index) =>
