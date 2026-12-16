@@ -5,7 +5,7 @@ import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, budgetPolicies, companies, costEvents, createDb,
-  heartbeatRuns, issues, nativeRunFinalizations, projects } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, projects } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -79,7 +79,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
   }
 
   const runStatus = (id: string) => db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(r => r[0]?.status);
-  const pausedRecords = (companyId: string, agentId: string) => db.select({ id: activityLog.id }).from(activityLog)
+  const pausedRecords = (companyId: string, agentId: string) => db.select({ id: activityLog.id, details: activityLog.details }).from(activityLog)
     .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.paused")));
 
   let refusals = 0;
@@ -108,6 +108,8 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
 
     expect(pause.status).toBe(200);
     expect(pause.body).toMatchObject({ id: agentId });
+    // No run's turn handling was deferred: the answer names no run.
+    expect(pause.body.stop).toBeUndefined();
     expect(await runStatus(firstLive)).toBe("cancelled");
     expect(await runStatus(secondLive)).toBe("cancelled");
     expect(await pausedRecords(companyId, agentId)).toHaveLength(1);
@@ -117,6 +119,33 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(silentRow?.status).toBe("running");
     expect(silentRow?.result).toMatchObject({ cancellation: expect.any(Object), startupCancellation: expect.any(Object),
       nativeCancellation: { dispatchState: "pending", intentId: expect.any(String) } });
+  }, 90_000);
+
+  // A person's Pause of a live Pi turn defers its handling to the run's accepted result instead of
+  // cancelling the run. The Pause names that run, and only it: a recorded Stop pending its owner is not named.
+  it("a Pause names a run inside a live Pi turn as turn_deferred, beside a pending run it does not name, and answers 200", async () => {
+    // This is an api process: it only reads that a turn is active, and sends no interrupt.
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_SERVER_ROLE", "api");
+    const companyId = await newCompany();
+    const { agentId, runIds: [turnRunId, pendingRunId, liveRunId] } = await agentWithRuns(companyId, ["pending", "pending", "live"]);
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } })
+      .where(eq(heartbeatRuns.id, turnRunId!));
+    await db.insert(heartbeatRunEvents).values({ companyId, runId: turnRunId!, agentId, seq: 1, eventType: "turn.started",
+      payload: { prpEvent: { turnId: "turn-1" } } });
+
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+
+    expect(await runStatus(liveRunId!)).toBe("cancelled");
+    // The turn's run is still live when the Pause answers; so is the run whose owner has not acknowledged its Stop.
+    expect(await runStatus(turnRunId!)).toBe("running");
+    expect(await runStatus(pendingRunId!)).toBe("running");
+    const runs = [{ runId: turnRunId, reason: "turn_deferred" }];
+    const paused = await pausedRecords(companyId, agentId);
+    expect(paused).toHaveLength(1);
+    expect(paused[0]!.details).toEqual({ stop: { state: "stop_pending", runIds: [turnRunId], runs } });
+    expect(pause.status).toBe(200);
+    expect(pause.body).toMatchObject({ id: agentId, stop: { state: "pending", runIds: [turnRunId], runs } });
   }, 90_000);
 
   it.each(["held", "pending"] as const)("a person's Pause stops the other run and records the pause when one run's Stop fails (%s)", async (kind) => {

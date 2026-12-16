@@ -6393,7 +6393,10 @@ export function agentRoutes(
 
     // The pause is committed. A run that cannot take its Stop does not undo it: the pause is still recorded.
     let stopError: unknown = null;
-    try { await heartbeat.cancelActiveForAgent(id); } catch (error) { stopError = error; }
+    const turnDeferred: string[] = [];
+    try { await heartbeat.cancelActiveForAgent(id, undefined, turnDeferred); } catch (error) { stopError = error; }
+    // A live Pi turn whose Pause was deferred to its accepted result is still running: the pause names it.
+    const runs = turnDeferred.map(runId => ({ runId, reason: "turn_deferred" as const }));
 
     await logActivity(db, {
       companyId: agent.companyId,
@@ -6403,6 +6406,7 @@ export function agentRoutes(
       action: "agent.paused",
       entityType: "agent",
       entityId: agent.id,
+      ...(runs.length ? { details: { stop: { state: "stop_pending", runIds: turnDeferred, runs } } } : {}),
     });
 
     // A Stop recorded for an owner that has not acknowledged it yet (409 native_stop_pending)
@@ -6410,7 +6414,7 @@ export function agentRoutes(
     if (stopError && !(stopError instanceof HttpError && stopError.status === 409
       && (stopError.details as { code?: unknown } | undefined)?.code === "native_stop_pending")) throw stopError;
 
-    res.json(redactAgentRowForResponse(agent));
+    res.json({ ...redactAgentRowForResponse(agent), ...(runs.length ? { stop: { state: "pending", runIds: turnDeferred, runs } } : {}) });
   });
 
   router.post("/agents/:id/resume", async (req, res) => {

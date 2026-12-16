@@ -2044,11 +2044,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
   }
 
+  /** A live Pi turn whose agent Pause is deferred to its accepted result is not cancelled here: it is
+   * still running when this returns, and its run id is added to turnDeferred for the Pause to name. */
   async function cancelActiveForAgentInternal(
     agentId: string,
     reason = "Cancelled due to agent pause",
     errorCode = "cancelled",
     stop: StopInvocationOptions = {},
+    turnDeferred: string[] = [],
   ) {
     const runs = await db
       .select({ id: heartbeatRuns.id })
@@ -2066,7 +2069,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     let failure: { error: unknown } | null = null;
     for (const run of runs) {
       try {
-        if (await deferManualPauseForAcceptedResult(db, run.id, reason) || await keepQueuedRunForCompanyPause(db, run.id, reason, stop)) continue;
+        if (await deferManualPauseForAcceptedResult(db, run.id, reason)) { turnDeferred.push(run.id); continue; }
+        if (await keepQueuedRunForCompanyPause(db, run.id, reason, stop)) continue;
         await cancelRunInternal(run.id, reason, { errorCode, nativeAckWaitMs: 0 });
       } catch (error) {
         failure = keepStopFailure(failure, error);
