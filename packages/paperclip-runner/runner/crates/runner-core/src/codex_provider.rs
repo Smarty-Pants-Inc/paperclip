@@ -2887,30 +2887,21 @@ impl CodexProvider {
         }))
     }
 
-    /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
-    /// After an exit, first read the lines still queued (bounded wait, ends at
-    /// stderr close). Ours: then report the supervisor's record, which keeps
-    /// every stderr line any reader took for this turn, in arrival order, each
-    /// redacted and whole (a longer line is withheld, never cut): the lines
-    /// read by the turn's polling as well as those read while waiting for a
-    /// reply. Whole lines are dropped, oldest first, until the joined tail,
-    /// redacted again as a whole (as every later save of the event redacts its
-    /// strings), fits 4 KiB untruncated, so no later redaction cuts it.
-    pub(crate) fn recent_stderr_tail(&mut self) -> String {
+    /// Diagnostic only: the provider's exit as its streams show it, with no
+    /// stderr text. After an exit, first take the lines still queued (bounded
+    /// wait, ends at stderr close). Ours: then report how many stderr lines and
+    /// bytes any reader took for this turn, and which readers reached the end
+    /// of their stream. Stderr text is withheld: it can carry credentials no
+    /// redaction in the Runner can recognise, and this record is saved.
+    pub(crate) fn exit_stream_reason(&mut self) -> Value {
         self.drain_provider_diagnostics(Duration::from_millis(200));
-        let lines = self.process.recent_stderr();
-        let fits = |text: &str| text.len() <= 4096;
-        for first in 0..lines.len() {
-            let joined = lines[first..].join("\n");
-            if !fits(&joined) {
-                continue;
-            }
-            let redacted = redact_text(&joined);
-            if fits(&redacted) && fits(&redact_text(&redacted)) {
-                return redacted;
-            }
-        }
-        String::new()
+        let (lines, bytes, stdout_eof, stderr_eof) = self.process.exit_stream_facts();
+        json!({
+            "stderrLines": lines,
+            "stderrBytes": bytes,
+            "stdoutEof": stdout_eof,
+            "stderrEof": stderr_eof,
+        })
     }
 
     /// Diagnostic only: milliseconds since the provider last wrote a stdout line.
