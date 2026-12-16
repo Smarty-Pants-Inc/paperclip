@@ -22470,10 +22470,11 @@ async function createRunnerdBackendWithinSessionClaim(
   const diagnosticOwner = { companyId: input.execution.binding.companyId,
     runId: input.execution.binding.runId, sessionScope: nativeSessionScopeKey(input.execution) };
   const diagnostics = new NativeSessionDiagnostics(diagnosticOwner, diagnosticOwner,
-    (owner, diagnosticKind, close) => {
+    (owner, diagnosticKind, detail) => {
       const attributes = { companyId: owner.companyId, runId: owner.runId, diagnosticKind };
-      if (close) {
-        logger.info({ ...attributes, ...close, normalizedSessionId: nativeSessionKey(input.execution),
+      if (diagnosticKind === "runner_replaced") logger.warn({ ...attributes, ...detail }, "Native session Runner was replaced in-run");
+      else if (detail) {
+        logger.info({ ...attributes, ...detail, normalizedSessionId: nativeSessionKey(input.execution),
           sessionScopeDigest: createHash("sha256").update(owner.sessionScope).digest("hex") }, "Native session transport close requested");
       } else logger.info(attributes, "Native session diagnostic without an active run recorder");
     },
@@ -22701,6 +22702,7 @@ async function createRunnerdBackendWithinSessionClaim(
         onDiagnostic: message => diagnostics.record(
           `[paperclip-runner] runnerd diagnostic: ${redactSensitiveText(message).slice(-4_096)}\n`,
         ),
+        onRunnerReplaced: exit => diagnostics.runnerReplaced(exit),
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
         runtimeContext:
           "runtimeContext" in input.execution
