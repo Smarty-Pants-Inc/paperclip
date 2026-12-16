@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { currentConversationCommentCondition, isConversationReset } from "../../../services/agent-conversations.js";
-import { undeliveredLegacyUserCommentIds } from "../../../services/explicit-native-continuation.js";
+import { undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { queuedCommentIdsFromWakePayload } from "../../../services/issue-queued-comment-queue.js";
 import { firstTurnClaimedCommentIds } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { nativeSteeringReserved, pendingRoutedSteering } from "../../../services/native-runtime/native-steering-delivery.js";

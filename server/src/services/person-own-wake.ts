@@ -1,4 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests } from "@paperclipai/db";
 
 type WakeSql = { id: SQL; companyId: SQL; requestedByActorType: SQL; payload: SQL; idempotencyKey: SQL };
 // Closed producer audit: these save a run's old input, not a new person's act.
@@ -14,3 +15,16 @@ export function isPersonOwnWakeSql(wake: WakeSql): SQL {
     sql`not (coalesce(jsonb_typeof(${wake.payload}#>'{taskRetry,initiatedBy}') = 'string', false))`,
     sql`not (coalesce(${wake.payload}->'preDispatchInputOnly' = 'true'::jsonb, false))`], sql` and `)})`;
 }
+
+/**
+ * A person's message still owed an answer, the one rule the pause's stop uses to keep "a person's
+ * message" (pausing-new-messages.ts, pause-turn-before-cancel.ts): a person's own wake, or another
+ * message a person's Stop re-admitted "like a later one" (person-stop-before-turn.ts). Never a run's
+ * saved input (continuous-unanswered:, pause-returned:, interaction-retained:, a task retry, input-only).
+ */
+export const personMessageWakeRequestSql = sql`(${isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`,
+  companyId: sql`${agentWakeupRequests.companyId}`, requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
+  payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` })}
+  or (coalesce(${agentWakeupRequests.requestedByActorType} = 'user', false)
+    and left(coalesce(${agentWakeupRequests.idempotencyKey}, ''), length('person-stop-postpress:')) = 'person-stop-postpress:'
+    and not (coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb, false))))`;

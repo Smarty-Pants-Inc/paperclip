@@ -2806,6 +2806,8 @@ export function buildSessionConfigCategoryValues(input: {
   retainPiModel?: boolean;
   /** Hash a Pi session's Runner lifecycle keys as sessions saved before they left the fingerprint did. */
   retainPiEnvironmentLifecycle?: boolean;
+  /** Hash these environment config keys as sessions saved before the pool-key exclusion did (ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION). */
+  retainEnvironmentConfigKeys?: readonly string[];
 }) {
   const sanitizedSecretManifest = sanitizeSecretManifestForConfigFingerprint(
     input.secretManifest,
@@ -2845,7 +2847,8 @@ export function buildSessionConfigCategoryValues(input: {
     issueOverrides: piTurn ? piTurn.issueOverrides : input.issueOverrides,
     workspaceConfig,
     environment: legacy ? input.environment
-      : sessionEnvironment(input.environment, { piReattach: piTurn !== null && input.retainPiEnvironmentLifecycle !== true }),
+      : sessionEnvironment(input.environment, { piReattach: piTurn !== null && input.retainPiEnvironmentLifecycle !== true,
+        retainConfigKeys: input.retainEnvironmentConfigKeys }),
     envBindings: {
       environment: { env: input.environmentEnv },
       project: { env: input.projectEnv },
@@ -2876,6 +2879,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   legacyComposition?: boolean;
   retainPiModel?: boolean;
   retainPiEnvironmentLifecycle?: boolean;
+  retainEnvironmentConfigKeys?: readonly string[];
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
   /** Compatibility candidate only: the saved session's skill versions by key (smarty-dev#25608). */
   previousSkillVersions?: Readonly<Record<string, string>>;
@@ -2942,6 +2946,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     legacyComposition: input.legacyComposition,
     retainPiModel: input.retainPiModel,
     retainPiEnvironmentLifecycle: input.retainPiEnvironmentLifecycle,
+    retainEnvironmentConfigKeys: input.retainEnvironmentConfigKeys,
   });
   let fingerprints = createEffectiveRunConfigFingerprints({ session: categoryValues, secretManifest });
   if (previousPi && fingerprints.sessionFingerprint.fingerprint !== previousPi.fingerprint) {

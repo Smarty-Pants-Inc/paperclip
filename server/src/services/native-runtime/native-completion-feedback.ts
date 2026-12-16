@@ -1,3 +1,4 @@
+import { NATIVE_FINISH_REFUSED_KEY_PREFIX } from "./status-arbiter.js";
 import { readRequiredQualityReview } from "../required-quality-review.js";
 import { pendingTaskRepository } from "../task-workspace-tools.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
@@ -31,6 +32,7 @@ import {
 } from "@paperclipai/db";
 import {
   normalizePrpResultSignals,
+  PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL,
   type PrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
 
@@ -90,6 +92,9 @@ export async function nativeCompletionFeedback(
   runId: string,
   result: PrpStructuredRunResult,
 ): Promise<string> {
+  // The server gives this key to a turn that replied but ended without an accepted finish; a report may not claim it.
+  if (result.continuation?.idempotencyKey?.startsWith(NATIVE_FINISH_REFUSED_KEY_PREFIX))
+    throw new Error("This continuation key is reserved for Paperclip. Report the wait with your own key, or end the turn.");
   const run = await db
     .select()
     .from(heartbeatRuns)
@@ -429,9 +434,7 @@ export async function nativeCompletionFeedback(
     if (chatWait === "not_applicable") {
       const repository = await pendingTaskRepository(db, { companyId: run.companyId, issueId: issue.id, workspaceId: issue.executionWorkspaceId });
       if (repository) throw new Error(repositoryYieldCorrection);
-      throw new Error(
-        "The response_wake report includes an unfinished objective or blocking remaining work without a pending wait condition. Answering a user comment does not pause the task. Continue the authorized work, or report the concrete blocker or required question. Do not repeat completed work.",
-      );
+      throw new Error(PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL);
     }
   }
   // An approval request can be a governed action card, so only a review

@@ -139,7 +139,9 @@ for (const planned of plannedCommands) {
   const result = spawnSync(planned.command, planned.args, {
     cwd: planned.cwd,
     stdio: "inherit",
-    env: planned.args[0] === "exec" && planned.args[1] === "vitest" ? invocationEnv("vitest") : process.env,
+    env: planned.args[0] === "exec" && planned.args[1] === "vitest" ? invocationEnv("vitest")
+      // This lane has Runner binaries, so the fork's native suites join it (scripts/run-vitest-stable.mjs).
+      : planned.args.includes("general-server-native-runner") ? { ...process.env, PAPERCLIP_CI_NATIVE_RUNNER_LANE: "1" } : process.env,
   });
   if (result.status !== 0) {
     process.exit(result.status ?? 1);

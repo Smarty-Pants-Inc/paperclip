@@ -22,6 +22,7 @@ import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { wakeWorkspaceWaitersAfterCommit, wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 
 
 export function projectNativeTerminalRunStatus(
@@ -131,10 +132,13 @@ export async function projectCommittedRun(input: {
   skipLockedRun?: boolean;
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "finishedAt" | "runtimeMode" | "nativePhase" | "nativeIssueId" | "contextSnapshot">;
   coordinator: Pick<typeof nativeRunFinalizations.$inferSelect, "resultId" | "issueId">;
+} & (
+  | { deferPromotion?: undefined; rootDb?: undefined }
   /** input.db is an outer transaction: the caller runs promoteDeferredWorkIntentsAfterCommit after it
-   * commits when this returns true. */
-  deferPromotion?: true;
-}): Promise<boolean> {
+   * commits when this returns true. rootDb is the root handle that wakes workspace-busy waiters after
+   * that outer commit. */
+  | { deferPromotion: true; rootDb: Db }
+)): Promise<boolean> {
   if (!input.coordinator.resultId) return false;
   const resultRow = await input.db
     .select({ terminalState: nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson) })
@@ -221,6 +225,14 @@ export async function projectCommittedRun(input: {
     }
     return after ? { before, after } : null;
   });
+  // The run left running: wake its workspace-busy waiters once the end commits,
+  // before the deferred-work promotion, so a promotion failure cannot skip it.
+  // Under deferPromotion this ran inside the caller's transaction, so the wake
+  // waits for that commit and uses the caller's root handle.
+  if (projected?.before.status === "running") {
+    if (!input.deferPromotion) await wakeWorkspaceWaitersAfterRunEnded(input.db, input.run.id);
+    else wakeWorkspaceWaitersAfterCommit(input.rootDb, input.run.id);
+  }
   if (promotionHeld && !input.deferPromotion) await promoteDeferredWorkIntentsAfterCommit(input.db, promotion);
 
 

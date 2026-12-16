@@ -64,7 +64,8 @@ import {
 } from "./services/native-runtime/native-harness-backup-expiration.js";
 import { registerNativeRunnerEvidenceRetentionWork } from "./services/native-runtime/native-runner-evidence-retention-work.js";
 import { gitRestorePointRetentionService, registerGitRestorePointWork } from "./services/git-restore-point-ledger.js";
-import { remoteWorkspaceSnapshotRetentionService, registerRemoteWorkspaceSnapshotRetentionWork } from "./services/remote-workspace-snapshot-retention.js";
+import { loadRemoteWorkspaceSnapshotRetention } from "./storage/config.js";
+import { canRegisterSnapshotRetention, remoteWorkspaceSnapshotRetentionService, registerRemoteWorkspaceSnapshotRetentionWork } from "./services/remote-workspace-snapshot-retention.js";
 import { startStandardInitialSeed } from "./services/remote-workspace-transport.js";
 import {
   nativeWorkspaceSyncRetentionService,
@@ -117,6 +118,7 @@ import { reconcileAbandonedExecutionControl } from "./services/execution-control
 import { acknowledgeNativeStartupCleanup } from "./services/native-runtime/native-startup-cleanup.js";
 import { NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON } from "./services/native-runtime/native-startup-requeue.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./services/execution-control-work.js";
+import { PERSON_INPUT_PASS_SPACING_MS } from "./services/execution-control-deadline.js";
 import { connectionIntentDeliveryService } from "./services/connection-intent-delivery.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import type { Server, RequestListener } from "node:http";
@@ -255,6 +257,7 @@ import { migrateCloudConfiguration } from "./services/cloud-configuration-migrat
 import { qualifyCloudConfigurationForCurrentImage } from "./services/cloud-configuration-qualification.js";
 import { systemdNotify } from "./services/systemd-notify.js";
 import { flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { toolDiscoveryScheduler } from "./services/tool-discovery-scheduler.js";
 import {
   createEmbeddedPostgresSupervisor,
   type EmbeddedPostgresSupervisor,
@@ -837,6 +840,7 @@ async function startServerWithDatabaseTeardown(
   const restoredCloudRuntimeIdentity = await initializeCloudRuntimeIdentity(db as any);
   if (restoredCloudRuntimeIdentity) config = loadConfig();
   if (isCloudManagedInstance()) initializeRuntimeConfigConsumers(config);
+  toolDiscoveryScheduler.configure({ concurrency: config.toolDiscoveryConcurrency, queueLimit: config.toolDiscoveryQueueLimit });
 
   // The volume-free data gate can refuse to start. Its inputs are the migrated
   // database and the owner marker claimed above, so it runs here: before the
@@ -1623,6 +1627,13 @@ async function startServerWithDatabaseTeardown(
         await deliverBudgetResumeContinuations(db, { ...budgetResumeDelivery,
           resumeTaskRetry: (companyId, requestId) => heartbeat.resumeTaskRetry(companyId, requestId) });
       }, next: executionSchedule.continuation },
+      // A person's input during a recovery back-off: settle and deliver now.
+      // It runs only when a person's input asks, so it keeps a 1-second floor
+      // instead of the system passes' 15-second spacing.
+      { queue: DELIVERY_QUEUES.executionPersonInput, run: async () => {
+        await settleUnrecoverableExecutions(db);
+        await deliverReconciledExecutions(db, heartbeat.wakeup);
+      }, next: async () => null, spacingMs: PERSON_INPUT_PASS_SPACING_MS },
     ] : []),
   ], () => !heartbeatSchedulerStopped);
 
@@ -1833,10 +1844,14 @@ async function startServerWithDatabaseTeardown(
         logger.info(result, "git restore point retention");
       }
     });
-    registerRemoteWorkspaceSnapshotRetentionWork(deliveryWork,
-      remoteWorkspaceSnapshotRetentionService(db as any, { storage: storageService }), result => {
-        if (result.deleted || result.failed) logger.info(result, "remote workspace snapshot retention");
-      });
+    const snapshotRetention = config.remoteWorkspaceSnapshotRetention ?? loadRemoteWorkspaceSnapshotRetention();
+    trackHeartbeatSchedulerWork(startupTimeline.background("remote_workspace_snapshot_retention", async () => {
+      if (!await canRegisterSnapshotRetention(db, snapshotRetention) || heartbeatSchedulerStopped) return;
+      registerRemoteWorkspaceSnapshotRetentionWork(deliveryWork,
+        remoteWorkspaceSnapshotRetentionService(db, { storage: storageService, ...snapshotRetention }), result => {
+          if (result.deleted || result.failed) logger.info(result, "remote workspace snapshot retention");
+        });
+    }));
     // Opt-in (PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE=created-seed): the known first version of a new empty folder.
     startStandardInitialSeed();
     if (config.nativeWorkspaceSyncRetentionEnabled) {

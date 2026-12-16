@@ -108,6 +108,39 @@ async function probeHolder(runner: CommandManagedRuntimeRunner, holder: SandboxR
   return "unproven";
 }
 
+// One sandbox command for every holder. A finished session's Runner has no
+// process left, so its pid has no /proc entry and needs no full check; only a
+// pid that still exists runs the per-holder check script. Each holder's exit
+// code is printed in order, so the cost is one command, not one per session.
+export const SANDBOX_RUNNER_HOLDER_BATCH_CHECK_SCRIPT = [
+  "set -u",
+  'check=$1; shift',
+  'while test $# -ge 5; do',
+  '  if test -d /proc/self && test -n "$4" && test ! -e "/proc/$4" && ! kill -0 "$4" 2>/dev/null; then code=45',
+  '  else code=0; sh -c "$check" paperclip-runner-port-holder-check "$1" "$2" "$3" "$4" "$5" || code=$?; fi',
+  '  printf "%s\\n" "$code"; shift 5',
+  "done",
+  'printf "END\\n"',
+].join("\n");
+
+async function probeHolders(runner: CommandManagedRuntimeRunner, holders: SandboxRunnerHolder[]) {
+  if (!holders.length) return [];
+  // One holder is one command either way.
+  if (holders.length === 1) return [await probeHolder(runner, holders[0]!)];
+  const result = await runner.execute({
+    command: "sh",
+    args: ["-c", SANDBOX_RUNNER_HOLDER_BATCH_CHECK_SCRIPT, "paperclip-runner-port-holder-batch", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
+      ...holders.flatMap(holder => [holder.identityPath, holder.nonce, holder.runnerInstanceId, String(holder.pid),
+        holder.processStartFingerprint ?? ""])],
+    bypassSession: true,
+    timeoutMs: 15_000,
+  }).catch(() => null);
+  const lines = result && !result.timedOut && result.exitCode === 0 ? result.stdout.split("\n") : [];
+  if (lines.length !== holders.length + 2 || lines[holders.length] !== "END") return null;
+  return lines.slice(0, holders.length).map((code): HolderProbe => code === "0" ? "alive"
+    : code === "45" || code === "47" ? "gone" : "unproven");
+}
+
 async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, runtimeRoot: string, ownSessionRoot: string) {
   const listed = await runner.execute({
     command: "sh",
@@ -221,10 +254,16 @@ export async function retireSandboxRunnerPortHolders(input: {
       new Error(`runner_port_holder_inventory_unavailable: exit=${listed?.exitCode ?? "none"} timedOut=${listed?.timedOut ?? false}`));
   }
   const retired: string[] = [];
-  for (const holder of holders) {
-    if (input.only ? holderSessionDirectory(holder) !== input.only.sessionDirectory || holder.runId !== input.only.runId
-      : holder.runId === input.runId || (holder.runId !== null && holder.runId === input.adoptedRunId)) continue;
-    const initial = await probeHolder(input.runner, holder);
+  const candidates = holders.filter(holder => input.only
+    ? holderSessionDirectory(holder) === input.only.sessionDirectory && holder.runId === input.only.runId
+    : holder.runId !== input.runId && (holder.runId === null || holder.runId !== input.adoptedRunId));
+  const probes = await probeHolders(input.runner, candidates);
+  if (!probes) {
+    throw new NativePredecessorRetirementUnprovenError(null, input.providerLeaseId,
+      new Error("runner_port_holder_unverifiable: the holder check did not report every holder"));
+  }
+  for (const [index, holder] of candidates.entries()) {
+    const initial = probes[index];
     if (initial === "gone") continue;
     const unproven = (reason: string) => new NativePredecessorRetirementUnprovenError(holder.runId, input.providerLeaseId,
       new Error(`runner_port_holder_${reason}`));

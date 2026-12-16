@@ -1,4 +1,4 @@
-import { chmod, copyFile, cp, mkdir, readFile, rm } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm } from "node:fs/promises";
 import { builtinModules } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -170,10 +170,24 @@ export async function bundlePiProvisioner({ write = true, outputRoot = resolve(p
       ["src/drivers/acpx/pi-runtime-extension.ts", "pi-runtime-extension.ts"],
     ]) await cp(resolve(packageRoot, source), resolve(inputs, name));
     const { stagePiTarballs } = await import("./materialize-pi-distribution.mjs");
-    const lockBytes = await readFile(resolve(inputs, "package-lock.json"));
-    // Incremental builds must not retain a previous package set.
-    await rm(resolve(inputs, "tarballs"), { recursive: true, force: true });
-    await stagePiTarballs(lockBytes, resolve(packageRoot, "scripts/pi-distribution"), inputs);
+    const lockBytes = await readFile(resolve(packageRoot, "scripts/pi-distribution/package-lock.json"));
+    // Concurrent builds may share this output root. Verify the archives in a
+    // private directory, then publish each by an atomic rename, so no build
+    // removes or half-writes another's. Incremental builds must not retain a
+    // previous package set.
+    const staged = await mkdtemp(resolve(inputs, ".tarballs-"));
+    try {
+      await stagePiTarballs(lockBytes, resolve(packageRoot, "scripts/pi-distribution"), staged);
+      const tarballs = resolve(inputs, "tarballs");
+      await mkdir(tarballs, { recursive: true });
+      const locked = await readdir(resolve(staged, "tarballs"));
+      for (const name of locked) await rename(resolve(staged, "tarballs", name), resolve(tarballs, name));
+      for (const name of await readdir(tarballs)) {
+        if (!locked.includes(name)) await rm(resolve(tarballs, name), { recursive: true, force: true });
+      }
+    } finally {
+      await rm(staged, { recursive: true, force: true });
+    }
   }
   return result;
 }
