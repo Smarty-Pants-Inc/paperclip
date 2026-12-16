@@ -28,12 +28,9 @@ use uuid::Uuid;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::durable::redact_text;
 use crate::local_runner::LocalRunnerError;
 
 const PROCESS_OUTPUT_QUEUE_CAPACITY: usize = 256;
-/// Ours: the longest stderr line, after redaction, the exit diagnostic keeps.
-const RECENT_STDERR_LINE_BYTES: usize = 512;
 /// How long, after the shutdown grace, teardown keeps sending KILL to the
 /// processes a supervised process started before it reports them as alive.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -987,14 +984,15 @@ pub struct SupervisedProcess {
     output_ready: UnixStream,
     stdout_closed: Cell<bool>,
     stdout_failed: Cell<bool>,
-    /// Diagnostic only: the provider's most recent stderr lines (bounded).
-    recent_stderr: RefCell<VecDeque<String>>,
-    /// Ours: whether a turn has started on this process, so the next turn
-    /// starts a fresh stderr record.
+    /// Ours, diagnostic only: how many stderr lines (and their bytes) any
+    /// reader took from the queue for the current turn. Never their text.
+    stderr_lines: Cell<u64>,
+    stderr_bytes: Cell<u64>,
+    /// Ours: whether the stderr reader reached the end of the provider's stderr.
+    stderr_closed: Cell<bool>,
+    /// Ours: whether a turn has started in the current run, so the next turn
+    /// starts its counts at zero.
     stderr_turn_started: Cell<bool>,
-    /// Ours: the configured secret values passed to this child, in the forms
-    /// the server masks. Memory only.
-    configured_secret_forms: Vec<String>,
     process_group_id: u32,
     shutdown_grace: Duration,
     finished: bool,
@@ -1253,11 +1251,10 @@ impl SupervisedProcess {
             output_ready,
             stdout_closed: Cell::new(false),
             stdout_failed: Cell::new(false),
-            recent_stderr: RefCell::new(VecDeque::new()),
+            stderr_lines: Cell::new(0),
+            stderr_bytes: Cell::new(0),
+            stderr_closed: Cell::new(false),
             stderr_turn_started: Cell::new(false),
-            configured_secret_forms: crate::configured_environment::configured_secret_output_forms(
-                |key| std::env::var(key).ok(),
-            ),
             process_group_id,
             shutdown_grace,
             finished: false,
@@ -1339,10 +1336,15 @@ impl SupervisedProcess {
         match output {
             ProcessOutput::StdoutClosed => self.stdout_closed.set(true),
             ProcessOutput::StdoutError(_) => self.stdout_failed.set(true),
-            // Ours: every stderr line is kept here when it is taken from the
-            // queue, whichever reader takes it, so the exit diagnostic sees
-            // them all, once each, in arrival order.
-            ProcessOutput::Stderr(line) => self.keep_recent_stderr(line),
+            // Ours: every stderr line is counted here when it is taken from
+            // the queue, whichever reader takes it, once each. Its text is not
+            // kept: stderr can carry credentials no redaction can recognise.
+            ProcessOutput::Stderr(line) => {
+                self.stderr_lines.set(self.stderr_lines.get() + 1);
+                self.stderr_bytes
+                    .set(self.stderr_bytes.get() + line.len() as u64);
+            }
+            ProcessOutput::StderrClosed => self.stderr_closed.set(true),
             _ => {}
         }
     }
@@ -1359,53 +1361,35 @@ impl SupervisedProcess {
         self.shutdown_grace
     }
 
-    /// Diagnostic only: keep the last 40 stderr lines, each at most 512 bytes.
-    /// Ours: a line is never cut. The configured secret values passed to this
-    /// child are masked on the original line first, so no pattern can split
-    /// one; then the line is redacted whole and kept whole. A line still over
-    /// 512 bytes is replaced by a marker that carries only its length. The
-    /// queued line itself is not changed.
-    fn keep_recent_stderr(&self, line: &str) {
-        let redacted = redact_text(
-            &crate::configured_environment::mask_configured_secret_values(
-                line,
-                &self.configured_secret_forms,
-            ),
-        );
-        let kept = if redacted.len() <= RECENT_STDERR_LINE_BYTES {
-            redacted
-        } else {
-            format!("[stderr line of {} bytes withheld]", line.len())
-        };
-        let mut recent = self.recent_stderr.borrow_mut();
-        if recent.len() >= 40 {
-            recent.pop_front();
-        }
-        recent.push_back(kept);
-    }
-
     /// Diagnostic only. Ours: call before each explicit turn starts, a prompt
-    /// or a compaction. A later explicit turn of the same run starts the stderr
-    /// record empty; lines read before a run's first turn (process startup, or
-    /// a warm attachment) stay with that turn.
+    /// or a compaction. A later explicit turn of the same run starts its
+    /// stderr counts at zero; lines read before a run's first turn (process
+    /// startup, or a warm attachment) count for that turn.
     pub(crate) fn begin_turn_stderr_record(&self) {
         if self.stderr_turn_started.replace(true) {
-            self.recent_stderr.borrow_mut().clear();
+            self.stderr_lines.set(0);
+            self.stderr_bytes.set(0);
         }
     }
 
     /// Diagnostic only. Ours: call when a new run attaches to this warm process.
-    /// The new run's record starts empty: no line read for an earlier run is
-    /// reported for it.
+    /// The new run's stderr counts start at zero.
     pub(crate) fn begin_run_stderr_record(&self) {
         self.stderr_turn_started.set(false);
-        self.recent_stderr.borrow_mut().clear();
+        self.stderr_lines.set(0);
+        self.stderr_bytes.set(0);
     }
 
-    /// Diagnostic only: the most recent stderr lines taken from the queue by
-    /// any reader, in arrival order.
-    pub(crate) fn recent_stderr(&self) -> Vec<String> {
-        self.recent_stderr.borrow().iter().cloned().collect()
+    /// Diagnostic only. Ours: the exit reason's evidence from the two readers:
+    /// the stderr lines and bytes taken for the current turn, and whether each
+    /// reader reached the end of its stream (stdout, stderr).
+    pub(crate) fn exit_stream_facts(&self) -> (u64, u64, bool, bool) {
+        (
+            self.stderr_lines.get(),
+            self.stderr_bytes.get(),
+            self.stdout_closed.get(),
+            self.stderr_closed.get(),
+        )
     }
 
     pub fn receive_stdout_line(
@@ -1420,7 +1404,7 @@ impl SupervisedProcess {
             }
             match self.recv_timeout(remaining) {
                 Ok(ProcessOutput::Stdout(line)) => return Ok(Some(line)),
-                // Already kept by recv_timeout's observe_output.
+                // Already counted by recv_timeout's observe_output.
                 Ok(ProcessOutput::Stderr(_)) => {}
                 Ok(ProcessOutput::StderrClosed) => {}
                 Ok(ProcessOutput::StdoutError(message)) => {
