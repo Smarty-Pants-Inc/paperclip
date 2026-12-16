@@ -2701,9 +2701,7 @@ export async function commitNativeStatusDecision(input: {
         input.issueId,
         {
           ...(reviewStage?.kind === "starts" ? reviewStage.patch : {}),
-          forwardExecutionStageVersion: reviewStage?.kind === "starts" && reviewStage.forwardExecutionStage ? issue.statusVersion : undefined,
           status: input.decision.toStatus,
-          nativeFinalizingRunId: input.decision.toStatus === "done" ? input.runId : undefined,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,
           // The task shows this to people: masked as the run's events are.
@@ -2932,25 +2930,35 @@ export async function commitNativeStatusDecision(input: {
       }
     }
 
-    for (const [index, effect] of materialized.entries()) {
-      await tx
-        .insert(statusDecisionEffects)
-        .values({
-          companyId: input.companyId,
-          issueId: input.issueId,
-          decisionId: decisionRow.id,
-          ordinal: index + 1,
-          effectKind: effect.effectKind,
-          targetType: effect.targetType,
-          targetId: effect.targetId,
-          idempotencyKey: `native-status:${decisionRow.id}:${index + 1}`,
-          payload: effect.payload,
-          deliveryState: effect.deliveryState ?? "delivered",
-          attemptCount: 1,
-          deliveredAt: effect.deliveryState === "skipped" ? null : new Date(),
-          lastError: effect.deliveryState === "skipped" ? INTERACTION_DELIVERY_DENIED : null,
-        })
-        .onConflictDoNothing();
+    if (materialized.length > 0) {
+      const deliveredAt = new Date();
+      const batchSize = 500;
+      for (let offset = 0; offset < materialized.length; offset += batchSize) {
+        const chunk = materialized.slice(offset, offset + batchSize);
+        await tx
+          .insert(statusDecisionEffects)
+          .values(
+            chunk.map((effect, chunkIndex) => {
+              const ordinal = offset + chunkIndex + 1;
+              return {
+                companyId: input.companyId,
+                issueId: input.issueId,
+                decisionId: decisionRow.id,
+                ordinal,
+                effectKind: effect.effectKind,
+                targetType: effect.targetType,
+                targetId: effect.targetId,
+                idempotencyKey: `native-status:${decisionRow.id}:${ordinal}`,
+                payload: effect.payload,
+                deliveryState: effect.deliveryState ?? "delivered",
+                attemptCount: 1,
+                deliveredAt: effect.deliveryState === "skipped" ? null : deliveredAt,
+                lastError: effect.deliveryState === "skipped" ? INTERACTION_DELIVERY_DENIED : null,
+              };
+            }),
+          )
+          .onConflictDoNothing();
+      }
     }
     const shadowOnly = input.decision.effects.some(
       (effect) => effect.kind === "record_shadow_decision",
@@ -3068,8 +3076,9 @@ export async function commitNativeStatusDecision(input: {
   // Wake first: the wake never throws, so a publication failure cannot skip it.
   for (const runId of endedRunningRunIds) await wakeWorkspaceWaitersAfterRunEnded(input.db, runId);
   for (const publication of publications) publishActivity(publication);
-  for (const terminalRun of terminalRunsToEmit)
-    await emitAgentTaskRun(input.db, terminalRun);
+  if (terminalRunsToEmit.length > 0) {
+    await Promise.all(terminalRunsToEmit.map((terminalRun) => emitAgentTaskRun(input.db, terminalRun)));
+  }
   if (completedTask && !committed.replayed)
     void emitAgentTaskCompleted(input.db, completedTask);
   return committed;

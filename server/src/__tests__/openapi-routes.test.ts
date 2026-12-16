@@ -57,6 +57,7 @@ const apiPrefixes: Record<string, string> = {
   "computer-file-uploads.ts": "/api",
   "connection-intents.ts": "/api",
   "connection-event-wake.ts": "/",
+  "photon-link-previews.ts": "/",
   "ephemeral-enrollment.ts": "/api",
   "costs.ts": "/api",
   "dashboard.ts": "/api",
@@ -109,6 +110,8 @@ const apiPrefixes: Record<string, string> = {
   "recent-tasks.ts": "/api",
   "summary-slots.ts": "/api",
   "status-cards.ts": "/api",
+  "records.ts": "/api",
+  "coordination.ts": "/api",
   "tailscale-connections.ts": "/api",
   "responsibilities.ts": "/api",
   "responsibility-areas.ts": "/api",
@@ -143,7 +146,10 @@ const HTTP_METHODS = new Set([
   "patch",
   "trace",
 ]);
-const explicitOpenApiCoverageExclusions = new Set<string>();
+const explicitOpenApiCoverageExclusions = new Set<string>([
+  // Serves the board's sandboxed frame host and parser Worker, not API operations.
+  "sandboxed-frame.ts",
+]);
 
 const explicitOpenApiOperationCoverageExclusions = new Set([
   // Exact Cloud-control signed action; ordinary board/agent credentials cannot invoke it.
@@ -189,6 +195,8 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   "POST /api/chat-webhooks/{publicId}/{provider}",
   "POST /api/voice-webhooks/{publicId}/events",
   "POST /api/voice-webhooks/{publicId}/tools",
+  "GET /p/{token}",
+  "GET /p/{token}/card.png",
 ]);
 
 // The set of contract-first routes whose OpenAPI document leads the mounted
@@ -225,6 +233,7 @@ function normalizeExpressPath(routePath: string) {
 
 function resolveMountedPath(file: string, prefix: string, routePath: string) {
   if (file === "connection-event-wake.ts") return routePath;
+  if (file === "photon-link-previews.ts") return routePath;
   if (file === "workload-identity.ts" && routePath.startsWith("/oidc/")) return routePath;
   if (file === "agent-setup-progress.ts" && routePath.startsWith("/api/")) return routePath;
   if (file === "public-mcp.ts" && (routePath.startsWith("/mcp/oauth/") || routePath.startsWith("/.well-known/"))) return routePath;
@@ -443,6 +452,7 @@ describe("openapi routes", () => {
       ["/api/agent-setup-progress/{id}/checklist", "put"],
       ["/api/agent-setup-progress/{id}/items/{key}", "post"],
       ["/api/agent-setup-progress/{id}/finish", "post"],
+      ["/api/agent-setup-progress/{id}/oauth-client", "post"],
     ] as const) {
       const operation = spec.paths[path][method];
       expect(operation.security, `${method} ${path}`).toEqual([{ AgentSetupTokenAuth: [] }]);

@@ -1,4 +1,5 @@
 import postgres from "postgres";
+import { resolveProcessDatabasePoolMax } from "./pool-budget.js";
 
 const DIRECT_ENDPOINTS_SETTING = "PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS";
 /** SQLSTATE of a connection refused because its server boot was fenced. */
@@ -136,15 +137,22 @@ export function assertDeclaredDatabaseEndpoints(connectionStrings: readonly stri
 }
 
 export function connectPostgres(connectionString: string, options: Record<string, unknown> = {}) {
-  if (installedFence) return connectFenced(connectionString, options, installedFence);
+  const resolvedOptions =
+    options.max === undefined
+      ? (() => {
+          const max = resolveProcessDatabasePoolMax(process.env);
+          return max !== undefined ? { ...options, max } : options;
+        })()
+      : options;
+  if (installedFence) return connectFenced(connectionString, resolvedOptions, installedFence);
   let url: URL;
   try {
     url = new URL(connectionString);
   } catch {
-    return postgres(connectionString, options);
+    return postgres(connectionString, resolvedOptions);
   }
   const host = url.searchParams.get("host");
-  if (!host) return postgres(connectionString, options);
+  if (!host) return postgres(connectionString, resolvedOptions);
   url.searchParams.delete("host");
-  return postgres(url.toString(), { host, ...options });
+  return postgres(url.toString(), { host, ...resolvedOptions });
 }

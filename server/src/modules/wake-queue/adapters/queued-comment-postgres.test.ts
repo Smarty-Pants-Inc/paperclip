@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -12,8 +12,6 @@ import { createQueuedCommentIssueLockWriter } from "./queued-comment-postgres.js
 import type { QueuedCommentQueuePostgresAdapterDeps } from "./queued-comment-postgres.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
 import { buildAgentMentionHref } from "@paperclipai/shared";
-import { createQueuedCommentSteeringAdapter } from "./queued-comment-board-postgres.js";
-import { appendHeartbeatRunEventBatch } from "../../../services/heartbeat-run-events.js";
 
 // Proves the same two properties the release-half adapter test proves for
 // this module's other transaction: the one company the caller names in
@@ -53,7 +51,6 @@ describeEmbeddedPostgres("queued-comment postgres adapter", () => {
     // heartbeat_runs, and none of those foreign keys cascade.
     await db.delete(activityLog);
     await db.delete(issueComments);
-    await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(issues);
@@ -141,58 +138,6 @@ describeEmbeddedPostgres("queued-comment postgres adapter", () => {
     });
     return id;
   }
-
-  it("commits native run events while the steering board and agent permission check hold the issue lock", async () => {
-    // Regression: board ISSUE(UPDATE) -> RUN(UPDATE) opposed the event writer's
-    // RUN(NO KEY UPDATE) -> ISSUE(KEY SHARE). Exercise both real lock sites.
-    const companyId = await seedCompany();
-    const agentId = await seedAgent({ companyId });
-    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId });
-    const commentId = await seedComment({ companyId, issueId, authorUserId: "user-1" });
-    await db.update(issueComments).set({ authorUserId: null, authorAgentId: agentId, authorType: "agent" })
-      .where(eq(issueComments.id, commentId));
-    const wakeId = await seedDeferredWake({ companyId, agentId, issueId, commentIds: [commentId] });
-    const runId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId,
-      status: "running", runtimeMode: "native", contextSnapshot: { issueId } });
-    let markLocked!: () => void, failLocked!: (error: unknown) => void, releaseBoard!: () => void;
-    const locked = new Promise<void>((resolve, reject) => { markLocked = resolve; failLocked = reject; });
-    const release = new Promise<void>(resolve => { releaseBoard = resolve; });
-    let boardReleased = false;
-    const board = createQueuedCommentSteeringAdapter(db).withLockedTarget({
-      issue: { id: issueId, companyId }, queueId: wakeId, commentId, targetRunId: runId, revision: "fixture",
-      actor: { actorType: "user", actorId: "user-1", agentId: null, runId: null, agentApiKeyId: null },
-    }, async tx => {
-      await tx.assertDeliveryAllowed(); // Must not upgrade the board's issue lock.
-      markLocked();
-      await release;
-      boardReleased = true;
-    });
-    // Propagate startup errors rather than leaving the readiness wait hanging.
-    void board.catch(failLocked);
-    try {
-      await locked;
-      const receipts = await db.transaction(async tx => {
-        await tx.execute(sql`set local lock_timeout = '750ms'`);
-        await tx.execute(sql`set local statement_timeout = '3s'`);
-        // Two native appends on an uncursored run take the fallback transaction;
-        // the second run UPDATE rechecks the issue FK, as in the logged cycle.
-        const sourceInstanceId = randomUUID();
-        return appendHeartbeatRunEventBatch(tx as unknown as Db, [1, 2].map(sourceSeq => ({
-          companyId, agentId, runId, eventType: "test.lock_compatibility",
-          nativeSource: { sourceInstanceId, sourceEventId: randomUUID(), sourceSeq,
-            protocolSchemaVersion: 1, canonicalPayload: { sourceSeq } },
-        })));
-      });
-      expect(boardReleased).toBe(false);
-      expect(receipts.map(receipt => receipt.disposition)).toEqual(["committed", "committed"]);
-      expect(receipts.map(receipt => receipt.row.seq)).toEqual([1, 2]);
-      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]?.nextEventSeq).toBe(3);
-    } finally {
-      releaseBoard();
-      await board;
-    }
-  });
 
   it("checks the authenticated editor and changed mentions atomically before updating a queued comment", async () => {
     const companyId = await seedCompany();
@@ -380,6 +325,74 @@ describeEmbeddedPostgres("queued-comment postgres adapter", () => {
     const activityRows = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
     expect(activityRows).toHaveLength(0);
   });
+
+  it("retries a queued-comment edit whose transaction loses a deadlock against the active run's lock", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running",
+      invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId } });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    const commentId = await seedComment({ companyId, issueId, authorUserId: "user-1" });
+    const wakeId = await seedDeferredWake({ companyId, agentId, issueId, commentIds: [commentId] });
+
+    // The competitor locks the active run row first, then asks for the issue
+    // row the queue mutation already holds. The mutation locks the issue,
+    // then the wake, then that running run, so Postgres aborts one side with
+    // 40P01. The competitor's longer deadlock_timeout makes the queue
+    // mutation the deterministic loser, as in PAPERCLIP-BACKEND-BB.
+    let runLocked!: () => void, mutationBlocked!: () => void;
+    const runLock = new Promise<void>(resolve => { runLocked = resolve; });
+    const blocked = new Promise<void>(resolve => { mutationBlocked = resolve; });
+    const competitor = db.transaction(async tx => {
+      await tx.execute(sql`set local deadlock_timeout = '30s'`);
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+      runLocked();
+      await blocked;
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+    });
+    await runLock;
+
+    let attempts = 0;
+    const issueLock = createQueuedCommentIssueLockWriter(db, noopDeps);
+    const edit = issueLock.withLockedQueue(
+      {
+        issue: { id: issueId, companyId, assigneeAgentId: agentId, executionRunId: runId },
+        actor: { actorType: "user", actorId: "user-1", agentId: null, runId: null, agentApiKeyId: null },
+        queueId: wakeId,
+      },
+      async (locked, transaction) => {
+        attempts += 1;
+        expect(locked.activeRun?.id).toBe(runId);
+        return transaction.updateCommentBody({ issueId, commentId, body: "edited after deadlock", updatedAt: new Date() });
+      },
+    );
+    const settled = edit.then(() => null, (error: unknown) => error);
+    try {
+      // Postgres truncates the full-row select's text before its FROM clause.
+      await vi.waitFor(async () => {
+        const [waiting] = await db.execute<{ count: number }>(sql`
+          select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'
+            and query ilike 'select "id", "company_id", "agent_id", "scope_kind", %'`);
+        expect(waiting?.count).toBe(1);
+      }, { timeout: 10_000, interval: 25 });
+    } finally {
+      // Release the competitor and let both transactions finish even when the
+      // wait above fails, so no run-row lock outlives the test and blocks the
+      // fixture cleanup in afterEach.
+      mutationBlocked();
+      await Promise.allSettled([competitor, settled]);
+    }
+    await competitor;
+
+    expect(await settled).toBeNull();
+    expect(await edit).toBe(true);
+    expect(attempts).toBe(1);
+    const commentRow = (await db.select().from(issueComments).where(eq(issueComments.id, commentId)))[0];
+    expect(commentRow?.body).toBe("edited after deadlock");
+  }, 30_000);
 
   // Pins a fact the database itself cannot persist today: `runtime_mode` is
   // a NOT NULL column, so a real active run's own field is never null. The

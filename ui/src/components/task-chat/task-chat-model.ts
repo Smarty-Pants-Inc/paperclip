@@ -131,6 +131,7 @@ export interface TaskChatMessageItem {
   nativeItemId?: string;
   /** A native saved answer whose native completion is not recorded yet: its footer shows no number. */
   nativeEndPending?: boolean;
+  questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
