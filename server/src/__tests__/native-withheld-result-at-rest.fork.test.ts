@@ -65,7 +65,7 @@ describe("a withheld native run's stored result", () => {
   });
 
   /** A native run that posted its result (a unique marker as its summary) and is waiting for settlement. */
-  async function acceptedRun(options: { conversation?: boolean; secretInSummary?: "whole" | "fragment" } = {}) {
+  async function acceptedRun(options: { conversation?: boolean; secretInSummary?: "whole" | "fragment" | "second" } = {}) {
     const n = ++next;
     const id = (part: number) => `73000000-0000-4000-8000-${String(n * 10 + part).padStart(12, "0")}`;
     const [issueId, contractId, runId] = [id(3), id(4), id(5)];
@@ -122,7 +122,8 @@ describe("a withheld native run's stored result", () => {
     });
     await port.completeRun({
       result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: options.secretInSummary === "whole" ? `${marker} holds ${registeredValue(runId)}`
-        : options.secretInSummary === "fragment" ? `${marker} ends ${registeredValue(runId).slice(0, 6)}` : marker },
+        : options.secretInSummary === "fragment" ? `${marker} ends ${registeredValue(runId).slice(0, 6)}`
+        : options.secretInSummary === "second" ? `${marker} echoes ${registeredValue(`${runId}:b`)}` : marker },
       terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
       callerResultId: `withheld-result-${n}`,
     });
@@ -584,15 +585,16 @@ describe("a withheld native run's stored result", () => {
       await expectNoPiece(runId);
     });
 
-    it("replaces the text when the retained answer would still carry a piece of a value that masking cannot reach", async () => {
+    it("masks the spans that carry a piece of a value, and keeps the rest of the prose", async () => {
       const { runId, marker } = await acceptedRun({ secretInSummary: "whole" });
       await registerInBothStores(runId);
       await corrupt(runId, "paperclipOutputSecretRedactions");
-      // A piece in the middle of another string cannot be masked: the check then replaces the free text.
+      // A piece in the middle of a sentence, which neither a whole value nor an edge test reaches.
       await db.update(nativeRunResults).set({ resultJson: sql`jsonb_set(${nativeRunResults.resultJson}, '{result,summary}',
         to_jsonb(${`${marker} then ${registeredValue(runId).slice(2, 12)} and more text`}::text))` }).where(eq(nativeRunResults.runId, runId));
       await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
-      expect(await text(runId)).not.toContain(marker);
+      expect(await text(runId)).toContain(marker);
+      expect(await text(runId)).toContain("and more text");
       await expectNoPiece(runId);
     });
 
@@ -606,15 +608,43 @@ describe("a withheld native run's stored result", () => {
       await expectNoPiece(runId);
     });
 
-    it("replaces the text when the registry lacks one of the output values: a complete mask is proven impossible", async () => {
-      const { runId, marker } = await acceptedRun({ secretInSummary: "whole" });
-      const second = `sec-${randomUUID()}`;
-      await secretStore.createRunOutputSecretStore(db).registerAll(companyId, runId, [registeredValue(runId), second]);
+    it("masks when each value is readable from one copy or the other: output A damaged, the registry holds A, the output holds B", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "second" });
+      const b = registeredValue(`${runId}:b`);
+      await secretStore.createRunOutputSecretStore(db).registerAll(companyId, runId, [registeredValue(runId), b]);
       await toolRegistry().registerToolValues(companyId, runId, [registeredValue(runId)]);
+      await corrupt(runId, "paperclipOutputSecretRedactions"); // entry 0 only (A)
+      expect(await text(runId)).toContain(b);
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(runId)).toContain(marker);
+      expect(await text(runId)).not.toContain(b);
+      expect(await text(runId)).not.toContain(b.slice(0, 6));
+      await expectNoPiece(runId);
+    });
+
+    it("masks a value registered only in the registry: output A damaged, the registry holds A and B, the answer echoes B", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "second" });
+      const b = registeredValue(`${runId}:b`);
+      await registerSecret(runId);
+      await toolRegistry().registerToolValues(companyId, runId, [registeredValue(runId), b]);
       await corrupt(runId, "paperclipOutputSecretRedactions");
+      expect(await text(runId)).toContain(b);
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(runId)).toContain(marker);
+      expect(await text(runId)).not.toContain(b);
+      expect(await text(runId)).not.toContain(b.slice(0, 6));
+    });
+
+    it("replaces the text when a value cannot be resolved from either copy: output B damaged, the registry holds only A", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "second" });
+      const b = registeredValue(`${runId}:b`);
+      await secretStore.createRunOutputSecretStore(db).registerAll(companyId, runId, [registeredValue(runId), b]);
+      await toolRegistry().registerToolValues(companyId, runId, [registeredValue(runId)]);
+      await db.execute(sql`update heartbeat_runs set context_snapshot = jsonb_set(context_snapshot,
+        '{paperclipOutputSecretRedactions,1,material}', '{"corrupt": true}'::jsonb) where id = ${runId}`);
       await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
       expect(await text(runId)).not.toContain(marker);
-      await expectNoPiece(runId);
+      expect(await text(runId)).not.toContain(b);
     });
 
     it("replaces the text when the registry holds the fingerprint but its value does not hash to it", async () => {
@@ -645,17 +675,30 @@ describe("a withheld native run's stored result", () => {
       await expectNoPiece(both.runId);
     });
 
-    it("defers, erasing nothing, when an output value's fingerprint is absent, so coverage cannot be told", async () => {
-      const { runId, marker } = await acceptedRun({ secretInSummary: "whole" });
-      // Two output values. The first one's material is malformed. The second one lost its fingerprint (an ordinary read
-      // skips such an entry), so the registry cannot be matched against it.
-      await secretStore.createRunOutputSecretStore(db).registerAll(companyId, runId, [registeredValue(runId), `sec-${randomUUID()}`]);
+    it("names a value by what its material resolves to: an absent fingerprint with intact material is covered, and masked", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "second" });
+      const b = registeredValue(`${runId}:b`);
+      await secretStore.createRunOutputSecretStore(db).registerAll(companyId, runId, [registeredValue(runId), b]);
+      await toolRegistry().registerToolValues(companyId, runId, [registeredValue(runId)]);
+      await corrupt(runId, "paperclipOutputSecretRedactions"); // A damaged; the registry holds A
+      await db.execute(sql`update heartbeat_runs set context_snapshot = context_snapshot #- '{paperclipOutputSecretRedactions,1,fingerprintSha256}' where id = ${runId}`);
+      expect(await text(runId)).toContain(b);
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(runId)).toContain(marker);
+      expect(await text(runId)).not.toContain(b);
+    });
+
+    it("replaces the text when an entry has neither its fingerprint nor readable material: the value cannot be named or resolved", async () => {
+      const { runId, marker } = await acceptedRun({ secretInSummary: "second" });
+      const b = registeredValue(`${runId}:b`);
+      await secretStore.createRunOutputSecretStore(db).registerAll(companyId, runId, [registeredValue(runId), b]);
       await toolRegistry().registerToolValues(companyId, runId, [registeredValue(runId)]);
       await corrupt(runId, "paperclipOutputSecretRedactions");
-      await db.execute(sql`update heartbeat_runs set context_snapshot = context_snapshot #- '{paperclipOutputSecretRedactions,1,fingerprintSha256}' where id = ${runId}`);
-      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining(deferred)]);
-      expect(await text(runId)).toContain(marker);
-      expect((await storedResult(runId)).resultJson).not.toHaveProperty("outputWithheldAt");
+      await db.execute(sql`update heartbeat_runs set context_snapshot = jsonb_set(context_snapshot #- '{paperclipOutputSecretRedactions,1,fingerprintSha256}',
+        '{paperclipOutputSecretRedactions,1,material}', '{"corrupt": true}'::jsonb) where id = ${runId}`);
+      await expect(pickup(runId)).resolves.toEqual([expect.objectContaining({ phase: "terminal_failure", failureCode: WITHHELD })]);
+      expect(await text(runId)).not.toContain(marker);
+      expect(await text(runId)).not.toContain(b);
     });
 
     it("defers when the registry's material has a valid shape but fails authentication, then masks once the registry is repaired", async () => {

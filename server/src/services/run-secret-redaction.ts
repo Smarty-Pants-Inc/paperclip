@@ -99,27 +99,56 @@ function redactText(input: string, values: string[], edge = 8) {
 /** The edge a retained answer is held to: a piece of a registered value this long, at the start or end of a string, is masked. */
 export const RETAINED_TEXT_PIECE_LENGTH = 6;
 
-/**
- * `input` with every registered value masked, and with an edge fragment of a value masked from RETAINED_TEXT_PIECE_LENGTH
- * characters (redaction's own floor is 8): an answer kept at rest is held to the stricter rule.
- */
-export function maskRetainedText<T>(input: T, values: string[]): T {
-  if (typeof input === "string") return redactText(input, values, RETAINED_TEXT_PIECE_LENGTH) as T;
-  if (Array.isArray(input)) return input.map((value) => maskRetainedText(value, values)) as T;
-  if (input instanceof Date) return input;
-  const record = asRecord(input);
-  if (!record) return input;
-  return Object.fromEntries(Object.entries(record).map(([key, value]) => [key, maskRetainedText(value, values)])) as T;
-}
-
-/** True when any string of `input` holds a contiguous piece of RETAINED_TEXT_PIECE_LENGTH characters of a value. */
-export function carriesSecretPiece(input: unknown, values: readonly string[]): boolean {
+/** Every RETAINED_TEXT_PIECE_LENGTH-character piece of the values, in each form a value is stored in. */
+function secretPieces(values: readonly string[]): Set<string> {
   const pieces = new Set<string>();
   for (const value of values) {
     for (const form of new Set([value, value.trim(), escaped(value)])) {
       for (let at = 0; at + RETAINED_TEXT_PIECE_LENGTH <= form.length; at += 1) pieces.add(form.slice(at, at + RETAINED_TEXT_PIECE_LENGTH));
     }
   }
+  return pieces;
+}
+
+/** `text` with every span that is a piece of a value (RETAINED_TEXT_PIECE_LENGTH characters or more) masked. The rest stays. */
+function maskPieceSpans(text: string, pieces: ReadonlySet<string>): string {
+  const covered = new Array<boolean>(text.length).fill(false);
+  let found = false;
+  for (let at = 0; at + RETAINED_TEXT_PIECE_LENGTH <= text.length; at += 1) {
+    if (!pieces.has(text.slice(at, at + RETAINED_TEXT_PIECE_LENGTH))) continue;
+    found = true;
+    for (let index = at; index < at + RETAINED_TEXT_PIECE_LENGTH; index += 1) covered[index] = true;
+  }
+  if (!found) return text;
+  let out = "";
+  for (let index = 0; index < text.length; index += 1) {
+    if (!covered[index]) { out += text[index]; continue; }
+    while (index + 1 < text.length && covered[index + 1]) index += 1;
+    out += REDACTED_EVENT_VALUE;
+  }
+  return out;
+}
+
+/**
+ * `input` with every registered value masked, an edge fragment of a value masked from RETAINED_TEXT_PIECE_LENGTH characters
+ * (redaction's own floor is 8), and every other span that is a piece of that length masked too. The rest of the text stays:
+ * an answer kept at rest is held to the stricter rule, and only the spans that carry a value are lost.
+ */
+export function maskRetainedText<T>(input: T, values: string[]): T {
+  const pieces = secretPieces(values);
+  const visit = (node: unknown): unknown => {
+    if (typeof node === "string") return maskPieceSpans(redactText(node, values, RETAINED_TEXT_PIECE_LENGTH), pieces);
+    if (Array.isArray(node)) return node.map(visit);
+    if (node instanceof Date) return node;
+    const record = asRecord(node);
+    return record ? Object.fromEntries(Object.entries(record).map(([key, value]) => [key, visit(value)])) : node;
+  };
+  return visit(input) as T;
+}
+
+/** True when any string of `input` holds a contiguous piece of RETAINED_TEXT_PIECE_LENGTH characters of a value. */
+export function carriesSecretPiece(input: unknown, values: readonly string[]): boolean {
+  const pieces = secretPieces(values);
   if (pieces.size === 0) return false;
   const visit = (node: unknown): boolean => {
     if (typeof node === "string") {
@@ -258,17 +287,18 @@ export function isMalformedMaterial(error: unknown): boolean {
   return false;
 }
 
-/** What the redaction registry (the tool copy of the same values) proves about the output copy that could not be read. */
+/** What the two stores prove, together, about a run whose output copy could not be read. */
 export type SecondRegistryCoverage =
-  | { kind: "covered"; values: string[] } // every output value is in it, proven by its fingerprint and by resolving it
-  | { kind: "none" } // proven: some output value has no mask in it, and none can be made (an empty registry, a value it lacks, damaged material)
-  | { kind: "unknown" }; // it cannot be told: a fault that may pass, or fingerprints that are absent
+  | { kind: "covered"; values: string[] } // every value of either store resolves; these are all of them
+  | { kind: "none" } // proven: some value cannot be resolved from either copy, and none can be made
+  | { kind: "unknown" }; // it cannot be told: a fault that may pass
 
 /**
- * Compare the two stores value by value. An entry keeps the sha256 of its value in clear beside its encrypted material, so
- * the output copy's fingerprints can be read even when its material cannot. A value is covered only when the registry holds
- * the same fingerprint and its material resolves to a value that hashes to it. `none` is returned only on proof that a
- * complete mask cannot exist; a fault that may pass, or an entry whose fingerprint is absent, is `unknown`.
+ * Resolve every entry of both stores from its own material and name each value by the sha256 of what it resolves to: the union
+ * of the stores by digest. An entry whose stored fingerprint is absent or wrong still yields its value. An entry whose material
+ * cannot be read is covered when the other store resolves the same fingerprint, and it stays a fault that may pass when the
+ * other store's entry for it failed for a reason that may pass (a key, authentication or provider fault). It is lost, for good,
+ * when no copy resolves it. `none` is returned only on proof that a complete mask cannot exist.
  */
 export async function secondRegistryCoverage(db: Db, companyId: string, runId: string): Promise<SecondRegistryCoverage> {
   const provider = getSecretProvider("local_encrypted");
@@ -276,35 +306,28 @@ export async function secondRegistryCoverage(db: Db, companyId: string, runId: s
     output: sql<unknown>`${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${OUTPUT_SECRET_KEY}'`)}`,
     tool: sql<unknown>`${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${REGISTRY_KEY}'`)}`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-  if (!row || !Array.isArray(row.output) || row.output.length === 0) return { kind: "unknown" };
+  if (!row) return { kind: "unknown" };
+  const elements = [row.output, row.tool].flatMap((raw) => Array.isArray(raw) ? raw as unknown[] : []);
+  if (elements.length === 0) return { kind: "unknown" };
   const fingerprintOf = (entry: unknown) => typeof asRecord(entry)?.fingerprintSha256 === "string" ? asRecord(entry)!.fingerprintSha256 as string : null;
-  const wanted = row.output.map(fingerprintOf);
-  if (wanted.includes(null)) return { kind: "unknown" }; // an output value whose fingerprint is gone cannot be matched
-  const held = Array.isArray(row.tool) ? row.tool as unknown[] : [];
-  if (held.length === 0) return { kind: "none" }; // a successful lookup, and no other registration exists
-  const heldFingerprints = held.map(fingerprintOf);
-  const verdicts = await Promise.all([...new Set(wanted as string[])].map(async (fingerprint): Promise<
-    { kind: "value"; value: string } | { kind: "none" } | { kind: "unknown" }> => {
-    const entries = held.filter((entry) => fingerprintOf(entry) === fingerprint);
-    // Not there: proof only if every entry of the registry names its fingerprint (else the one that matters may be unnamed).
-    if (entries.length === 0) return heldFingerprints.includes(null) ? { kind: "unknown" } : { kind: "none" };
-    let transient = false;
-    for (const entry of entries) {
-      const material = asRecord(asRecord(entry)?.material);
-      if (!material) continue; // damaged for good: this entry can never supply the value
-      try {
-        const value = await provider.resolveVersion({ material: material as StoredSecretVersionMaterial, externalRef: null });
-        if (createHash("sha256").update(value).digest("hex") === fingerprint) return { kind: "value", value };
-      } catch (error) {
-        if (!isMalformedMaterial(error)) transient = true; // a key, authentication or provider fault may pass
-      }
+  const resolved = new Map<string, string>(); // digest -> value
+  const lost: Array<string | null> = [];
+  const unknown: Array<string | null> = [];
+  await Promise.all(elements.map(async (entry) => {
+    const material = asRecord(asRecord(entry)?.material);
+    if (!material) { lost.push(fingerprintOf(entry)); return; }
+    try {
+      const value = await provider.resolveVersion({ material: material as StoredSecretVersionMaterial, externalRef: null });
+      resolved.set(createHash("sha256").update(value).digest("hex"), value);
+    } catch (error) {
+      (isMalformedMaterial(error) ? lost : unknown).push(fingerprintOf(entry));
     }
-    return transient ? { kind: "unknown" } : { kind: "none" };
   }));
-  if (verdicts.some((verdict) => verdict.kind === "none")) return { kind: "none" };
-  if (verdicts.some((verdict) => verdict.kind === "unknown")) return { kind: "unknown" };
-  const values = verdicts.map((verdict) => (verdict as { kind: "value"; value: string }).value);
-  return { kind: "covered", values: values.sort((left, right) => right.length - left.length) };
+  const unknownFingerprints = new Set(unknown.filter((fingerprint): fingerprint is string => fingerprint !== null));
+  const uncovered = (fingerprint: string | null) => fingerprint === null || !resolved.has(fingerprint);
+  if (lost.some((fingerprint) => uncovered(fingerprint) && (fingerprint === null || !unknownFingerprints.has(fingerprint)))) return { kind: "none" };
+  if (lost.some(uncovered) || unknown.some(uncovered)) return { kind: "unknown" };
+  return { kind: "covered", values: [...resolved.values()].sort((left, right) => right.length - left.length) };
 }
 
 export function createRunOutputSecretStore(db: Db) {
