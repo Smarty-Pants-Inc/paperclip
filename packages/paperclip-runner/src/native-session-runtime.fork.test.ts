@@ -167,4 +167,65 @@ describe("a Pi turn lost when runnerd restores the provider", () => {
       expect(events.filter(event => event.eventType === "run.terminal")).toHaveLength(1);
     });
 
+
+  // A second loss in the same execution: the continuation itself is lost to
+  // another restore. The run keeps base's outcome (a failed run with a
+  // needs_review result, which the server retries once in the same session),
+  // not a permanent provider failure that starts the next run fresh.
+  it("settles base's failed outcome, not a permanent failure, when the continuation is lost too", async () => {
+    const failure = { code: "provider_turn_lost_on_restore", recoverable: true };
+    const interrupted: PersistedNativeSession = {
+      backendKind: "runner", driverKind: "pi_rpc", sessionId: "thread-recovery", identity,
+      providerSessionId: "provider-recovery", cursor: "0", activeTurnId: null, semanticResult: null,
+      pendingRuntimeRequests: [], lineage: [],
+      terminalTurns: [{ turnId: "turn-recovery", fingerprint: JSON.stringify({ terminalState: "failed", error: failure, result: null }) }],
+    };
+    let turnStarts = 0;
+    const startTurn = vi.fn<NativeSession["startTurn"]>(async () => ({
+      turnId: ++turnStarts === 1 ? "turn-recovery" : "turn-continuation",
+    }));
+    const session: NativeSession = {
+      identity: () => identity,
+      async capabilities() { return { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true }; },
+      async *events() {
+        yield { ...runnerEvent(1, "turn.failed", { status: "failed", error: failure }), turnId: "turn-recovery" };
+        if (startTurn.mock.calls.length < 2) return;
+        yield { ...runnerEvent(2, "turn.failed", { status: "failed", error: failure }), turnId: "turn-continuation" };
+      },
+      startTurn,
+      async result() { return null; },
+      async snapshot() { return startTurn.mock.calls.length ? structuredClone(interrupted) : { ...structuredClone(interrupted), terminalTurns: [] }; },
+      async close() {},
+    };
+    const events: PrpEvent[] = [];
+    const completed: unknown[] = [];
+    const backend: NativeSessionBackend = {
+      async descriptor() { return { kind: "runner", name: "pi-restore", version: "1", capabilities: await session.capabilities() }; },
+      async openSession() { return session; },
+      async recoverSession() { throw new Error("a fresh execution opens its own session"); },
+    };
+    const port: ControlPlanePort = {
+      async openRun() {},
+      async checkpointSession() {},
+      async appendEvent(event: PrpEvent) { events.push(event); return { cursor: events.length, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+      async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+      async completeRun(value) { completed.push(structuredClone(value)); },
+    };
+    const execution = executeNativeSession({
+      input, backend, controlPlane: port,
+      runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
+    });
+    await expect(execution).resolves.toMatchObject({
+      turnId: "turn-continuation",
+      result: { reportedWorkDisposition: "needs_review", summary: "The Pi run failed before it completed." },
+      terminal: { turnTerminalState: "failed", runTerminalState: "failed", reportedWorkDisposition: "needs_review" },
+    });
+    // Still one continuation only: the second loss starts no third turn.
+    expect(startTurn).toHaveBeenCalledTimes(2);
+    expect(completed).toHaveLength(1);
+    expect(completed[0]).toMatchObject({
+      result: { completionClaim: { objectiveSatisfied: false, contractRevision: "1" } },
+      terminal: { runTerminalState: "failed" },
+    });
+  });
 });
