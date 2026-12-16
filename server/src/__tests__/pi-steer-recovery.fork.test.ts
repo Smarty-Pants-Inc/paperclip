@@ -3,8 +3,9 @@
 // acknowledged. Real PostgreSQL; one suite so no new embedded-Postgres file stays under the test budget.
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, chatMessageLinks, companies, createDb,
-  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolApplications, toolConnections,
+import { agents, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, chatMessageLinks, companies, completionContracts, createDb,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, statusDecisionEffects, statusDecisions,
+  toolApplications, toolConnections, workAssessments,
 } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { conversationOwedInputs } from "../services/conversation-owed-input.js";
@@ -124,6 +125,45 @@ describe.skipIf(!support.supported)("a Pi run's steers Pi did not hear", () => {
     expect([...await steerAcknowledgedByEarlierRunCommentIds(db, scope(f, randomUUID()))]).toEqual([f.steerId]);
     expect([...await steerAcknowledgedByEarlierRunCommentIds(db, scope(f, f.runId))]).toEqual([]);
     expect([...await steerAcknowledgedByEarlierRunCommentIds(db, scope(acknowledgedOnly, randomUUID()))]).toEqual([]);
+  });
+
+  // A failed run's own failed-turn retry waits behind it (a status decision scheduled it). The drain promotes it at
+  // the run's release only when it is the one saved wake; the passive receipt must not count as another.
+  it.each([["without a receipt", 0], ["with the passive receipt saved before it", -1], ["with the passive receipt saved after it", 1]] as const)("the failed run's own retry is promoted at its release %s", async (_when, side) => {
+    const f = await lostTurn("failed");
+    const [contract] = await db.insert(completionContracts).values({ companyId: f.companyId, issueId: f.issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "low", completionAuthority: "agent_claim_policy",
+      incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: { revision: 1, objective: "Task", criteria: [{ id: "objective", requirement: "Task" }] },
+      canonicalSha256: randomUUID(), createdByActorType: "system", createdByActorId: "test" }).returning();
+    await db.update(heartbeatRuns).set({ completionContractId: contract!.id }).where(eq(heartbeatRuns.id, f.runId));
+    const [result] = await db.insert(nativeRunResults).values({ companyId: f.companyId, issueId: f.issueId, runId: f.runId,
+      completionContractId: contract!.id, schemaStatus: "accepted", serverFingerprint: randomUUID(), canonicalSha256: randomUUID(), resultJson: {} }).returning();
+    const [assessment] = await db.insert(workAssessments).values({ companyId: f.companyId, issueId: f.issueId, runId: f.runId, contractId: contract!.id,
+      resultId: result!.id, triggerKind: "native_result", triggerActorCompanyId: f.companyId, priorIssueStatus: "in_progress", priorStatusVersion: 0,
+      policyVersion: "test", assessmentJson: {}, inputDigest: randomUUID() }).returning();
+    const [decision] = await db.insert(statusDecisions).values({ companyId: f.companyId, issueId: f.issueId, runId: f.runId, assessmentId: assessment!.id,
+      decisionVersion: 1, policyVersion: "test", fromStatus: "in_progress", toStatus: "in_progress", reasonCode: "native_run_failed", decisionJson: {},
+      decisionDigest: randomUUID(), applicationState: "applied", appliedAt: new Date() }).returning();
+    const intentId = randomUUID();
+    await db.insert(statusDecisionEffects).values({ companyId: f.companyId, issueId: f.issueId, decisionId: decision!.id, ordinal: 0,
+      effectKind: "schedule_retry", targetType: "agent_wakeup_request", targetId: intentId, idempotencyKey: `effect:${decision!.id}:0`,
+      payload: { cause: "native_run_failed" }, deliveryState: "delivered", deliveredAt: new Date() });
+    await db.insert(agentWakeupRequests).values({ id: intentId, companyId: f.companyId, agentId: f.agentId, source: "automation",
+      triggerDetail: "system", reason: "issue_execution_deferred", status: "claimed", requestedByActorType: "system",
+      requestedByActorId: "native-status-committer", idempotencyKey: `native-status:${decision!.id}:retry`,
+      payload: { issueId: f.issueId, taskId: f.issueId, nativeDecisionId: decision!.id, retryCause: "native_run_failed" } });
+    const retry = () => db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+      requestedByActorId: `native-status-wake-dispatch:${intentId}`, idempotencyKey: `native-status:${decision!.id}:retry`,
+      payload: { issueId: f.issueId, taskId: f.issueId, nativeDecisionId: decision!.id, retryCause: "native_run_failed",
+        _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId, source: "native_status_decision", wakeReason: "issue_status_changed" } } }).returning();
+    const saved: Array<{ id: string }> = [];
+    if (side >= 0) saved.push(...await retry());
+    if (side !== 0) await handBack(f);
+    if (side < 0) saved.push(...await retry());
+    expect((await wakes(f)).filter(wake => wake.status === "deferred_issue_execution")).toHaveLength(side === 0 ? 1 : 2);
+    await release()({ companyId: f.companyId, runId: f.runId, now: new Date(), suppressImmediateRecovery: true });
+    expect((await others(f)).map(run => run.wakeupRequestId)).toEqual([saved[0]!.id]);
   });
 
   it("hands nothing back for a run that recorded no unheard steer (stock behaviour)", async () => {
