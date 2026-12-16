@@ -89,8 +89,6 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.paused")));
   const stopOf = (details: unknown) => (details as { stop?: { state?: string; runIds?: string[]; runs?: { runId: string; reason: string }[]; cleanup?: unknown[] } } | null)?.stop;
   const sorted = (ids: readonly string[]) => [...ids].sort();
-  // The 202 names runs not confirmed stopped; it never says a run ended or will be stopped.
-  const NOT_CONFIRMED = "The pause is recorded. These runs were not confirmed stopped when this answered; stop.runs gives each reason.";
   const CLAIMS_AN_END = /\bended\b|will (?:be )?stop|stops it|ends? them/i;
 
   let refusals = 0;
@@ -105,6 +103,30 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
       await db.execute(sql.raw(`drop function ${name}()`));
     };
   }
+
+  // One owner is silent: its Stop is recorded and answers 409 native_stop_pending, which its owner
+  // honors later. The Pause still stops the agent's other runs, records itself once, and answers as
+  // Paperclip does: 200.
+  it("a Pause with one silent owner among three runs stops the others, records one agent.paused, and answers 200", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const companyId = await newCompany();
+    const { agentId, runIds } = await agentWithRuns(companyId, ["live", "pending", "live"]);
+    const [firstLive, silent, secondLive] = runIds as [string, string, string];
+
+    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
+
+    expect(pause.status).toBe(200);
+    expect(pause.body).toMatchObject({ id: agentId });
+    expect(await runStatus(firstLive)).toBe("cancelled");
+    expect(await runStatus(secondLive)).toBe("cancelled");
+    expect(await pausedRecords(companyId, agentId)).toHaveLength(1);
+    // The silent run's Stop is recorded on it for its owner to honor.
+    const [silentRow] = await db.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, silent));
+    expect(silentRow?.status).toBe("running");
+    expect(silentRow?.result).toMatchObject({ cancellation: expect.any(Object), startupCancellation: expect.any(Object),
+      nativeCancellation: { dispatchState: "pending", intentId: expect.any(String) } });
+  }, 90_000);
 
   it.each(["held", "pending"] as const)("a person's Pause stops the other run and records the pause naming the run it could not stop (%s)", async (kind) => {
     if (kind === "pending") vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
@@ -124,10 +146,11 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     const reason = kind === "pending" ? "pending" : "ownership_unverified";
     expect(stopOf(paused[0]!.details)).toMatchObject({ state: kind === "pending" ? "stop_pending" : "not_completed",
       runIds: [stuckRunId], runs: [{ runId: stuckRunId, reason }] });
-    // The answer says the same.
+    // A recorded Stop its owner has not acknowledged yet is a Stop: the Pause answers as Paperclip does.
     if (kind === "pending") {
-      expect(pause.status).toBe(202);
-      expect(pause.body).toMatchObject({ id: agentId, stop: { state: "pending", runIds: [stuckRunId] } });
+      expect(pause.status).toBe(200);
+      expect(pause.body).toMatchObject({ id: agentId });
+      expect(pause.body.stop).toBeUndefined();
     } else {
       expect(pause.status).toBe(500);
       expect(pause.body.code).toBe("runs_not_stopped");
@@ -148,8 +171,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
 
     // A runner's API client gives up at 30 s; the Stops share one 20 s wait.
     expect(elapsedMs).toBeLessThan(28_000);
-    expect(pause.status).toBe(202);
-    expect(sorted(pause.body.stop.runIds)).toEqual(sorted([firstPending, secondPending]));
+    expect(pause.status).toBe(200);
     expect(await runStatus(liveRunId)).toBe("cancelled");
     // Every Stop intent is on its run for the owning controller to honour later.
     const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
@@ -202,8 +224,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(elapsedMs).toBeGreaterThanOrEqual(NATIVE_STOP_ACK_WAIT_MS);
     // One deadline covers both passes: no second full wait after the stalled first pass.
     expect(elapsedMs).toBeLessThan(NATIVE_STOP_ACK_WAIT_MS + 8_000);
-    expect(pause.status).toBe(202);
-    expect(pause.body.stop.runIds).toEqual([silent]);
+    expect(pause.status).toBe(200);
     expect(await runStatus(stalled)).toBe("cancelled");
     expect(await runStatus(silent)).toBe("running");
     const paused = await pausedRecords(companyId, agentId);
@@ -234,8 +255,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
     await owner;
 
-    expect(pause.status).toBe(202);
-    expect(pause.body.stop.runIds).toEqual([silent]);
+    expect(pause.status).toBe(200);
     expect(await runStatus(acknowledging)).toBe("cancelled");
     expect(await runStatus(silent)).toBe("running");
   }, 90_000);
@@ -298,7 +318,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     }
   }, 90_000);
 
-  it("a Pause names a run inside a live Pi turn whose turn handling it defers, beside another pending run, and answers 202", async () => {
+  it("a Pause names a run inside a live Pi turn whose turn handling it defers, beside another pending run, and answers 200", async () => {
     // This is an api process: it only reads that a turn is active, and sends no interrupt.
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_SERVER_ROLE", "api");
@@ -321,13 +341,10 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(stop.state).toBe("stop_pending");
     expect(sorted(stop.runIds!)).toEqual(sorted([turnRunId!, pendingRunId!]));
     expect(sorted(stop.runs!.map(run => `${run.runId}:${run.reason}`))).toEqual(named);
-    expect(pause.status).toBe(202);
-    expect(sorted((pause.body.stop.runs as { runId: string; reason: string }[]).map(run => `${run.runId}:${run.reason}`))).toEqual(named);
-    expect(pause.body.stop.reason).toBe(NOT_CONFIRMED);
-    expect(JSON.stringify(pause.body.stop)).not.toMatch(CLAIMS_AN_END);
+    expect(pause.status).toBe(200);
   }, 90_000);
 
-  it("a Pause names a live run another controller executes as unconfirmed, beside an unacknowledged native run, and answers 202 without claiming either ended", async () => {
+  it("a Pause names a live run another controller executes as unconfirmed, beside an unacknowledged native run, and answers 200", async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     const companyId = await newCompany();
     const { agentId, runIds: [foreignRunId, liveRunId, pendingRunId] } = await agentWithRuns(companyId, ["live", "live", "pending"]);
@@ -346,10 +363,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(sorted(stop.runs!.map(run => `${run.runId}:${run.reason}`)))
       .toEqual(sorted([`${foreignRunId}:unconfirmed`, `${pendingRunId}:pending`]));
     expect(stop.runs!.find(run => run.runId === foreignRunId)).toMatchObject({ code: "legacy_stop_unconfirmed" });
-    expect(pause.status).toBe(202);
-    expect(sorted(pause.body.stop.runIds)).toEqual(sorted([foreignRunId!, pendingRunId!]));
-    expect(pause.body.stop.reason).toBe(NOT_CONFIRMED);
-    expect(JSON.stringify(pause.body.stop)).not.toMatch(CLAIMS_AN_END);
+    expect(pause.status).toBe(200);
   }, 90_000);
 
   it("an unexpected failure is answered and recorded without its raw message", async () => {
@@ -459,8 +473,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
       .where(eq(environmentLeases.id, noReceiptLeaseId));
     expect(lease?.metadata?.remoteExecutionTermination).toBeUndefined();
     const named = [{ runId: noReceiptRunId, reason: "unconfirmed", code: "termination_unconfirmed" }];
-    expect(pause.status).toBe(202);
-    expect(pause.body.stop).toMatchObject({ state: "pending", runIds: [noReceiptRunId], runs: named, reason: NOT_CONFIRMED });
+    expect(pause.status).toBe(200);
     const paused = await pausedRecords(companyId, agentId);
     expect(paused).toHaveLength(1);
     expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [noReceiptRunId], runs: named });
@@ -476,8 +489,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(await runStatus(leaseRunId!)).toBe("cancelled");
     expect(await runStatus(plainRunId!)).toBe("cancelled");
     const named = [{ runId: leaseRunId, reason: "unconfirmed", code: "termination_unconfirmed" }];
-    expect(pause.status).toBe(202);
-    expect(pause.body.stop).toMatchObject({ state: "pending", runIds: [leaseRunId], runs: named, reason: NOT_CONFIRMED });
+    expect(pause.status).toBe(200);
     const paused = await pausedRecords(companyId, agentId);
     expect(paused).toHaveLength(1);
     expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [leaseRunId], runs: named });
@@ -541,8 +553,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
         scopeType: "project", scopeId: project!.id, enforcement: { policyId: policy!.id, version: 1 } }));
     } else {
       // The run stopped with the budget's scope and its delivery receipt, so the project's resume finds it.
-      expect(pause.status).toBe(202);
-      expect(pause.body.stop.runIds).toEqual([silent]);
+      expect(pause.status).toBe(200);
       expect(row?.status).toBe("cancelled");
       expect(intent).toMatchObject({ ...budgetScope, deliveredAt: expect.any(String) });
       const resumed = await markBudgetCancelledWorkForResume(db, { companyId, scopeType: "project", scopeId: project!.id,
@@ -589,8 +600,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     await owner;
 
     // The Pause answers as before, naming only the silent sibling.
-    expect(pause.status).toBe(202);
-    expect(pause.body.stop).toMatchObject({ state: "pending", runIds: [silent], reason: NOT_CONFIRMED });
+    expect(pause.status).toBe(200);
     const paused = await pausedRecords(companyId, agentId);
     expect(paused).toHaveLength(1);
     expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [silent], runs: [{ runId: silent, reason: "pending" }] });
