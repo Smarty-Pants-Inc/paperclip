@@ -14,6 +14,8 @@ import { createHttpLogger, logger } from "../middleware/logger.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { NativeRunnerOwnershipUnverifiedError } from "../services/native-runtime/native-runner-ownership.js";
 import { pendingBudgetRunIdsForScopeQuery } from "../services/heartbeat/budget-cancellation.js";
+import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -84,6 +86,29 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
   const runStatus = (id: string) => db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(r => r[0]?.status);
   const pausedRecords = (companyId: string, agentId: string) => db.select({ id: activityLog.id, details: activityLog.details }).from(activityLog)
     .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.paused")));
+  const terminatedRecords = (companyId: string, agentId: string) => db.select({ id: activityLog.id, details: activityLog.details }).from(activityLog)
+    .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.terminated")));
+
+  /** The run's owning controller, in another process: once the Stop is recorded on the run, it acknowledges it
+   * there and signals the acknowledgement, as its cancellation delivery does. */
+  function ownerAcknowledgesStop(runId: string) {
+    let stopped = false;
+    const done = (async () => {
+      while (!stopped) {
+        const [row] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        const intent = (row?.result as { nativeCancellation?: Record<string, unknown> } | null)?.nativeCancellation;
+        if (intent?.dispatchState === "pending" && typeof intent.intentId === "string") {
+          await db.update(heartbeatRuns).set({ resultJson: { ...row!.result, nativeCancellation: { ...intent, dispatchState: "acknowledged",
+            dispatched: true, decisionId: null, acknowledgementAuditId: randomUUID(), acknowledgedAt: new Date().toISOString() } } })
+            .where(eq(heartbeatRuns.id, runId));
+          publishDatabaseWorkSettled(db, DELIVERY_QUEUES.nativeCancellation, runId);
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    })();
+    return async () => { stopped = true; await done; };
+  }
 
   let refusals = 0;
   /** PostgreSQL itself refuses one row's update: a fault no code path can tell from a real one. */
@@ -309,13 +334,23 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     }
   }, 90_000);
 
-  // The server's own logger and request logger, writing to a capturing destination.
-  async function expectPrivateStopFailure(companyId: string, path: string, privateValues: Record<string, string>, database = db) {
+  /** The server's own logger, writing to a capturing destination while `work` runs. */
+  async function captureServerLog(work: (lines: string[]) => Promise<void>) {
     const lines: string[] = [];
     const streamSym = pino.symbols.streamSym as unknown as keyof typeof logger;
     const destination = logger[streamSym];
     (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = { write: (line: string) => { lines.push(line); } };
     try {
+      await work(lines);
+    } finally {
+      (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = destination;
+    }
+    return lines;
+  }
+
+  // The server's own logger and request logger, writing to a capturing destination.
+  async function expectPrivateStopFailure(companyId: string, path: string, privateValues: Record<string, string>, database = db) {
+    await captureServerLog(async lines => {
       const app = express(); app.use(createHttpLogger(logger)); app.use(express.json());
       app.use((req, _res, next) => { req.actor = { type: "board", userId: "board", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never; next(); });
       app.use("/api", agentRoutes(database)); app.use(errorHandler);
@@ -327,10 +362,66 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
         expect.soft(lines.some(line => line.includes(value)), `request log contains ${label}`).toBe(false);
       }
       expect(response.body).toEqual({ error: "Internal server error" });
-    } finally {
-      (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = destination;
-    }
+    });
   }
+
+  // After a task drain, dispatch visits a terminated agent's queued run and stops the agent's runs, outside any
+  // request. The server logs that pass's failure with its own logger; no HTTP policy runs there.
+  it("a background dispatch that stops a terminated agent's runs keeps a failed Stop's private text out of the server log", async () => {
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    const companyId = await newCompany();
+    const { agentId, runIds: [brokenRunId] } = await agentWithRuns(companyId, ["live"], "terminated");
+    await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId, status: "queued", invocationSource: "on_demand",
+      contextSnapshot: {} });
+    const marker = `PRIVATE-MARKER-${randomUUID()}`;
+    await db.update(heartbeatRuns).set({ resultJson: { summary: `comment ${marker}` } }).where(eq(heartbeatRuns.id, brokenRunId!));
+    await failUpdatesOf("heartbeat_runs", brokenRunId!, `refused ${marker}`);
+
+    const lines = await captureServerLog(async () => {
+      // The server's catch after a task drain ends (index.ts), unchanged.
+      await heartbeatService(db).resumeQueuedRunsAfterDrain({ companyId }).catch(err => {
+        logger.error({ err }, "failed to resume queued work after task drain expiry");
+      });
+    });
+
+    expect(await runStatus(brokenRunId!)).toBe("running");
+    expect(lines.some(line => line.includes("failed to resume queued work after task drain expiry"))).toBe(true);
+    expect(lines.some(line => line.includes(marker)), "server log contains the private marker").toBe(false);
+  }, 90_000);
+
+  // Across processes, the Board terminates an agent whose native run another controller owns. That owner is responsive:
+  // it acknowledges the Stop. The retirement answers 200 and is recorded once, as Paperclip's own terminate does.
+  it("a Board Terminate whose run owner acknowledges the Stop answers 200 and records agent.terminated once", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const companyId = await newCompany();
+    const { agentId, runIds: [ownedRunId, liveRunId] } = await agentWithRuns(companyId, ["pending", "live"]);
+
+    const owner = ownerAcknowledgesStop(ownedRunId!);
+    const terminate = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/terminate`);
+    await owner();
+
+    expect(await runStatus(liveRunId!)).toBe("cancelled");
+    expect(await terminatedRecords(companyId, agentId)).toHaveLength(1);
+    expect({ status: terminate.status, body: terminate.body }).toMatchObject({ status: 200, body: { id: agentId, status: "terminated" } });
+  }, 90_000);
+
+  // The owner stays silent: its Stop is recorded on the run for it to honour later. The committed retirement is
+  // recorded once, naming that run, and the answer says the Stop is pending; it is not reported as a failed retirement.
+  it("a Board Terminate whose run owner stays silent records agent.terminated once and answers that the Stop is pending", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const companyId = await newCompany();
+    const { agentId, runIds: [silentRunId, liveRunId] } = await agentWithRuns(companyId, ["pending", "live"]);
+
+    const terminate = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/terminate`);
+
+    expect(await runStatus(liveRunId!)).toBe("cancelled");
+    expect(await runStatus(silentRunId!)).toBe("running");
+    const records = await terminatedRecords(companyId, agentId);
+    expect(records).toHaveLength(1);
+    expect(records[0]!.details).toMatchObject({ cancellation: { state: "stop_pending", runIds: [silentRunId] } });
+    expect({ status: terminate.status, body: terminate.body }).toMatchObject({ status: 202,
+      body: { id: agentId, status: "terminated", stop: { state: "pending" } } });
+  }, 90_000);
 
   it("a failed queued wake cancellation keeps database text out of the termination log and answer", async () => {
     const companyId = await newCompany();
