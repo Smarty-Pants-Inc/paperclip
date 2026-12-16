@@ -5066,13 +5066,25 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !tailEnded && !stopPending && !stoppingReply && !queueAgentStarting && !queuedMessageAutoSteerDelayMs &&
     nativeRuns.some(run => run.id === liveRun.id) &&
     (props.chatSteeringDisposition === "available" || (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)));
+  // A message the queue is known to hold is not going into this reply: a hold on a whole queue (executionWait), or the
+  // message's own hold, in either collection (saved entries or entries still posting). It keeps the neutral words,
+  // "Sending…" while it posts and "Queued" once held.
+  const knownHeldMessage = useCallback((item: TaskChatMessageItem) => {
+    const collections = [queuedMessageQueue, queuedMessageQueue?.pendingQueue].filter((queue): queue is IssueQueuedCommentQueue => Boolean(queue));
+    if (collections.some(queue => queue.executionWait)) return true;
+    const comment = commentsById.get(item.id);
+    if (comment?.queueReason === "hold") return true;
+    const requestId = comment?.clientRequestId;
+    return collections.some(queue => queue.entries.some(entry => entry.automaticHold &&
+      (entry.comment.id === item.id || (requestId != null && entry.comment.clientRequestId === requestId))));
+  }, [queuedMessageQueue, commentsById]);
   // The words follow the delivery the send asked for: a Queue or Interrupt pick keeps its usual words.
   const queuedLabelFor = useCallback((item: TaskChatMessageItem) => {
     const requested = commentsById.get(item.id)?.chatDeliveryPreview;
-    if (requested === "queue" || requested === "interrupt") return undefined;
+    if (requested === "queue" || requested === "interrupt" || knownHeldMessage(item)) return undefined;
     return steersIntoLiveReply(item.id) || (item.optimistic === "pending" && plainSendSteersIntoLiveReply)
       ? "Sending into this reply" : undefined;
-  }, [commentsById, steersIntoLiveReply, plainSendSteersIntoLiveReply]);
+  }, [commentsById, knownHeldMessage, steersIntoLiveReply, plainSendSteersIntoLiveReply]);
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
