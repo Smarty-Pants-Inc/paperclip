@@ -20,6 +20,8 @@ export function createOpenCodeNativeSessionBackend(
 
   return new HarnessDriverBackend(new OpenCodeServerDriver({
     ...options,
+    // Ours: OpenCode's stderr reaches diagnostics as its size only.
+    stderrDiagnostics: "byte_counts",
     systemInstructions: nativeSystemInstructions(input),
     runtimeContext: "runtimeContext" in input ? input.runtimeContext : null,
     model: input.provider.model,

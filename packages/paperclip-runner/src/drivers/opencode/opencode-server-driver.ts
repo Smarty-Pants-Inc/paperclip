@@ -245,6 +245,13 @@ export interface OpenCodeServerDriverOptions {
    */
   memoryKillProbe?: OpenCodeMemoryKillProbePaths | false;
   onDiagnostic?: (message: string) => void;
+  /**
+   * What onDiagnostic receives for OpenCode's own stderr. "redacted_text" (the default) is each stderr chunk with known secrets
+   * and secret-looking assignments masked, chunk by chunk. "byte_counts" is only `opencode stderr: <n> bytes withheld`: stderr
+   * can carry a credential no chunk-wise redaction recognises (one split across chunks), so callers that print or keep the
+   * diagnostics (the app-server proxy, the native backend) use it.
+   */
+  stderrDiagnostics?: "redacted_text" | "byte_counts";
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
 }
@@ -2904,9 +2911,10 @@ async function startRuntime(input: {
       const raw = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       const redactedDiagnostic = redact(raw.toString("utf8"), sensitiveValues);
       diagnostics = `${diagnostics}${redactedDiagnostic}`.slice(-8_192);
+      // The restricted trace keeps the stderr chunk's size, never its bytes.
       const frameId = input.trace?.frame({
         direction: "provider_stderr",
-        raw,
+        raw: `[opencode stderr withheld: ${raw.byteLength} bytes]`,
         transport: "process_stderr",
         nativeMethod: "opencode serve stderr",
       });
@@ -2917,10 +2925,12 @@ async function startRuntime(input: {
           ruleId: "opencode.stderr",
           disposition: "operator_only",
           reason:
-            "OpenCode stderr is retained only in the restricted trace sidecar",
+            "OpenCode stderr is withheld; the restricted trace keeps only its size",
         });
       }
-      input.options.onDiagnostic?.(redactedDiagnostic);
+      input.options.onDiagnostic?.(input.options.stderrDiagnostics === "byte_counts"
+        ? `opencode stderr: ${raw.byteLength} bytes withheld`
+        : redactedDiagnostic);
     });
     const providerChild = child;
     await new Promise<void>((resolve, reject) => {

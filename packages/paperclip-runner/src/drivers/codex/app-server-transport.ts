@@ -412,6 +412,12 @@ export interface ProcessCodexTransportOptions {
   args?: string[];
   environment?: NodeJS.ProcessEnv;
   onDiagnostic?: (message: string) => void;
+  /**
+   * What onDiagnostic receives for each app-server stderr line. "redacted_text" (the default) is the line with secret-looking
+   * values masked. "byte_counts" is only `codex app-server stderr: <n> bytes withheld`: a line can carry a credential the
+   * redaction does not recognise, so callers that print or keep the diagnostics use it.
+   */
+  stderrDiagnostics?: "redacted_text" | "byte_counts";
   maxLineBytes?: number;
   maxPendingRequests?: number;
   maxQueuedNotifications?: number;
@@ -454,6 +460,7 @@ export class ProcessCodexAppServerTransport implements CodexAppServerTransport {
   readonly #closeGraceMs: number;
   readonly #onProcess?: (info: CodexTransportProcessInfo) => void;
   #onDiagnostic?: (message: string) => void;
+  readonly #stderrByteCounts: boolean;
   readonly #maxLineBytes: number;
   readonly #maxPendingRequests: number;
   readonly #maxInflightServerRequests: number;
@@ -463,6 +470,7 @@ export class ProcessCodexAppServerTransport implements CodexAppServerTransport {
 
   constructor(options: ProcessCodexTransportOptions = {}) {
     this.#onDiagnostic = options.onDiagnostic;
+    this.#stderrByteCounts = options.stderrDiagnostics === "byte_counts";
     this.#maxLineBytes = positiveLimit(
       options.maxLineBytes,
       DEFAULT_MAX_LINE_BYTES,
@@ -514,7 +522,9 @@ export class ProcessCodexAppServerTransport implements CodexAppServerTransport {
     );
     this.#stderrDecoder = new BoundedLineDecoder(
       MAX_DIAGNOSTIC_LINE_BYTES,
-      (line) => this.#onDiagnostic?.(redactCodexDiagnostic(line)),
+      (line, bytes) => this.#onDiagnostic?.(this.#stderrByteCounts
+        ? `codex app-server stderr: ${bytes} bytes withheld`
+        : redactCodexDiagnostic(line)),
       () =>
         this.#onDiagnostic?.(
           "codex app-server diagnostic line exceeded retention limit",

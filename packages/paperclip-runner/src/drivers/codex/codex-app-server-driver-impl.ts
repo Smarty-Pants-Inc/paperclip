@@ -927,6 +927,8 @@ export class CodexAppServerDriver implements HarnessDriver {
         args: createIsolatedCodexAppServerArgs(this.#options.environment, codexExecutableReadOnlyRoots(this.#options.environment ?? process.env), this.#options.instructionWorkingCopyRoot, [], this.#options.disableWebSearch),
         environment: createSanitizedCodexEnvironment(this.#options.environment),
         onDiagnostic: message => this.#options.onDiagnostic?.(redactObservabilityDiagnostic(message, this.#options.environment, this.#options.observability?.otelConfig)),
+        // Ours: the app-server's stderr reaches the driver's diagnostics as its size only.
+        stderrDiagnostics: "byte_counts",
         processGroup: true,
       })
     );

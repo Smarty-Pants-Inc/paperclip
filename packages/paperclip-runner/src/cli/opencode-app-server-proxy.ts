@@ -151,6 +151,8 @@ async function open(
         tool: call.tool,
         arguments: call.arguments,
       }, false, call.signal),
+    // Ours: print and forward only OpenCode's stderr size, never its text.
+    stderrDiagnostics: "byte_counts",
     onDiagnostic: (message) => {
       process.stderr.write(`[opencode] ${message}\n`);
       finishDiagnostics.diagnostic(message);
