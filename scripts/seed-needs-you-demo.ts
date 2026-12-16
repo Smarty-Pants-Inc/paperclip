@@ -189,6 +189,17 @@ async function teardown(db: Db) {
     .select({ id: companiesTable.id })
     .from(companiesTable)
     .where(eq(companiesTable.name, DEMO_COMPANY_NAME));
+  // The demo's runs are saved run history, which deleting a company refuses to erase. Say so before the first write:
+  // the deletes below would otherwise strip the demo and then fail at the company.
+  for (const company of existing) {
+    const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, company.id)).limit(1);
+    if (run) {
+      throw new Error(
+        `The demo company ${company.id} has saved run history, which deleting a company never erases. ` +
+        "Nothing was changed. Seed into a fresh database instead.",
+      );
+    }
+  }
   for (const company of existing) {
     // company-deletion.ts does not delete these tables, and decisions.origin_run_id
     // keeps a FK onto heartbeat_runs that blocks the standard delete. Remove the
