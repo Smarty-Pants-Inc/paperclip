@@ -43,7 +43,7 @@ export function RunWorkspaceSourceInspection({ issueId, runId, companyId }: { is
             Inspect current source
           </Button>
           {action.evidence.runId === runId ? <WorkspaceExportRecovery action={action}
-            issueId={issueId} companyId={companyId} showStatus={false} /> : null}
+            issueId={issueId} companyId={companyId} showStatus={false} settleOnOwnRead /> : null}
         </div>
       ))}
       {current ? <div className="space-y-2 text-xs" role="status">

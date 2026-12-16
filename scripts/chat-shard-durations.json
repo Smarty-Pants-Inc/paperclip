@@ -5,8 +5,8 @@
     "github-actions:45592683902@57638686dc"
   ],
   "coverage": {
-    "measured": 27,
-    "inventory": 27
+    "measured": 28,
+    "inventory": 28
   },
   "durations": {
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 62795,
@@ -20,6 +20,7 @@
     "server/src/__tests__/chat-channels/github-review-order.integration.test.ts": 191220,
     "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts": 28492,
     "server/src/__tests__/chat-channels/github-review-release.integration.test.ts": 15595,
+    "server/src/__tests__/chat-channels/github-review-return-read.integration.test.ts": 20000,
     "server/src/__tests__/chat-channels/github-review-response-maintenance.integration.test.ts": 34444,
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-review-writer-registration.integration.test.ts": 29000,

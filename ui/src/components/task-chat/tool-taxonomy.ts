@@ -97,8 +97,9 @@ export function subjectRowLabel(label: string, settledCommand: boolean): string 
 }
 
 export function sentenceRowLabel(label: string): string {
-  return label.includes(" · ") ? label : "";
+  return label.includes(" · ") || label.startsWith("Stopped ") ? label : "";
 }
+
 
 /** "Read · failed" → "Read · retried", for a failure a later call of the same tool recovered. */
 export function retriedLabel(failedLabel: string): string {
@@ -439,7 +440,8 @@ export function toolActivityPresentation(input: ToolActivityPresentationInput): 
     runningLabel: copy.running,
     completedLabel: copy.completed,
     failedLabel: `${copy.completed} · failed`,
-    interruptedLabel: `${copy.running} · stopped`,
+    // A stopped tool reads "Stopped", never "Running": "Stopped running a command".
+    interruptedLabel: action === "stop" ? `${copy.running} · stopped` : `Stopped ${copy.running.charAt(0).toLowerCase()}${copy.running.slice(1)}`,
     displayName,
     sourceLabel,
     technicalName: rawName || undefined,

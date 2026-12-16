@@ -1,4 +1,5 @@
 import { runWorkPreview } from "./heartbeat/run-work-preview.js";
+import { runNativeAnswerCompletions } from "./heartbeat/run-answer-completions.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueStatusProjectionFields } from "./issue-display-status.js";
@@ -642,14 +643,21 @@ export function activityService(db: Db) {
       options: {
         skipLivenessBackfill?: boolean;
         precomputedExecutionProjections?: Promise<ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>>;
+        /** Only the runs that these comments started (the run's wake or context comment). */
+        requestCommentIds?: string[];
       } = {},
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
+      const requestCommentIds = options.requestCommentIds;
+      if (requestCommentIds && !requestCommentIds.length) return [];
+      // One array bind, whatever the number of comments (as inUuidArray does for run ids).
+      const requestIds = requestCommentIds ? sql`${sql.param(requestCommentIds)}::text[]` : null;
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
       const runsQuery = db
         .select({
           runId: heartbeatRuns.id,
           workPreview: runWorkPreview,
+          nativeAnswerCompletions: runNativeAnswerCompletions,
           runtimeMode: heartbeatRuns.runtimeMode,
           wakeupRequestId: heartbeatRuns.wakeupRequestId,
           status: heartbeatRuns.status,
@@ -706,11 +714,20 @@ export function activityService(db: Db) {
         .where(
           and(
             eq(heartbeatRuns.companyId, companyId),
-            sql`(not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
-              and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
-              or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-                ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
+            // A run whose own task is another task is not one of this task's runs, even when it wrote this
+            // task's activity (a parent's run that created this child). An older task run with no own task
+            // is still found through the task's activity; a chat's runs must always be its own.
+            sql`(coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+                ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId}
+              or (coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+                ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') is null
+                and not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
+                  and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)))`,
             ...(selectedRunIds ? [inUuidArray(heartbeatRuns.id, selectedRunIds)] : []),
+            ...(requestIds ? [sql`(${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId' = any(${requestIds})
+              or ${heartbeatRuns.contextSnapshot} ->> 'commentId' = any(${requestIds})
+              or jsonb_exists_any(case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds') = 'array'
+                then ${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds' else '[]'::jsonb end, ${requestIds}))`] : []),
             // The task's runs: linked directly, or through the task's activity.
             // Collect the candidate ids first, each half by its own index. An
             // OR with a per-run EXISTS walks every run of the company instead.

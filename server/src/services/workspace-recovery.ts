@@ -38,7 +38,7 @@ import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { canAdoptNativeSourceRetention, retainNativeRecoverySource, settleRecoveredNativeSourceRetention } from "./native-runtime/native-source-retention.js";
 import { saveRemoteWorkspace } from "./remote-workspaces.js";
-import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold } from "./workspace-recovery-fallback.js";
+import { continueFromLastSavedWorkspace, isUnverifiableSourceFailure, recordRetainedSourceFallbackDeferral, settleExhaustedRetainedHold, settleSiblingRecoveredHold } from "./workspace-recovery-fallback.js";
 import { capturePolicyRearmDueCondition, retainedSourceFallbackDueCondition, stopProofRearmDueCondition } from "./workspace-recovery-fallback-discovery.js";
 import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
@@ -203,6 +203,18 @@ export async function requestWorkspaceRecovery(input: Source & { db: Db; idempot
   });
 }
 
+async function newerSiblingOwnsSave(db: Db, input: Source) {
+  const [self] = await db.select({ createdAt: issueRecoveryActions.createdAt }).from(issueRecoveryActions)
+    .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
+  if (!self) return false;
+  const [newer] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.id} <> ${input.actionId}`, sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`,
+    sql`(${issueRecoveryActions.createdAt}, ${issueRecoveryActions.id}) > (${self.createdAt.toISOString()}::timestamptz, ${input.actionId}::uuid)`,
+    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')`)).limit(1);
+  return Boolean(newer);
+}
+
 /** Physical repair remains serialized by the existing source ownership lock.
  * Neither preservation nor cleanup creates an agent turn. */
 export async function recoverRetainedWorkspace(input: Source & { db: Db; environmentRuntime: EnvironmentRuntimeService }) {
@@ -231,6 +243,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
   }
   if (!initial || initial.state === "complete" ||
       (initial.nextAttemptAt !== null && initial.nextAttemptAt > Date.now())) return;
+  // One physical save per source run: a newer hold of the same run whose own
+  // generation is still to run or running owns the save; this one waits (R53).
+  if (await newerSiblingOwnsSave(db, input)) return;
   const runAttempt = async (ownership: { token: string; assertHeld(): Promise<void> }) => {
     let current = await loadSystemRecovery(db, input);
     if (!current) return;
@@ -500,6 +515,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       });
       current = next;
       try { publishActivity(activity.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
+      return true;
     } catch (error) {
       await ownership.assertHeld();
       if (current!.state === "complete") {
@@ -564,6 +580,18 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
   // A host copyback keeps its child proof or the board confirmation.
   const owned = await withNativeWorkspaceFinalizationOwnership({ db, companyId: input.companyId, runId: input.runId,
     retainedRepairActionId: input.actionId, recoverAcceptedRemoteSnapshot: true }, runAttempt);
+  if (owned.acquired && owned.value) {
+    // Retry renews only the newest hold. An older export hold may already have
+    // been checked before this save. Settle it against the committed receipt
+    // without another save or another pass through the recovery queue.
+    const siblings = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+      ne(issueRecoveryActions.id, input.actionId), inArray(issueRecoveryActions.cause, exportCauses),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`,
+      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`));
+    for (const sibling of siblings) await settleSiblingRecoveredHold(db, { ...input, actionId: sibling.id });
+  }
   if (!owned.acquired && owned.reason === "owner_unverified") {
     await holdForUnverifiedCopybackOwner(db, input);
     await recheckStoppedWorkspaceRecovery(db, input, false);

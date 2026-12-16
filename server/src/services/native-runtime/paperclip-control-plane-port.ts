@@ -713,6 +713,17 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     committedAtMs: number,
   ): Promise<void> {
     try { await this.#onEventPersistence?.(event, persistenceStartedAt, persistenceEndedAt); } catch {}
+    // A reader can fetch the run or remove a restored comment as soon as we publish.
+    // Commit the Stop handback first, outside the append's run-row lock. A replay or
+    // late clear_queue still needs the same click-time check, even after finalization.
+    if (event.eventType === "provider.notice.recorded" && event.payload.category === "pi_stop_returned_input") {
+      const details = Array.isArray(event.payload.details) ? event.payload.details : [];
+      const ids = details.filter(detail => record(detail).name === "returnedCommentIds")
+        .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim());
+      const [run] = await this.#db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, this.#binding.companyId), eq(heartbeatRuns.id, this.#binding.runId)));
+      if (run && ids.length) await settleProviderReturnedStopInput(this.#db, run, ids);
+    }
     if (persisted.disposition === "committed") {
       recordRunEventCommitted(event.emittedAt, committedAtMs);
       try {
@@ -761,17 +772,6 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       // embedding runtime refresh observational state before appendEvent
       // returns to its synchronous governed-wait boundary.
       await this.#onDuplicateEvent?.(event, persisted.row.seq);
-    }
-    // A provider can flush clear_queue after settlement, or replay its notice.
-    // Apply the same click-time filter outside the append's run-row lock; do
-    // not rely solely on the finalizer having seen the notice in time.
-    if (event.eventType === "provider.notice.recorded" && event.payload.category === "pi_stop_returned_input") {
-      const details = Array.isArray(event.payload.details) ? event.payload.details : [];
-      const ids = details.filter(detail => record(detail).name === "returnedCommentIds")
-        .flatMap(detail => String(record(detail).value ?? "").split(",")).map(id => id.trim());
-      const [run] = await this.#db.select().from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, this.#binding.companyId), eq(heartbeatRuns.id, this.#binding.runId)));
-      if (run && ids.length) await settleProviderReturnedStopInput(this.#db, run, ids);
     }
   }
 

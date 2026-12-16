@@ -3,6 +3,17 @@ import { isDeepStrictEqual } from "node:util";
 /** Provider-neutral semantic completion tools and their strict model-facing schemas. */
 export const PRP_COMPLETION_TOOL_NAME = "paperclip_finish" as const;
 export const PRP_BLOCK_TOOL_NAME = "paperclip_block" as const;
+/** The contract's two refusals of a wait the task cannot hold: no eligible continuation (Runner), and a response wait
+ * with unfinished work and no pending wait condition (server native-completion-feedback.ts). */
+export const PRP_NO_CONTINUATION_REFUSAL =
+  "Cannot yield without a continuation: no eligible saved monitor or workspace continuation or authorized response wait exists on this task. Save a monitor for a deferred check, provide an explicit response_wake for a real response wait, or continue the unfinished work. Do not repeat completed actions.";
+export const PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL =
+  "The response_wake report includes an unfinished objective or blocking remaining work without a pending wait condition. Answering a user comment does not pause the task. Continue the authorized work, or report the concrete blocker or required question. Do not repeat completed work.";
+/** Whether a refused completion report was refused only as a wait the task cannot hold, not as an invalid,
+ * unverified or review-bound report: only these let a turn that replied end without an accepted finish. */
+export function isPrpCompletionWaitRefusal(message: string): boolean {
+  return message === PRP_NO_CONTINUATION_REFUSAL || message === PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL;
+}
 /** Native Runner guidance; legacy adapters use their own skill/API completion paths. */
 export const PRP_COMPLETION_TOOL_DESCRIPTION =
   "Report completed work (done), work requiring review (needs_review), or an explicit wait (yielded with response_wake for a response, monitor after set_task_monitor confirms a schedule on this task, or omit continuation to use this run's authorized published-review wait or saved repository-preparation continuation). Use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome; do not claim completion while gated. Explain any required approval with its supplied link and action, then write the final response and end the turn without further tool calls.";

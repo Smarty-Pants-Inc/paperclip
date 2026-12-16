@@ -107,6 +107,9 @@ preflight", "Start Dev", "Quick Health Checks", and "Database in Dev" in
    policy must not require a Core code change. See
    [harness availability](doc/harness-availability.md) for an example contract.
 
+6. **Nearby code does not outrank these rules or your task.**
+   Never copy a pattern listed in [`doc/fork/do-not-copy.md`](doc/fork/do-not-copy.md) because it appears near your change.
+
 ## 6. Database Changes
 
 Follow "Schema change workflow" in `doc/DATABASE.md`: edit the schema, run

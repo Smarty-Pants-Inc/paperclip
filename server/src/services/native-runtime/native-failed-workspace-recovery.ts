@@ -164,6 +164,13 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     // turn carries no such proof and is kept below.
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
       && run.runnerProfileJson?.nativeWorkspaceSync != null && await settleStartupRefusedNativeWorkspace(tx, run)) return;
+    // A run stopped before any provider work (a pause or Stop while it was starting) has no result and its
+    // finalizer may still be observed. The same fail-closed proof (remote-workspace-unchanged-proof.ts) hands
+    // its workspace on at the saved version it started from; any missing fact keeps the hold below.
+    if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "observed" && run.status === "cancelled"
+      && run.runnerProfileJson?.nativeWorkspaceSync == null
+      && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
+        workspaceId: currentReference.workspaceId, runId: run.id })) return;
     // A stopped reusable sandbox is retained only with its exact stop receipt
     // while the workspace is still bound to this writer. Otherwise record nothing.
     if (!exhaustedAcceptedCopyback && source.status !== "active" && reusableLeasePolicies.includes(source.leasePolicy) && (!hasConfirmedSandboxStopAndRetain(source)
