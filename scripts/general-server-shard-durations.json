@@ -1540,6 +1540,7 @@
     "server/src/services/native-runtime/native-workspace-platform-proof.test.ts": 2156,
     "server/src/services/native-runtime/native-workspace-reconstruction.test.ts": 50395,
     "server/src/services/native-runtime/native-workspace-warm-reuse.test.ts": 9421,
+    "server/src/services/native-runtime/never-ran-initial-save.fork.integration.test.ts": 30000,
     "server/src/services/native-runtime/paperclip-control-plane-port.test.ts": 43404,
     "server/src/services/native-runtime/paperclip-control-plane-timing.test.ts": 7019,
     "server/src/services/native-runtime/paperclip-runner-real-server.integration.test.ts": 2492,
