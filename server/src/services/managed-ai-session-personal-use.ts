@@ -128,13 +128,23 @@ export async function sharedAudienceSessionParams(tx: Db | Parameters<Parameters
 }
 
 /**
+ * Whether the run is placed as a portable plug-in task: the Runner in a plugin environment. Its retained warm task is
+ * handed on only for the person-named account it was saved for (plugin-task-ownership.ts), so it never continues for
+ * another person; such a run keeps the fresh path of the build before, decided before placement.
+ */
+export function runsAsPortableTask(adapterType: string, environmentDriver: string | null | undefined): boolean {
+  return adapterType === "paperclip_runner" && environmentDriver === "plugin";
+}
+
+/**
  * Whether a saved task session continues on this run's managed AI identity. Every identity names its person, as it
  * always has.
  * - The conversation's own writer (the stored identity is this person's): it continues exactly as in the build
  *   before, whatever any record says. The record only ever ADDS a continuation for another person.
  * - Another person, on an organization grant (the company's own account), through the task session row only (never an
  *   explicitly chosen resume source): the same grant, credential and epoch; the row's own record with its whole
- *   history known; and neither anyone it was for nor this person ever held a personal credential in the company.
+ *   history known; and neither anyone it was for nor this person ever held a personal credential in the company;
+ *   and never on a portable plug-in task.
  */
 export async function managedAiTaskSessionCompatible(db: Db, input: {
   companyId: string;
@@ -144,11 +154,15 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
   managedAiRuntime: { identity: string; sessionIdentity: string; sharedIdentity?: true };
   /** Set when the run resumes a session it named itself (a Resume of an earlier run), not the task session row's. */
   explicitResume?: { runId: string | null } | null;
+  /** The run is placed as a portable plug-in task (runsAsPortableTask); unless it is known not to be, no other person continues. */
+  portableTask: boolean;
 }): Promise<{ compatible: boolean; sharedGrantMigration: boolean }> {
   const runtime = input.managedAiRuntime;
   const stored = input.sessionParams?.paperclipAiCredentialIdentity;
   if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)) return { compatible: true, sharedGrantMigration: false };
-  if (!runtime.sharedIdentity || input.explicitResume || !input.responsibleUserId) return { compatible: false, sharedGrantMigration: false };
+  if (!runtime.sharedIdentity || input.explicitResume || !input.responsibleUserId || input.portableTask !== false) {
+    return { compatible: false, sharedGrantMigration: false };
+  }
   if (!managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity, true)) return { compatible: false, sharedGrantMigration: false };
   const record = readSharedAudience(input.sessionParams, input.lastRunId);
   if (!record || !record.historyKnown || record.persons.length === 0) return { compatible: false, sharedGrantMigration: false };

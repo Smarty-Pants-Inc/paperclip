@@ -7,8 +7,8 @@ import path from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { and, eq, isNull } from "drizzle-orm";
 import {
-  createDb, agents, agentTaskSessions, companies, companyMemberships, completionContracts, connectionGrants, environmentLeases, heartbeatRuns,
-  issueComments, issues, nativeRunFinalizations, secretAccessEvents, toolApplications, toolConnections, toolInvocations,
+  createDb, agents, agentTaskSessions, companies, companyMemberships, completionContracts, connectionGrants, environmentLeases, environments, heartbeatRuns,
+  issueComments, issues, nativeRunFinalizations, nativeRunResults, plugins, secretAccessEvents, toolApplications, toolConnections, toolInvocations,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
@@ -29,7 +29,10 @@ import { secretService } from "../services/secrets.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { resolveGitHubAppCredential } from "../services/github-app-credentials.js";
 import { acceptSteeredIdentity, initializeRunIdentity, prepareSteeredIdentity } from "../services/run-identity.js";
-import { readyPortableTaskSource } from "../services/plugin-task-ownership.js";
+import { readyPortableTaskSource, reconcilePluginTaskAdmission } from "../services/plugin-task-ownership.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 // Leak and compatibility REDs for the shared (organization) AI identity, one per path the reviews found.
 // Real Postgres and real product functions; PARTIAL: no adapter, provider or Runner runs. Each case states what
@@ -68,11 +71,11 @@ async function savedBy(runId: string, runtime: Runtime, _person: string, company
     await sharedAudienceForSave(db, { companyId: company, runId, carry: { continued: false, previous: null } }));
 }
 
-/** The session decision as the product makes it (session-preparation.ts). */
+/** The session decision as the product makes it (session-preparation.ts); a run placed on the host unless `portableTask`. */
 async function decision(saved: Record<string, unknown> | null, lastRunId: string, runtime: Runtime, responsibleUserId: string | null,
-  company = companyId, explicitResume: { runId: string | null } | null = null) {
+  company = companyId, explicitResume: { runId: string | null } | null = null, portableTask = false) {
   return managedAiTaskSessionCompatible(db, { companyId: company, responsibleUserId, sessionParams: saved, lastRunId,
-    managedAiRuntime: runtime, explicitResume } as Parameters<typeof managedAiTaskSessionCompatible>[1]);
+    managedAiRuntime: runtime, explicitResume, portableTask } as Parameters<typeof managedAiTaskSessionCompatible>[1]);
 }
 async function continues(saved: Record<string, unknown> | null, lastRunId: string, runtime: Runtime, responsibleUserId: string | null,
   company = companyId, explicitResume: { runId: string | null } | null = null) {
@@ -512,6 +515,87 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
       console.log("OBS audience-removed", JSON.stringify(observed));
       expect(observed).toEqual({ replaced: { daveContinues: false, carolContinues: true },
         connectionDeleted: { daveContinues: false, carolContinues: true } });
+    });
+  });
+  describe("round 5: a portable plug-in task never continues for another person; its writer still hands it on", () => {
+    /**
+     * Carol's completed turn left a retained warm task in a plugin environment (task handoff version 1, a saved session);
+     * then `person` writes. Each step is the product's own, in the order a run takes them: the session decision for a run
+     * placed there (session-preparation.ts; the Runner in a plugin environment), the resume id heartbeat.ts hands the
+     * placement, the placement environment-runtime.ts chooses from it, then dispatch: a handed-on task's ownership is
+     * reconciled (plugin-task-ownership.ts, the provider answering ready) and the run's account checked against it
+     * (native-session-executor.ts). A fresh placement carries no predecessor, so dispatch skips both.
+     */
+    const warmTaskThen = async (person: "carol" | "dave") => {
+      const { company, agent, runtime } = await cleanCompany();
+      const c = await runtime("carol"), next = person === "carol" ? c : await runtime(person);
+      const pluginId = randomUUID(), pluginKey = `paperclip.portable-${pluginId.slice(0, 8)}`;
+      await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "@paperclipai/plugin-portable-fixture", version: "1.0.0",
+        apiVersion: 1, categories: ["automation"], status: "ready", installOrder: 1, manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0",
+          displayName: "Portable tasks", description: "Fixture", author: "Paperclip", categories: ["automation"],
+          capabilities: ["environment.drivers.register"], entrypoints: { worker: "dist/worker.js" },
+          environmentDrivers: [{ driverKey: "tasks", kind: "sandbox_provider", supportsTasks: true, warmTaskVersion: 1, sessionHandoffVersion: 1 }] } } as never);
+      const [environment] = await db.insert(environments).values({ name: `portable-${pluginId.slice(0, 8)}`, driver: "plugin", status: "active",
+        config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" } }).returning();
+      const calls: string[] = [];
+      let acquired = 0;
+      const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ supportedMethods: ["environmentResumeLease"] }),
+        call: async (_plugin: string, method: string) => {
+          calls.push(method);
+          if (method === "environmentAcquireLease") return { providerLeaseId: `task-${++acquired}`, metadata: { ownershipGeneration: `generation-${acquired}` } };
+          if (method === "environmentReleaseLease") return { providerLeaseId: "task-1", state: "stopped" };
+          throw new Error(`Unexpected plugin method: ${method}`);
+        } } as unknown as PluginWorkerManager;
+      const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager }) });
+
+      // Carol's turn, published, then its task retained warm with her account, as the task runtime saves it.
+      const carols = await publishedBy({ company, agent, person: "carol", runtime: c });
+      const [carolsRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, carols.runId));
+      const issueId = carolsRun!.issueId!, sessionId = carolsRun!.nativeSessionId!;
+      const placement = { companyId: company, selectedEnvironmentId: environment!.id, localEnvironmentId: randomUUID(), adapterType: "paperclip_runner",
+        admittedLifecycleMode: "warm" as const, issueId, agentId: agent, persistedExecutionWorkspace: null, executionWorkspaceSettings: null };
+      const first = await orchestrator.acquireForRun({ ...placement, heartbeatRunId: carols.runId });
+      const sourceIdentity = { runnerId: "runner-1", leaseId: first.lease.id, runId: carols.runId, sessionId, turnId: "turn-1", itemId: "item-1" };
+      await db.update(environmentLeases).set({ status: "retained", metadata: { ...first.lease.metadata, runnerTaskIdentity: sourceIdentity,
+        runnerTaskAccountIdentity: c.sessionIdentity } }).where(eq(environmentLeases.id, first.lease.id));
+      const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(eq(nativeRunResults.runId, carols.runId));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, carols.runId));
+      await db.update(nativeRunFinalizations).set({ phase: "committed", resultId: result!.id, leaseOwner: null, leaseExpiresAt: null })
+        .where(eq(nativeRunFinalizations.runId, carols.runId));
+
+      // The next person's comment wakes the agent on the same task.
+      const [nextRun] = await db.insert(heartbeatRuns).values({ companyId: company, agentId: agent, invocationSource: "on_demand", status: "running",
+        responsibleUserId: person, scopeKind: "issue", issueId, contextSnapshot: { issueId } }).returning();
+      await db.update(issues).set({ executionRunId: nextRun!.id }).where(eq(issues.id, issueId));
+      const decided = await decision(carols.row.sessionParamsJson, carols.row.lastRunId!, next, person, company, null, true);
+      const resumeId = decided.compatible ? sessionId : null;
+      const target = (await orchestrator.acquireForRun({ ...placement, heartbeatRunId: nextRun!.id, runnerTaskResumeSessionId: resumeId })).lease;
+      let dispatch = "fresh task: no predecessor to reconcile";
+      if (target.metadata?.portableTaskPreviousLeaseId) {
+        const [placed] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, target.id));
+        dispatch = await reconcilePluginTaskAdmission(db, placed!, async operation => ({ kind: "ownership", operationId: operation.operationId,
+          targetGeneration: operation.targetGeneration, taskId: placed!.providerLeaseId!, status: "ready" }))
+          .then(() => readyPortableTaskSource(db, company, target.id, { runnerInstanceId: "runner-1", environmentLeaseId: first.lease.id, runId: carols.runId,
+            normalizedSessionId: sessionId, turnId: "turn-1", itemId: "item-1" }, { attachedRunId: nextRun!.id, selectedSessionId: sessionId,
+            accountIdentity: next.sessionIdentity }))
+          .then(source => source ? "handed on" : "no source", (error: Error) => error.message);
+      }
+      return { resumes: resumeId === sessionId, placement: target.metadata?.portableTaskPreviousLeaseId === first.lease.id ? "handoff" : "fresh",
+        dispatch, calls };
+    };
+
+    it("another person after the writer's retained warm task: the build before's fresh path, before placement, and dispatch proceeds", async () => {
+      const observed = await warmTaskThen("dave");
+      console.log("OBS portable-handoff-other", JSON.stringify(observed));
+      expect(observed).toEqual({ resumes: false, placement: "fresh", dispatch: "fresh task: no predecessor to reconcile",
+        calls: ["environmentAcquireLease", "environmentReleaseLease", "environmentAcquireLease"] });
+    });
+
+    it("the writer's own next turn is still handed on to the warm task", async () => {
+      const observed = await warmTaskThen("carol");
+      console.log("OBS portable-handoff-own", JSON.stringify(observed));
+      expect(observed).toEqual({ resumes: true, placement: "handoff", dispatch: "handed on",
+        calls: ["environmentAcquireLease", "environmentAcquireLease"] });
     });
   });
 });

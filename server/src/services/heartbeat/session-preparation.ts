@@ -5,7 +5,7 @@ import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclip
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
-import { managedAiTaskSessionCompatible, readSharedAudience } from "../managed-ai-session-personal-use.js";
+import { managedAiTaskSessionCompatible, readSharedAudience, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -113,12 +113,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // A run that resumes a session it named (a Resume of an earlier run) is judged on that exact source, never on the row's record.
   const explicitResume = explicitResumeSessionParams || explicitResumeSessionDisplayId
     ? { runId: readNonEmptyString(context.resumeFromRunId) } : null;
+  const { environmentResolution, selectedEnvironmentId, selectedEnvironmentForConfig } = input.environment;
+  // A portable plug-in task (the Runner in a plugin environment) never continues for another person: decided here, before placement.
   const managedAiSession = managedAiRuntime && taskSession ? await managedAiTaskSessionCompatible(db, {
     companyId: agent.companyId, responsibleUserId: input.config.responsibleUserId ?? null,
     sessionParams: taskSession.sessionParamsJson, lastRunId: taskSession.lastRunId, managedAiRuntime, explicitResume,
+    portableTask: runsAsPortableTask(agent.adapterType, selectedEnvironmentForConfig?.driver),
   }) : null;
   const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
-  const { environmentResolution, selectedEnvironmentId, selectedEnvironmentForConfig } = input.environment;
   const latestAgentConfigRevision = await getLatestAgentConfigRevision(
     agent.companyId,
     agent.id,
