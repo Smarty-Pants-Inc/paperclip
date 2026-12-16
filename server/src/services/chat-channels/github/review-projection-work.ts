@@ -1,5 +1,6 @@
-import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns, type Db } from "@paperclipai/db";
+import { GITHUB_REVIEW_TERMINAL_RUN_STATUSES, githubReviewStateForRun } from "./review-check-state.js";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
@@ -52,18 +53,52 @@ function cancelledAsStaleHead() {
   ) is not null)`;
 }
 
+const terminalRunStatuses = sql.join(GITHUB_REVIEW_TERMINAL_RUN_STATUSES.map(status => sql`${status}`), sql`, `);
+
+// A row's own run, by whether it has ended. Only the check action of an automatic delivery ever followed a
+// run to its end, and only for the newest row of a head; a row made by begin_review on a mention or a manual
+// request, a row whose action has finished, or an older row stayed queued or running for good.
+function ownRun(ended: boolean) {
+  return sql`exists (
+    select 1 from ${heartbeatRuns} own_run
+    where own_run.id = ${chatGitHubReviews.runId}
+      and own_run.status ${ended ? sql`in` : sql`not in`} (${terminalRunStatuses})
+  )`;
+}
+
+function unassessedOpenReview() {
+  return and(sql`${chatGitHubReviews.state} in ('queued', 'running')`, isNull(chatGitHubReviews.assessment));
+}
+
+function supersedable() {
+  return and(unassessedOpenReview(), or(cancelledAsStaleHead(), supersededByNewerReview()));
+}
+
+// A pending row needs a repair now, or follows a live run until it ends.
 function pendingProjection() {
-  return and(
-    sql`${chatGitHubReviews.state} in ('queued', 'running')`,
-    isNull(chatGitHubReviews.assessment),
-    or(cancelledAsStaleHead(), supersededByNewerReview()),
-  );
+  return and(unassessedOpenReview(), or(cancelledAsStaleHead(), supersededByNewerReview(), ownRun(true), ownRun(false)));
+}
+
+/** A review row with no assessment whose run has ended is settled as the check worker settles it: a succeeded run
+ * that submitted nothing is `incomplete`, any other end is `error`. */
+export async function settleGitHubReviewsOfEndedRuns(db: Db, id?: string) {
+  const rows = await db.select({ id: chatGitHubReviews.id, runStatus: heartbeatRuns.status })
+    .from(chatGitHubReviews).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, chatGitHubReviews.runId))
+    .where(and(id ? eq(chatGitHubReviews.id, id) : undefined, unassessedOpenReview(),
+      inArray(heartbeatRuns.status, [...GITHUB_REVIEW_TERMINAL_RUN_STATUSES])));
+  for (const row of rows)
+    await db.update(chatGitHubReviews).set({ state: githubReviewStateForRun(row.runStatus), updatedAt: new Date() })
+      .where(and(eq(chatGitHubReviews.id, row.id), unassessedOpenReview()));
 }
 
 export async function repairSupersededGitHubReviews(db: Db, id?: string) {
   await db.update(chatGitHubReviews).set({ state: "superseded", updatedAt: new Date() })
-    .where(and(id ? eq(chatGitHubReviews.id, id) : undefined, pendingProjection()));
+    .where(and(id ? eq(chatGitHubReviews.id, id) : undefined, supersedable()));
+  await settleGitHubReviewsOfEndedRuns(db, id);
 }
+
+// No event tells this worker that a run ended, so a row whose run is still live is looked at again.
+const LIVE_RUN_RECHECK_MS = 30_000;
 
 export function registerGitHubReviewProjectionWork(
   db: Db,
@@ -75,17 +110,20 @@ export function registerGitHubReviewProjectionWork(
     decodeScope: (hint: string): Scope | undefined => hint === "*" ? undefined : JSON.parse(hint),
     matches: (entry: Entry, scope?: Scope) => !scope ||
       (entry.companyId === scope.companyId && entry.endpointId === scope.endpointId),
+    // A reload must not push back a repair that is already due, or the next look at a live run.
+    mergeEntry: (pending: Entry, loaded: Entry) => ({ ...loaded, dueAt: Math.min(pending.dueAt, loaded.dueAt) }),
     load: async (scope?: Scope, signal?: AbortSignal) => {
       const entries: Entry[] = [];
       let cursor: string | undefined;
       while (canRun() && !signal?.aborted) {
         const rows = await db.select({ id: chatGitHubReviews.id, companyId: chatGitHubReviews.companyId,
-          endpointId: chatGitHubReviews.endpointId }).from(chatGitHubReviews).where(and(pendingProjection(),
+          endpointId: chatGitHubReviews.endpointId, live: sql<boolean>`${ownRun(false)}` })
+          .from(chatGitHubReviews).where(and(pendingProjection(),
           scope ? eq(chatGitHubReviews.companyId, scope.companyId) : undefined,
           scope ? eq(chatGitHubReviews.endpointId, scope.endpointId) : undefined,
           cursor ? gt(chatGitHubReviews.id, cursor) : undefined,
         )).orderBy(asc(chatGitHubReviews.id)).limit(100);
-        entries.push(...rows.map(row => ({ ...row, dueAt: 0 })));
+        entries.push(...rows.map(({ live, ...row }) => ({ ...row, dueAt: live ? Date.now() + LIVE_RUN_RECHECK_MS : 0 })));
         if (rows.length < 100) return entries;
         cursor = rows[rows.length - 1].id;
       }
@@ -94,7 +132,9 @@ export function registerGitHubReviewProjectionWork(
     check: async (entry: Entry, signal?: AbortSignal) => {
       if (!canRun() || signal?.aborted) return entry;
       await repairSupersededGitHubReviews(db, entry.id);
-      return null;
+      const [live] = await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews)
+        .where(and(eq(chatGitHubReviews.id, entry.id), unassessedOpenReview(), ownRun(false)));
+      return live ? { ...entry, dueAt: Date.now() + LIVE_RUN_RECHECK_MS } : null;
     },
   }, canRun);
 }
