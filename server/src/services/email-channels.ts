@@ -1,5 +1,4 @@
 import { budgetServiceInTransaction } from "./budgets.js";
-import { OUTBOUND_SECRETS_UNREADABLE, maskOutboundText, outboundSecretValues } from "./run-secret-redaction.js";
 import {
   emitChatChannelConnectedAfterCommit,
   emitChatChannelDisconnectedAfterCommit,
@@ -1587,23 +1586,6 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     const endpoint = await getEndpoint(input.endpointId);
     if (endpoint.companyId !== companyId)
       throw notFound("Email inbox not found");
-    // The request's identity is the request as sent, so a retry matches it whatever the registry then holds.
-    const requestDigest = hash({ input, actor });
-    // An agent's email leaves the company: its subject and text hold none of the values registered for its run or the
-    // task's runs. When they cannot be read, a new email is refused with a retryable error and nothing is queued, so a
-    // retry with the same key sends it once the values can be read; an email already accepted under the key is returned.
-    let secretsUnreadable = false;
-    if (actor.agentId) {
-      const [bound] = input.conversationId
-        ? await db.select({ issueId: chatConversations.issueId }).from(chatConversations)
-          .where(and(eq(chatConversations.id, input.conversationId), eq(chatConversations.endpointId, endpoint.id)))
-        : [];
-      const values = await outboundSecretValues(db, companyId,
-        { runId: actor.runId, issueId: bound?.issueId ?? input.parentIssueId ?? null });
-      if (values) input = { ...input, text: maskOutboundText(input.text, values),
-        ...(typeof input.subject === "string" ? { subject: maskOutboundText(input.subject, values) } : {}) };
-      else secretsUnreadable = true;
-    }
     await active(endpoint);
     let [conversation] = input.conversationId
       ? await db
@@ -1620,7 +1602,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       throw notFound("Email conversation not found");
     const sourceIssueId = conversation?.issueId ?? input.parentIssueId!;
     const sourceTask = await authorize(endpoint, sourceIssueId, actor, true);
-    const digest = requestDigest;
+    const digest = hash({ input, actor });
     const [previous] = await db
       .select()
       .from(emailSends)
@@ -1637,9 +1619,6 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         );
       return publication(input.idempotencyKey, companyId);
     }
-    if (secretsUnreadable)
-      throw new HttpError(503, "This run's secrets could not be read, so the email was not queued. Retry it with the same key.",
-        { code: OUTBOUND_SECRETS_UNREADABLE });
     await policy(endpoint, input, actor, true);
     const attachmentIssueId = input.parentIssueId ?? conversation!.issueId;
     for (const id of input.attachmentIds) {
