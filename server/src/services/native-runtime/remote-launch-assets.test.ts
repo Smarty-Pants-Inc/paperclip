@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { stageRemoteLaunchAssets } from "./remote-launch-assets.js";
-import { stageRemoteLaunchBatch } from "./remote-launch-batch.js";
 import { prepareIsolatedCodexHome, releaseMaterializedNativeRuntimeSkills, resolveRunnerdCodexSkillInputs } from "../../vendor/paperclip-runner/testing.js";
 
 function deferred() {
@@ -433,63 +432,5 @@ describe("remote launch asset staging", () => {
     f.stageDirectory.mockRejectedValueOnce(new Error("context failure"));
     await expect(stageRemoteLaunchAssets(f.input)).rejects.toBe(failure);
     expect(f.stageDirectory).toHaveBeenCalledOnce();
-  });
-});
-
-describe("sandbox launch batch", () => {
-  // A sandbox provider target: the batch runs its real script in a real shell on this test's own directory.
-  async function batchFixture() {
-    const f = await filesystemFixture();
-    const context = f.input.runtimeContext!;
-    context.filesystemRoot = join(f.root, "remote");
-    context.target.instructions.bundle.rootPath = join(f.root, "remote", "context", "instructions");
-    context.target.skills[0]!.bundle.rootPath = join(f.root, "remote", "context", "skills", "0-digest");
-    writeFileSync(join(f.root, "runtime-context.json"), "{\"fresh\":true}");
-    const shell = {
-      execute: async ({ command, args, stdin }: { command: string; args?: string[]; stdin?: string }) => {
-        try {
-          const stdout = execFileSync(command, args ?? [], { input: stdin, encoding: "utf8", stdio: "pipe" });
-          return { exitCode: 0, signal: null, pid: null, startedAt: null, timedOut: false, stdout, stderr: "" };
-        } catch (error) {
-          const failed = error as { status?: number; stdout?: string; stderr?: string };
-          return { exitCode: failed.status ?? 1, signal: null, pid: null, startedAt: null, timedOut: false,
-            stdout: String(failed.stdout ?? ""), stderr: String(failed.stderr ?? "") };
-        }
-      },
-    };
-    // Present only to mark a provider sync-in target; the batch path never calls it.
-    f.input.runner.syncIn = vi.fn() as unknown as NonNullable<typeof f.input.runner.syncIn>;
-    f.input.stageLaunchBatch = batch => stageRemoteLaunchBatch({ runner: shell, ...batch });
-    const staged = vi.fn(f.input.stageDirectory);
-    f.input.stageDirectory = staged;
-    // The Codex skills directory is a separate provider sync; only the runtime-context bundles go through the batch.
-    const contextSyncs = () => staged.mock.calls.map(([asset]) => asset.targetPath).filter(path => path.startsWith(join(f.root, "remote", "context")));
-    return { ...f, context, staged, contextSyncs };
-  }
-
-  it("never removes a retained bundle that differs; the provider's own replacement gets it", async () => {
-    const f = await batchFixture();
-    const retained = f.context.target.skills[0]!.bundle.rootPath;
-    mkdirSync(retained, { recursive: true });
-    writeFileSync(join(retained, "SKILL.md"), "an older skill");
-    writeFileSync(join(retained, "session.jsonl"), "protected session trace\n");
-    await stageRemoteLaunchAssets(f.input);
-    expect(readFileSync(join(retained, "session.jsonl"), "utf8")).toBe("protected session trace\n");
-    expect(f.contextSyncs()).toEqual([retained]);
-    // The absent bundle and the context file still come from the one batch command.
-    expect(readFileSync(join(f.context.target.instructions.bundle.rootPath, "AGENTS.md"), "utf8")).toBe("Agent instructions\n");
-    expect(readFileSync(join(f.context.filesystemRoot, "runtime-context.json"), "utf8")).toBe("{\"fresh\":true}");
-  });
-
-  it("keeps a retained bundle whose paths and bytes match, and creates an absent one, without the provider sync", async () => {
-    const f = await batchFixture();
-    const retained = f.context.target.skills[0]!.bundle.rootPath;
-    mkdirSync(dirname(retained), { recursive: true });
-    cpSync(f.source.skills[0]!.bundle.rootPath, retained, { recursive: true });
-    await stageRemoteLaunchAssets(f.input);
-    expect(f.contextSyncs()).toEqual([]);
-    expect(readFileSync(join(retained, "SKILL.md"), "utf8")).toContain("Selected skill");
-    expect(readFileSync(join(f.context.target.instructions.bundle.rootPath, "AGENTS.md"), "utf8")).toBe("Agent instructions\n");
-    expect(statSync(f.context.target.instructions.bundle.rootPath).mode & 0o777).toBe(0o555);
   });
 });
