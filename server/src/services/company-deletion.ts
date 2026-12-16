@@ -1,4 +1,5 @@
 import { mcpCompanyDeletion } from "./public-mcp/company-deletion.js";
+import { conflict } from "../errors.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -89,7 +90,17 @@ async function lockCompanyAndSweepLateActivity(tx: DeletionTx, companyId: string
   await sweepLateActivity(tx, companyId);
 }
 
+/** The company's runs and their events are the record of what its agents did. Never erase them with the company. */
+async function refuseWhileRunHistoryRetained(db: Pick<Db, "select">, companyId: string) {
+  const [retained] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).limit(1);
+  if (retained) throw conflict("Saved run history requires this company record. Leave or pause the company instead of deleting it.", {
+    code: "company_run_history_retained",
+  });
+}
+
 export async function deleteCompany(db: Db, id: string) {
+  // Before the agents are terminated or anything is removed: a refused deletion changes nothing.
+  await refuseWhileRunHistoryRetained(db, id);
   const tailscaleDeletion = createTailscaleCompanyDeletion();
   const lifecycle = createAgentLifecycle(db);
   const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, id));
@@ -108,6 +119,8 @@ export async function deleteCompany(db: Db, id: string) {
         const [existing] = await tx.select({ id: companies.id }).from(companies)
           .where(eq(companies.id, id)).for("no key update");
         if (!existing) return null;
+        // A run created while the agents were being terminated still stops the deletion, before any of it.
+        await refuseWhileRunHistoryRetained(tx, id);
         await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
         await queueCompanyGoogleRevocations(tx as unknown as Db, id, "company_deleted");
         await mcpCompanyDeletion.deleteCompanyData(tx, id);
