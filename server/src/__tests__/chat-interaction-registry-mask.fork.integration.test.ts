@@ -206,6 +206,20 @@ describeEmbeddedPostgres("an agent's chat card masked by its run's registry", ()
     for (const publication of publications) expect(JSON.stringify(publication.payload)).not.toContain("orchidmint");
   });
 
+  // The reverse: a registered passphrase after a credential label. The label's scan masks only its first word; the
+  // passphrase is still masked whole.
+  it("masks a registered passphrase that follows a credential label", async () => {
+    const fixture = await seedBoundIssue(["slack", "telegram"]);
+    const { publications } = await confirmationFromRun(fixture, "Sign in with password: correct horse battery staple now?", async runId => {
+      await createRunSecretRedactionRegistry(db).register(fixture.companyId, runId, "correct horse battery staple");
+    });
+    expect(publications).toHaveLength(2);
+    for (const publication of publications) {
+      const shown = JSON.stringify(publication.payload);
+      for (const word of ["correct", "horse", "battery", "staple"]) expect(shown).not.toContain(word);
+    }
+  });
+
   // A checkbox review's button label is cut to its limit: the value in it is masked before the cut.
   it("masks a value in a checkbox review's button label before the label is cut", async () => {
     const fixture = await seedBoundIssue(["slack"]);
