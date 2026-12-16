@@ -7,7 +7,7 @@ import { EditorView } from "@codemirror/view";
 import { yaml } from "@codemirror/lang-yaml";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
-import type { Agent } from "@paperclipai/shared";
+import { agentConfigurationSpec, canonicalAgentConfiguration, type Agent } from "@paperclipai/shared";
 import { Button } from "../components/ui/button";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -122,6 +122,18 @@ function ConfigurationEditor({ agent, initial, onDirtyChange, onSaved, onSavingC
     onError: cause => setError(cause.message),
   });
   const busy = save.isPending || reload.isPending;
+  // A rename or a restore elsewhere on the page changes the saved configuration under this editor.
+  // A clean editor reloads it, as "Reload saved" does; a draft is kept, and its save reports the change.
+  const pageConfiguration = canonicalAgentConfiguration(agentConfigurationSpec(agent));
+  const reloadedFor = useRef(canonicalAgentConfiguration(agentConfigurationSpec(saved.agent)));
+  useEffect(() => {
+    if (dirty || busy || reloadRequired || operationPending.current) return;
+    if (pageConfiguration === canonicalAgentConfiguration(agentConfigurationSpec(saved.agent))) { reloadedFor.current = pageConfiguration; return; }
+    if (reloadedFor.current === pageConfiguration) return;
+    reloadedFor.current = pageConfiguration;
+    operationPending.current = true;
+    reload.mutate();
+  }, [pageConfiguration, saved, dirty, busy, reloadRequired, reload.mutate]);
   useEffect(() => { onSavingChange?.(busy); }, [busy, onSavingChange]);
   useEffect(() => () => onSavingChange?.(false), [onSavingChange]);
   return <div className="space-y-4">
