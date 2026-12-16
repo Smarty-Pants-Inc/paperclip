@@ -160,7 +160,8 @@ export const SAVED_INPUT_CONTINUATION_KEY = "savedInputFreshContinuation" as con
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
-  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, actorType: agentWakeupRequests.requestedByActorType,
+    actorId: agentWakeupRequests.requestedByActorId })
     .from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -172,7 +173,9 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
   if (!head) return;
   const payload = object(head.payload);
-  const keepsSession = await continuationKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, sourceRunId: input.sourceRunId });
+  // The saved wake is a PERSON's (the query selects user-requested wakes only): the session is kept only for the person the failed run was responsible to.
+  const keepsSession = await continuationKeepsSession(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, sourceRunId: input.sourceRunId,
+    releasedByPerson: head.actorType === "user" ? (head.actorId ?? "") : undefined });
   const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(keepsSession ? { keptSessionContinuation: true } : { forceFreshSession: true }), previousRunId: input.sourceRunId,
     [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
   // A continuation that does not keep the session does not carry an earlier stamp either.

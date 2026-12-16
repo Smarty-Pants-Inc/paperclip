@@ -1,15 +1,16 @@
 // test-budget:allow-standalone-db: fork-only real-Postgres case kept out of the upstream fresh-continuation suites so upstream syncs merge cleanly
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentTaskSessions, agents, authUsers, environmentLeases, heartbeatRunEvents, chatConversations, chatEndpoints, companies, createDb, heartbeatRuns, issueRecoveryActions, issues,
+  agentTaskSessions, agentWakeupRequests, agents, authUsers, environmentLeases, heartbeatRunEvents, chatConversations, chatEndpoints, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "./fresh-continuation-fallback.js";
 import { heartbeatService } from "./heartbeat.js";
+import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
 import { continuationKeepsSession, retryKeepsSession } from "./native-runtime/retry-keeps-session.js";
 import { requestTaskRetry } from "./task-retry.js";
@@ -242,6 +243,24 @@ suite("the fresh-continuation fallback keeps the task's Pi session after a trans
   }, 60_000);
   // Hop 2 of this chain (the continuation of a continuation that failed before any provider work) is covered through the real builder in
   // native-runtime/native-session-keep-through-builder.fork.test.ts: hop 1's checkpoint there is the builder's own output, not installed by hand.
+
+  // A person's SAVED message (a deferred wake) promoted by the fallback keeps the session only for the person the failed run was responsible to. Through the real fallback.
+  it.each([
+    { who: "the same person", actor: "same", kept: true },
+    { who: "another person", actor: "other", kept: false },
+  ])("a saved message from $who: the promoted wake keeps the session only for the held run's own person", async ({ actor, kept }) => {
+    const f = await failedPiRun();
+    const author = actor === "same" ? userId : "another-person";
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({ id: commentId, companyId, issueId: f.issueId, authorType: "user", authorUserId: author, body: "Please continue", createdAt: new Date() });
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: author,
+      status: "deferred_issue_execution", payload: withQueuedCommentIdsInWakePayload({ issueId: f.issueId, _paperclipWakeContext: { issueId: f.issueId, wakeReason: "issue_commented" } }, [commentId]) });
+    await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorId, author)));
+    const context = ((wake!.payload as Record<string, unknown>)._paperclipWakeContext ?? {}) as Record<string, unknown>;
+    expect(context[KEPT_SESSION_CONTINUATION_KEY] === true).toBe(kept);
+    expect(context.forceFreshSession === true).toBe(!kept);
+  }, 60_000);
 
   // Every lookup of a run is scoped by company: a run of ANOTHER company with the same session and task id strings inside the interval does not count.
   it("a refusal recorded by another company with the same session and task ids does not count", async () => {
