@@ -38,6 +38,8 @@ import { PinnedNavigationList, type PinnedNavigationItem } from "./PinnedNavigat
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
 import { SidebarProjectTasks } from "./SidebarProjectTasks";
+import { SidebarPrimaryAgents, useOtherPrimaryAgents } from "./SidebarPrimaryAgents";
+import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 
 const NO_AGENTS: readonly Agent[] = [];
 const NO_CHATS: readonly Issue[] = [];
@@ -156,6 +158,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   }, [experimental?.enableCases, responsibilitiesHome]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [recentsOpen, setRecentsOpen] = useState(true);
+  const [appsOpen, setAppsOpen] = useState(true);
   const moreContentRef = useRef<HTMLDivElement>(null);
   const { entries: recentTasks, pinnedTasks, settled: recentTasksSettled } = useRecentTasks({ companyId, userId, pinnedTaskIds });
   const { isMobile, setSidebarOpen } = useSidebar();
@@ -181,6 +184,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     if (!project) return;
     setProjectVisits(previous => recordProjectRecentVisit(previous, scope, project));
   }, [location.pathname, projectList, scope]);
+  const ownPrimaryAgentId = usePrimaryAgentPresentation(companyId)?.primaryAgentId ?? null;
+  const otherPrimaryAgents = useOtherPrimaryAgents(companyId, userId).data;
+  // Every agent shown in the primary-agents section stays out of Recents.
+  const primaryAgentIdsShown = useMemo(() => [...(ownPrimaryAgentId ? [ownPrimaryAgentId] : []), ...(otherPrimaryAgents ?? []).map(entry => entry.agentId)], [ownPrimaryAgentId, otherPrimaryAgents]);
   const recents = useMemo(() => buildCoordinatorRecents({
     agents: agentList,
     chats: chatList,
@@ -188,7 +195,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     projects: projectList,
     projectVisits,
     scope,
-  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope]);
+    excludeAgentIds: primaryAgentIdsShown,
+  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope, primaryAgentIdsShown]);
   const newTaskButton = <Button type="button" variant="ghost" className="design-sidebar-new-task rounded-lg" aria-label="New task" onClick={() => openNewIssue()}>
     <SquarePen aria-hidden />
     <span className="truncate">New task</span>
@@ -199,11 +207,13 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>
     </div>
     <nav className="design-sidebar-navigation" aria-label="Workspace navigation">
+      <SidebarPrimaryAgents companyId={companyId} userId={userId} agents={agentList} />
+      <SidebarSection label="Apps" collapsible={{ open: appsOpen, onOpenChange: setAppsOpen }}>
       <div className="design-sidebar-primary">
         {newTaskButton}
-        <div className="design-sidebar-primary my-2">
+        <div className="design-sidebar-primary">
           {responsibilitiesHome && <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Dashboard" icon={Compass} />}
-          <SidebarNavItem className="design-sidebar-item" to="/chats" label="Chat" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
+          <SidebarNavItem className="design-sidebar-item" to="/chats" end label="Chat" icon={MessageCircle} badge={unreadChatCount} badgeLabel="unread chats" />
           <div className="group/coordinator-new relative">
             <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} className="design-sidebar-item pr-9" linkHandlers={tasksPrefetchHandlers} />
             <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
@@ -227,6 +237,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
           </FlyoutContent>
         </Flyout>
       </div>
+      </SidebarSection>
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
       {session.isSuccess && recentTasksSettled && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
         <RecentNavigationList>

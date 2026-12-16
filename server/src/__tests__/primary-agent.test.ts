@@ -5,7 +5,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, companies, companyMemberships, createDb, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companies, companyMemberships, createDb, userCompanyPreferences } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { primaryAgentRoutes } from "../routes/primary-agent.js";
@@ -164,6 +164,30 @@ if (!support.supported) console.warn(`Primary agent database tests unavailable: 
     await db.update(agents).set({ status: "terminated", lifecycleState: "terminated" }).where(eq(agents.id, b.id));
     await agentService(db).remove(b.id);
     expect(await get(c)).toMatchObject({ primaryAgentId: null, initialized: true });
+  });
+
+  it("lists other people's primary agents with the owner's name, never the caller's own, terminated ones or another company's", async () => {
+    const c = await company(), other = await company();
+    const now = new Date();
+    await db.insert(authUsers).values([
+      { id: "user-b", name: "Bea Burns", email: `bea-${c}@example.test`, createdAt: now, updatedAt: now },
+      { id: "explicit", name: "Eli Explicit", email: `eli-${c}@example.test`, createdAt: now, updatedAt: now },
+    ]).onConflictDoNothing();
+    const a = await create(c, "A-main", "user-a"), b = await create(c, "B-main", "user-b"), gone = await create(c, "Gone-main", "explicit");
+    const elsewhere = await create(other, "Elsewhere-main", "user-b");
+    // A terminated agent that still sits in a preference row must not be offered.
+    await db.update(agents).set({ status: "terminated", lifecycleState: "terminated" }).where(eq(agents.id, gone.id));
+    const listed = await request(app(actor(c))).get(`/api/companies/${c}/primary-agents`).expect(200);
+    expect(listed.body).toEqual([{ userId: "user-b", userName: "Bea Burns", agentId: b.id }]);
+    expect(JSON.stringify(listed.body)).not.toContain(a.id);
+    expect(JSON.stringify(listed.body)).not.toContain(elsewhere.id);
+    // The other person sees the first person's agent, and only that.
+    const reverse = await request(app(actor(c, "user-b"))).get(`/api/companies/${c}/primary-agents`).expect(200);
+    expect(reverse.body.map((entry: { agentId: string }) => entry.agentId)).toEqual([a.id]);
+    // Not a member of the company, another company's id, and an agent key are refused.
+    await request(app({ ...actor(c), memberships: [], companyIds: [] })).get(`/api/companies/${c}/primary-agents`).expect(403);
+    await request(app(actor(c))).get(`/api/companies/${other}/primary-agents`).expect(403);
+    await request(app({ type: "agent", source: "agent_key", agentId: a.id, companyId: c })).get(`/api/companies/${c}/primary-agents`).expect(403);
   });
 
   it("rejects creation inside a caller transaction", async () => {
