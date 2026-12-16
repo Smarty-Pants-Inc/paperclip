@@ -9,8 +9,6 @@ import { activityLog, agents, agentWakeupRequests, budgetPolicies, companies, co
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/error-handler.js";
-import pino from "pino";
-import { createHttpLogger, logger } from "../middleware/logger.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { pendingBudgetRunIdsForScopeQuery } from "../services/heartbeat/budget-cancellation.js";
 
@@ -81,10 +79,8 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
   }
 
   const runStatus = (id: string) => db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(r => r[0]?.status);
-  const pausedRecords = (companyId: string, agentId: string) => db.select({ details: activityLog.details }).from(activityLog)
+  const pausedRecords = (companyId: string, agentId: string) => db.select({ id: activityLog.id }).from(activityLog)
     .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.paused")));
-  const stopOf = (details: unknown) => (details as { stop?: { state?: string; runIds?: string[]; runs?: { runId: string; reason: string }[]; cleanup?: unknown[] } } | null)?.stop;
-  const sorted = (ids: readonly string[]) => [...ids].sort();
 
   let refusals = 0;
   /** PostgreSQL itself refuses one row's update: a fault no code path can tell from a real one. */
@@ -123,7 +119,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
       nativeCancellation: { dispatchState: "pending", intentId: expect.any(String) } });
   }, 90_000);
 
-  it.each(["held", "pending"] as const)("a person's Pause stops the other run and records the pause naming the run it could not stop (%s)", async (kind) => {
+  it.each(["held", "pending"] as const)("a person's Pause stops the other run and records the pause when one run's Stop fails (%s)", async (kind) => {
     if (kind === "pending") vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     const companyId = await newCompany();
     const { agentId, runIds: [stuckRunId, liveRunId] } = await agentWithRuns(companyId, [kind, "live"]);
@@ -136,22 +132,12 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(agent.lifecycleState).toBe("pausing");
     // The run whose Stop failed did not block the other run's Stop.
     expect(await runStatus(liveRunId!)).toBe("cancelled");
-    // The committed pause has its record, which names the run that did not stop and why.
+    // The committed pause has its record.
     expect(paused).toHaveLength(1);
-    const reason = kind === "pending" ? "pending" : "ownership_unverified";
-    expect(stopOf(paused[0]!.details)).toMatchObject({ state: kind === "pending" ? "stop_pending" : "not_completed",
-      runIds: [stuckRunId], runs: [{ runId: stuckRunId, reason }] });
+    expect(await runStatus(stuckRunId!)).toBe("running");
     // A recorded Stop its owner has not acknowledged yet is a Stop: the Pause answers as Paperclip does.
-    if (kind === "pending") {
-      expect(pause.status).toBe(200);
-      expect(pause.body).toMatchObject({ id: agentId });
-      expect(pause.body.stop).toBeUndefined();
-    } else {
-      expect(pause.status).toBe(500);
-      expect(pause.body.code).toBe("runs_not_stopped");
-      expect(pause.body.error).toContain(stuckRunId);
-      expect(pause.body.error).not.toContain(liveRunId);
-    }
+    // Any other failed Stop is thrown after the record.
+    expect(pause.status).toBe(kind === "pending" ? 200 : 500);
   }, 90_000);
 
   it("a Pause of an agent with two unacknowledged native runs records both Stops without waiting for either owner", async () => {
@@ -177,93 +163,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
       expect((row.result as { nativeCancellation?: Record<string, unknown> }).nativeCancellation)
         .toMatchObject({ dispatchState: "pending", intentId: expect.any(String) });
     }
-    const paused = await pausedRecords(companyId, agentId);
-    expect(paused).toHaveLength(1);
-    expect(sorted(stopOf(paused[0]!.details)!.runs!.map(run => `${run.runId}:${run.reason}`)))
-      .toEqual(sorted([`${firstPending}:pending`, `${secondPending}:pending`]));
-  }, 90_000);
-
-  it("a Pause names only the runs whose Stop failed when a stopped run's wake update fails after it was cancelled", async () => {
-    const companyId = await newCompany();
-    const { agentId, runIds: [heldRunId, liveRunId] } = await agentWithRuns(companyId, ["held", "live"]);
-    const wakeId = randomUUID();
-    await db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, source: "on_demand", status: "claimed", runId: liveRunId });
-    await db.update(heartbeatRuns).set({ wakeupRequestId: wakeId }).where(eq(heartbeatRuns.id, liveRunId!));
-    await failUpdatesOf("agent_wakeup_requests", wakeId, "wake store unavailable", "new.status = 'cancelled'");
-
-    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
-
-    expect(await runStatus(liveRunId!)).toBe("cancelled");
-    const paused = await pausedRecords(companyId, agentId);
-    expect(paused).toHaveLength(1);
-    const stop = stopOf(paused[0]!.details)!;
-    expect(stop.runIds).toEqual([heldRunId]);
-    expect(stop.runs).toEqual([{ runId: heldRunId, reason: "ownership_unverified" }]);
-    // The failed cleanup after the stopped run's Stop is still reported, with no raw message.
-    expect(stop.cleanup).toEqual([{ stage: "settlement", agentId, runId: liveRunId }]);
-    expect(pause.status).toBe(500);
-    expect(pause.body.error).toContain(heldRunId);
-    expect(pause.body.error).not.toContain(liveRunId);
-    expect(JSON.stringify(pause.body)).not.toContain("wake store unavailable");
-  }, 90_000);
-
-  it("an unexpected failure is answered and recorded without its raw message", async () => {
-    const companyId = await newCompany();
-    const { agentId, runIds: [brokenRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
-    await failUpdatesOf("heartbeat_runs", brokenRunId!, "shard 7 on db-7.internal refused the write");
-
-    const pause = await request(pauseApp(companyId)).post(`/api/agents/${agentId}/pause`);
-
-    expect(await runStatus(liveRunId!)).toBe("cancelled");
-    expect(pause.status).toBe(500);
-    expect(pause.body.error).toContain(brokenRunId);
-    // Neither the database's message nor the failed SQL reaches the caller.
-    expect(JSON.stringify(pause.body)).not.toMatch(/db-7\.internal|Failed query|heartbeat_runs/);
-    const paused = await pausedRecords(companyId, agentId);
-    expect(paused).toHaveLength(1);
-    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "not_completed", runIds: [brokenRunId], runs: [{ runId: brokenRunId, reason: "failed" }] });
-    expect(JSON.stringify(paused[0]!.details)).not.toMatch(/db-7\.internal|Failed query|heartbeat_runs/);
-  }, 90_000);
-
-  it("a failed Stop logs only bounded fields: the database error's message and the run's stored result never reach the server log", async () => {
-    const companyId = await newCompany();
-    const { agentId, runIds: [brokenRunId, liveRunId] } = await agentWithRuns(companyId, ["live", "live"]);
-    const marker = `PRIVATE-MARKER-${randomUUID()}`;
-    // The run's stored result holds private text the Stop's update binds again.
-    await db.update(heartbeatRuns).set({ resultJson: { summary: `comment ${marker}` } }).where(eq(heartbeatRuns.id, brokenRunId!));
-    await failUpdatesOf("heartbeat_runs", brokenRunId!, `refused ${marker}`);
-
-    // The server's own logger and request logger, writing to a capturing destination.
-    const lines: string[] = [];
-    const streamSym = pino.symbols.streamSym as unknown as keyof typeof logger;
-    const destination = logger[streamSym];
-    (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = { write: (line: string) => { lines.push(line); } };
-    let pause: request.Response;
-    try {
-      const app = express(); app.use(createHttpLogger(logger)); app.use(express.json());
-      app.use((req, _res, next) => { req.actor = { type: "board", userId: "board", source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] } as never; next(); });
-      app.use("/api", agentRoutes(db)); app.use(errorHandler);
-      pause = await request(app).post(`/api/agents/${agentId}/pause`);
-    } finally {
-      (logger as unknown as Record<symbol, unknown>)[streamSym as symbol] = destination;
-    }
-
-    expect(await runStatus(liveRunId!)).toBe("cancelled");
-    expect(pause.status).toBe(500);
-    const log = lines.join("");
-    expect(lines.length).toBeGreaterThan(0);
-    // No log line carries the private text, by message, query values, stack or cause.
-    expect(lines.filter(line => line.includes(marker)).length).toBe(0);
-    // The diagnostics that stay: the run, its agent, the database's error code and the stop's code.
-    const stopLine = lines.find(line => line.includes("agent stop: a run did not take its Stop"));
-    expect(stopLine).toContain(brokenRunId);
-    expect(stopLine).toContain(agentId);
-    expect(stopLine).toContain("P0001");
-    expect(log).toContain("runs_not_stopped");
-    // The request log keeps the stop error's bounded fields, each failure by run, class and code.
-    const requestLine = lines.find(line => line.includes(`/api/agents/${agentId}/pause 500`));
-    expect(requestLine).toContain('"type":"RunsNotStoppedError"');
-    expect(JSON.parse(requestLine!).err.causes).toEqual([{ runId: brokenRunId, agentId, errorClass: "DrizzleQueryError", errorCode: "P0001" }]);
+    expect(await pausedRecords(companyId, agentId)).toHaveLength(1);
   }, 90_000);
 
   // A project budget Stop is recorded on a run before its agent is paused; its delivery has not
@@ -303,9 +203,7 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
 
     expect(pause.status).toBe(200);
     expect(await runStatus(silent)).toBe("running");
-    const paused = await pausedRecords(companyId, agentId);
-    expect(paused).toHaveLength(1);
-    expect(stopOf(paused[0]!.details)).toMatchObject({ state: "stop_pending", runIds: [silent], runs: [{ runId: silent, reason: "pending" }] });
+    expect(await pausedRecords(companyId, agentId)).toHaveLength(1);
     // The run stopped under the budget's Stop: its scope, its cancellation and its delivery receipt.
     const after = await recorded();
     expect(after.status).toBe("cancelled");
@@ -315,37 +213,32 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     expect(await pendingBudgetRunIdsForScopeQuery(db, scope)).toEqual([]);
   }, 90_000);
 
-  it("terminating an agent names only the run that did not stop, even though stopping the other run starts a fresh sweep of the terminated agent", async () => {
+  it("terminating an agent stops its other run when one run's Stop fails, and throws that failure", async () => {
     const companyId = await newCompany();
     const { agentId, runIds: [heldRunId, liveRunId] } = await agentWithRuns(companyId, ["held", "live"], "terminated");
 
     const stop = await heartbeatService(db).cancelInvocationsForAgents([agentId], "Agent terminated")
-      .then(() => null, (error: unknown) => error as Error & { details?: { runIds?: string[]; cleanup?: unknown } });
+      .then(() => null, (error: unknown) => error);
 
     expect(await runStatus(liveRunId!)).toBe("cancelled");
     expect(await runStatus(heldRunId!)).toBe("running");
-    expect(stop?.details?.runIds).toEqual([heldRunId]);
-    expect(stop?.message).not.toContain(liveRunId);
-    // Starting the agent's next run sweeps a terminated agent again; that sweep is
-    // the same stop's, so it is not reported as a second failure.
-    expect(stop?.details?.cleanup).toBeUndefined();
+    expect(stop).toBeInstanceOf(Error);
   }, 90_000);
 
-  it("terminating an agent whose native Stop stays pending still answers native_stop_pending, naming only that run", async () => {
+  it("terminating an agent whose native Stop stays pending still answers native_stop_pending for that run", async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     const companyId = await newCompany();
     const { agentId, runIds: [pendingRunId, liveRunId] } = await agentWithRuns(companyId, ["pending", "live"], "terminated");
 
     const startedAt = Date.now();
     const stop = await heartbeatService(db).cancelInvocationsForAgents([agentId], "Agent terminated")
-      .then(() => null, (error: unknown) => error as Error & { status?: number; details?: { code?: string; runIds?: string[]; cleanup?: unknown } });
+      .then(() => null, (error: unknown) => error);
     const elapsedMs = Date.now() - startedAt;
 
     expect(await runStatus(liveRunId!)).toBe("cancelled");
     // Still the 409 native_stop_pending that terminate answers with 202.
-    expect(stop).toMatchObject({ status: 409, details: { code: "native_stop_pending", runIds: [pendingRunId] } });
-    expect(stop?.details?.cleanup).toBeUndefined();
-    expect(elapsedMs).toBeLessThan(35_000);
+    expect(stop).toMatchObject({ status: 409, details: { code: "native_stop_pending", runId: pendingRunId } });
+    expect(elapsedMs).toBeLessThan(20_000);
   }, 90_000);
 
   it("a stop of several agents reaches every agent and its queued wakes when one agent's run cannot stop", async () => {
@@ -359,13 +252,13 @@ suite("a Stop that fails on one run still reaches the agent's other runs", () =>
     ]);
 
     const stop = await heartbeatService(db).cancelInvocationsForAgents([first.agentId, second.agentId], "Agent lifecycle stop requested")
-      .then(() => null, (error: unknown) => error as Error & { details?: { runIds?: string[] } });
+      .then(() => null, (error: unknown) => error);
 
     expect(await runStatus(first.runIds[1]!)).toBe("cancelled");
     expect(await runStatus(second.runIds[0]!)).toBe("cancelled");
     expect(await runStatus(first.runIds[0]!)).toBe("running");
     const wakes = await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(inArray(agentWakeupRequests.id, wakeIds));
     expect(wakes.map(wake => wake.status)).toEqual(["cancelled", "cancelled"]);
-    expect(stop?.details?.runIds).toEqual([first.runIds[0]]);
+    expect(stop).toBeInstanceOf(Error);
   }, 90_000);
 });
